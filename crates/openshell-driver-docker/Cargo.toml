@@ -15,6 +15,7 @@ name = "openshell-driver-docker"
 path = "src/main.rs"
 
 [dependencies]
+openshell-container-runtime = { path = "../openshell-container-runtime" }
 openshell-core = { path = "../openshell-core", default-features = false, features = ["driver-extraction", "otel", "clap"] }
 openshell-isolation-interface = { path = "../openshell-isolation-interface" }
 openshell-sandbox-backend = { path = "../openshell-sandbox-backend" }

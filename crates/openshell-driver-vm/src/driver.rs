@@ -5855,35 +5855,41 @@ fn parse_registry_reference(image_ref: &str) -> Result<Reference, Status> {
     })
 }
 
-/// Try to connect to a local container engine (Docker or Podman).
-///
-/// Tries Docker first (`connect_with_local_defaults`, which respects
-/// `DOCKER_HOST`). If Docker is unavailable, falls back to the Podman
-/// socket, which exposes a Docker-compatible API.
+/// Try the default Unix socket, then Docker's discovered socket, then Podman.
 async fn connect_local_container_engine() -> Option<Docker> {
+    connect_container_engine(
+        openshell_container_runtime::docker_socket::detect_socket,
+        openshell_container_runtime::podman_socket::detect_socket,
+    )
+    .await
+}
+
+async fn connect_container_engine(
+    docker_socket: impl FnOnce() -> Option<PathBuf> + Send + 'static,
+    podman_socket: impl FnOnce() -> Option<PathBuf> + Send + 'static,
+) -> Option<Docker> {
     if let Ok(docker) = Docker::connect_with_local_defaults()
         && docker.ping().await.is_ok()
     {
         return Some(docker);
     }
 
-    let podman_socket = detect_podman_socket()?;
-    if let Ok(docker) =
-        Docker::connect_with_unix(podman_socket.to_str()?, 120, bollard::API_DEFAULT_VERSION)
-        && docker.ping().await.is_ok()
-    {
-        info!(
-            socket = %podman_socket.display(),
-            "vm driver: connected to Podman (Docker-compatible API)"
-        );
+    if let Some(docker) = connect_engine_socket("Docker", docker_socket).await {
         return Some(docker);
     }
-
-    None
+    connect_engine_socket("Podman", podman_socket).await
 }
 
-fn detect_podman_socket() -> Option<PathBuf> {
-    openshell_container_runtime::podman_socket::detect_socket()
+async fn connect_engine_socket(
+    engine: &str,
+    detect_socket: impl FnOnce() -> Option<PathBuf> + Send + 'static,
+) -> Option<Docker> {
+    let socket = tokio::task::spawn_blocking(detect_socket).await.ok()??;
+    let docker =
+        Docker::connect_with_unix(socket.to_str()?, 120, bollard::API_DEFAULT_VERSION).ok()?;
+    docker.ping().await.ok()?;
+    info!(engine, socket = %socket.display(), "vm driver: connected to local container engine");
+    Some(docker)
 }
 
 fn is_openshell_local_build_image_ref(image_ref: &str) -> bool {
@@ -8357,6 +8363,95 @@ mod tests {
 
     static ENV_LOCK: std::sync::LazyLock<std::sync::Mutex<()>> =
         std::sync::LazyLock::new(|| std::sync::Mutex::new(()));
+
+    const DOCKER_PING: &[u8] =
+        b"HTTP/1.1 200 OK\r\nApi-Version: 1.43\r\nContent-Length: 6\r\nConnection: close\r\n\r\ndocker";
+    const PODMAN_PING: &[u8] =
+        b"HTTP/1.1 200 OK\r\nLibpod-Api-Version: 5.0\r\nContent-Length: 6\r\nConnection: close\r\n\r\npodman";
+    const FAILED_PING: &[u8] =
+        b"HTTP/1.1 503 Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+
+    fn serve_engine_pings(socket: &Path, responses: &'static [&'static [u8]]) -> Arc<AtomicUsize> {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let listener = tokio::net::UnixListener::bind(socket).unwrap();
+        let requests = Arc::new(AtomicUsize::new(0));
+        let served = Arc::clone(&requests);
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut buffer = [0_u8; 1024];
+                if stream.read(&mut buffer).await.unwrap() > 0 {
+                    let index = served.fetch_add(1, Ordering::Relaxed);
+                    let response = responses[index.min(responses.len() - 1)];
+                    stream.write_all(response).await.unwrap();
+                }
+            }
+        });
+        requests
+    }
+
+    fn with_engine_sockets(docker: &Path, podman: &Path, scenario: impl Future<Output = ()>) {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        temp_env::with_vars(
+            [
+                ("DOCKER_HOST", Some(format!("unix://{}", docker.display()))),
+                (
+                    "OPENSHELL_PODMAN_SOCKET",
+                    Some(podman.display().to_string()),
+                ),
+            ],
+            || runtime.block_on(scenario),
+        );
+    }
+
+    #[test]
+    fn container_engine_discovers_docker_before_podman() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let docker = dir.path().join("docker.sock");
+        let podman = dir.path().join("podman.sock");
+        with_engine_sockets(&docker, &podman, async {
+            // Fail the default connection once so the VM must run real socket discovery.
+            let docker_pings = serve_engine_pings(&docker, &[FAILED_PING, DOCKER_PING]);
+            let podman_pings = serve_engine_pings(&podman, &[PODMAN_PING]);
+            let engine = connect_local_container_engine().await.unwrap();
+            assert_eq!(engine.ping().await.unwrap(), "docker");
+            assert!(docker_pings.load(Ordering::Relaxed) >= 3);
+            assert_eq!(podman_pings.load(Ordering::Relaxed), 0);
+        });
+    }
+
+    #[test]
+    fn container_engine_handles_missing_and_stale_sockets() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let podman = dir.path().join("podman.sock");
+        with_engine_sockets(&dir.path().join("absent.sock"), &podman, async {
+            let stale = dir.path().join("stale.sock");
+            drop(std::os::unix::net::UnixListener::bind(&stale).unwrap());
+            let docker = dir.path().join("desktop.sock");
+            serve_engine_pings(&docker, &[DOCKER_PING]);
+            serve_engine_pings(&podman, &[PODMAN_PING]);
+
+            for (docker, expected) in [
+                (Some(docker), "docker"),
+                (None, "podman"),
+                (Some(stale.clone()), "podman"),
+            ] {
+                let podman = podman.clone();
+                let engine = connect_container_engine(move || docker, move || Some(podman))
+                    .await
+                    .unwrap();
+                assert_eq!(engine.ping().await.unwrap(), expected);
+            }
+            assert!(
+                connect_container_engine(move || Some(stale), || None)
+                    .await
+                    .is_none()
+            );
+        });
+    }
 
     #[test]
     fn vm_console_diagnostic_is_bounded_to_the_tail() {
