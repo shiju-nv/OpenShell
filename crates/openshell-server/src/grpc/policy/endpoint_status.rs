@@ -4,13 +4,15 @@
 //! Passive network results for configured tool server endpoints.
 
 use super::{
-    apply_effective_policy_context, canonical_policy_record_identity,
-    compute_provider_env_revision_with_catalog_and_policy_bindings,
-    current_effective_policy_for_sandbox, decode_policy_from_global_settings,
-    deterministic_policy_hash, load_global_settings, policy_static_credential_endpoint_bindings,
+    apply_backend_proxy_baseline, apply_captured_policy_context, canonical_policy_record_identity,
+    compute_provider_env_revision_from_records_and_policy_bindings,
+    current_effective_policy_from_records, decode_policy_from_global_settings,
+    deterministic_policy_hash, load_global_settings, persisted_proxy_filesystem_baseline,
+    policy_static_credential_endpoint_bindings, provider_policy_context_from_records,
 };
 use crate::ServerState;
 use crate::compute::MutationScope;
+use crate::grpc::provider::{ProviderEnvironmentRecord, load_provider_environment_records};
 use crate::persistence::{
     ObjectCursor, ObjectId, ObjectListQuery, ObjectWorkspace, PersistenceError,
 };
@@ -253,62 +255,56 @@ async fn handle_report_endpoint_status_inner(
     Ok(Response::new(ReportEndpointStatusResponse {}))
 }
 
-async fn current_endpoint_context(
+async fn endpoint_provider_records(
     state: &ServerState,
     sandbox: &Sandbox,
-) -> Result<EndpointContext, Status> {
-    let workspace = sandbox.object_workspace();
-    let catalog = state
-        .provider_profile_sources
-        .snapshot_catalog(state.store.as_ref(), workspace)
-        .await?;
-    let policy = current_effective_policy_for_sandbox(
-        state,
-        &catalog,
-        workspace,
-        sandbox,
-        sandbox.object_id(),
+) -> Result<Vec<ProviderEnvironmentRecord>, Status> {
+    let provider_names = sandbox
+        .spec
+        .as_ref()
+        .map(|spec| spec.providers.as_slice())
+        .unwrap_or_default();
+    load_provider_environment_records(
+        state.store.as_ref(),
+        &state.refresh,
+        sandbox.object_workspace(),
+        provider_names,
     )
-    .await?;
-    derive_endpoint_context(state, sandbox, &catalog, policy).await
+    .await
 }
 
 async fn active_endpoint_context(
     state: &ServerState,
     sandbox: &Sandbox,
 ) -> Result<EndpointContext, Status> {
-    let version = sandbox.current_policy_version();
-    if version == 0 {
-        // Before the first load acknowledgement there is no active revision.
-        // The effective policy is the candidate sent to the supervisor, so it
-        // is the only configuration against which the initial session can be
-        // reset and subsequently report.
-        return current_endpoint_context(state, sandbox).await;
-    }
-
-    // A newer stored policy may still be pending while the supervisor runs the
-    // acknowledged revision. Endpoint observations belong to that active runtime
-    // configuration until another load acknowledgement commits the transition.
-    endpoint_context_for_loaded_policy(state, sandbox, i64::from(version)).await
-}
-
-async fn endpoint_context_for_loaded_policy(
-    state: &ServerState,
-    sandbox: &Sandbox,
-    version: i64,
-) -> Result<EndpointContext, Status> {
-    let workspace = sandbox.object_workspace();
     let catalog = state
         .provider_profile_sources
-        .snapshot_catalog(state.store.as_ref(), workspace)
+        .snapshot_catalog(state.store.as_ref(), sandbox.object_workspace())
         .await?;
+    let records = endpoint_provider_records(state, sandbox).await?;
+    let version = sandbox.current_policy_version();
+    if version == 0 {
+        // The first endpoint report can arrive before the load acknowledgement.
+        let (policy, source) = current_effective_policy_from_records(
+            state,
+            &catalog,
+            sandbox,
+            sandbox.object_id(),
+            &records,
+        )
+        .await?;
+        return derive_endpoint_context(state, sandbox, &catalog, &records, policy, source);
+    }
+
+    // Later reports follow the acknowledged version while a newer policy is pending.
     let global_settings = load_global_settings(state.store.as_ref()).await?;
     let global_policy = decode_policy_from_global_settings(&global_settings)?;
     endpoint_context_for_loaded_policy_with_inputs(
         state,
         sandbox,
-        version,
+        i64::from(version),
         &catalog,
+        &records,
         global_policy.as_ref(),
     )
     .await
@@ -319,24 +315,11 @@ async fn endpoint_context_for_loaded_policy_with_inputs(
     sandbox: &Sandbox,
     version: i64,
     catalog: &EffectiveProviderProfileCatalog,
+    records: &[ProviderEnvironmentRecord],
     global_policy: Option<&ProtoSandboxPolicy>,
 ) -> Result<EndpointContext, Status> {
-    let workspace = sandbox.object_workspace();
-    let provider_names = sandbox
-        .spec
-        .as_ref()
-        .map(|spec| spec.providers.clone())
-        .unwrap_or_default();
-    let policy = if let Some(global_policy) = global_policy {
-        apply_effective_policy_context(
-            state,
-            catalog,
-            workspace,
-            &provider_names,
-            global_policy.clone(),
-            PolicySource::Global,
-        )
-        .await?
+    let (policy, source) = if let Some(global_policy) = global_policy {
+        (global_policy.clone(), PolicySource::Global)
     } else {
         let record = state
             .store
@@ -344,43 +327,39 @@ async fn endpoint_context_for_loaded_policy_with_inputs(
             .await
             .map_err(|error| Status::internal(format!("fetch policy revision failed: {error}")))?
             .ok_or_else(|| Status::not_found("policy revision not found"))?;
-        let policy = canonical_policy_record_identity(&record)?.0;
-        apply_effective_policy_context(
-            state,
-            catalog,
-            workspace,
-            &provider_names,
-            policy,
+        (
+            canonical_policy_record_identity(&record)?.0,
             PolicySource::Sandbox,
         )
-        .await?
     };
-    derive_endpoint_context(state, sandbox, catalog, policy).await
+    let policy = apply_captured_policy_context(
+        provider_policy_context_from_records(catalog, records),
+        policy,
+        source,
+    )?;
+    derive_endpoint_context(state, sandbox, catalog, records, policy, source)
 }
 
-async fn derive_endpoint_context(
+fn derive_endpoint_context(
     state: &ServerState,
     sandbox: &Sandbox,
     catalog: &EffectiveProviderProfileCatalog,
-    policy: ProtoSandboxPolicy,
+    records: &[ProviderEnvironmentRecord],
+    mut policy: ProtoSandboxPolicy,
+    source: PolicySource,
 ) -> Result<EndpointContext, Status> {
-    let workspace = sandbox.object_workspace();
-    let provider_names = sandbox
-        .spec
-        .as_ref()
-        .map(|spec| spec.providers.clone())
-        .unwrap_or_default();
+    apply_backend_proxy_baseline(
+        persisted_proxy_filesystem_baseline(state, sandbox)?,
+        &mut policy,
+        source,
+    )?;
     let bindings = policy_static_credential_endpoint_bindings(Some(&policy))?;
-    let provider_env_revision = compute_provider_env_revision_with_catalog_and_policy_bindings(
-        state.store.as_ref(),
-        &state.refresh,
+    let provider_env_revision = compute_provider_env_revision_from_records_and_policy_bindings(
         catalog,
-        workspace,
-        &provider_names,
+        records,
         &bindings,
-    )
-    .await?;
-
+        matches!(source, PolicySource::Global).then_some(&policy),
+    )?;
     Ok(EndpointContext {
         policy_hash: deterministic_policy_hash(&policy),
         provider_env_revision,
@@ -995,12 +974,12 @@ pub(super) async fn endpoint_status_reset_for_loaded_policy(
     sandbox: &Sandbox,
     version: i64,
 ) -> Result<Option<BTreeMap<String, EndpointStatus>>, Status> {
-    // Both policy versions must use one provider/profile and global-policy view;
-    // an external catalog can change between independent snapshot requests.
+    // Compare both versions with the same provider records, profiles and global policy.
     let catalog = state
         .provider_profile_sources
         .snapshot_catalog(state.store.as_ref(), sandbox.object_workspace())
         .await?;
+    let records = endpoint_provider_records(state, sandbox).await?;
     let global_settings = load_global_settings(state.store.as_ref()).await?;
     let global_policy = decode_policy_from_global_settings(&global_settings)?;
     let context = endpoint_context_for_loaded_policy_with_inputs(
@@ -1008,6 +987,7 @@ pub(super) async fn endpoint_status_reset_for_loaded_policy(
         sandbox,
         version,
         &catalog,
+        &records,
         global_policy.as_ref(),
     )
     .await?;
@@ -1025,6 +1005,7 @@ pub(super) async fn endpoint_status_reset_for_loaded_policy(
             sandbox,
             current_version,
             &catalog,
+            &records,
             global_policy.as_ref(),
         )
         .await?;

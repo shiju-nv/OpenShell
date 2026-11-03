@@ -93,6 +93,26 @@ service ComputeDriverConfigurationUpdates {
       returns (UpdateSandboxConfigurationResponse);
 }
 
+// Optional proxy filesystem requirements on the same compute driver endpoint.
+// Drivers implementing this contract advertise and require
+// openshell.compute.proxy-filesystem-baseline in GetCapabilities.
+service ComputeDriverProxyFilesystem {
+  rpc GetProxyFilesystemBaseline(GetProxyFilesystemBaselineRequest)
+      returns (GetProxyFilesystemBaselineResponse);
+}
+
+message GetProxyFilesystemBaselineRequest {
+  // Operator-selected isolation backend, including openshell-sandbox for the
+  // built-in runtime. Reject unknown selections.
+  string isolation_backend = 1;
+}
+
+message GetProxyFilesystemBaselineResponse {
+  // Required. An empty descriptor selects no proxy defaults. The declaration
+  // must apply to every workload using the selected backend.
+  ProxyFilesystemBaseline baseline = 1;
+}
+
 message UpdateSandboxConfigurationRequest {
   // Shared lifecycle, image, revision and runtime identity preconditions.
   SandboxUpdatePreconditions preconditions = 1;
@@ -157,6 +177,12 @@ message GetCapabilitiesResponse {
   // Gateways require an exact policy match before activating the driver.
   // Empty denotes a legacy driver and requires explicit admission opt-out.
   string resource_admission_policy = 13;
+}
+
+message ProxyFilesystemBaseline {
+  // POSIX absolute workload paths, never paths checked on the gateway host.
+  repeated string read_only = 1;
+  repeated string read_write = 2;
 }
 
 message AuthenticateSandboxRequest {

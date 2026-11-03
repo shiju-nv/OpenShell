@@ -64,14 +64,15 @@ use openshell_core::proto::{
     GetSandboxLogsRequest, GetSandboxPolicyStatusRequest, GetSandboxRequest,
     GetSandboxTemplateRequest, GetServiceRequest, GpuResourceRequirements,
     ListSandboxPoliciesRequest, ListSandboxTemplatesRequest, ListSandboxesRequest,
-    ListServicesRequest, PolicySource, PolicyStatus, RejectDraftChunkRequest, ResourceRequirements,
-    ResumeSandboxRequest, RevokeSshSessionRequest, Sandbox, SandboxCondition, SandboxPhase,
-    SandboxPolicy, SandboxResources, SandboxResponse, SandboxRestartPolicy, SandboxServiceExposure,
-    SandboxServiceLevel, SandboxSpec, SandboxStartup, SandboxTemplate, SandboxWorkloadConfig,
-    SandboxWorkloadTemplate, SandboxWorkloadTemplateSpec, ServiceAuthorizationMode,
-    ServiceBackendHttpVersion, ServiceEndpointResponse, SettingScope, StartSandboxRequest,
-    StopSandboxRequest, SuspendSandboxRequest, TcpForwardFrame, TcpForwardInit, TcpRelayTarget,
-    UpdateConfigRequest, WatchSandboxRequest, exec_sandbox_event, tcp_forward_init,
+    ListServicesRequest, PolicySource, PolicyStatus, ProxyFilesystemPolicySource,
+    RejectDraftChunkRequest, ResourceRequirements, ResumeSandboxRequest, RevokeSshSessionRequest,
+    Sandbox, SandboxCondition, SandboxPhase, SandboxPolicy, SandboxResources, SandboxResponse,
+    SandboxRestartPolicy, SandboxServiceExposure, SandboxServiceLevel, SandboxSpec, SandboxStartup,
+    SandboxTemplate, SandboxWorkloadConfig, SandboxWorkloadTemplate, SandboxWorkloadTemplateSpec,
+    ServiceAuthorizationMode, ServiceBackendHttpVersion, ServiceEndpointResponse, SettingScope,
+    StartSandboxRequest, StopSandboxRequest, SuspendSandboxRequest, TcpForwardFrame,
+    TcpForwardInit, TcpRelayTarget, UpdateConfigRequest, WatchSandboxRequest, exec_sandbox_event,
+    tcp_forward_init,
 };
 use openshell_core::rpc_error::{MUTATION_LOCK_TIMEOUT, decode_details, is_mutation_lock_timeout};
 use openshell_core::settings;
@@ -6785,7 +6786,7 @@ where
         if view.includes_policy() {
             if let Some(ref policy) = rev.policy {
                 writeln!(stdout, "---").into_diagnostic()?;
-                let policy = policy_for_view(policy, view);
+                let policy = policy_for_view(policy, view, None);
                 let yaml_str = openshell_policy::serialize_sandbox_policy(policy.as_ref())
                     .wrap_err("failed to serialize policy")?;
                 write!(stdout, "{yaml_str}").into_diagnostic()?;
@@ -6832,6 +6833,7 @@ where
         .policy
         .as_ref()
         .ok_or_else(|| miette!("no active policy configured for sandbox '{name}'"))?;
+    let policy = policy_for_view(policy, view, config.proxy_filesystem_source.as_ref());
     let policy_source =
         PolicySource::try_from(config.policy_source).unwrap_or(PolicySource::Sandbox);
     let policy_source_label = match policy_source {
@@ -6869,7 +6871,6 @@ where
                 );
             }
             if view.includes_policy() {
-                let policy = policy_for_view(policy, view);
                 obj.insert(
                     "policy".to_string(),
                     openshell_policy::sandbox_policy_to_json_value(policy.as_ref())?,
@@ -6894,7 +6895,6 @@ where
             }
             if view.includes_policy() {
                 writeln!(stdout, "---").into_diagnostic()?;
-                let policy = policy_for_view(policy, view);
                 let yaml_str = openshell_policy::serialize_sandbox_policy(policy.as_ref())
                     .wrap_err("failed to serialize policy")?;
                 write!(stdout, "{yaml_str}").into_diagnostic()?;
@@ -6956,7 +6956,7 @@ pub async fn sandbox_policy_get_global(
         if view.includes_policy() {
             if let Some(ref policy) = rev.policy {
                 println!("---");
-                let policy = policy_for_view(policy, view);
+                let policy = policy_for_view(policy, view, None);
                 let yaml_str = openshell_policy::serialize_sandbox_policy(policy.as_ref())
                     .wrap_err("failed to serialize policy")?;
                 print!("{yaml_str}");
@@ -7027,7 +7027,7 @@ fn policy_revision_to_json(
     if view.includes_policy() {
         let policy = match rev.policy.as_ref() {
             Some(policy) => {
-                let policy = policy_for_view(policy, view);
+                let policy = policy_for_view(policy, view, None);
                 openshell_policy::sandbox_policy_to_json_value(policy.as_ref())?
             }
             None => serde_json::Value::Null,
@@ -7037,12 +7037,20 @@ fn policy_revision_to_json(
     Ok(serde_json::Value::Object(obj))
 }
 
-fn policy_for_view(policy: &SandboxPolicy, view: PolicyGetView) -> Cow<'_, SandboxPolicy> {
+fn policy_for_view<'a>(
+    policy: &'a SandboxPolicy,
+    view: PolicyGetView,
+    proxy_filesystem_source: Option<&ProxyFilesystemPolicySource>,
+) -> Cow<'a, SandboxPolicy> {
     if view != PolicyGetView::Base {
         return Cow::Borrowed(policy);
     }
 
     let mut base_policy = policy.clone();
+    if let Some(source) = proxy_filesystem_source {
+        base_policy.filesystem.clone_from(&source.filesystem);
+        base_policy.cedar_policy.clone_from(&source.cedar_policy);
+    }
     openshell_policy::strip_provider_rule_names(&mut base_policy);
     Cow::Owned(base_policy)
 }
@@ -7785,6 +7793,27 @@ mod tests {
             }],
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn cedar_base_view_restores_the_authored_document() {
+        let authored = "// Application policy\n";
+        let effective = configured_cedar_policy(&format!(
+            "{authored}permit(principal, action == Sandbox::Action::\"ReadFile\", resource in Sandbox::FilesystemPath::\"/backend-proxy\");"
+        ));
+        let source = super::ProxyFilesystemPolicySource {
+            cedar_policy: Some(openshell_core::proto::CedarPolicy {
+                source: authored.into(),
+            }),
+            filesystem: None,
+        };
+        let base = super::policy_for_view(&effective, PolicyGetView::Base, Some(&source));
+        assert_eq!(
+            openshell_policy::serialize_sandbox_policy(&base).unwrap(),
+            authored
+        );
+        let full = super::policy_for_view(&effective, PolicyGetView::Full, Some(&source));
+        assert_eq!(full.cedar_source(), effective.cedar_source());
     }
 
     #[test]

@@ -26,7 +26,13 @@ application routes.
 Code constructing complete raw Rust message literals must add
 `service_routes: Vec::new()` or use `..Default::default()` for unspecified fields.
 Exhaustive destructuring patterns must include `service_routes` or end with `..`.
-The curated SDK API is unchanged.
+
+Both messages also carry an optional `proxy_filesystem_source` when the gateway
+manages the backend's proxy paths. Use `proxy_filesystem_source: None` in
+complete literals for legacy responses. The same field appears on
+`openshell_core::grpc_client::SettingsPollResult`. Clients exporting the
+authored policy restore its filesystem and Cedar sections from this field when
+present. Older clients see the effective policy, which can include backend grants.
 
 ## Auth and refresh
 

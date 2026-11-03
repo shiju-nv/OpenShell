@@ -609,6 +609,7 @@ impl OpenShellRuntimeBackend {
         let takeover = self.takeover.is_some().then(|| RecoveredSession {
             // Later reconnects reattach without the grant, with the launch
             // controls the runtime already enforces.
+            reported_bound_policy: snapshot.bound_policy.is_some(),
             reattach_policy: snapshot.bound_policy.clone().unwrap_or(policy),
             processes: RecoveredProcesses::from_snapshot(&snapshot),
         });
@@ -661,6 +662,7 @@ impl RecoveredProcesses {
 /// What a takeover attach learned from the runtime.
 struct RecoveredSession {
     reattach_policy: Box<SandboxPolicyWire>,
+    reported_bound_policy: bool,
     processes: RecoveredProcesses,
 }
 
@@ -787,6 +789,15 @@ impl BoundBoundary {
     #[must_use]
     pub fn is_takeover(&self) -> bool {
         self.takeover.is_some()
+    }
+
+    /// The launch controls the retained boundary reported during takeover.
+    #[must_use]
+    pub fn takeover_bound_policy(&self) -> Option<&SandboxPolicyWire> {
+        self.takeover
+            .as_ref()
+            .filter(|session| session.reported_bound_policy)
+            .map(|session| session.reattach_policy.as_ref())
     }
 
     /// Whether the runtime already runs the canonical process, which a
@@ -3681,10 +3692,10 @@ mod tests {
         mediation_ready: bool,
         provider_environment_generation: u64,
         confirmation: BoundaryConfirmation,
-        /// Processes reported by successive attaches; empty once drained.
+        /// Boundary snapshots reported by successive attaches.
         attach_snapshots: Arc<
             std::sync::Mutex<
-                std::collections::VecDeque<Vec<crate::boundary_protocol::ProcessSnapshotWire>>,
+                std::collections::VecDeque<crate::boundary_protocol::SessionSnapshotWire>,
             >,
         >,
         /// Every request kind received, in order.
@@ -3777,18 +3788,15 @@ mod tests {
                                 invalid: false,
                             },
                             Request::Attach { .. } => {
-                                let processes = attach_snapshots
-                                    .lock()
-                                    .unwrap()
-                                    .pop_front()
-                                    .unwrap_or_default();
-                                Response::Attached {
-                                    snapshot: crate::boundary_protocol::SessionSnapshotWire {
-                                        generation: "test-generation".to_string(),
-                                        processes,
-                                        bound_policy: None,
-                                    },
-                                }
+                                let snapshot =
+                                    attach_snapshots.lock().unwrap().pop_front().unwrap_or_else(
+                                        || crate::boundary_protocol::SessionSnapshotWire {
+                                            generation: "test-generation".to_string(),
+                                            processes: Vec::new(),
+                                            bound_policy: None,
+                                        },
+                                    );
+                                Response::Attached { snapshot }
                             }
                             Request::Confirm => Response::Confirmed {
                                 confirmation: Box::new(confirmation),
@@ -5514,12 +5522,19 @@ mod tests {
         };
         // The staged snapshot predates an exec the previous owner started
         // before the promotion; only the refreshed snapshot shows it.
+        let mut original_policy = SandboxPolicyWire::from(sandbox().policy);
+        original_policy.read_write.push("/retained-cache".into());
+        let snapshot = |processes| crate::boundary_protocol::SessionSnapshotWire {
+            generation: "test-generation".into(),
+            bound_policy: Some(Box::new(original_policy.clone())),
+            processes,
+        };
         let attach_snapshots = Arc::new(std::sync::Mutex::new(std::collections::VecDeque::from([
-            vec![process(
+            snapshot(vec![process(
                 "test-generation:main:0",
                 crate::boundary_protocol::ProcessKindWire::Main,
-            )],
-            vec![
+            )]),
+            snapshot(vec![
                 process(
                     "test-generation:main:0",
                     crate::boundary_protocol::ProcessKindWire::Main,
@@ -5528,7 +5543,7 @@ mod tests {
                     "test-generation:exec:4",
                     crate::boundary_protocol::ProcessKindWire::Exec,
                 ),
-            ],
+            ]),
         ])));
         let received = Arc::new(std::sync::Mutex::new(Vec::new()));
         let service = TestGrpcBoundary {
@@ -5578,6 +5593,7 @@ mod tests {
             .await
             .unwrap();
         assert!(bound.is_takeover());
+        assert_eq!(bound.takeover_bound_policy(), Some(&original_policy));
         assert!(bound.adopts_running_agent());
         let running = bound
             .confirm()

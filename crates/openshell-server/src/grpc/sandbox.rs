@@ -777,8 +777,8 @@ async fn handle_create_sandbox_inner(
 
     // Provider and policy reads must stay under the create mutation guard so
     // their revisions cannot change before the sandbox's launch is committed.
-    let mut runtime_inputs =
-        super::policy::resolve_sandbox_create_runtime_inputs(state.as_ref(), &sandbox).await?;
+    let policy = super::policy::resolve_sandbox_launch_policy(state, &sandbox).await?;
+    let mut runtime_inputs = crate::compute::SandboxCreateRuntimeInputs::new(policy);
 
     state
         .compute

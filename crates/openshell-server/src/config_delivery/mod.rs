@@ -412,9 +412,7 @@ impl Deliver for Builder<'_> {
 
 enum BuiltSandboxConfig {
     Built(Box<SandboxConfigInputs>, SandboxConfigSnapshot),
-    /// The stored configuration is invalid, or is a Cedar policy the
-    /// supervisor cannot enforce, so the supervisor receives a not-admitted
-    /// configuration and fails closed.
+    /// The gateway rejected the stored configuration or the supervisor lacks a required capability.
     Rejected {
         sandbox_config: SandboxConfigSnapshot,
         providers: HashSet<String>,
@@ -454,7 +452,11 @@ async fn build_sandbox_config(
     };
     match built {
         Ok((inputs, snapshot)) => Ok(Some(
-            match require_policy_capabilities(supported_capabilities, snapshot.policy.as_ref()) {
+            match require_policy_capabilities(
+                &supported_capabilities,
+                snapshot.policy.as_ref(),
+                snapshot.proxy_filesystem_source.is_some(),
+            ) {
                 Ok(()) => BuiltSandboxConfig::Built(Box::new(inputs), snapshot),
                 Err(error) => rejected(error),
             },

@@ -58,9 +58,17 @@ configured for their driver.
 ## Baseline Filesystem Paths
 
 Sandbox processes that use the network need system paths for shared libraries,
-DNS resolution, and CA certificates. When the effective policy contains at least
-one network rule, including a provider-contributed rule, OpenShell adds these
-baseline paths to the sandbox's filesystem policy at startup:
+DNS resolution, and CA certificates. A compute driver can declare the paths its
+backend needs. The gateway includes them in the effective proxy policy even
+when those paths are absent on the gateway host. Inspect the approved paths
+with `openshell policy get <sandbox> --full`. Use a matching CLI version and
+`--base` to export the authored policy. An empty declaration adds no proxy
+paths. A running workload keeps the filesystem access it received at startup.
+To narrow that access, create a sandbox with the revised policy.
+
+For drivers without a declaration, the supervisor uses the Linux defaults
+below. It adds them at startup when the effective YAML policy has at least one
+network rule, including a provider-contributed rule.
 
 | Access | Paths |
 |---|---|
@@ -74,7 +82,7 @@ baseline read-write path that you list as read-only stays read-only. If the
 policy has no `filesystem_policy` section, OpenShell creates one with
 `include_workdir: true`.
 
-The sandbox saves the enriched filesystem policy as a new revision, so the
+With these Linux defaults, the sandbox saves the enriched policy as a revision, so the
 added paths appear in `openshell policy get --base`. While a global policy is
 active, the sandbox adds the paths without saving a revision, so they do not
 appear in the policy views. OpenShell can reject a

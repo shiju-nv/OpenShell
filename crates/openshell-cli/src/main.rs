@@ -2355,11 +2355,11 @@ enum PolicyCommands {
         #[arg(long = "rev", default_value_t = 0)]
         rev: u32,
 
-        /// Include the effective policy payload, including provider-composed entries.
+        /// Show the effective policy, including provider rules and backend proxy filesystem grants.
         #[arg(long, conflicts_with = "base")]
         full: bool,
 
-        /// Include the base policy payload without provider-composed entries.
+        /// Show the authored policy before the gateway adds provider rules and proxy filesystem grants.
         #[arg(long)]
         base: bool,
 

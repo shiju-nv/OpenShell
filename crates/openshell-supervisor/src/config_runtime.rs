@@ -165,7 +165,7 @@ impl Reconciled {
 /// path. They differ only in where snapshots and provider environments come
 /// from and in how results reach the gateway.
 struct ConfigRuntime {
-    reloads_gateway_policy: bool,
+    gateway_supplies_proxy_paths: bool,
     config_revision: u64,
     /// Last applied sandbox revision. A failed delivery reports it as the
     /// retained revision while its policy remains enforced.
@@ -190,7 +190,7 @@ impl ConfigRuntime {
     /// loaded.
     fn new(ctx: &PolicyPollLoopContext) -> Self {
         Self {
-            reloads_gateway_policy: ctx.loaded_policy_origin.allows_gateway_policy_reload(),
+            gateway_supplies_proxy_paths: ctx.loaded_policy_origin.gateway_supplies_proxy_paths(),
             config_revision: 0,
             applied_revision: None,
             provider_env_revision: ctx.provider_credentials.snapshot().revision,
@@ -223,7 +223,7 @@ impl ConfigRuntime {
         use openshell_core::proto::PolicySource;
         use std::sync::atomic::Ordering;
 
-        let reloads_gateway_policy = self.reloads_gateway_policy;
+        let reloads_gateway_policy = ctx.loaded_policy_origin.allows_gateway_policy_reload();
         let mut policy_status = None;
 
         // Reuse installed per-service credentials, rotating only when one is
@@ -282,6 +282,9 @@ impl ConfigRuntime {
             ProviderSource::Delivered(provider) => provider.is_some(),
         };
         let policy_changed = result.policy_hash != self.policy_hash;
+        let gateway_supplies_proxy_paths = result.proxy_filesystem_source.is_some();
+        let proxy_source_changed =
+            self.gateway_supplies_proxy_paths != gateway_supplies_proxy_paths;
         let extension_authentication_changed =
             self.extension_authentication_enabled != result.extension_authentication_enabled;
         let middleware_registry_changed = extension_authentication_changed
@@ -299,6 +302,7 @@ impl ConfigRuntime {
             && result.configuration_admitted;
         let policy_runtime_changed = (reloads_gateway_policy
             && (provider_env_changed
+                || proxy_source_changed
                 || self
                     .policy_generation
                     .as_ref()
@@ -444,6 +448,9 @@ impl ConfigRuntime {
                     connector: &ctx.middleware_connector,
                 },
                 ctx.vm_identity,
+                (reloads_gateway_policy
+                    && (proxy_source_changed || (gateway_supplies_proxy_paths && policy_changed)))
+                    .then_some(&ctx.startup_filesystem),
                 || {
                     if let Some(prepared) = prepared_provider.as_ref() {
                         ctx.provider_credentials
@@ -713,14 +720,18 @@ impl ConfigRuntime {
     }
 
     /// Record a reconciled snapshot as applied.
-    fn commit(&mut self, result: openshell_core::grpc_client::SettingsPollResult) {
-        if self.reloads_gateway_policy {
+    fn commit(
+        &mut self,
+        result: openshell_core::grpc_client::SettingsPollResult,
+        origin: &LoadedPolicyOrigin,
+    ) {
+        if origin.allows_gateway_policy_reload() {
             self.applied_revision = Some(sandbox_config_revision(&result));
-        }
-        self.config_revision = result.config_revision;
-        if !self.reloads_gateway_policy {
+            self.gateway_supplies_proxy_paths = result.proxy_filesystem_source.is_some();
+        } else {
             self.policy_hash = result.policy_hash;
         }
+        self.config_revision = result.config_revision;
         self.settings = result.settings;
     }
 
@@ -907,11 +918,12 @@ impl ConfigRuntime {
     ) -> DeliveredResult {
         let requested_revision = sandbox_config_revision(&snapshot);
         let desired_environment = EnvironmentIdentity::from_settings(&snapshot);
+        let reloads_gateway_policy = ctx.loaded_policy_origin.allows_gateway_policy_reload();
         let provider = if !snapshot.configuration_admitted {
             if let Some(routes) = &ctx.app_routes {
                 routes.suspend();
             }
-            if !self.reloads_gateway_policy {
+            if !reloads_gateway_policy {
                 return DeliveredResult {
                     outcome: ConfigApplyOutcome::FailedRetainedLastKnownGood,
                     failure: Some(config_apply_failure(
@@ -923,7 +935,7 @@ impl ConfigRuntime {
                     policy_load: None,
                 };
             }
-            if self.reloads_gateway_policy
+            if reloads_gateway_policy
                 && let Some(rejected) = self.stream.rejected_sandbox.as_ref()
                 && rejected.matches(&snapshot, &requested_revision, &desired_environment)
             {
@@ -983,7 +995,7 @@ impl ConfigRuntime {
                 }
                 self.stream.rejected_sandbox = None;
                 let _ = ctx.workspace_tx.send(snapshot.workspace.clone());
-                let outcome = if !self.reloads_gateway_policy {
+                let outcome = if !reloads_gateway_policy {
                     ConfigApplyOutcome::RetainedLocalOverride
                 } else if matches!(outcome, ReconcileOutcome::Unchanged) {
                     ConfigApplyOutcome::IgnoredDuplicate
@@ -991,7 +1003,7 @@ impl ConfigRuntime {
                     ConfigApplyOutcome::Applied
                 };
                 let admission = config_admission(&snapshot, true);
-                self.commit(snapshot);
+                self.commit(snapshot, &ctx.loaded_policy_origin);
                 return DeliveredResult {
                     outcome,
                     failure: None,
@@ -1317,7 +1329,7 @@ async fn run_policy_poll_loop_with_client<C: PolicyGatewayClient>(
                     runtime.policy_generation = Some(generation.clone());
                     // Startup enforces this revision, so an update that fails
                     // later retains it.
-                    if runtime.reloads_gateway_policy {
+                    if ctx.loaded_policy_origin.allows_gateway_policy_reload() {
                         runtime.applied_revision = Some(sandbox_config_revision(&result));
                     }
                     apply_ocsf_json_setting(&ctx.ocsf_enabled, &result.settings);
@@ -1512,7 +1524,7 @@ async fn run_policy_poll_loop_with_client<C: PolicyGatewayClient>(
             // the observed revision; an old instance cannot claim readiness.
             ReconcileOutcome::Applied => {
                 if report_runtime_configuration(&ctx, &result, true, "").await {
-                    runtime.commit(result);
+                    runtime.commit(result, &ctx.loaded_policy_origin);
                 }
             }
         }
@@ -2830,6 +2842,7 @@ mod tests {
             sandbox: "sandbox-test-name".to_string(),
             engine: engine.into(),
             loaded_policy_origin,
+            startup_filesystem: FilesystemPolicy::default(),
             vm_identity: None,
             entrypoint_pid: Arc::new(AtomicU32::new(0)),
             interval_secs: 0,
@@ -3234,20 +3247,27 @@ mod tests {
 
     #[tokio::test]
     async fn changed_hash_poll_uses_normal_opa_reload_and_status_path() {
-        let v1 = settings_poll_result(
-            Some(proto_policy_fixture()),
-            1,
-            openshell_core::proto::PolicySource::Sandbox,
-        );
-        let v2 = settings_poll_result(
-            Some(proto_policy_fixture()),
-            2,
-            openshell_core::proto::PolicySource::Sandbox,
-        );
+        let snapshot = |policy, version| {
+            let mut snapshot = settings_poll_result(
+                Some(policy),
+                version,
+                openshell_core::proto::PolicySource::Sandbox,
+            );
+            snapshot.proxy_filesystem_source =
+                Some(openshell_core::proto::ProxyFilesystemPolicySource::default());
+            snapshot
+        };
+        let mut policy = proto_tcp_policy_fixture();
+        let filesystem = openshell_core::proto::FilesystemPolicy {
+            include_workdir: true,
+            read_write: vec!["/proxy-cache".into()],
+            ..Default::default()
+        };
+        policy.filesystem = Some(filesystem.clone());
+        let engine = Arc::new(OpaEngine::from_proto(&policy).expect("build OPA engine"));
+        let v1 = snapshot(policy.clone(), 1);
         let loaded_revision = LoadedPolicyRevision::from_snapshot(&v1);
-        let engine =
-            Arc::new(OpaEngine::from_proto(&proto_policy_fixture()).expect("build OPA engine"));
-        let ctx = policy_poll_test_context(
+        let mut ctx = policy_poll_test_context(
             engine.clone(),
             LoadedPolicyOrigin::Gateway {
                 revision: Some(loaded_revision),
@@ -3255,18 +3275,31 @@ mod tests {
             },
             default_middleware_connector(),
         );
+        ctx.startup_filesystem = filesystem.into();
         let (client, polls, mut reports) = scripted_policy_gateway();
         polls.send(v1).unwrap();
         let handle = tokio::spawn(run_policy_poll_loop_with_client(ctx, client));
 
         expect_policy_report(&mut reports, 1).await;
-        polls.send(v2).unwrap();
+        policy.network_policies.get_mut("redis").unwrap().endpoints[0].port = 6380;
+        polls.send(snapshot(policy.clone(), 2)).unwrap();
         expect_policy_report(&mut reports, 2).await;
         assert_eq!(
             engine.current_generation(),
             1,
             "changed policy content must still reload OPA"
         );
+        // Removing the last network rule also removes the gateway-supplied write grant.
+        policy.network_policies.clear();
+        policy.filesystem = None;
+        polls.send(snapshot(policy, 3)).unwrap();
+        let (version, loaded, reason) = timeout(Duration::from_secs(1), reports.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(version, 3);
+        assert!(!loaded);
+        assert!(reason.contains("restart the sandbox"), "{reason}");
         handle.abort();
     }
 
@@ -3278,7 +3311,7 @@ mod tests {
     ) -> ConfigRuntime {
         let mut runtime = ConfigRuntime::new(ctx);
         runtime.config_revision = initial.config_revision;
-        if runtime.reloads_gateway_policy {
+        if ctx.loaded_policy_origin.allows_gateway_policy_reload() {
             runtime.applied_revision = Some(sandbox_config_revision(initial));
         }
         runtime.policy_version = initial.version;

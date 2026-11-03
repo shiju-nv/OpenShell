@@ -441,6 +441,13 @@ enum PolicySource {
   POLICY_SOURCE_GLOBAL = 2;
 }
 
+// Authored sections before the gateway added the selected backend's proxy paths.
+// Policy inspection uses these sections to recover the editable base policy.
+message ProxyFilesystemPolicySource {
+  FilesystemPolicy filesystem = 1;
+  CedarPolicy cedar_policy = 2;
+}
+
 // Complete effective sandbox configuration delivered to a supervisor. Fields
 // have the same meaning as the identically numbered GetSandboxConfigResponse
 // fields, including fail-closed handling of an unknown
@@ -466,6 +473,9 @@ message SandboxConfigSnapshot {
   uint64 settings_revision = 17;
   // Explicit application ingress allowlist. Absent means no app routes.
   repeated SandboxServiceRoute service_routes = 18;
+  // Presence means the gateway owns proxy filesystem grants, including an
+  // empty declaration and image discovery before a policy is available.
+  ProxyFilesystemPolicySource proxy_filesystem_source = 19;
 }
 
 // Response containing effective sandbox settings and policy, projected from
@@ -517,6 +527,8 @@ message GetSandboxConfigResponse {
   // Monotonic revision of the sandbox-scoped settings row.
   uint64 settings_revision = 17;
   repeated SandboxServiceRoute service_routes = 18;
+  // Same gateway-owned projection as in SandboxConfigSnapshot.
+  ProxyFilesystemPolicySource proxy_filesystem_source = 19;
 }
 
 // Gateway-declared service installed by a supervisor; this does not grant

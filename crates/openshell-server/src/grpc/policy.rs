@@ -48,6 +48,7 @@ use crate::storage_proto::StoredProviderCredentialRefreshState;
 #[cfg(test)]
 use crate::storage_proto::StoredProviderProfile;
 use metrics::counter;
+use openshell_core::filesystem_baseline::FilesystemBaseline;
 use openshell_core::net::{is_always_blocked_ip, is_internal_ip};
 use openshell_core::policy_identity::canonical_rule_bytes;
 pub use openshell_core::policy_identity::deterministic_policy_hash;
@@ -67,11 +68,11 @@ use openshell_core::proto::{
     L7RuleTarget as ProtoL7RuleTarget, ListSandboxPoliciesRequest, ListSandboxPoliciesResponse,
     PolicyChunk, PolicyMergeOperation, PolicySource, PolicyStatus, ProviderEnvironmentSnapshot,
     ProviderEnvironmentValue, ProviderEnvironmentValueClassification, ProviderReadinessReason,
-    PushSandboxLogsRequest, PushSandboxLogsResponse, RejectDraftChunkRequest,
-    RejectDraftChunkResponse, ReportPolicyStatusRequest, ReportPolicyStatusResponse,
-    SandboxConfigSnapshot, SandboxLogLine, SandboxPolicyRevision, SettingScope, SettingValue,
-    SubmitPolicyAnalysisRequest, SubmitPolicyAnalysisResponse, UndoDraftChunkRequest,
-    UndoDraftChunkResponse, UpdateConfigRequest, UpdateConfigResponse,
+    ProxyFilesystemPolicySource, PushSandboxLogsRequest, PushSandboxLogsResponse,
+    RejectDraftChunkRequest, RejectDraftChunkResponse, ReportPolicyStatusRequest,
+    ReportPolicyStatusResponse, SandboxConfigSnapshot, SandboxLogLine, SandboxPolicyRevision,
+    SettingScope, SettingValue, SubmitPolicyAnalysisRequest, SubmitPolicyAnalysisResponse,
+    UndoDraftChunkRequest, UndoDraftChunkResponse, UpdateConfigRequest, UpdateConfigResponse,
 };
 use openshell_core::proto::{
     GetSandboxProviderEnvironmentRequest, GetSandboxProviderEnvironmentResponse,
@@ -894,7 +895,7 @@ fn evaluate_proposal_candidate(
             compose_effective_policy(&candidate_base, validation_context.provider_layers)
         };
         let bindings = policy_static_credential_endpoint_bindings(Some(&effective))?;
-        if let Some(context) = validation_context.credential_binding {
+        if let Some(context) = &validation_context.credential_binding {
             validate_operator_merged_credential_policy(&mut effective, &bindings, context)?;
         }
         Ok(effective)
@@ -1643,7 +1644,6 @@ async fn evaluate_stored_chunk_against_live_inputs(
         &catalog,
     )
     .await?;
-    let credential_binding_context = merge_validation.credential_binding_context();
     Ok(evaluate_proposal_candidate(
         &current_base,
         &current_effective,
@@ -1651,10 +1651,7 @@ async fn evaluate_stored_chunk_against_live_inputs(
         &rule,
         "stored",
         &credentials,
-        PolicyMergeValidationContext {
-            provider_layers: &merge_validation.provider_layers,
-            credential_binding: Some(&credential_binding_context),
-        },
+        merge_validation.context(),
         reuse_validation_result,
     ))
 }
@@ -1882,16 +1879,12 @@ async fn auto_approve_chunk(
         provider_names,
     )
     .await?;
-    let credential_binding_context = merge_validation.credential_binding_context();
     let merge_result = merge_chunk_into_policy_with_validation(
         state.store.as_ref(),
         sandbox_id,
         context.workspace,
         &chunk,
-        PolicyMergeValidationContext {
-            provider_layers: &merge_validation.provider_layers,
-            credential_binding: Some(&credential_binding_context),
-        },
+        merge_validation.context(),
     )
     .await;
     let (version, hash) = match merge_result {
@@ -2002,6 +1995,7 @@ async fn current_effective_policy_from_records(
             .await
             .map_err(|e| Status::internal(format!("fetch latest policy failed: {e}")))?
     };
+    // Drafts compare this projection. Launch and configuration delivery add the proxy grants.
     effective_policy_from_captured_inputs(
         catalog,
         records,
@@ -2895,31 +2889,47 @@ async fn handle_get_sandbox_config_inner(
     .await?;
     let config = load_sandbox_config(state, &sandbox).await?;
     if matches!(principal, Principal::Sandbox(_)) {
-        require_policy_capabilities(req.supported_capabilities, config.policy.as_ref())?;
+        require_policy_capabilities(
+            &req.supported_capabilities,
+            config.policy.as_ref(),
+            config.proxy_filesystem_source.is_some(),
+        )?;
     }
     Ok(Response::new(config))
 }
 
 const CEDAR_SUPPORT_REQUIRED: &str = "Cedar policy requires a supervisor with Cedar support";
+const PROXY_FILESYSTEM_SUPPORT_REQUIRED: &str = "Backend proxy filesystem permissions require a supervisor that supports gateway-admitted paths";
 
-/// Refuses a Cedar policy to a supervisor that did not report Cedar support.
-///
-/// Callers must not answer with an empty compatibility configuration
-/// instead: an older supervisor might treat it as a usable YAML
-/// configuration. Pushed configuration delivers the refusal as a
-/// configuration that is not admitted.
+/// Polling refuses incompatible configurations. Push delivers them as unadmitted.
 pub fn require_policy_capabilities(
-    supported_capabilities: Vec<String>,
+    supported_capabilities: &[String],
     policy: Option<&ProtoSandboxPolicy>,
+    gateway_supplies_proxy_paths: bool,
 ) -> Result<(), Status> {
-    if !openshell_core::extension_protocol::has_capability(
-        &supported_capabilities,
-        openshell_core::extension_protocol::POLICY_CEDAR_V1,
-    ) && policy.is_some_and(ProtoSandboxPolicy::is_cedar)
+    use openshell_core::extension_protocol::{
+        POLICY_CEDAR_V1, POLICY_PROXY_FILESYSTEM_V1, has_capability,
+    };
+    if policy.is_some_and(ProtoSandboxPolicy::is_cedar)
+        && !has_capability(supported_capabilities, POLICY_CEDAR_V1)
     {
         return Err(Status::unimplemented(CEDAR_SUPPORT_REQUIRED));
     }
+    if gateway_supplies_proxy_paths
+        && !has_capability(supported_capabilities, POLICY_PROXY_FILESYSTEM_V1)
+    {
+        return Err(Status::unimplemented(PROXY_FILESYSTEM_SUPPORT_REQUIRED));
+    }
     Ok(())
+}
+
+/// These internal reads inspect the gateway's own projection on behalf of an authenticated sandbox.
+pub(super) fn gateway_policy_capabilities() -> Vec<String> {
+    use openshell_core::extension_protocol::{POLICY_CEDAR_V1, POLICY_PROXY_FILESYSTEM_V1};
+    vec![
+        POLICY_CEDAR_V1.to_string(),
+        POLICY_PROXY_FILESYSTEM_V1.to_string(),
+    ]
 }
 
 /// Resolve the same effective configuration for authenticated RPCs and trusted
@@ -2973,6 +2983,7 @@ async fn build_sandbox_config_snapshot_with_sources(
 ) -> Result<SandboxConfigSnapshot, Status> {
     let sandbox_id = sandbox.object_id().to_string();
     let workspace = sandbox.object_workspace().to_string();
+    let proxy_filesystem_baseline = persisted_proxy_filesystem_baseline(state, sandbox)?;
 
     let global_policy = decode_policy_from_global_settings(global_settings)?;
     let mut global_policy_version: u32 = 0;
@@ -3023,6 +3034,12 @@ async fn build_sandbox_config_snapshot_with_sources(
             }
         };
 
+    let proxy_filesystem_source = proxy_filesystem_baseline.map(|_| ProxyFilesystemPolicySource {
+        filesystem: policy.as_ref().and_then(|policy| policy.filesystem.clone()),
+        cedar_policy: policy
+            .as_ref()
+            .and_then(|policy| policy.cedar_policy.clone()),
+    });
     let sandbox_settings =
         load_sandbox_settings(state.store.as_ref(), &workspace, sandbox.object_name()).await?;
     let mut provider_policy_context =
@@ -3081,6 +3098,7 @@ async fn build_sandbox_config_snapshot_with_sources(
         if matches!(policy_source, PolicySource::Global) {
             openshell_core::policy_identity::stamp_global_token_grant_owners(effective_policy);
         }
+        apply_backend_proxy_baseline(proxy_filesystem_baseline, effective_policy, policy_source)?;
         if let Err(error) = validate_uninspected_credentialed_endpoints(effective_policy) {
             configuration_error = bounded_configuration_diagnostic(error.message());
         }
@@ -3130,21 +3148,24 @@ async fn build_sandbox_config_snapshot_with_sources(
         Some(routes) => routes,
         None => super::service::configured_app_routes(state, sandbox).await?,
     };
-    // Include the allowlist in delivery identity so a service edit is not
-    // coalesced away as a duplicate policy/settings snapshot.
-    if !service_routes.is_empty() {
+    // Proxy ownership controls runtime fallback even when the policy is empty.
+    if proxy_filesystem_source.is_some() || !service_routes.is_empty() {
         let mut bytes = config_revision.to_le_bytes().to_vec();
+        if proxy_filesystem_source.is_some() {
+            bytes.extend_from_slice(b"gateway-proxy-filesystem-v1");
+        }
         for route in &service_routes {
             route
                 .encode_length_delimited(&mut bytes)
                 .expect("encode service route");
         }
         let hash = openshell_crypto::sha256(&bytes)
-            .map_err(|_| Status::internal("service configuration fingerprint failed"))?;
+            .map_err(|_| Status::internal("configuration fingerprint failed"))?;
         config_revision = u64::from_le_bytes(hash[..8].try_into().expect("hash prefix"));
     }
     Ok(SandboxConfigSnapshot {
         service_routes,
+        proxy_filesystem_source,
         configuration_instance_id: sandbox
             .status
             .as_ref()
@@ -3180,6 +3201,7 @@ async fn build_sandbox_config_snapshot_with_sources(
 fn sandbox_config_response(snapshot: SandboxConfigSnapshot) -> GetSandboxConfigResponse {
     GetSandboxConfigResponse {
         service_routes: snapshot.service_routes,
+        proxy_filesystem_source: snapshot.proxy_filesystem_source,
         policy: snapshot.policy,
         version: snapshot.version,
         policy_hash: snapshot.policy_hash,
@@ -3347,6 +3369,7 @@ pub(super) async fn compute_provider_env_revision_with_catalog(
     .await
 }
 
+#[cfg(test)]
 async fn compute_provider_env_revision_with_catalog_and_policy_bindings(
     store: &Store,
     refresh: &dyn CredentialRefresh,
@@ -3842,12 +3865,99 @@ pub(super) async fn handle_get_gateway_config(
     }))
 }
 
-/// Resolve the effective create-time policy without exporting credential state.
-/// Provider refresh and secret delivery remain in the supervisor session.
-pub(super) async fn resolve_sandbox_create_runtime_inputs(
+fn persisted_proxy_filesystem_baseline<'a>(
+    state: &'a ServerState,
+    sandbox: &Sandbox,
+) -> Result<Option<&'a FilesystemBaseline>, Status> {
+    state.compute.validate_isolation_backend_binding(sandbox)?;
+    Ok(state.compute.proxy_filesystem_baseline())
+}
+
+fn live_proxy_filesystem_baseline<'a>(
+    state: &'a ServerState,
+    sandbox: &Sandbox,
+) -> Result<Option<&'a FilesystemBaseline>, Status> {
+    let baseline = state
+        .compute
+        .proxy_filesystem_baseline()
+        .filter(|baseline| !baseline.read_only().is_empty() || !baseline.read_write().is_empty());
+    if baseline.is_some() && !crate::policy_store::permits_initial_static_policy_repair(sandbox) {
+        state.compute.validate_isolation_backend_binding(sandbox)?;
+        return Ok(baseline);
+    }
+    Ok(None)
+}
+
+// Landlock installs these grants when the workload starts. A later policy
+// can drop them even if its authored filesystem section is unchanged.
+fn proxy_filesystem_for_live_update(
+    baseline: &FilesystemBaseline,
+    authored: &ProtoSandboxPolicy,
+    provider_layers: &[ProviderPolicyLayer],
+) -> Result<openshell_core::proto::FilesystemPolicy, Status> {
+    let mut projected = compose_effective_policy(authored, provider_layers);
+    openshell_policy::apply_proxy_filesystem_baseline(&mut projected, baseline)
+        .map_err(|error| Status::invalid_argument(error.to_string()))?;
+    Ok(openshell_policy::effective_filesystem(&projected)
+        .map_err(|error| Status::invalid_argument(error.to_string()))?
+        .filesystem
+        .unwrap_or_else(|| openshell_core::proto::FilesystemPolicy {
+            include_workdir: true,
+            ..Default::default()
+        }))
+}
+
+fn check_live_proxy_filesystem(
+    previous: &openshell_core::proto::FilesystemPolicy,
+    candidate: &openshell_core::proto::FilesystemPolicy,
+) -> Result<(), Status> {
+    if openshell_policy::covers_filesystem_grants(candidate, previous) {
+        return Ok(());
+    }
+    Err(Status::invalid_argument(
+        "filesystem grants for the proxy cannot be removed on a live sandbox; recreate the sandbox to apply this policy",
+    ))
+}
+
+fn apply_backend_proxy_baseline(
+    baseline: Option<&FilesystemBaseline>,
+    effective_policy: &mut ProtoSandboxPolicy,
+    source: PolicySource,
+) -> Result<(), Status> {
+    let Some(baseline) = baseline else {
+        return Ok(());
+    };
+    let changed = openshell_policy::apply_proxy_filesystem_baseline(effective_policy, baseline)
+        .map_err(|error| {
+            Status::failed_precondition(format!("invalid backend proxy filesystem grant: {error}"))
+        })?;
+    if !changed {
+        return Ok(());
+    }
+    *effective_policy =
+        validate_and_canonicalize_policy(effective_policy.clone()).map_err(|error| {
+            Status::failed_precondition(format!(
+                "backend proxy filesystem grants produced an invalid policy: {}",
+                error.message()
+            ))
+        })?;
+    if matches!(source, PolicySource::Global) {
+        // Global credential authorities include the full effective policy hash.
+        openshell_core::policy_identity::stamp_global_token_grant_owners(effective_policy);
+    }
+    if effective_policy.encoded_len() > super::MAX_POLICY_SIZE {
+        return Err(Status::failed_precondition(
+            "adding backend proxy filesystem grants exceeds the effective policy size limit",
+        ));
+    }
+    Ok(())
+}
+
+/// Resolve the policy a driver receives when provisioning a workload.
+pub async fn resolve_sandbox_launch_policy(
     state: &ServerState,
     sandbox: &Sandbox,
-) -> Result<crate::compute::SandboxCreateRuntimeInputs, Status> {
+) -> Result<ProtoSandboxPolicy, Status> {
     let sandbox_id = sandbox.object_id();
     let workspace = sandbox.object_workspace();
     let provider_names = sandbox
@@ -3866,7 +3976,7 @@ pub(super) async fn resolve_sandbox_create_runtime_inputs(
         provider_names,
     )
     .await?;
-    let (effective_policy, _) = current_effective_policy_from_records(
+    let (mut effective_policy, source) = current_effective_policy_from_records(
         state,
         &provider_profile_catalog,
         sandbox,
@@ -3874,6 +3984,11 @@ pub(super) async fn resolve_sandbox_create_runtime_inputs(
         &provider_records,
     )
     .await?;
+    apply_backend_proxy_baseline(
+        state.compute.proxy_filesystem_baseline(),
+        &mut effective_policy,
+        source,
+    )?;
     let policy_credential_bindings =
         policy_static_credential_endpoint_bindings(Some(&effective_policy))?;
     validate_policy_credential_binding_context(
@@ -3882,9 +3997,7 @@ pub(super) async fn resolve_sandbox_create_runtime_inputs(
         &effective_policy,
         &policy_credential_bindings,
     )?;
-    Ok(crate::compute::SandboxCreateRuntimeInputs::new(
-        effective_policy,
-    ))
+    Ok(effective_policy)
 }
 
 pub(super) async fn handle_get_sandbox_provider_environment(
@@ -3957,23 +4070,26 @@ struct ProviderEnvironmentTarget<'a> {
     provider_env_revision: u64,
 }
 
-fn provider_environment_target(
-    inputs: &SandboxConfigInputs,
-) -> Result<ProviderEnvironmentTarget<'_>, Status> {
+fn provider_environment_target<'a>(
+    state: &ServerState,
+    inputs: &'a SandboxConfigInputs,
+) -> Result<ProviderEnvironmentTarget<'a>, Status> {
     let sandbox = &inputs.sandbox;
+    let baseline = persisted_proxy_filesystem_baseline(state, sandbox)?;
     let spec = sandbox
         .spec
         .as_ref()
         .ok_or_else(|| Status::internal("sandbox has no spec"))?;
     let provider_profile_catalog = &inputs.catalog;
     let provider_records = &inputs.provider_records;
-    let (effective_policy, policy_source) = effective_policy_from_captured_inputs(
+    let (mut effective_policy, policy_source) = effective_policy_from_captured_inputs(
         provider_profile_catalog,
         provider_records,
         decode_policy_from_global_settings(&inputs.global_settings)?,
         inputs.latest_policy.as_ref(),
         sandbox,
     )?;
+    apply_backend_proxy_baseline(baseline, &mut effective_policy, policy_source)?;
     let policy_credential_bindings =
         policy_static_credential_endpoint_bindings(Some(&effective_policy))?;
     validate_policy_credential_binding_context(
@@ -4012,7 +4128,7 @@ pub async fn build_provider_environment_snapshot_from_inputs(
         policy_source,
         policy_credential_bindings,
         provider_env_revision,
-    } = provider_environment_target(inputs)?;
+    } = provider_environment_target(state, inputs)?;
 
     let provider_names = &spec.providers;
     let provider_profile_catalog = &inputs.catalog;
@@ -4685,7 +4801,6 @@ async fn handle_update_config_inner(
         let merge_validation =
             sandbox_policy_merge_validation_data(state, &workspace, &sandbox, &spec.providers)
                 .await?;
-        let credential_binding_context = merge_validation.credential_binding_context();
         let atomic_context = AtomicPolicyWriteContext {
             expected_resource_version: req.expected_resource_version,
             provenance: &req.annotations,
@@ -4698,10 +4813,7 @@ async fn handle_update_config_inner(
             &workspace,
             baseline_policy.as_ref(),
             &merge_ops,
-            PolicyMergeValidationContext {
-                provider_layers: &merge_validation.provider_layers,
-                credential_binding: Some(&credential_binding_context),
-            },
+            merge_validation.context(),
             None,
             Some(&atomic_context),
         )
@@ -4801,8 +4913,7 @@ async fn handle_update_config_inner(
         // must be able to repair every field before the first activation.
         true
     } else if let Some(baseline_policy) = spec.policy.as_ref() {
-        let comparable_baseline = baseline_policy.clone();
-        validate_static_fields_unchanged(&comparable_baseline, &new_policy)?;
+        validate_static_fields_unchanged(baseline_policy, &new_policy)?;
         false
     } else {
         true
@@ -4845,6 +4956,10 @@ async fn handle_update_config_inner(
         .await?;
     }
 
+    let live_proxy = live_proxy_filesystem_baseline(state, &sandbox)?;
+    let projected_candidate = live_proxy
+        .map(|baseline| proxy_filesystem_for_live_update(baseline, &new_policy, &provider_layers))
+        .transpose()?;
     let payload = new_policy.encode_to_vec();
     let hash = deterministic_policy_hash(&new_policy);
     let (next_version, committed_annotations) = {
@@ -4856,6 +4971,19 @@ async fn handle_update_config_inner(
                 .await
                 .map_err(|e| Status::internal(format!("fetch latest policy failed: {e}")))?;
 
+            if let (Some(baseline), Some(candidate)) = (live_proxy, &projected_candidate) {
+                // A rejected, unreadable revision can still be repaired against the startup spec.
+                let current = latest.as_ref().and_then(|record| {
+                    canonical_policy_record_identity(record)
+                        .ok()
+                        .map(|(policy, _)| policy)
+                });
+                if let Some(previous) = current.as_ref().or(spec.policy.as_ref()) {
+                    let previous =
+                        proxy_filesystem_for_live_update(baseline, previous, &provider_layers)?;
+                    check_live_proxy_filesystem(&previous, candidate)?;
+                }
+            }
             if let Some(ref current) = latest
                 && canonical_policy_record_matches_for_deduplication(current, &hash)
                 && current.provenance == req.annotations
@@ -5117,6 +5245,8 @@ fn configuration_failure_diagnostic(error: &Status) -> &'static str {
     let message = error.message();
     if error.code() == Code::Unimplemented && message == CEDAR_SUPPORT_REQUIRED {
         "Effective policy is a Cedar policy, which this supervisor cannot enforce; run the sandbox with a supervisor built with Cedar support or set a YAML policy"
+    } else if error.code() == Code::Unimplemented && message == PROXY_FILESYSTEM_SUPPORT_REQUIRED {
+        PROXY_FILESYSTEM_SUPPORT_REQUIRED
     } else if message.contains("middleware") {
         "Effective middleware configuration is invalid; repair the policy middleware bindings or registered services"
     } else if message.contains("credential") || message.contains("provider") {
@@ -5216,9 +5346,7 @@ pub(super) async fn handle_report_sandbox_configuration(
     }
     if reported == ConfigurationAdmissionState::Accepted {
         let mut config_request = Request::new(GetSandboxConfigRequest {
-            supported_capabilities: vec![
-                openshell_core::extension_protocol::POLICY_CEDAR_V1.to_string(),
-            ],
+            supported_capabilities: gateway_policy_capabilities(),
             name: sandbox_name.clone(),
             workspace_scope: Some(openshell_core::proto::workspace_selector(workspace.clone())),
         });
@@ -5237,9 +5365,7 @@ pub(super) async fn handle_report_sandbox_configuration(
         // Runtime error strings may contain parser payloads. Only gateway-authored
         // diagnostics may be exposed verbatim through public sandbox status.
         let mut config_request = Request::new(GetSandboxConfigRequest {
-            supported_capabilities: vec![
-                openshell_core::extension_protocol::POLICY_CEDAR_V1.to_string(),
-            ],
+            supported_capabilities: gateway_policy_capabilities(),
             workspace_scope: Some(openshell_core::proto::workspace_selector(workspace)),
             name: sandbox_name,
         });
@@ -5841,11 +5967,7 @@ pub(super) async fn handle_submit_policy_analysis(
         &provider_profile_catalog,
     )
     .await?;
-    let credential_binding_context = merge_validation.credential_binding_context();
-    let proposal_validation_context = PolicyMergeValidationContext {
-        provider_layers: &merge_validation.provider_layers,
-        credential_binding: Some(&credential_binding_context),
-    };
+    let proposal_validation_context = merge_validation.context();
 
     let current_version = state
         .store
@@ -6316,16 +6438,12 @@ async fn handle_approve_draft_chunk_inner(
         .unwrap_or_default();
     let merge_validation =
         sandbox_policy_merge_validation_data(state, &workspace, &sandbox, provider_names).await?;
-    let credential_binding_context = merge_validation.credential_binding_context();
     let merge_result = merge_chunk_into_policy_with_validation(
         state.store.as_ref(),
         &sandbox_id,
         &workspace,
         &chunk,
-        PolicyMergeValidationContext {
-            provider_layers: &merge_validation.provider_layers,
-            credential_binding: Some(&credential_binding_context),
-        },
+        merge_validation.context(),
     )
     .await;
     let (version, hash) = match merge_result {
@@ -6450,8 +6568,7 @@ async fn handle_reject_draft_chunk_inner(
 
     if was_approved {
         require_no_global_policy(state).await?;
-        let (version, hash) =
-            remove_chunk_from_policy(state, &sandbox_id, &workspace, &chunk).await?;
+        let (version, hash) = remove_chunk_from_policy(state, &sandbox, &workspace, &chunk).await?;
         crate::config_delivery::publish_sandbox(state, &sandbox_id);
         emit_gateway_policy_audit_log(
             &sandbox_id,
@@ -6575,11 +6692,7 @@ async fn handle_approve_all_draft_chunks_inner(
         .unwrap_or_default();
     let merge_validation =
         sandbox_policy_merge_validation_data(state, &workspace, &sandbox, provider_names).await?;
-    let credential_binding_context = merge_validation.credential_binding_context();
-    let merge_validation_context = PolicyMergeValidationContext {
-        provider_layers: &merge_validation.provider_layers,
-        credential_binding: Some(&credential_binding_context),
-    };
+    let merge_validation_context = merge_validation.context();
     let mut staged_policy = current_base_policy_for_sandbox(state.store.as_ref(), &sandbox).await?;
     let mut expected_effective_hash: Option<String> = None;
     let mut accepted = Vec::<(DraftChunkRecord, PolicyMergeOp, String)>::new();
@@ -6690,11 +6803,7 @@ async fn handle_approve_all_draft_chunks_inner(
         let final_merge_validation =
             sandbox_policy_merge_validation_data(state, &workspace, &sandbox, provider_names)
                 .await?;
-        let final_credential_binding_context = final_merge_validation.credential_binding_context();
-        let final_validation_context = PolicyMergeValidationContext {
-            provider_layers: &final_merge_validation.provider_layers,
-            credential_binding: Some(&final_credential_binding_context),
-        };
+        let final_validation_context = final_merge_validation.context();
         let final_base = current_base_policy_for_sandbox(state.store.as_ref(), &sandbox).await?;
         let mut rebuilt_policy = final_base.clone();
         for (_, operation, _) in &accepted {
@@ -6930,7 +7039,7 @@ async fn handle_undo_draft_chunk_inner(
         "UndoDraftChunk: removing rule from active policy"
     );
 
-    let (version, hash) = remove_chunk_from_policy(state, &sandbox_id, &workspace, &chunk).await?;
+    let (version, hash) = remove_chunk_from_policy(state, &sandbox, &workspace, &chunk).await?;
     crate::config_delivery::publish_sandbox(state, &sandbox_id);
 
     // Clear any prior rejection_reason on the way back to "pending" so an
@@ -7720,6 +7829,7 @@ struct AtomicPolicyWriteContext<'a> {
     annotations: &'a HashMap<String, String>,
 }
 
+#[derive(Clone, Copy)]
 struct PolicyCredentialBindingValidationContext<'a> {
     catalog: &'a EffectiveProviderProfileCatalog,
     records: &'a [super::provider::ProviderEnvironmentRecord],
@@ -7727,31 +7837,36 @@ struct PolicyCredentialBindingValidationContext<'a> {
     endpointless_provider_names: &'a HashSet<String>,
 }
 
-struct SandboxPolicyMergeValidationData {
+struct SandboxPolicyMergeValidationData<'a> {
     provider_layers: Vec<ProviderPolicyLayer>,
+    live_proxy: Option<&'a FilesystemBaseline>,
     catalog: EffectiveProviderProfileCatalog,
     records: Vec<super::provider::ProviderEnvironmentRecord>,
     credentialed_scopes: Vec<CredentialedEndpointScope>,
     endpointless_provider_names: HashSet<String>,
 }
 
-impl SandboxPolicyMergeValidationData {
-    fn credential_binding_context(&self) -> PolicyCredentialBindingValidationContext<'_> {
-        PolicyCredentialBindingValidationContext {
-            catalog: &self.catalog,
-            records: &self.records,
-            credentialed_scopes: &self.credentialed_scopes,
-            endpointless_provider_names: &self.endpointless_provider_names,
+impl SandboxPolicyMergeValidationData<'_> {
+    fn context(&self) -> PolicyMergeValidationContext<'_> {
+        PolicyMergeValidationContext {
+            provider_layers: &self.provider_layers,
+            credential_binding: Some(PolicyCredentialBindingValidationContext {
+                catalog: &self.catalog,
+                records: &self.records,
+                credentialed_scopes: &self.credentialed_scopes,
+                endpointless_provider_names: &self.endpointless_provider_names,
+            }),
+            live_proxy: self.live_proxy,
         }
     }
 }
 
-async fn sandbox_policy_merge_validation_data(
-    state: &ServerState,
+async fn sandbox_policy_merge_validation_data<'a>(
+    state: &'a ServerState,
     workspace: &str,
     sandbox: &Sandbox,
     provider_names: &[String],
-) -> Result<SandboxPolicyMergeValidationData, Status> {
+) -> Result<SandboxPolicyMergeValidationData<'a>, Status> {
     let catalog = state
         .provider_profile_sources
         .snapshot_catalog(state.store.as_ref(), workspace)
@@ -7766,13 +7881,13 @@ async fn sandbox_policy_merge_validation_data(
     .await
 }
 
-async fn sandbox_policy_merge_validation_data_with_catalog(
-    state: &ServerState,
+async fn sandbox_policy_merge_validation_data_with_catalog<'a>(
+    state: &'a ServerState,
     workspace: &str,
     sandbox: &Sandbox,
     provider_names: &[String],
     catalog: &EffectiveProviderProfileCatalog,
-) -> Result<SandboxPolicyMergeValidationData, Status> {
+) -> Result<SandboxPolicyMergeValidationData<'a>, Status> {
     let global_settings = load_global_settings(state.store.as_ref()).await?;
     let composition_enabled = provider_policy_composition_enabled_in(&global_settings)?;
     let records = super::provider::load_provider_environment_records(
@@ -7798,6 +7913,7 @@ async fn sandbox_policy_merge_validation_data_with_catalog(
         "Composed provider policy and credential context for merge validation"
     );
     Ok(SandboxPolicyMergeValidationData {
+        live_proxy: live_proxy_filesystem_baseline(state, sandbox)?,
         provider_layers,
         catalog: catalog.clone(),
         records,
@@ -7809,7 +7925,8 @@ async fn sandbox_policy_merge_validation_data_with_catalog(
 #[derive(Clone, Copy)]
 struct PolicyMergeValidationContext<'a> {
     provider_layers: &'a [ProviderPolicyLayer],
-    credential_binding: Option<&'a PolicyCredentialBindingValidationContext<'a>>,
+    credential_binding: Option<PolicyCredentialBindingValidationContext<'a>>,
+    live_proxy: Option<&'a FilesystemBaseline>,
 }
 
 fn validate_operator_merged_credential_policy(
@@ -7853,7 +7970,7 @@ fn stage_validated_merge_operation(
         compose_effective_policy(&candidate, validation_context.provider_layers)
     };
     let bindings = policy_static_credential_endpoint_bindings(Some(&effective))?;
-    if let Some(context) = validation_context.credential_binding {
+    if let Some(context) = &validation_context.credential_binding {
         validate_operator_merged_credential_policy(&mut effective, &bindings, context)?;
     }
     Ok(candidate)
@@ -7894,7 +8011,7 @@ async fn apply_merge_operations_with_retry(
                 compose_effective_policy(&current_policy, provider_layers)
             };
             let bindings = policy_static_credential_endpoint_bindings(Some(&current_effective))?;
-            if let Some(context) = validation_context.credential_binding {
+            if let Some(context) = &validation_context.credential_binding {
                 validate_operator_merged_credential_policy(
                     &mut current_effective,
                     &bindings,
@@ -7908,6 +8025,12 @@ async fn apply_merge_operations_with_retry(
             }
         }
 
+        let previous_filesystem = validation_context
+            .live_proxy
+            .map(|baseline| {
+                proxy_filesystem_for_live_update(baseline, &current_policy, provider_layers)
+            })
+            .transpose()?;
         let merged = merge_policy(current_policy, operations).map_err(map_policy_merge_error)?;
         let mut new_policy = merged.policy;
         clear_provider_credentialed_markers(&mut new_policy);
@@ -7915,6 +8038,13 @@ async fn apply_merge_operations_with_retry(
 
         if let Some(baseline_policy) = baseline_policy {
             validate_static_fields_unchanged(baseline_policy, &new_policy)?;
+        }
+        if let (Some(baseline), Some(previous)) =
+            (validation_context.live_proxy, previous_filesystem)
+        {
+            let candidate =
+                proxy_filesystem_for_live_update(baseline, &new_policy, provider_layers)?;
+            check_live_proxy_filesystem(&previous, &candidate)?;
         }
         validate_policy_safety(&new_policy)?;
         validate_candidate_effective_policy(&new_policy, provider_layers)?;
@@ -7924,7 +8054,7 @@ async fn apply_merge_operations_with_retry(
             compose_effective_policy(&new_policy, provider_layers)
         };
         let bindings = policy_static_credential_endpoint_bindings(Some(&effective_policy))?;
-        if let Some(context) = validation_context.credential_binding {
+        if let Some(context) = &validation_context.credential_binding {
             validate_operator_merged_credential_policy(&mut effective_policy, &bindings, context)?;
         }
 
@@ -8071,6 +8201,7 @@ async fn merge_chunk_into_policy(
         chunk,
         PolicyMergeValidationContext {
             provider_layers,
+            live_proxy: None,
             credential_binding: None,
         },
     )
@@ -8079,13 +8210,23 @@ async fn merge_chunk_into_policy(
 
 async fn remove_chunk_from_policy(
     state: &ServerState,
-    sandbox_id: &str,
+    sandbox: &Sandbox,
     workspace: &str,
     chunk: &DraftChunkRecord,
 ) -> Result<(i64, String), Status> {
+    let live_proxy = live_proxy_filesystem_baseline(state, sandbox)?;
+    let provider_layers = if live_proxy.is_some() {
+        let providers = sandbox
+            .spec
+            .as_ref()
+            .map_or(&[][..], |spec| spec.providers.as_slice());
+        provider_policy_layers_for_sandbox(state, workspace, sandbox, providers).await?
+    } else {
+        Vec::new()
+    };
     apply_merge_operations_with_retry(
         state.store.as_ref(),
-        sandbox_id,
+        sandbox.object_id(),
         workspace,
         None,
         &[PolicyMergeOp::RemoveBinary {
@@ -8093,7 +8234,8 @@ async fn remove_chunk_from_policy(
             binary_path: chunk.binary.clone(),
         }],
         PolicyMergeValidationContext {
-            provider_layers: &[],
+            provider_layers: &provider_layers,
+            live_proxy,
             credential_binding: None,
         },
         None,
@@ -9142,6 +9284,7 @@ mod tests {
             &CredentialSet::default(),
             PolicyMergeValidationContext {
                 provider_layers: &[],
+                live_proxy: None,
                 credential_binding: None,
             },
             None,
@@ -9753,15 +9896,353 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn create_runtime_inputs_preserve_base_policy_without_credential_sink() {
+    async fn launch_policy_preserves_base_policy_without_proxy_grants() {
         let state = test_server_state().await;
         let policy = openshell_policy::restrictive_default_policy();
         let sandbox = test_sandbox("create-policy", "create-policy", policy.clone(), Vec::new());
-        let inputs = resolve_sandbox_create_runtime_inputs(state.as_ref(), &sandbox)
+        let launch = resolve_sandbox_launch_policy(state.as_ref(), &sandbox)
             .await
             .expect("driver-independent effective policy");
-        assert_eq!(inputs.effective_policy, Some(policy));
-        assert!(inputs.launch_authentication.is_none());
+        assert_eq!(launch, policy);
+    }
+
+    #[tokio::test]
+    async fn backend_proxy_baseline_is_admitted_before_create_and_config_identity() {
+        use openshell_core::extension_protocol::POLICY_PROXY_FILESYSTEM_V1;
+        use openshell_core::proto::compute::v1::ProxyFilesystemBaseline;
+
+        let mut state = test_server_state().await;
+        let mut image = test_sandbox("image", "image", ProtoSandboxPolicy::default(), Vec::new());
+        image.spec.as_mut().unwrap().policy = None;
+        let legacy_image = build_sandbox_config_snapshot(&state, &image).await.unwrap();
+        let baseline = ProxyFilesystemBaseline {
+            read_only: vec!["/platform-runtime-not-on-gateway".into()],
+            read_write: vec!["/platform-device-not-on-gateway".into()],
+        };
+        let driver = Arc::new(
+            crate::test_support::FakeComputeDriver::new()
+                .with_proxy_filesystem_baseline(baseline.clone()),
+        );
+        let compute = crate::compute::ComputeRuntime::from_driver(
+            "test".into(),
+            driver.clone(),
+            None,
+            state.store.clone(),
+            crate::sandbox_index::SandboxIndex::new(),
+            crate::sandbox_watch::SandboxWatchBus::new(),
+            crate::tracing_bus::TracingLogBus::new(),
+            Arc::new(crate::supervisor_session::SupervisorSessionRegistry::new()),
+        )
+        .await
+        .unwrap()
+        .with_proxy_filesystem_baseline(Some(driver.clone()))
+        .await
+        .unwrap();
+        Arc::get_mut(&mut state).unwrap().compute = compute;
+        state.compute.configure_launch_policy(&state);
+        let managed_image = build_sandbox_config_snapshot(&state, &image).await.unwrap();
+        assert!(managed_image.policy.is_none());
+        assert_eq!(
+            managed_image.proxy_filesystem_source,
+            Some(ProxyFilesystemPolicySource::default())
+        );
+        assert!(legacy_image.proxy_filesystem_source.is_none());
+        assert_ne!(managed_image.config_revision, legacy_image.config_revision);
+        let mut local_policy = mcp_policy_with_versions(&[]);
+        local_policy
+            .filesystem
+            .as_mut()
+            .unwrap()
+            .read_only
+            .push("/authored/local".into());
+        let sandbox = test_sandbox("baseline", "baseline", local_policy, Vec::new());
+        state.store.put_message(&sandbox).await.unwrap();
+        let policy = sandbox.spec.as_ref().unwrap().policy.as_ref().unwrap();
+        state
+            .store
+            .put_policy_revision(
+                "baseline-v1",
+                "baseline",
+                "default",
+                1,
+                &policy.encode_to_vec(),
+                &deterministic_policy_hash(policy),
+            )
+            .await
+            .unwrap();
+
+        let mut restrict_write =
+            validate_and_canonicalize_stored_policy(policy.clone(), STORED_POLICY_SOURCE_SPEC)
+                .unwrap();
+        restrict_write
+            .filesystem
+            .as_mut()
+            .unwrap()
+            .read_only
+            .push(format!("{}/private", baseline.read_write[0]));
+        let remove_network = PolicyMergeOperation {
+            operation: Some(policy_merge_operation::Operation::RemoveRule(
+                openshell_core::proto::RemoveNetworkRule {
+                    rule_name: "mcp".into(),
+                },
+            )),
+        };
+        for request in [
+            UpdateConfigRequest {
+                policy: Some(restrict_write),
+                ..Default::default()
+            },
+            UpdateConfigRequest {
+                merge_operations: vec![remove_network],
+                ..Default::default()
+            },
+        ] {
+            let error = handle_update_config(
+                &state,
+                with_user(Request::new(UpdateConfigRequest {
+                    sandbox: "baseline".into(),
+                    workspace_scope: Some(openshell_core::proto::workspace_selector("default")),
+                    ..request
+                })),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(error.code(), Code::InvalidArgument);
+            assert!(
+                error
+                    .message()
+                    .contains("cannot be removed on a live sandbox"),
+                "{error}"
+            );
+        }
+        assert_eq!(
+            state
+                .store
+                .get_latest_policy("baseline")
+                .await
+                .unwrap()
+                .unwrap()
+                .version,
+            1
+        );
+
+        let get_config = |supported_capabilities| {
+            with_sandbox(
+                Request::new(GetSandboxConfigRequest {
+                    name: "baseline".into(),
+                    supported_capabilities,
+                    ..Default::default()
+                }),
+                "baseline",
+            )
+        };
+        assert_eq!(
+            handle_get_sandbox_config(&state, get_config(Vec::new()))
+                .await
+                .unwrap_err()
+                .code(),
+            Code::Unimplemented
+        );
+        let mut other_backend = sandbox.clone();
+        other_backend.metadata.as_mut().unwrap().annotations.insert(
+            "internal.openshell.ai/isolation-backend".into(),
+            "other-backend".into(),
+        );
+        for error in [
+            build_sandbox_config_snapshot(&state, &other_backend)
+                .await
+                .unwrap_err(),
+            build_provider_environment_snapshot(&state, &other_backend, true, true)
+                .await
+                .unwrap_err(),
+            endpoint_status::endpoint_status_reset_for_loaded_policy(&state, &other_backend, 1)
+                .await
+                .unwrap_err(),
+        ] {
+            assert_eq!(error.code(), Code::FailedPrecondition);
+            assert!(error.message().contains("other-backend"));
+        }
+        for global in [false, true] {
+            state.store.put_message(&sandbox).await.unwrap();
+            let authored = if global {
+                install_test_global_policy(&state).await
+            } else {
+                policy.clone()
+            };
+            let snapshot = build_sandbox_config_snapshot(&state, &sandbox)
+                .await
+                .unwrap();
+            let config = handle_get_sandbox_config(
+                &state,
+                get_config(vec![POLICY_PROXY_FILESYSTEM_V1.into()]),
+            )
+            .await
+            .unwrap()
+            .into_inner();
+            assert_eq!(
+                config.proxy_filesystem_source,
+                snapshot.proxy_filesystem_source
+            );
+            assert_eq!(
+                config.proxy_filesystem_source.unwrap().filesystem,
+                authored.filesystem
+            );
+            let provider = build_provider_environment_snapshot(&state, &sandbox, true, true)
+                .await
+                .unwrap();
+            assert_eq!(provider.policy_hash, snapshot.policy_hash);
+            assert_eq!(
+                snapshot.provider_env_revision,
+                provider.provider_env_revision
+            );
+            let admitted = resolve_sandbox_launch_policy(&state, &sandbox)
+                .await
+                .unwrap();
+            assert_eq!(snapshot.policy.as_ref(), Some(&admitted));
+            assert_eq!(snapshot.policy_hash, deterministic_policy_hash(&admitted));
+            let session_id = if global {
+                "baseline-global"
+            } else {
+                "baseline-local"
+            };
+            let (session_tx, _session_rx) = tokio::sync::mpsc::channel(1);
+            let (shutdown_tx, _shutdown_rx) = tokio::sync::oneshot::channel();
+            state.supervisor_sessions.register(
+                "baseline".into(),
+                session_id.into(),
+                session_tx,
+                shutdown_tx,
+            );
+            reset_endpoint_status_for_supervisor_session(&state, "baseline", session_id)
+                .await
+                .unwrap();
+            assert!(
+                state
+                    .supervisor_sessions
+                    .initialize_endpoint_status_authority("baseline", session_id)
+            );
+            for loaded in [false, true] {
+                if loaded {
+                    handle_report_policy_status(
+                        &state,
+                        with_sandbox(
+                            Request::new(ReportPolicyStatusRequest {
+                                sandbox_id: "baseline".into(),
+                                version: 1,
+                                status: PolicyStatus::Loaded as i32,
+                                ..Default::default()
+                            }),
+                            "baseline",
+                        ),
+                    )
+                    .await
+                    .unwrap();
+                }
+                let observations = admitted
+                    .network_policies
+                    .values()
+                    .flat_map(|rule| &rule.endpoints)
+                    .map(|endpoint| openshell_core::proto::EndpointObservation {
+                        endpoint_id: openshell_core::endpoint_status::endpoint_id(endpoint),
+                        result: openshell_core::proto::EndpointResult::NoObservedExchange as i32,
+                        failure: None,
+                    })
+                    .collect();
+                handle_report_endpoint_status(
+                    &state,
+                    with_sandbox(
+                        Request::new(openshell_core::proto::ReportEndpointStatusRequest {
+                            sandbox_id: "baseline".into(),
+                            policy_hash: snapshot.policy_hash.clone(),
+                            provider_env_revision: snapshot.provider_env_revision,
+                            observations,
+                            supervisor_session_id: session_id.into(),
+                            report_sequence: if loaded { 2 } else { 1 },
+                            ..Default::default()
+                        }),
+                        "baseline",
+                    ),
+                )
+                .await
+                .expect(
+                    "runtime endpoint report matches the admitted config before and after load",
+                );
+            }
+            let filesystem = admitted.filesystem.unwrap();
+            assert!(filesystem.read_only.contains(&baseline.read_only[0]));
+            assert!(filesystem.read_write.contains(&baseline.read_write[0]));
+            assert!(
+                !sandbox
+                    .spec
+                    .as_ref()
+                    .unwrap()
+                    .policy
+                    .as_ref()
+                    .unwrap()
+                    .filesystem
+                    .as_ref()
+                    .unwrap()
+                    .read_only
+                    .contains(&baseline.read_only[0])
+            );
+            let mut stopped = sandbox.clone();
+            stopped.set_phase(openshell_core::proto::SandboxPhase::Stopped as i32);
+            crate::auth::sandbox_session::PersistedSandboxIdentity::new()
+                .unwrap()
+                .write(&mut stopped.metadata.as_mut().unwrap().annotations);
+            state.store.put_message(&stopped).await.unwrap();
+            driver.clear_calls();
+            state
+                .compute
+                .start_sandbox("default", "baseline")
+                .await
+                .unwrap();
+            let restarted = driver.calls().into_iter().find_map(|call| match call {
+                crate::test_support::FakeComputeDriverCall::StartSandbox { sandbox, .. } => sandbox
+                    .and_then(|sandbox| sandbox.spec)
+                    .and_then(|spec| spec.policy),
+                _ => None,
+            });
+            assert_eq!(restarted, snapshot.policy);
+        }
+        let mut oversized = mcp_policy_with_versions(&["2025-11-25"]);
+        oversized.filesystem.as_mut().unwrap().read_only = (0..128)
+            .map(|index| format!("/{index:04}{}", "x".repeat(2035)))
+            .collect();
+        let padding = super::super::MAX_POLICY_SIZE - 16 - oversized.encoded_len();
+        oversized
+            .filesystem
+            .as_mut()
+            .unwrap()
+            .read_only
+            .last_mut()
+            .unwrap()
+            .push_str(&"x".repeat(padding));
+        assert!(oversized.encoded_len() <= super::super::MAX_POLICY_SIZE);
+        assert!(validate_and_canonicalize_policy(oversized.clone()).is_ok());
+        let mut already_granted = oversized.clone();
+        let filesystem = already_granted.filesystem.as_mut().unwrap();
+        filesystem.read_only.extend_from_slice(&baseline.read_only);
+        filesystem
+            .read_write
+            .extend_from_slice(&baseline.read_write);
+        assert!(already_granted.encoded_len() > super::super::MAX_POLICY_SIZE);
+        apply_backend_proxy_baseline(
+            state.compute.proxy_filesystem_baseline(),
+            &mut already_granted,
+            PolicySource::Sandbox,
+        )
+        .expect("an already composed policy needs no extra proxy grants");
+        assert_eq!(
+            apply_backend_proxy_baseline(
+                state.compute.proxy_filesystem_baseline(),
+                &mut oversized,
+                PolicySource::Sandbox
+            )
+            .unwrap_err()
+            .code(),
+            Code::FailedPrecondition
+        );
     }
 
     #[tokio::test]
@@ -10664,6 +11145,7 @@ mod tests {
                 &[],
                 PolicyMergeValidationContext {
                     provider_layers: &[],
+                    live_proxy: None,
                     credential_binding: None,
                 },
                 None,
@@ -14394,6 +14876,7 @@ mod tests {
             &operations,
             PolicyMergeValidationContext {
                 provider_layers: &[],
+                live_proxy: None,
                 credential_binding: None,
             },
             None,
@@ -17383,6 +17866,7 @@ mod tests {
             &operations,
             PolicyMergeValidationContext {
                 provider_layers: &[],
+                live_proxy: None,
                 credential_binding: None,
             },
             Some(&reviewed_hash),
@@ -23104,6 +23588,7 @@ mod tests {
                 &add_allow,
                 PolicyMergeValidationContext {
                     provider_layers: &[],
+                    live_proxy: None,
                     credential_binding: None,
                 },
                 None,
@@ -23117,6 +23602,7 @@ mod tests {
                 &add_deny,
                 PolicyMergeValidationContext {
                     provider_layers: &[],
+                    live_proxy: None,
                     credential_binding: None,
                 },
                 None,

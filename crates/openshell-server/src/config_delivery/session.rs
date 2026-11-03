@@ -898,10 +898,8 @@ pub async fn build_session_bootstrap(
 }
 
 /// Build both parts of a session's configuration from one load of their
-/// inputs. Only a failure to read the stored configuration refuses the
-/// session; anything the supervisor can act on is delivered. A Cedar policy
-/// a supervisor without Cedar support cannot enforce is delivered not
-/// admitted, as an invalid stored configuration is.
+/// inputs. Read errors refuse the session. Invalid or incompatible configurations
+/// arrive as unadmitted snapshots so the supervisor can wait for a repair.
 async fn build_config_bootstrap(
     state: &Arc<ServerState>,
     sandbox: &Sandbox,
@@ -929,9 +927,11 @@ async fn build_config_bootstrap(
             Err(error) if is_configuration_rejection(&error) => return Ok(rejected(error)),
             Err(error) => return Err(error),
         };
-        if let Err(error) =
-            require_policy_capabilities(supported_capabilities, sandbox_config.policy.as_ref())
-        {
+        if let Err(error) = require_policy_capabilities(
+            &supported_capabilities,
+            sandbox_config.policy.as_ref(),
+            sandbox_config.proxy_filesystem_source.is_some(),
+        ) {
             return Ok(rejected(error));
         }
         let provider_environment = tokio::time::timeout(

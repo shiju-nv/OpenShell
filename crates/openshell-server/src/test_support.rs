@@ -38,16 +38,22 @@ use crate::supervisor_session::SupervisorSessionRegistry;
 use crate::tracing_bus::TracingLogBus;
 use futures::{Stream, stream};
 use openshell_core::Config;
+use openshell_core::extension_protocol::{COMPUTE_PROXY_FILESYSTEM_BASELINE, has_capability};
+#[cfg(unix)]
+use openshell_core::proto::compute::v1::compute_driver_proxy_filesystem_server::ComputeDriverProxyFilesystemServer;
 #[cfg(unix)]
 use openshell_core::proto::compute::v1::compute_driver_server::ComputeDriverServer;
 use openshell_core::proto::compute::v1::{
     CreateSandboxRequest, CreateSandboxResponse, DeleteSandboxRequest, DeleteSandboxResponse,
     DeleteWorkspaceRequest, DeleteWorkspaceResponse, DriverSandbox, EnsureWorkspaceRequest,
-    EnsureWorkspaceResponse, GetCapabilitiesRequest, GetCapabilitiesResponse, GetSandboxRequest,
-    GetSandboxResponse, ListSandboxesRequest, ListSandboxesResponse, StartSandboxRequest,
-    StartSandboxResponse, StopSandboxRequest, StopSandboxResponse, SuspendSandboxRequest,
-    SuspendSandboxResponse, ValidateSandboxCreateRequest, ValidateSandboxCreateResponse,
-    WatchSandboxesEvent, WatchSandboxesRequest, compute_driver_server::ComputeDriver,
+    EnsureWorkspaceResponse, GetCapabilitiesRequest, GetCapabilitiesResponse,
+    GetProxyFilesystemBaselineRequest, GetProxyFilesystemBaselineResponse, GetSandboxRequest,
+    GetSandboxResponse, ListSandboxesRequest, ListSandboxesResponse, ProxyFilesystemBaseline,
+    StartSandboxRequest, StartSandboxResponse, StopSandboxRequest, StopSandboxResponse,
+    SuspendSandboxRequest, SuspendSandboxResponse, ValidateSandboxCreateRequest,
+    ValidateSandboxCreateResponse, WatchSandboxesEvent, WatchSandboxesRequest,
+    compute_driver_proxy_filesystem_server::ComputeDriverProxyFilesystem,
+    compute_driver_server::ComputeDriver,
 };
 use std::collections::HashMap;
 #[cfg(unix)]
@@ -118,6 +124,9 @@ pub fn authenticate_as_dev_user(mut request: Request<()>) -> Result<Request<()>,
 #[derive(Debug, Clone, PartialEq)]
 pub enum FakeComputeDriverCall {
     GetCapabilities,
+    GetProxyFilesystemBaseline {
+        isolation_backend: String,
+    },
     ValidateSandboxCreate {
         sandbox: Option<DriverSandbox>,
     },
@@ -167,6 +176,7 @@ pub struct FakeComputeDriver {
 #[derive(Debug)]
 struct FakeComputeDriverState {
     capabilities: GetCapabilitiesResponse,
+    proxy_filesystem_baseline: Option<ProxyFilesystemBaseline>,
     sandboxes: HashMap<String, DriverSandbox>,
     calls: Vec<FakeComputeDriverCall>,
     traceparents: Vec<String>,
@@ -182,6 +192,26 @@ impl Default for FakeComputeDriver {
 }
 
 impl FakeComputeDriver {
+    #[must_use]
+    pub fn with_proxy_filesystem_baseline(self, baseline: ProxyFilesystemBaseline) -> Self {
+        self.with_state(|state| {
+            let metadata = state.capabilities.extension.as_mut().unwrap();
+            if !has_capability(
+                &metadata.supported_capabilities,
+                COMPUTE_PROXY_FILESYSTEM_BASELINE,
+            ) {
+                metadata
+                    .supported_capabilities
+                    .push(COMPUTE_PROXY_FILESYSTEM_BASELINE.into());
+                metadata
+                    .required_capabilities
+                    .push(COMPUTE_PROXY_FILESYSTEM_BASELINE.into());
+            }
+            state.proxy_filesystem_baseline = Some(baseline);
+        });
+        self
+    }
+
     /// Override the handshake response to exercise gateway capability admission.
     #[must_use]
     pub fn with_capabilities(self, capabilities: GetCapabilitiesResponse) -> Self {
@@ -213,6 +243,7 @@ impl FakeComputeDriver {
                         [],
                     )),
                 },
+                proxy_filesystem_baseline: None,
                 sandboxes: HashMap::new(),
                 calls: Vec::new(),
                 traceparents: Vec::new(),
@@ -306,6 +337,7 @@ impl FakeComputeDriver {
         let task = tokio::spawn(async move {
             tonic::transport::Server::builder()
                 .add_service(ComputeDriverServer::new(driver.clone()))
+                .add_service(ComputeDriverProxyFilesystemServer::new(driver.clone()))
                 .add_service(openshell_core::proto::compute::v1::compute_driver_app_endpoints_server::ComputeDriverAppEndpointsServer::new(driver.clone()))
                 .add_service(openshell_core::proto::compute::v1::compute_driver_configuration_updates_server::ComputeDriverConfigurationUpdatesServer::new(driver.clone()))
                 .serve_with_incoming(UnixIncoming { listener })
@@ -422,6 +454,26 @@ impl openshell_core::compute::ComputeDriver for FakeComputeDriver {
 impl openshell_core::proto::compute::v1::compute_driver_configuration_updates_server::ComputeDriverConfigurationUpdates for FakeComputeDriver {
     async fn update_sandbox_configuration(&self, request: Request<openshell_core::proto::compute::v1::UpdateSandboxConfigurationRequest>) -> Result<Response<openshell_core::proto::compute::v1::UpdateSandboxConfigurationResponse>, Status> {
         openshell_core::compute::ComputeDriver::update_sandbox_configuration(self, request).await
+    }
+}
+
+#[tonic::async_trait]
+impl ComputeDriverProxyFilesystem for FakeComputeDriver {
+    async fn get_proxy_filesystem_baseline(
+        &self,
+        request: Request<GetProxyFilesystemBaselineRequest>,
+    ) -> Result<Response<GetProxyFilesystemBaselineResponse>, Status> {
+        let baseline = self.with_state(|state| {
+            state
+                .calls
+                .push(FakeComputeDriverCall::GetProxyFilesystemBaseline {
+                    isolation_backend: request.into_inner().isolation_backend,
+                });
+            state.proxy_filesystem_baseline.clone()
+        });
+        Ok(Response::new(GetProxyFilesystemBaselineResponse {
+            baseline,
+        }))
     }
 }
 

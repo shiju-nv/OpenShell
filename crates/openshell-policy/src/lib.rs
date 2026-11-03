@@ -17,6 +17,7 @@ pub mod endpoint_status;
 mod l7_validate;
 mod merge;
 mod middleware;
+mod proxy_filesystem;
 pub mod runtime_validation;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
@@ -1794,6 +1795,7 @@ struct ValidationOutput {
 }
 
 pub use openshell_core::policy_l7::EffectiveFilesystem;
+pub use proxy_filesystem::{apply_proxy_filesystem_baseline, covers_filesystem_grants};
 
 /// Returns the filesystem access `policy` grants.
 ///

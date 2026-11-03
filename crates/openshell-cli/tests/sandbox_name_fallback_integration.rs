@@ -143,9 +143,16 @@ impl OpenShell for TestOpenShell {
     ) -> Result<Response<GetSandboxConfigResponse>, Status> {
         let req = request.into_inner();
         assert!(!req.name.is_empty());
+        let filesystem = openshell_core::proto::FilesystemPolicy {
+            read_only: vec!["/authored".into()],
+            ..Default::default()
+        };
+        let mut effective_filesystem = filesystem.clone();
+        effective_filesystem.read_only.push("/backend-proxy".into());
         Ok(Response::new(GetSandboxConfigResponse {
             policy: Some(SandboxPolicy {
                 version: 1,
+                filesystem: Some(effective_filesystem),
                 network_policies: [
                     (
                         "user_api".to_string(),
@@ -188,6 +195,10 @@ impl OpenShell for TestOpenShell {
             policy_hash: "sha256:effective-policy".to_string(),
             config_revision: 42,
             policy_source: openshell_core::proto::PolicySource::Sandbox.into(),
+            proxy_filesystem_source: Some(openshell_core::proto::ProxyFilesystemPolicySource {
+                filesystem: Some(filesystem),
+                cedar_policy: None,
+            }),
             ..Default::default()
         }))
     }
@@ -506,6 +517,10 @@ async fn policy_get_full_json_cli_prints_policy_payload() {
     assert_eq!(json["config_revision"], 42);
     assert_eq!(json["policy_source"], "sandbox");
     assert_eq!(
+        json["policy"]["filesystem_policy"]["read_only"],
+        serde_json::json!(["/authored", "/backend-proxy"])
+    );
+    assert_eq!(
         json["policy"]["network_policies"]["_provider_api"]["name"],
         "_provider_api"
     );
@@ -549,6 +564,10 @@ async fn policy_get_base_json_cli_prints_round_trippable_policy_payload() {
     assert_eq!(json["scope"], "sandbox");
     assert_eq!(json["sandbox"], "my-sandbox");
     assert_eq!(json["status"], "effective");
+    assert_eq!(
+        json["policy"]["filesystem_policy"]["read_only"],
+        serde_json::json!(["/authored"])
+    );
     assert!(
         json["policy"]["network_policies"]
             .get("_provider_api")

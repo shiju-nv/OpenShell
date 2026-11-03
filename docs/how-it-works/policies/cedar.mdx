@@ -104,7 +104,15 @@ Landlock applies a flat allow-list of path subtrees when the sandbox starts, so 
 
 `resource ==` is rejected because Landlock grants the whole subtree under a directory. Paths must be absolute, must not contain `..`, and `/` cannot be granted write access. A Landlock read-write grant includes read, so a policy that lists `WriteFile` must also list `ReadFile`; a policy that lists `WriteFile` alone is rejected.
 
-As for a YAML policy with network rules, the supervisor adds its baseline runtime paths when a policy can permit `NetworkConnect`. A policy with no `NetworkConnect` permit and no filesystem permits applies no Landlock ruleset, like a YAML policy with no network rules and no filesystem paths. On a running sandbox, a policy update can add filesystem paths but cannot remove them, because Landlock cannot revoke access from a running process.
+When a policy can permit `NetworkConnect`, the gateway includes any declared
+backend proxy paths as filesystem permits in the effective Cedar source. The
+supervisor checks live updates against the filesystem access installed at
+startup. To narrow access, create a sandbox with the revised policy.
+
+Drivers without a declaration use the supervisor's Linux defaults. Their
+existing update rules allow adding paths and reject removing them. A policy
+with no `NetworkConnect` permit and no filesystem permits applies no Landlock
+ruleset, like a YAML policy with no network rules and no filesystem paths.
 
 ## Network Rules
 

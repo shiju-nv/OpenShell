@@ -40,9 +40,19 @@ impl ComputeDriver for BaselineDriver {
         &self,
         _request: Request<GetCapabilitiesRequest>,
     ) -> Result<Response<GetCapabilitiesResponse>, Status> {
+        // Raw SDK consumers can construct this response with a complete literal.
         Ok(Response::new(GetCapabilitiesResponse {
             driver_name: "baseline-source-fixture".into(),
-            ..Default::default()
+            driver_version: String::new(),
+            default_image: String::new(),
+            gateway_manages_lifecycle: false,
+            supports_sandbox_authentication: false,
+            driver_reports_runtime_readiness: false,
+            resource_capabilities: None,
+            rootfs_tar_staging_dir: String::new(),
+            rootfs_tar_max_bytes: 0,
+            extension: None,
+            resource_admission_policy: String::new(),
         }))
     }
 

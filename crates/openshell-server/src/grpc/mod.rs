@@ -248,8 +248,8 @@ pub struct OpenShellService {
 impl OpenShellService {
     /// Create a new `OpenShell` service.
     #[must_use]
-    #[allow(clippy::missing_const_for_fn)]
     pub fn new(state: Arc<ServerState>) -> Self {
+        state.compute.configure_launch_policy(&state);
         Self { state }
     }
 }

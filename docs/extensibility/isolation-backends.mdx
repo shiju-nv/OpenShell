@@ -39,6 +39,18 @@ accept an operator-selected `IsolationBackendRegistration`, including its Unix,
 TCP, or vsock endpoint. The driver provisions the resource and delivers the
 backend's trusted launch metadata to the supervisor.
 
+To supply filesystem paths for proxy mode, advertise and require
+`openshell.compute.proxy-filesystem-baseline`. Implement
+`ComputeDriverProxyFilesystem.GetProxyFilesystemBaseline` for the selected
+backend. Return its read-only and read-write paths as seen by the workload.
+Return a present, empty baseline when the backend needs no extra paths.
+
+The gateway includes these permissions in the effective policy before sending
+it to the driver and supervisor. If a requested write would widen an authored
+read-only subtree, the gateway leaves that write out. The supervisor uses the
+approved paths at attach. A backend that needs more access must refuse the
+launch.
+
 ## Who Owns What
 
 | Component | Owns |

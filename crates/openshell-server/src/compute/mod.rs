@@ -29,20 +29,25 @@ use futures::{Stream, StreamExt};
 #[cfg(unix)]
 use hyper_util::rt::TokioIo;
 use openshell_core::extension_protocol::{
-    ExtensionFamily, NegotiatedExtension, gateway_metadata, negotiate,
+    COMPUTE_PROXY_FILESYSTEM_BASELINE, ExtensionFamily, NegotiatedExtension, gateway_metadata,
+    has_capability, negotiate,
 };
+use openshell_core::filesystem_baseline::FilesystemBaseline;
 #[cfg(test)]
 use openshell_core::proto::ServiceAuthorizationMode;
 use openshell_core::proto::compute::v1::{
     AuthenticateSandboxRequest, CreateSandboxRequest, DeleteSandboxRequest, DeleteWorkspaceRequest,
     DeleteWorkspaceResponse, DriverCondition, DriverPlatformEvent, DriverResourceRequirements,
     DriverSandbox, DriverSandboxSpec, DriverSandboxStatus, DriverSandboxTemplate,
-    EnsureWorkspaceRequest, EnsureWorkspaceResponse, GetCapabilitiesRequest, GetSandboxRequest,
+    EnsureWorkspaceRequest, EnsureWorkspaceResponse, GetCapabilitiesRequest,
+    GetProxyFilesystemBaselineRequest, GetProxyFilesystemBaselineResponse, GetSandboxRequest,
     GpuResourceRequirements as DriverGpuResourceRequirements, ListSandboxesRequest,
     ResourceCapabilities as DriverResourceCapabilities,
     ResourceRequirements as DriverSandboxResourceRequirements, StartSandboxRequest,
     StopSandboxRequest, SuspendSandboxRequest, ValidateSandboxCreateRequest, WatchSandboxesEvent,
     WatchSandboxesRequest, WorkloadIdentityRequest, compute_driver_client::ComputeDriverClient,
+    compute_driver_proxy_filesystem_client::ComputeDriverProxyFilesystemClient,
+    compute_driver_proxy_filesystem_server::ComputeDriverProxyFilesystem,
     compute_driver_server::ComputeDriver, watch_sandboxes_event,
 };
 use openshell_core::proto::{
@@ -92,6 +97,32 @@ pub type SharedComputeDriverAppEndpoints = Arc<dyn openshell_core::proto::comput
 
 pub type SharedComputeDriver =
     Arc<dyn ComputeDriver<WatchSandboxesStream = DriverWatchStream> + Send + Sync>;
+
+/// Optional service providing the selected isolation backend's workload paths.
+pub type SharedComputeDriverProxyFilesystem = Arc<dyn ComputeDriverProxyFilesystem>;
+
+fn declares_proxy_filesystem(
+    supported: &[String],
+    required: &[String],
+) -> Result<bool, &'static str> {
+    let declares = has_capability(supported, COMPUTE_PROXY_FILESYSTEM_BASELINE);
+    if declares != has_capability(required, COMPUTE_PROXY_FILESYSTEM_BASELINE) {
+        return Err(
+            "compute drivers must both advertise and require the proxy filesystem capability",
+        );
+    }
+    Ok(declares)
+}
+
+fn validated_proxy_baseline(
+    reply: GetProxyFilesystemBaselineResponse,
+) -> Result<FilesystemBaseline, &'static str> {
+    FilesystemBaseline::try_from(
+        reply
+            .baseline
+            .ok_or("compute driver omitted the requested proxy filesystem baseline")?,
+    )
+}
 
 /// Optional configuration-update registration, independent of the baseline driver object.
 pub type SharedComputeDriverConfigurationUpdates = Arc<
@@ -1114,6 +1145,8 @@ impl AcquiredRemoteDriverEndpoint {
 #[derive(Debug, Clone)]
 struct RemoteComputeDriver {
     client: RemoteComputeDriverClient,
+    proxy_filesystem_client: ComputeDriverProxyFilesystemClient<tonic::service::interceptor::InterceptedService<Channel, TraceContextInterceptor>>,
+    admitted_proxy_baseline: Arc<OnceLock<(String, FilesystemBaseline)>>,
     app_endpoints_client: openshell_core::proto::compute::v1::compute_driver_app_endpoints_client::ComputeDriverAppEndpointsClient<tonic::service::interceptor::InterceptedService<Channel, TraceContextInterceptor>>,
     configuration_updates_client: openshell_core::proto::compute::v1::compute_driver_configuration_updates_client::ComputeDriverConfigurationUpdatesClient<tonic::service::interceptor::InterceptedService<Channel, TraceContextInterceptor>>,
     admission_acknowledgement: Arc<StdMutex<Option<String>>>,
@@ -1127,6 +1160,8 @@ impl RemoteComputeDriver {
     fn new(channel: Channel) -> Self {
         Self {
             client: ComputeDriverClient::with_interceptor(channel.clone(), TraceContextInterceptor),
+            proxy_filesystem_client: ComputeDriverProxyFilesystemClient::with_interceptor(channel.clone(), TraceContextInterceptor),
+            admitted_proxy_baseline: Arc::default(),
             app_endpoints_client: openshell_core::proto::compute::v1::compute_driver_app_endpoints_client::ComputeDriverAppEndpointsClient::with_interceptor(channel.clone(), TraceContextInterceptor),
             configuration_updates_client: openshell_core::proto::compute::v1::compute_driver_configuration_updates_client::ComputeDriverConfigurationUpdatesClient::with_interceptor(channel, TraceContextInterceptor),
             admission_acknowledgement: Arc::new(StdMutex::new(None)),
@@ -1165,7 +1200,51 @@ impl RemoteComputeDriver {
                 "remote driver admission policy changed; restart gateway after configuring matching policy",
             ));
         }
+        let declares = current
+            .extension
+            .as_ref()
+            .map_or(Ok(false), |metadata| {
+                declares_proxy_filesystem(
+                    &metadata.supported_capabilities,
+                    &metadata.required_capabilities,
+                )
+            })
+            .map_err(Status::failed_precondition)?;
+        let admitted = self.admitted_proxy_baseline.get();
+        if declares != admitted.is_some() {
+            return Err(Status::failed_precondition(
+                "remote driver's proxy filesystem capability changed; restart the gateway",
+            ));
+        }
+        if let Some((backend, expected)) = admitted {
+            let reply = self
+                .proxy_filesystem_client
+                .clone()
+                .get_proxy_filesystem_baseline(GetProxyFilesystemBaselineRequest {
+                    isolation_backend: backend.clone(),
+                })
+                .await?
+                .into_inner();
+            if validated_proxy_baseline(reply).map_err(Status::failed_precondition)? != *expected {
+                return Err(Status::failed_precondition(
+                    "remote driver's proxy filesystem baseline changed; restart the gateway",
+                ));
+            }
+        }
         Ok(())
+    }
+}
+
+#[tonic::async_trait]
+impl ComputeDriverProxyFilesystem for RemoteComputeDriver {
+    async fn get_proxy_filesystem_baseline(
+        &self,
+        request: Request<GetProxyFilesystemBaselineRequest>,
+    ) -> Result<tonic::Response<GetProxyFilesystemBaselineResponse>, Status> {
+        self.proxy_filesystem_client
+            .clone()
+            .get_proxy_filesystem_baseline(request)
+            .await
     }
 }
 
@@ -1351,6 +1430,8 @@ impl openshell_core::proto::compute::v1::compute_driver_app_endpoints_server::Co
 
 #[derive(Clone)]
 pub struct ComputeRuntime {
+    /// Proxy paths negotiated for this gateway's selected isolation backend.
+    proxy_filesystem_baseline: Option<FilesystemBaseline>,
     isolation_backend: Option<openshell_core::proto::compute::v1::IsolationBackendRegistration>,
     admission: openshell_core::resource_admission::DriverAdmissionConfig,
     admission_acknowledgement: String,
@@ -1378,6 +1459,7 @@ pub struct ComputeRuntime {
     /// clones: `ServerState` holds `ComputeRuntime` by value, so a per-clone
     /// table would make a token minted on one clone invisible to another.
     rootfs_tar_staging: Arc<rootfs_tar::RootfsTarStagingRegistry>,
+    launch_policy_state: Arc<OnceLock<Weak<crate::ServerState>>>,
     restart_authority:
         Arc<OnceLock<Option<Arc<crate::auth::sandbox_jwt::SandboxSessionJwtAuthority>>>>,
     restart_notify: Arc<Notify>,
@@ -1451,6 +1533,11 @@ impl ComputeRuntime {
             capabilities.extension.clone(),
         )
         .map_err(|error| ComputeError::Message(error.to_string()))?;
+        declares_proxy_filesystem(
+            &negotiated_extension.supported_capabilities,
+            &negotiated_extension.required_capabilities,
+        )
+        .map_err(|error| ComputeError::Message(error.to_string()))?;
         info!(
             configured_driver = %driver_name,
             advertised_driver = %capabilities.driver_name,
@@ -1476,6 +1563,7 @@ impl ComputeRuntime {
         ));
         rootfs_tar_staging.sweep_orphans();
         Ok(Self {
+            proxy_filesystem_baseline: None,
             isolation_backend: None,
             driver: TracedDriver::new(driver, driver_name),
             image_update_driver: None,
@@ -1500,6 +1588,7 @@ impl ComputeRuntime {
             lifecycle_gates: Arc::new(LifecycleGateRegistry::default()),
             replica_id: lease::replica_id(),
             rootfs_tar_staging,
+            launch_policy_state: Arc::default(),
             restart_authority: Arc::new(OnceLock::new()),
             restart_notify: Arc::new(Notify::new()),
             ssh_identities: Arc::new(OnceLock::new()),
@@ -1631,6 +1720,7 @@ impl ComputeRuntime {
 
     pub(crate) async fn new_remote_driver(
         endpoint: AcquiredRemoteDriverEndpoint,
+        isolation_backend: Option<&openshell_core::isolation_registration::BackendRegistration>,
         store: Arc<Store>,
         sandbox_index: SandboxIndex,
         sandbox_watch_bus: SandboxWatchBus,
@@ -1638,7 +1728,7 @@ impl ComputeRuntime {
         supervisor_sessions: Arc<SupervisorSessionRegistry>,
     ) -> Result<Self, ComputeError> {
         let driver = Arc::new(RemoteComputeDriver::new(endpoint.channel));
-        Self::from_driver(
+        let runtime = Self::from_driver(
             endpoint.name,
             driver.clone(),
             endpoint.driver_process,
@@ -1648,12 +1738,50 @@ impl ComputeRuntime {
             tracing_log_bus,
             supervisor_sessions,
         )
-        .await
-        .map(|runtime| {
-            runtime
-                .with_image_update_driver(Some(driver.clone()))
-                .with_app_endpoint_resolver(Some(driver))
-        })
+        .await?
+        .with_isolation_backend(isolation_backend)
+        .map_err(ComputeError::Message)?
+        .with_proxy_filesystem_baseline(Some(driver.clone()))
+        .await?;
+        if let Some(baseline) = runtime.proxy_filesystem_baseline() {
+            driver
+                .admitted_proxy_baseline
+                .set((runtime.isolation_backend_name().into(), baseline.clone()))
+                .map_err(|_| {
+                    ComputeError::Message(
+                        "remote proxy filesystem baseline is already installed".into(),
+                    )
+                })?;
+        }
+        Ok(runtime
+            .with_image_update_driver(Some(driver.clone()))
+            .with_app_endpoint_resolver(Some(driver)))
+    }
+
+    pub(crate) async fn with_proxy_filesystem_baseline(
+        mut self,
+        service: Option<SharedComputeDriverProxyFilesystem>,
+    ) -> Result<Self, ComputeError> {
+        if has_capability(
+            &self.driver_info.negotiated_extension.supported_capabilities,
+            COMPUTE_PROXY_FILESYSTEM_BASELINE,
+        ) {
+            let service = service.ok_or_else(|| ComputeError::Message(
+                "compute driver declared a proxy filesystem baseline without registering its service".into(),
+            ))?;
+            let reply = service
+                .get_proxy_filesystem_baseline(Request::new(GetProxyFilesystemBaselineRequest {
+                    isolation_backend: self.isolation_backend_name().to_owned(),
+                }))
+                .await
+                .map_err(compute_error_from_status)?
+                .into_inner();
+            self.proxy_filesystem_baseline = Some(
+                validated_proxy_baseline(reply)
+                    .map_err(|error| ComputeError::Message(error.to_owned()))?,
+            );
+        }
+        Ok(self)
     }
 
     pub(crate) fn with_app_endpoint_resolver(
@@ -1705,7 +1833,10 @@ impl ComputeRuntime {
         )
     }
 
-    fn validate_isolation_backend_binding(&self, sandbox: &Sandbox) -> Result<(), Status> {
+    pub(crate) fn validate_isolation_backend_binding(
+        &self,
+        sandbox: &Sandbox,
+    ) -> Result<(), Status> {
         let admitted = sandbox
             .metadata
             .as_ref()
@@ -1732,7 +1863,14 @@ impl ComputeRuntime {
         Ok(driver_sandbox)
     }
 
-    fn driver_start_request(
+    pub(crate) fn configure_launch_policy(&self, state: &Arc<crate::ServerState>) {
+        if self.proxy_filesystem_baseline().is_some() {
+            self.launch_policy_state
+                .get_or_init(|| Arc::downgrade(state));
+        }
+    }
+
+    async fn driver_start_request(
         &self,
         sandbox: &Sandbox,
         launch_authentication: Vec<u8>,
@@ -1749,7 +1887,22 @@ impl ComputeRuntime {
         // pair. Always reconstruct that input from the gateway's durable
         // record; never let a driver derive provisioning input from mutable
         // runtime inspection output.
-        let driver_sandbox = self.driver_sandbox_for_launch(sandbox)?;
+        let mut driver_sandbox = self.driver_sandbox_for_launch(sandbox)?;
+        if self.proxy_filesystem_baseline().is_some() {
+            let state = self
+                .launch_policy_state
+                .get()
+                .and_then(Weak::upgrade)
+                .ok_or_else(|| {
+                    Status::unavailable("gateway launch policy sources are unavailable")
+                })?;
+            let spec = driver_sandbox
+                .spec
+                .as_mut()
+                .ok_or_else(|| Status::failed_precondition("sandbox has no spec"))?;
+            spec.policy =
+                Some(crate::grpc::policy::resolve_sandbox_launch_policy(&state, sandbox).await?);
+        }
         Ok(StartSandboxRequest {
             sandbox_id: sandbox.object_id().to_string(),
             name: sandbox.object_name().to_string(),
@@ -1792,6 +1945,10 @@ impl ComputeRuntime {
     #[must_use]
     pub fn driver_info_snapshots(&self) -> &[ComputeDriverInfoSnapshot] {
         std::slice::from_ref(&self.driver_info)
+    }
+
+    pub(crate) fn proxy_filesystem_baseline(&self) -> Option<&FilesystemBaseline> {
+        self.proxy_filesystem_baseline.as_ref()
     }
 
     #[must_use]
@@ -3094,26 +3251,25 @@ impl ComputeRuntime {
         let expected_runtime_identity = sandbox_compute_runtime_identity(&previous);
         // One owned operation covers both calls. A NotFound response alone
         // does not end ownership while the recovery create can still run.
-        let recreate = if provisioning_deadline::timed_out(&previous) {
-            let mut driver_sandbox = self.driver_sandbox_for_launch(&starting)?;
-            if let Some(spec) = driver_sandbox.spec.as_mut() {
-                spec.launch_authentication
-                    .clone_from(&launch_authentication);
-            }
-            Some(driver_sandbox)
-        } else {
-            None
-        };
-        // Starts may need to replace a stopped local workload/supervisor pair.
-        // The request (including its durable provisioning snapshot) is always
-        // reconstructed from the gateway's record; never let a driver derive
-        // provisioning input from mutable runtime inspection output.
-        let request =
-            self.driver_start_request(&starting, launch_authentication, expected_runtime_identity)?;
-        let driver = self.driver.clone();
+        let recreate_on_missing = provisioning_deadline::timed_out(&previous);
+        let runtime = self.clone();
+        let launch = starting.clone();
         let operation_id = sandbox_id.clone();
         let result = Box::pin(self.await_provisioning_operation(&starting, async move {
-            let response = driver
+            let request = runtime
+                .driver_start_request(&launch, launch_authentication, expected_runtime_identity)
+                .await?;
+            let mut recreate = if recreate_on_missing {
+                request.sandbox.clone()
+            } else {
+                None
+            };
+            if let Some(spec) = recreate.as_mut().and_then(|sandbox| sandbox.spec.as_mut()) {
+                spec.launch_authentication
+                    .clone_from(&request.launch_authentication);
+            }
+            let response = runtime
+                .driver
                 .call_owned(
                     openshell_otel::rpc::START_SANDBOX,
                     Some(&operation_id),
@@ -3122,7 +3278,8 @@ impl ComputeRuntime {
                 .await;
             match (response, recreate) {
                 (Err(error), Some(driver_sandbox)) if error.code() == Code::NotFound => {
-                    driver
+                    runtime
+                        .driver
                         .call_owned(
                             openshell_otel::rpc::CREATE_SANDBOX,
                             Some(&operation_id),
@@ -4842,11 +4999,14 @@ impl ComputeRuntime {
             // Recovery is allowed to reconstruct provisioning inputs only
             // from the persisted gateway record (the request snapshot is
             // rebuilt by `driver_start_request`).
-            let request = match self.driver_start_request(
-                &sandbox,
-                launch_authentication,
-                sandbox_compute_runtime_identity(&sandbox),
-            ) {
+            let request = match self
+                .driver_start_request(
+                    &sandbox,
+                    launch_authentication,
+                    sandbox_compute_runtime_identity(&sandbox),
+                )
+                .await
+            {
                 Ok(request) => request,
                 Err(error) => {
                     warn!(sandbox_id, %error, "Rejected recovered sandbox launch");
@@ -5099,11 +5259,14 @@ impl ComputeRuntime {
                     } else {
                         Vec::new()
                     };
-                    let request = match self.driver_start_request(
-                        &sandbox,
-                        launch_authentication,
-                        expected_runtime_identity,
-                    ) {
+                    let request = match self
+                        .driver_start_request(
+                            &sandbox,
+                            launch_authentication,
+                            expected_runtime_identity,
+                        )
+                        .await
+                    {
                         Ok(request) => request,
                         Err(error) => {
                             warn!(sandbox_id, %error, "Rejected pending sandbox launch");
@@ -5665,11 +5828,9 @@ impl ComputeRuntime {
                 let launch_authentication = runtime
                     .encode_persisted_launch_authentication(authority, &armed)
                     .await?;
-                let request = runtime.driver_start_request(
-                    &armed,
-                    launch_authentication,
-                    expected_runtime_identity,
-                )?;
+                let request = runtime
+                    .driver_start_request(&armed, launch_authentication, expected_runtime_identity)
+                    .await?;
                 let start =
                     runtime
                         .driver
@@ -9353,6 +9514,7 @@ pub fn new_test_runtime_with_driver(
 ) -> ComputeRuntime {
     let supports_sandbox_authentication = driver.sandbox_authentication.is_some();
     ComputeRuntime {
+        proxy_filesystem_baseline: None,
         isolation_backend: None,
         driver: TracedDriver::new(driver, "test".to_string()),
         image_update_driver: None,
@@ -9391,6 +9553,7 @@ pub fn new_test_runtime_with_driver(
         lifecycle_gates: Arc::new(LifecycleGateRegistry::default()),
         replica_id: "test-replica".to_string(),
         rootfs_tar_staging: Arc::new(rootfs_tar::RootfsTarStagingRegistry::disabled()),
+        launch_policy_state: Arc::default(),
         restart_authority: Arc::new(OnceLock::new()),
         restart_notify: Arc::new(Notify::new()),
         ssh_identities: Arc::new(OnceLock::new()),
@@ -10898,6 +11061,7 @@ mod tests {
     ) -> ComputeRuntime {
         let store = Arc::new(Store::connect("sqlite::memory:").await.unwrap());
         ComputeRuntime {
+            proxy_filesystem_baseline: None,
             isolation_backend: None,
             driver: TracedDriver::new(driver, "test-driver".to_string()),
             image_update_driver: None,
@@ -10936,6 +11100,7 @@ mod tests {
             lifecycle_gates: Arc::new(LifecycleGateRegistry::default()),
             replica_id: "test-replica".to_string(),
             rootfs_tar_staging: Arc::new(rootfs_tar::RootfsTarStagingRegistry::disabled()),
+            launch_policy_state: Arc::default(),
             restart_authority: Arc::new(OnceLock::new()),
             restart_notify: Arc::new(Notify::new()),
             ssh_identities: Arc::new(OnceLock::new()),
@@ -19561,6 +19726,7 @@ mod tests {
         let traced = test_exporter::install_traced();
         ComputeRuntime::new_remote_driver(
             endpoint,
+            None,
             store,
             SandboxIndex::new(),
             SandboxWatchBus::new(),
@@ -19621,6 +19787,7 @@ endpoint = { kind = "unix", socket_path = "/run/agent-substrate/isolation.sock" 
         .unwrap();
         let runtime = ComputeRuntime::new_remote_driver(
             endpoint,
+            Some(registration),
             store,
             SandboxIndex::new(),
             SandboxWatchBus::new(),
@@ -19628,8 +19795,6 @@ endpoint = { kind = "unix", socket_path = "/run/agent-substrate/isolation.sock" 
             Arc::new(SupervisorSessionRegistry::new()),
         )
         .await
-        .unwrap()
-        .with_isolation_backend(Some(registration))
         .unwrap();
         assert!(runtime.validate_launch_signer_configured(false).is_err());
         let _ = runtime
@@ -19888,6 +20053,7 @@ endpoint = { kind = "unix", socket_path = "/run/agent-substrate/isolation.sock" 
             .unwrap();
         let runtime = ComputeRuntime::new_remote_driver(
             endpoint,
+            None,
             Arc::new(Store::connect("sqlite::memory:").await.unwrap()),
             SandboxIndex::new(),
             SandboxWatchBus::new(),
@@ -19930,6 +20096,7 @@ endpoint = { kind = "unix", socket_path = "/run/agent-substrate/isolation.sock" 
         let store = Arc::new(Store::connect("sqlite::memory:").await.unwrap());
         let mut runtime = ComputeRuntime::new_remote_driver(
             endpoint,
+            None,
             store,
             SandboxIndex::new(),
             SandboxWatchBus::new(),
@@ -20182,6 +20349,7 @@ endpoint = { kind = "unix", socket_path = "/run/agent-substrate/isolation.sock" 
             crate::ensure_default_workspace(&store).await.unwrap();
             let mut runtime = ComputeRuntime::new_remote_driver(
                 endpoint,
+                None,
                 store.clone(),
                 SandboxIndex::new(),
                 SandboxWatchBus::new(),
@@ -20310,6 +20478,135 @@ endpoint = { kind = "unix", socket_path = "/run/agent-substrate/isolation.sock" 
             .unwrap_err();
         assert_eq!(error.code(), Code::Unimplemented);
         assert!(runtime.image_update_driver.is_none());
+    }
+
+    #[tokio::test]
+    async fn proxy_filesystem_baseline_handshake_requires_a_valid_matching_descriptor() {
+        use crate::test_support::FakeComputeDriver;
+        use openshell_core::proto::compute::v1::ProxyFilesystemBaseline;
+
+        let empty = ProxyFilesystemBaseline::default();
+        let invalid = ProxyFilesystemBaseline {
+            read_only: vec!["relative/path".into()],
+            ..Default::default()
+        };
+        let writable_ancestor = ProxyFilesystemBaseline {
+            read_only: vec!["/cache/private".into()],
+            read_write: vec!["/cache".into()],
+        };
+        for (supported, required, descriptor, register_service, accepted) in [
+            (false, false, None, false, true),
+            (true, true, Some(empty), true, true),
+            (true, false, None, true, false),
+            (false, true, None, true, false),
+            (true, true, None, true, false),
+            (
+                true,
+                true,
+                Some(ProxyFilesystemBaseline::default()),
+                false,
+                false,
+            ),
+            (true, true, Some(invalid), true, false),
+            (true, true, Some(writable_ancestor), true, false),
+        ] {
+            let mut driver = FakeComputeDriver::new();
+            if let Some(baseline) = descriptor.clone() {
+                driver = driver.with_proxy_filesystem_baseline(baseline);
+            }
+            let mut metadata = openshell_core::extension_protocol::extension_metadata(
+                ExtensionFamily::Compute,
+                "openshell/test",
+                "test",
+                supported.then(|| COMPUTE_PROXY_FILESYSTEM_BASELINE.to_owned()),
+            );
+            if required {
+                metadata
+                    .required_capabilities
+                    .push(COMPUTE_PROXY_FILESYSTEM_BASELINE.into());
+            }
+            let driver = Arc::new(driver.with_capabilities(GetCapabilitiesResponse {
+                extension: Some(metadata),
+                ..Default::default()
+            }));
+            let service =
+                register_service.then(|| -> SharedComputeDriverProxyFilesystem { driver.clone() });
+            let store = Arc::new(Store::connect("sqlite::memory:").await.unwrap());
+            let runtime = ComputeRuntime::from_driver(
+                "test".into(),
+                driver,
+                None,
+                store,
+                SandboxIndex::new(),
+                SandboxWatchBus::new(),
+                TracingLogBus::new(),
+                Arc::new(SupervisorSessionRegistry::new()),
+            )
+            .await;
+            let result = match runtime {
+                Ok(runtime) => runtime.with_proxy_filesystem_baseline(service).await,
+                Err(error) => Err(error),
+            };
+            assert_eq!(result.is_ok(), accepted);
+            if let Ok(runtime) = result {
+                assert_eq!(
+                    runtime.proxy_filesystem_baseline().cloned(),
+                    descriptor.map(|wire| FilesystemBaseline::try_from(wire).unwrap())
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn remote_proxy_filesystem_baseline_binds_the_backend_and_rejects_driver_drift() {
+        use crate::test_support::{FakeComputeDriver, FakeComputeDriverCall};
+        use openshell_core::isolation_registration::{BackendRegistration, SandboxTransport};
+        use openshell_core::proto::compute::v1::ProxyFilesystemBaseline;
+
+        let directory = tempfile::tempdir().unwrap();
+        let socket = directory.path().join("driver.sock");
+        let driver = FakeComputeDriver::new()
+            .with_isolation_backend_registration()
+            .with_proxy_filesystem_baseline(ProxyFilesystemBaseline::default());
+        let _server = driver.serve_uds(&socket).unwrap();
+        let endpoint = connect_remote_compute_driver("external", &socket)
+            .await
+            .unwrap();
+        let registration = BackendRegistration {
+            name: "custom-runtime".into(),
+            endpoint: SandboxTransport::Unix {
+                socket_path: "/run/custom-runtime.sock".into(),
+            },
+        };
+        let runtime = ComputeRuntime::new_remote_driver(
+            endpoint,
+            Some(&registration),
+            Arc::new(Store::connect("sqlite::memory:").await.unwrap()),
+            SandboxIndex::new(),
+            SandboxWatchBus::new(),
+            TracingLogBus::new(),
+            Arc::new(SupervisorSessionRegistry::new()),
+        )
+        .await
+        .unwrap();
+        let probes = [
+            FakeComputeDriverCall::GetCapabilities,
+            FakeComputeDriverCall::GetProxyFilesystemBaseline {
+                isolation_backend: registration.name,
+            },
+        ];
+        assert_eq!(driver.calls(), probes);
+        let sandbox = sandbox_record("id", "name", SandboxPhase::Provisioning);
+        runtime.validate_sandbox_create(&sandbox).await.unwrap();
+        let driver = driver.with_proxy_filesystem_baseline(ProxyFilesystemBaseline {
+            read_only: vec!["/System".into()],
+            ..Default::default()
+        });
+        driver.clear_calls();
+        let error = runtime.validate_sandbox_create(&sandbox).await.unwrap_err();
+        assert_eq!(error.code(), Code::FailedPrecondition);
+        assert_eq!(driver.calls(), probes);
     }
 
     #[tokio::test]

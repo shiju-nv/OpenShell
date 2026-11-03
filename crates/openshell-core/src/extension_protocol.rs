@@ -14,6 +14,8 @@ pub const PROTOCOL_MINOR: u32 = 0;
 
 /// Policy format implemented by a peer's registered Cedar backend.
 pub const POLICY_CEDAR_V1: &str = "openshell.policy.cedar.v1";
+/// The supervisor uses the proxy filesystem grants admitted by the gateway.
+pub const POLICY_PROXY_FILESYSTEM_V1: &str = "openshell.policy.proxy-filesystem.v1";
 
 /// Whether a peer advertises the required versioned capability.
 #[must_use]
@@ -46,6 +48,8 @@ pub const COMPUTE_SUSPEND_RESUME: &str = "openshell.compute.suspend-resume";
 /// Optional stopped-state workload configuration updates retaining the resource and storage.
 pub const COMPUTE_UPDATE_SANDBOX_CONFIGURATION: &str =
     "openshell.compute.update-sandbox-configuration";
+/// Driver declares the proxy prerequisites admitted before runtime signing.
+pub const COMPUTE_PROXY_FILESYSTEM_BASELINE: &str = "openshell.compute.proxy-filesystem-baseline";
 
 /// Capability for supervisor middleware that implements HTTP hooks.
 ///
@@ -160,6 +164,7 @@ pub fn gateway_metadata(family: ExtensionFamily) -> PeerMetadata {
             supported_capabilities.push(COMPUTE_LAUNCH_AUTHENTICATION.to_string());
             supported_capabilities.push(COMPUTE_ISOLATION_BACKEND.to_string());
             supported_capabilities.push(COMPUTE_UPDATE_SANDBOX_CONFIGURATION.to_string());
+            supported_capabilities.push(COMPUTE_PROXY_FILESYSTEM_BASELINE.to_string());
         }
         ExtensionFamily::SupervisorMiddleware => {
             supported_capabilities.push(SUPERVISOR_MIDDLEWARE_HTTP_HOOKS.to_string());
