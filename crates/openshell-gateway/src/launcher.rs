@@ -9,7 +9,7 @@
 //! `Configure`. The table itself is never parsed here beyond removing the
 //! gateway-owned keys the caller already took out.
 
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
@@ -27,6 +27,8 @@ use tokio::net::UnixStream;
 use tonic::transport::{Channel, Endpoint};
 use tower::service_fn;
 
+// macOS TMPDIR can be longer than a Unix socket address.
+const SOCKET_DIR_ROOT: &str = "/tmp";
 const SOCKET_NAME: &str = "driver.sock";
 /// How long a driver has to accept a connection after it starts.
 const START_TIMEOUT: Duration = Duration::from_secs(30);
@@ -130,95 +132,38 @@ pub fn resolve_binary(bin_name: &str, dirs: &[PathBuf], hint: &str) -> Result<Pa
     )))
 }
 
-/// A launch's private directory.
-///
-/// It is removed when this drops, until [`LaunchDir::keep`] hands it to the
-/// handle that owns the launch, so a launch that fails before then leaves
-/// nothing behind.
-pub struct LaunchDir {
-    dir: Option<tempfile::TempDir>,
-    socket: PathBuf,
-}
+/// Allocate a private directory for this launch. A failed start drops the
+/// directory, and a running driver takes ownership of it.
+fn prepare_socket_dir() -> Result<tempfile::TempDir> {
+    const PREFIX: &str = "os-driver-";
+    const RANDOM_SUFFIX: &str = "XXXXXX";
 
-impl LaunchDir {
-    /// Where the driver binds its socket.
-    #[must_use]
-    pub fn socket(&self) -> &Path {
-        &self.socket
-    }
+    // tempfile fills each X with one ASCII character, so every candidate has this length.
+    let planned = Path::new(SOCKET_DIR_ROOT)
+        .join(format!("{PREFIX}{RANDOM_SUFFIX}"))
+        .join(SOCKET_NAME);
+    openshell_core::unix_socket_path::check(&planned)
+        .map_err(|error| Error::config(error.to_string()))?;
 
-    /// Stop removing the directory, and return the socket path in it.
-    #[must_use]
-    pub fn keep(mut self) -> PathBuf {
-        if let Some(dir) = self.dir.take() {
-            let _ = dir.keep();
-        }
-        std::mem::take(&mut self.socket)
-    }
-}
-
-/// Create a private directory for one launch's socket under `base`.
-///
-/// Every launch gets its own directory, so a launch only configures and
-/// cleans up its own child: a second startup under the same account cannot
-/// remove a running driver's socket. The directory is removed with the
-/// driver's handle once the launch owns it, and by the returned guard until
-/// then.
-pub fn prepare_socket(base: &Path) -> Result<LaunchDir> {
-    let euid = rustix::process::geteuid().as_raw();
-    std::fs::create_dir_all(base).map_err(|error| {
-        Error::execution(format!(
-            "failed to create compute driver socket dir '{}': {error}",
-            base.display()
-        ))
-    })?;
-    let metadata = std::fs::symlink_metadata(base).map_err(|error| {
-        Error::execution(format!(
-            "failed to stat socket dir '{}': {error}",
-            base.display()
-        ))
-    })?;
-    if metadata.file_type().is_symlink() || !metadata.file_type().is_dir() {
-        return Err(Error::execution(format!(
-            "compute driver socket dir '{}' is not a plain directory",
-            base.display()
-        )));
-    }
-    if metadata.uid() != euid {
-        return Err(Error::execution(format!(
-            "compute driver socket dir '{}' is owned by uid {} but the gateway runs as {euid}",
-            base.display(),
-            metadata.uid()
-        )));
-    }
-    std::fs::set_permissions(base, std::fs::Permissions::from_mode(0o700)).map_err(|error| {
-        Error::execution(format!(
-            "failed to restrict socket dir '{}': {error}",
-            base.display()
-        ))
-    })?;
+    let private = std::fs::Permissions::from_mode(0o700);
     let dir = tempfile::Builder::new()
-        .prefix("")
-        .tempdir_in(base)
+        .prefix(PREFIX)
+        .rand_bytes(RANDOM_SUFFIX.len())
+        .permissions(private.clone())
+        .tempdir_in(SOCKET_DIR_ROOT)
         .map_err(|error| {
             Error::execution(format!(
-                "failed to create a launch directory in '{}': {error}",
-                base.display()
+                "failed to create a launch directory in '{SOCKET_DIR_ROOT}': {error}"
             ))
         })?;
-    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).map_err(
-        |error| {
-            Error::execution(format!(
-                "failed to restrict launch directory '{}': {error}",
-                dir.path().display()
-            ))
-        },
-    )?;
-    let socket = dir.path().join(SOCKET_NAME);
-    Ok(LaunchDir {
-        dir: Some(dir),
-        socket,
-    })
+    // Restore owner access if the gateway's umask removed any owner bits.
+    std::fs::set_permissions(dir.path(), private).map_err(|error| {
+        Error::execution(format!(
+            "failed to set permissions on launch directory '{}': {error}",
+            dir.path().display()
+        ))
+    })?;
+    Ok(dir)
 }
 
 /// The driver table as a driver's stdin.
@@ -355,8 +300,6 @@ pub struct LaunchRequest<'a> {
     pub binary: &'a Path,
     /// The driver table as TOML text.
     pub table: &'a str,
-    /// A directory the gateway owns, made private (`0700`) for the socket.
-    pub socket_dir: &'a Path,
     pub log_level: &'a str,
 }
 
@@ -405,9 +348,12 @@ fn spawn_from_long_lived_thread(
 /// before it binds, so a driver that accepts a connection is available, and
 /// the same process goes on to be configured.
 pub fn start(request: &LaunchRequest<'_>) -> Result<StartOutcome> {
+    start_in(request, prepare_socket_dir()?)
+}
+
+fn start_in(request: &LaunchRequest<'_>, dir: tempfile::TempDir) -> Result<StartOutcome> {
     let name = request.name;
-    let launch_dir = prepare_socket(request.socket_dir)?;
-    let socket = launch_dir.socket().to_path_buf();
+    let socket = dir.path().join(SOCKET_NAME);
     let stdin = table_stdin(request.table)
         .map_err(|error| Error::execution(format!("failed to stage the driver table: {error}")))?;
     let mut command = driver_command(request.binary);
@@ -433,10 +379,11 @@ pub fn start(request: &LaunchRequest<'_>) -> Result<StartOutcome> {
     let mut started = Started {
         name: name.to_string(),
         child: Some(child),
-        // From here the handle owns the directory.
-        socket: launch_dir.keep(),
+        socket,
         handed_off: false,
     };
+    // Started now owns the socket and its parent directory.
+    let _ = dir.keep();
 
     let deadline = Instant::now() + START_TIMEOUT;
     loop {
@@ -538,20 +485,18 @@ pub async fn launch(
     configure: ConfigureCall,
     on_unexpected_exit: Arc<dyn Fn(String) + Send + Sync>,
 ) -> Result<LaunchOutcome> {
-    let owned = (
+    let (name, binary, table, log_level) = (
         request.name.to_string(),
         request.binary.to_path_buf(),
         request.table.to_string(),
-        request.socket_dir.to_path_buf(),
         request.log_level.to_string(),
     );
     let outcome = tokio::task::spawn_blocking(move || {
         start(&LaunchRequest {
-            name: &owned.0,
-            binary: &owned.1,
-            table: &owned.2,
-            socket_dir: &owned.3,
-            log_level: &owned.4,
+            name: &name,
+            binary: &binary,
+            table: &table,
+            log_level: &log_level,
         })
     })
     .await

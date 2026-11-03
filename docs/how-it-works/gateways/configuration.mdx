@@ -1107,7 +1107,7 @@ gateway under the worktree-specific k3d cluster name; select it with
 tasks export spans and OCSF log records to the forwarded receiver
 automatically.
 
-In-process compute drivers read their backend-specific settings from `[openshell.drivers.<name>]`. An external driver's gateway table supplies only its `socket_path`; configure the external driver process itself through that binary's flags or environment variables. On Linux and macOS `socket_path` is a Unix domain socket path. On Windows it is a local named pipe, written in a TOML literal string (single quotes) so the backslashes are kept: `socket_path = '\\.\pipe\example-compute'`. The gateway connects only to a pipe owned by the account it runs as, checking on every connect and reconnect, and the driver must already be running because the gateway does not start it. See [Compute drivers](/extensibility/drivers) for the pipe's access-list requirements. A driver that advertises `supports_sandbox_authentication` may authenticate an opaque bootstrap credential through the compute-driver protocol. It must return the same non-empty runtime identity from sandbox creation and credential authentication. Start requests include the previously recorded opaque identity so the driver can preserve the stable resource while rotating generation-specific compute. For `IssueSandboxToken`, the gateway verifies the sandbox exists and the driver/runtime identity matches the durable provisioning record before returning a generation-bound session JWT. The in-process Kubernetes driver reads `service_account_name`, `workspace_mode`, and namespace discovery from `[openshell.drivers.kubernetes]`; an external Kubernetes driver receives the equivalent values through its own CLI or environment contract.
+In-process compute drivers read their backend-specific settings from `[openshell.drivers.<name>]`. An external driver's gateway table supplies only its `socket_path`; configure the external driver process itself through that binary's flags or environment variables. On Linux and macOS `socket_path` is a Unix domain socket pathname. Its limit is 107 bytes on Linux and 103 bytes on macOS. On Windows it is a local named pipe, written in a TOML literal string (single quotes) so the backslashes are kept: `socket_path = '\\.\pipe\example-compute'`. The gateway connects only to a pipe owned by the account it runs as, checking on every connect and reconnect, and the driver must already be running because the gateway does not start it. See [Compute drivers](/extensibility/drivers) for the pipe's access-list requirements. A driver that advertises `supports_sandbox_authentication` may authenticate an opaque bootstrap credential through the compute-driver protocol. It must return the same non-empty runtime identity from sandbox creation and credential authentication. Start requests include the previously recorded opaque identity so the driver can preserve the stable resource while rotating generation-specific compute. For `IssueSandboxToken`, the gateway verifies the sandbox exists and the driver/runtime identity matches the durable provisioning record before returning a generation-bound session JWT. The in-process Kubernetes driver reads `service_account_name`, `workspace_mode`, and namespace discovery from `[openshell.drivers.kubernetes]`; an external Kubernetes driver receives the equivalent values through its own CLI or environment contract.
 
 ### OTLP Metrics
 
@@ -1339,7 +1339,7 @@ The gateway validates snapshot structure and provider-profile semantics. It trea
 
 Set `credential_drivers` only when the gateway should store provider secrets in an external credential backend. Provider secrets include injectable credentials and gateway-only refresh material such as OAuth refresh tokens, client secrets, and service-account private keys. OpenShell supports at most one enabled credential driver at a time. When `credential_drivers` is omitted, the gateway uses its default encrypted database credential storage. `credential_drivers = []` is invalid in the TOML file; omit the field for the default encrypted store, or select a backend such as `kubernetes-secrets` or `vault`.
 
-Credential driver tables are backend-owned and live under `[openshell.credential_drivers.<name>]`. Built-in drivers default to in-tree transport, so they do not need a `transport` field. Use `transport = "uds"` with an absolute `socket_path` only for a remote gRPC driver over a Unix domain socket.
+Credential driver tables are backend-owned and live under `[openshell.credential_drivers.<name>]`. Built-in drivers default to in-tree transport, so they do not need a `transport` field. Use `transport = "uds"` with an absolute `socket_path` only for a remote gRPC driver over a Unix domain socket. The pathname limit is 107 bytes on Linux and 103 bytes on macOS.
 
 ```toml
 [openshell.gateway.credential_storage]
@@ -1612,7 +1612,7 @@ When no driver is selected, the gateway tries Kubernetes, then Podman, then Dock
 
 On shutdown, the gateway stops sandboxes through each launched driver and then releases the driver with the launch protocol's `Shutdown` call. A driver defers a `SIGTERM` or `SIGINT` that reaches it from elsewhere, such as the signal a service manager sends to every process of the gateway's unit, until the gateway releases it, the gateway exits, or 30 seconds pass. Sandboxes therefore stop even when the whole unit is signalled.
 
-Each launch gets its own private socket directory, which goes away with the driver. If a launched driver exits while the gateway is running, the gateway logs an error and exits with a nonzero status. Running sandboxes continue.
+On Linux and macOS, the gateway creates a private directory under `/tmp` for each launched driver’s control socket and removes it when it releases the driver. The gateway state directory can be longer than the Unix socket pathname limit. If a launched driver exits while the gateway is running, the gateway logs an error and exits with a nonzero status. Running sandboxes continue.
 
 `openshell-gateway config preflight` runs `openshell-driver-<name> preflight` with the table. The driver checks the table and contacts no backend.
 
@@ -2308,6 +2308,7 @@ kid_path         = "/etc/openshell/jwt/kid"
 gateway_id       = "openshell"
 
 [openshell.drivers.vm]
+# Persistent VM state stays here. The gateway puts its driver socket under /tmp.
 state_dir        = "/var/lib/openshell/vm"
 default_image    = "nvcr.io/nvidia/base/ubuntu:24.04"
 # Optional override. When omitted, the gateway derives

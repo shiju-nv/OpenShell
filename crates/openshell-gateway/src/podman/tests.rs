@@ -33,14 +33,11 @@ fn detect_with(body: &str, extra: &str) -> DriverDetection {
     let dir = tempfile::tempdir().unwrap();
     driver(dir.path(), body);
     let table = table(extra);
-    PODMAN.detect(
-        &DriverDetectionContext {
-            table: &table,
-            driver_dir: Some(dir.path()),
-            gateway_log_level: "info",
-        },
-        &dir.path().join("run"),
-    )
+    detect(&DriverDetectionContext {
+        table: &table,
+        driver_dir: Some(dir.path()),
+        gateway_log_level: "info",
+    })
 }
 
 #[test]
@@ -110,7 +107,7 @@ fn detection_keeps_the_driver_it_started_and_stops_it_if_unused() {
         gateway_log_level: "info",
     };
 
-    let result = PODMAN.detect(&context, &dir.path().join("run"));
+    let result = detect(&context);
 
     let DriverDetection::Available(Some(detected)) = result else {
         panic!("a driver that binds its socket is available and kept");
@@ -139,14 +136,11 @@ fn detection_keeps_the_driver_it_started_and_stops_it_if_unused() {
 fn a_missing_driver_binary_is_unavailable() {
     let dir = tempfile::tempdir().unwrap();
     let table = table("");
-    let result = PODMAN.detect(
-        &DriverDetectionContext {
-            table: &table,
-            driver_dir: Some(dir.path()),
-            gateway_log_level: "info",
-        },
-        &dir.path().join("run"),
-    );
+    let result = detect(&DriverDetectionContext {
+        table: &table,
+        driver_dir: Some(dir.path()),
+        gateway_log_level: "info",
+    });
     assert!(matches!(result, DriverDetection::Unavailable(reason) if reason.contains("not found")));
 }
 
@@ -187,10 +181,4 @@ fn a_launch_error_stops_detection_instead_of_looking_like_an_absent_backend() {
     );
     drop(dir);
     assert!(matches!(result, DriverDetection::Failed(reason) if reason.contains("claims absent")));
-}
-
-#[test]
-fn podman_launches_from_its_own_socket_directory() {
-    let podman = PODMAN.socket_dir();
-    assert!(podman.ends_with("run/podman"), "{}", podman.display());
 }

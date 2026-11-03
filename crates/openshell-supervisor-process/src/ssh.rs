@@ -124,6 +124,9 @@ fn ssh_server_init(
     // shared socket retains group access. Linux abstract sockets avoid a
     // workload-replaceable filesystem inode.
     let abstract_socket = crate::unix_socket::is_abstract(listen_path);
+    if !abstract_socket {
+        openshell_core::unix_socket_path::check(listen_path).into_diagnostic()?;
+    }
     if !abstract_socket && let Some(parent) = listen_path.parent() {
         std::fs::create_dir_all(parent).into_diagnostic()?;
         #[cfg(unix)]
@@ -2470,7 +2473,10 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn ssh_server_abstract_socket_cannot_be_replaced_while_bound() {
-        let socket = PathBuf::from(format!("@openshell-ssh-test-{}", uuid::Uuid::new_v4()));
+        // Linux accepts 107 name bytes after the leading NUL. The configured
+        // spelling is one byte longer than a filesystem socket path may be.
+        let name = format!("openshell-ssh-test-{}", uuid::Uuid::new_v4());
+        let socket = PathBuf::from(format!("@{name:-<107}"));
         let (listener, _, _) = ssh_server_init(
             &socket,
             &None,

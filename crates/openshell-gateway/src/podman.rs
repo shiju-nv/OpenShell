@@ -41,7 +41,7 @@ fn drop_legacy_gateway_port(table: &mut toml::map::Map<String, toml::Value>) {
 /// Detect Podman by starting its driver with the operator's table, so a
 /// configured `socket_path` is honoured.
 pub fn detect(context: &DriverDetectionContext<'_>) -> DriverDetection {
-    PODMAN.detect(context, &PODMAN.socket_dir())
+    PODMAN.detect(context)
 }
 
 #[cfg(test)]

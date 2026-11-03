@@ -47,16 +47,6 @@ fn a_non_string_gateway_key_is_rejected() {
 }
 
 #[test]
-fn socket_dir_is_the_private_run_dir_under_the_state_dir() {
-    let plan =
-        VmLaunchPlan::from_table(table("state_dir = \"/tmp/openshell-vm-state\""), None).unwrap();
-    assert_eq!(
-        plan.socket_dir(),
-        PathBuf::from("/tmp/openshell-vm-state/run")
-    );
-}
-
-#[test]
 fn resolve_driver_bin_uses_driver_dir_when_binary_present() {
     let dir = tempdir().unwrap();
     let driver = dir.path().join(DRIVER_BIN_NAME);
@@ -160,4 +150,136 @@ fn the_admission_policy_is_not_forwarded_in_the_driver_table() {
         plan.table
     );
     assert!(!plan.table.contains("resource_admission"), "{}", plan.table);
+}
+
+#[tokio::test]
+async fn spawn_keeps_sockets_short_and_preserves_long_state_dirs() {
+    use openshell_driver_sdk::launch::{Launch, LaunchInfo};
+    use std::time::Duration;
+
+    let dir = tempdir().unwrap();
+    let state = dir.path().join("persistent-state".repeat(10));
+    let plan = VmLaunchPlan::from_table(
+        table(&format!("state_dir = {:?}", state.to_str().unwrap())),
+        Some(dir.path()),
+    )
+    .unwrap();
+    assert!(state.as_os_str().len() > openshell_core::unix_socket_path::MAX_LEN);
+    let binary = dir.path().join(DRIVER_BIN_NAME);
+    let record = dir.path().join("socket");
+    // The child records bootstrap arguments; this test serves the launch protocol.
+    std::fs::write(&binary, format!(
+        "#!/bin/sh\ncat > '{}'\nprintf '%s' \"$3\" > '{}'\nprintf '%s' \"$5\" > '{}'\nexec sleep 60\n",
+        dir.path().join("stdin").display(), record.display(), dir.path().join("peer").display()
+    )).unwrap();
+    std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let inputs = ConfigureInputs::from_environment(
+        "127.0.0.1:8080".parse().unwrap(),
+        None,
+        "test",
+        None,
+        None,
+        None,
+    );
+    let startup = spawn(&plan, "info", &inputs);
+    let server = async {
+        let socket = loop {
+            if let Ok(path) = std::fs::read_to_string(&record)
+                && !path.is_empty()
+            {
+                break PathBuf::from(path);
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        assert_eq!(socket.parent().unwrap().parent(), Some(Path::new("/tmp")));
+        assert!(!socket.starts_with(&state));
+        assert_eq!(
+            std::fs::metadata(socket.parent().unwrap())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+        let launch = Launch::new(
+            LaunchInfo {
+                driver_name: "vm".to_string(),
+                driver_version: "1.0".to_string(),
+                features: Vec::new(),
+            },
+            |_| async { Ok(()) },
+        );
+        let listener = tokio::net::UnixListener::bind(socket).unwrap();
+        tonic::transport::Server::builder()
+            .add_service(launch.into_server())
+            .serve_with_incoming(tokio_stream::wrappers::UnixListenerStream::new(listener))
+            .await
+            .unwrap();
+    };
+    let endpoint = tokio::time::timeout(
+        Duration::from_secs(10),
+        Box::pin(async {
+            tokio::select! {
+                result = startup => result.unwrap(),
+                () = server => panic!("launch server exited"),
+            }
+        }),
+    )
+    .await
+    .unwrap();
+    let socket = PathBuf::from(std::fs::read_to_string(&record).unwrap());
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("peer")).unwrap(),
+        std::process::id().to_string()
+    );
+    let forwarded: toml::Value =
+        toml::from_str(&std::fs::read_to_string(dir.path().join("stdin")).unwrap()).unwrap();
+    assert_eq!(
+        forwarded["state_dir"].as_str().unwrap(),
+        state.to_str().unwrap()
+    );
+    std::fs::write(state.join("persistent"), "keep").unwrap();
+    drop(endpoint);
+    assert!(!socket.parent().unwrap().exists());
+    assert_eq!(
+        std::fs::read_to_string(state.join("persistent")).unwrap(),
+        "keep"
+    );
+
+    // Retain failure and cancellation cleanup coverage through the same entry point.
+    let script = std::fs::read_to_string(&binary).unwrap();
+    for command in ["exit 23", "exec sleep 60"] {
+        std::fs::remove_file(&record).unwrap();
+        std::fs::write(&binary, script.replace("exec sleep 60", command)).unwrap();
+        let mut startup = Box::pin(spawn(&plan, "info", &inputs));
+        if command == "exit 23" {
+            assert!(startup.await.is_err());
+        } else {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    tokio::select! {
+                        result = &mut startup => panic!("driver returned before cancellation: {result:?}"),
+                        () = tokio::time::sleep(Duration::from_millis(10)) => {}
+                    }
+                    if std::fs::read_to_string(&record).is_ok_and(|path| !path.is_empty()) {
+                        break;
+                    }
+                }
+            }).await.unwrap();
+            drop(startup);
+        }
+        let socket = PathBuf::from(std::fs::read_to_string(&record).unwrap());
+        // The shared launcher's blocking startup finishes within its 30-second budget.
+        tokio::time::timeout(Duration::from_secs(35), async {
+            while socket.parent().unwrap().exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(state.join("persistent")).unwrap(),
+            "keep"
+        );
+    }
 }

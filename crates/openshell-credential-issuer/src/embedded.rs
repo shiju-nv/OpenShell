@@ -678,7 +678,8 @@ mod tests {
         toml::from_str(value).unwrap()
     }
     fn test_absolute_path(name: &str) -> PathBuf {
-        std::env::temp_dir().join(name)
+        // Parser fixtures need an absolute path independent of TMPDIR length.
+        Path::new(if cfg!(windows) { r"C:\" } else { "/" }).join(name)
     }
     fn toml_path(path: &Path) -> String {
         toml::Value::String(path.display().to_string()).to_string()
@@ -957,6 +958,26 @@ namespace = "openshell"
             Some("openshell")
         );
         assert!(!parsed.backend_config.contains_key("transport"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn parse_uds_driver_rejects_overlong_socket_path() {
+        let socket_path_toml = toml_path(&test_absolute_path(
+            &"a".repeat(openshell_core::unix_socket_path::MAX_LEN),
+        ));
+        let err = parse_driver_table(
+            "vault",
+            &driver_table(&format!(
+                r#"
+transport = "uds"
+socket_path = {socket_path_toml}
+"#,
+            )),
+        )
+        .unwrap_err();
+
+        assert!(err.to_string().contains("-byte limit"), "{err}");
     }
 
     #[test]

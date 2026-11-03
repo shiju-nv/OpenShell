@@ -30,13 +30,12 @@ fn script(dir: &Path, name: &str, body: &str) -> PathBuf {
     path
 }
 
-async fn run(binary: &Path, table: &str, dir: &Path) -> Result<LaunchOutcome> {
+async fn run(binary: &Path, table: &str) -> Result<LaunchOutcome> {
     launch(
         LaunchRequest {
             name: "fake",
             binary,
             table,
-            socket_dir: &dir.join("run"),
             log_level: "info",
         },
         ConfigureRequest::default().into(),
@@ -59,7 +58,7 @@ async fn the_table_arrives_on_stdin_and_bootstrap_arguments_on_argv() {
     );
     let table = "vcpus = 4\n# comment\n";
 
-    let outcome = run(&binary, table, dir.path()).await.unwrap();
+    let outcome = run(&binary, table).await.unwrap();
 
     assert!(matches!(outcome, LaunchOutcome::InvalidConfig(reason) if reason == "nope"));
     assert_eq!(
@@ -70,8 +69,11 @@ async fn the_table_arrives_on_stdin_and_bootstrap_arguments_on_argv() {
     let argv: Vec<_> = argv.lines().collect();
     assert_eq!(argv[0], "serve");
     assert_eq!(argv[1], "--bind-socket");
-    assert!(argv[2].contains("/run/"), "{}", argv[2]);
-    assert!(argv[2].ends_with("/driver.sock"), "{}", argv[2]);
+    let socket = Path::new(argv[2]);
+    assert_eq!(socket.file_name().unwrap(), SOCKET_NAME);
+    let launch_dir = socket.parent().unwrap();
+    assert_eq!(launch_dir.parent(), Some(Path::new("/tmp")));
+    assert!(!launch_dir.exists(), "the failed launch left its directory");
     assert_eq!(argv[3], "--expected-peer-pid");
     assert_eq!(argv[4], std::process::id().to_string());
     assert_eq!(&argv[5..], ["--log-level", "info"]);
@@ -90,9 +92,7 @@ async fn exit_codes_map_to_the_documented_results() {
     ];
     for (name, body) in cases {
         let binary = script(dir.path(), name, &body);
-        let outcome = run(&binary, "", &dir.path().join(format!("{name}-dir")))
-            .await
-            .unwrap();
+        let outcome = run(&binary, "").await.unwrap();
         match (name, outcome) {
             ("unavailable", LaunchOutcome::Unavailable(reason))
             | ("invalid", LaunchOutcome::InvalidConfig(reason)) => assert_eq!(reason, "why"),
@@ -103,7 +103,7 @@ async fn exit_codes_map_to_the_documented_results() {
     }
 
     let binary = script(dir.path(), "crash", "exit 1");
-    let error = run(&binary, "", &dir.path().join("crash-dir"))
+    let error = run(&binary, "")
         .await
         .err()
         .expect("an internal failure is an error");
@@ -287,38 +287,23 @@ async fn a_driver_that_never_answers_get_launch_info_does_not_hang_the_gateway()
 }
 
 #[test]
-fn a_launch_directory_is_removed_unless_it_is_kept() {
-    let dir = tempfile::tempdir().unwrap();
-    let base = dir.path().join("run");
-
-    let dropped = prepare_socket(&base).unwrap();
-    let dropped_dir = dropped.socket().parent().unwrap().to_path_buf();
-    assert!(dropped_dir.exists());
-    drop(dropped);
-    assert!(!dropped_dir.exists(), "a dropped launch left its directory");
-
-    let kept = prepare_socket(&base).unwrap();
-    let socket = kept.keep();
-    assert!(socket.parent().unwrap().exists());
-}
-
-#[test]
 fn a_launch_that_cannot_spawn_leaves_no_directory_behind() {
-    let dir = tempfile::tempdir().unwrap();
-    let base = dir.path().join("run");
-
-    let error = start(&LaunchRequest {
-        name: "fake",
-        binary: Path::new("/nonexistent/openshell-driver-fake"),
-        table: "",
-        socket_dir: &base,
-        log_level: "info",
-    })
+    let dir = prepare_socket_dir().unwrap();
+    let path = dir.path().to_owned();
+    let error = start_in(
+        &LaunchRequest {
+            name: "fake",
+            binary: Path::new("/nonexistent/openshell-driver-fake"),
+            table: "",
+            log_level: "info",
+        },
+        dir,
+    )
     .err()
     .expect("a binary that does not exist cannot start");
 
     assert!(error.to_string().contains("failed to launch"), "{error}");
-    assert_eq!(std::fs::read_dir(&base).unwrap().count(), 0);
+    assert!(!path.exists(), "the failed spawn left its directory");
 }
 
 #[test]
@@ -349,54 +334,20 @@ fn binaries_are_found_in_the_configured_directories() {
 
 #[test]
 fn every_launch_gets_its_own_private_socket_directory() {
-    let dir = tempfile::tempdir().unwrap();
-    let base = dir.path().join("run");
-    std::fs::create_dir(&base).unwrap();
-    std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let first = prepare_socket_dir().unwrap();
+    let socket = first.path().join(SOCKET_NAME);
+    std::fs::write(&socket, b"first").unwrap();
+    let second = prepare_socket_dir().unwrap();
 
-    let first = prepare_socket(&base).unwrap();
-    let second = prepare_socket(&base).unwrap();
-
-    assert_ne!(
-        first.socket().parent(),
-        second.socket().parent(),
-        "launches must not share a directory"
-    );
-    assert_eq!(first.socket().file_name().unwrap(), SOCKET_NAME);
-    for launch_dir in [
-        first.socket().parent().unwrap(),
-        second.socket().parent().unwrap(),
-    ] {
-        assert!(launch_dir.starts_with(&base));
+    assert_ne!(first.path(), second.path());
+    for dir in [&first, &second] {
+        assert_eq!(dir.path().parent(), Some(Path::new("/tmp")));
         assert_eq!(
-            std::fs::metadata(launch_dir).unwrap().permissions().mode() & 0o777,
+            std::fs::metadata(dir.path()).unwrap().permissions().mode() & 0o777,
             0o700
         );
     }
-    assert_eq!(
-        std::fs::metadata(&base).unwrap().permissions().mode() & 0o777,
-        0o700
-    );
-
-    // Another launch's socket is never touched.
-    std::fs::write(first.socket(), b"first").unwrap();
-    prepare_socket(&base).unwrap();
-    assert_eq!(std::fs::read(first.socket()).unwrap(), b"first");
-}
-
-#[tokio::test]
-async fn a_launch_that_fails_removes_its_directory() {
-    let dir = tempfile::tempdir().unwrap();
-    let binary = script(dir.path(), "driver", "exit 78");
-    let base = dir.path().join("base");
-
-    run(&binary, "", &base).await.unwrap();
-
-    let leftovers = std::fs::read_dir(base.join("run")).map_or(0, Iterator::count);
-    assert_eq!(
-        leftovers, 0,
-        "the failed launch's directory must be removed"
-    );
+    assert_eq!(std::fs::read(&socket).unwrap(), b"first");
 }
 
 #[tokio::test]
@@ -409,18 +360,14 @@ async fn the_exit_status_decides_the_result_not_the_report() {
         "lies",
         "printf '{\"result\":\"unavailable\",\"reason\":\"nope\"}\\n'\nexit 1",
     );
-    let error = run(&lies, "", &dir.path().join("lies-dir"))
+    let error = run(&lies, "")
         .await
         .err()
         .expect("an exit status of 1 is an internal failure");
     assert!(error.to_string().contains("nope"), "{error}");
 
     let killed = script(dir.path(), "killed", "kill -9 $$");
-    assert!(
-        run(&killed, "", &dir.path().join("killed-dir"))
-            .await
-            .is_err()
-    );
+    assert!(run(&killed, "").await.is_err());
 }
 
 #[tokio::test]
@@ -671,7 +618,6 @@ async fn an_unreachable_backend_is_retried_a_bounded_number_of_times() {
             name: "fake",
             binary: &binary,
             table: "",
-            socket_dir: &dir.path().join("run"),
             log_level: "info",
         },
         ConfigureRequest::default().into(),
@@ -703,7 +649,6 @@ async fn an_invalid_table_or_a_crash_is_not_retried() {
                 name: "fake",
                 binary: &binary,
                 table: "",
-                socket_dir: &dir.path().join(format!("{name}-run")),
                 log_level: "info",
             },
             ConfigureRequest::default().into(),
