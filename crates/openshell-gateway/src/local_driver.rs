@@ -124,7 +124,7 @@ impl LocalDriver {
             name: self.name,
             binary: &binary,
             table: &plan.table,
-            socket_dir,
+            socket_dir: Some(socket_dir),
             log_level: context.gateway_log_level,
         }) {
             Ok(StartOutcome::Started(started)) => {
@@ -160,7 +160,7 @@ impl LocalDriver {
                 name,
                 binary: &binary,
                 table: &plan.table,
-                socket_dir,
+                socket_dir: Some(socket_dir),
                 log_level: gateway_log_level,
             };
             let outcome = match self.retry_unavailable {

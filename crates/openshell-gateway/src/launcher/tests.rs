@@ -36,7 +36,7 @@ async fn run(binary: &Path, table: &str, dir: &Path) -> Result<LaunchOutcome> {
             name: "fake",
             binary,
             table,
-            socket_dir: &dir.join("run"),
+            socket_dir: Some(&dir.join("run")),
             log_level: "info",
         },
         ConfigureRequest::default().into(),
@@ -291,13 +291,13 @@ fn a_launch_directory_is_removed_unless_it_is_kept() {
     let dir = tempfile::tempdir().unwrap();
     let base = dir.path().join("run");
 
-    let dropped = prepare_socket(&base).unwrap();
+    let dropped = prepare_socket(Some(&base)).unwrap();
     let dropped_dir = dropped.socket().parent().unwrap().to_path_buf();
     assert!(dropped_dir.exists());
     drop(dropped);
     assert!(!dropped_dir.exists(), "a dropped launch left its directory");
 
-    let kept = prepare_socket(&base).unwrap();
+    let kept = prepare_socket(Some(&base)).unwrap();
     let socket = kept.keep();
     assert!(socket.parent().unwrap().exists());
 }
@@ -311,7 +311,7 @@ fn a_launch_that_cannot_spawn_leaves_no_directory_behind() {
         name: "fake",
         binary: Path::new("/nonexistent/openshell-driver-fake"),
         table: "",
-        socket_dir: &base,
+        socket_dir: Some(&base),
         log_level: "info",
     })
     .err()
@@ -354,8 +354,8 @@ fn every_launch_gets_its_own_private_socket_directory() {
     std::fs::create_dir(&base).unwrap();
     std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-    let first = prepare_socket(&base).unwrap();
-    let second = prepare_socket(&base).unwrap();
+    let first = prepare_socket(Some(&base)).unwrap();
+    let second = prepare_socket(Some(&base)).unwrap();
 
     assert_ne!(
         first.socket().parent(),
@@ -380,7 +380,7 @@ fn every_launch_gets_its_own_private_socket_directory() {
 
     // Another launch's socket is never touched.
     std::fs::write(first.socket(), b"first").unwrap();
-    prepare_socket(&base).unwrap();
+    prepare_socket(Some(&base)).unwrap();
     assert_eq!(std::fs::read(first.socket()).unwrap(), b"first");
 }
 
@@ -671,7 +671,7 @@ async fn an_unreachable_backend_is_retried_a_bounded_number_of_times() {
             name: "fake",
             binary: &binary,
             table: "",
-            socket_dir: &dir.path().join("run"),
+            socket_dir: Some(&dir.path().join("run")),
             log_level: "info",
         },
         ConfigureRequest::default().into(),
@@ -703,7 +703,7 @@ async fn an_invalid_table_or_a_crash_is_not_retried() {
                 name: "fake",
                 binary: &binary,
                 table: "",
-                socket_dir: &dir.path().join(format!("{name}-run")),
+                socket_dir: Some(&dir.path().join(format!("{name}-run"))),
                 log_level: "info",
             },
             ConfigureRequest::default().into(),

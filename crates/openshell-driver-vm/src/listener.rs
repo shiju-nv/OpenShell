@@ -29,6 +29,7 @@ pub async fn shutdown_signal() {
 }
 
 pub fn prepare_compute_driver_socket(socket_path: &Path) -> Result<(), String> {
+    openshell_core::unix_socket_path::check(socket_path).map_err(|err| err.to_string())?;
     let Some(parent) = socket_path.parent() else {
         return Err(format!(
             "vm compute driver socket path '{}' has no parent directory",

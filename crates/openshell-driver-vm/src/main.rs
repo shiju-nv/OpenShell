@@ -452,6 +452,7 @@ fn compute_driver_listen_mode(args: &Args) -> std::result::Result<ComputeDriverL
                     .to_string(),
             );
         }
+        openshell_core::unix_socket_path::check(&socket_path).map_err(|err| err.to_string())?;
         return Ok(ComputeDriverListenMode::Unix {
             socket_path,
             expected_peer_pid: args.expected_peer_pid,
@@ -823,7 +824,7 @@ mod tests {
     }
 
     #[test]
-    fn listen_mode_accepts_uds_with_expected_peer_pid() {
+    fn listen_mode_validates_uds_with_expected_peer_pid() {
         let args = Args::parse_from([
             "openshell-driver-vm",
             "--bind-socket",
@@ -838,6 +839,24 @@ mod tests {
                 expected_peer_pid: Some(42),
             }
         );
+
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path().join("missing");
+        let socket_path = parent.join("a".repeat(openshell_core::unix_socket_path::MAX_LEN));
+        let socket_path = socket_path.to_str().unwrap();
+        let args = Args::parse_from([
+            "openshell-driver-vm",
+            "--bind-socket",
+            socket_path,
+            "--expected-peer-pid",
+            "42",
+        ]);
+        let err = compute_driver_listen_mode(&args).expect_err("overlong socket path");
+        assert!(err.contains(socket_path), "{err}");
+        let err = crate::listener::prepare_compute_driver_socket(std::path::Path::new(socket_path))
+            .unwrap_err();
+        assert!(err.contains("-byte limit"), "{err}");
+        assert!(!parent.exists());
     }
 
     #[test]

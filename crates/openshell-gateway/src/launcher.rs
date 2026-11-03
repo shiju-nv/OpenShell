@@ -157,48 +157,55 @@ impl LaunchDir {
     }
 }
 
-/// Create a private directory for one launch's socket under `base`.
+/// Create a private socket directory under `base`, or under `/tmp` when absent.
 ///
 /// Every launch gets its own directory, so a launch only configures and
 /// cleans up its own child: a second startup under the same account cannot
 /// remove a running driver's socket. The directory is removed with the
 /// driver's handle once the launch owns it, and by the returned guard until
 /// then.
-pub fn prepare_socket(base: &Path) -> Result<LaunchDir> {
-    let euid = rustix::process::geteuid().as_raw();
-    std::fs::create_dir_all(base).map_err(|error| {
-        Error::execution(format!(
-            "failed to create compute driver socket dir '{}': {error}",
-            base.display()
-        ))
-    })?;
-    let metadata = std::fs::symlink_metadata(base).map_err(|error| {
-        Error::execution(format!(
-            "failed to stat socket dir '{}': {error}",
-            base.display()
-        ))
-    })?;
-    if metadata.file_type().is_symlink() || !metadata.file_type().is_dir() {
-        return Err(Error::execution(format!(
-            "compute driver socket dir '{}' is not a plain directory",
-            base.display()
-        )));
+pub fn prepare_socket(base: Option<&Path>) -> Result<LaunchDir> {
+    if let Some(base) = base {
+        let euid = rustix::process::geteuid().as_raw();
+        std::fs::create_dir_all(base).map_err(|error| {
+            Error::execution(format!(
+                "failed to create compute driver socket dir '{}': {error}",
+                base.display()
+            ))
+        })?;
+        let metadata = std::fs::symlink_metadata(base).map_err(|error| {
+            Error::execution(format!(
+                "failed to stat socket dir '{}': {error}",
+                base.display()
+            ))
+        })?;
+        if metadata.file_type().is_symlink() || !metadata.file_type().is_dir() {
+            return Err(Error::execution(format!(
+                "compute driver socket dir '{}' is not a plain directory",
+                base.display()
+            )));
+        }
+        if metadata.uid() != euid {
+            return Err(Error::execution(format!(
+                "compute driver socket dir '{}' is owned by uid {} but the gateway runs as {euid}",
+                base.display(),
+                metadata.uid()
+            )));
+        }
+        std::fs::set_permissions(base, std::fs::Permissions::from_mode(0o700)).map_err(
+            |error| {
+                Error::execution(format!(
+                    "failed to restrict socket dir '{}': {error}",
+                    base.display()
+                ))
+            },
+        )?;
     }
-    if metadata.uid() != euid {
-        return Err(Error::execution(format!(
-            "compute driver socket dir '{}' is owned by uid {} but the gateway runs as {euid}",
-            base.display(),
-            metadata.uid()
-        )));
-    }
-    std::fs::set_permissions(base, std::fs::Permissions::from_mode(0o700)).map_err(|error| {
-        Error::execution(format!(
-            "failed to restrict socket dir '{}': {error}",
-            base.display()
-        ))
-    })?;
+    // Use /tmp explicitly: macOS TMPDIR can exceed the socket path limit.
+    let prefix = if base.is_none() { "os-driver-" } else { "" };
+    let base = base.unwrap_or_else(|| Path::new("/tmp"));
     let dir = tempfile::Builder::new()
-        .prefix("")
+        .prefix(prefix)
         .tempdir_in(base)
         .map_err(|error| {
             Error::execution(format!(
@@ -215,6 +222,8 @@ pub fn prepare_socket(base: &Path) -> Result<LaunchDir> {
         },
     )?;
     let socket = dir.path().join(SOCKET_NAME);
+    openshell_core::unix_socket_path::check(&socket)
+        .map_err(|error| Error::config(error.to_string()))?;
     Ok(LaunchDir {
         dir: Some(dir),
         socket,
@@ -355,8 +364,8 @@ pub struct LaunchRequest<'a> {
     pub binary: &'a Path,
     /// The driver table as TOML text.
     pub table: &'a str,
-    /// A directory the gateway owns, made private (`0700`) for the socket.
-    pub socket_dir: &'a Path,
+    /// A gateway-owned base directory, or `None` for a short path under `/tmp`.
+    pub socket_dir: Option<&'a Path>,
     pub log_level: &'a str,
 }
 
@@ -542,7 +551,7 @@ pub async fn launch(
         request.name.to_string(),
         request.binary.to_path_buf(),
         request.table.to_string(),
-        request.socket_dir.to_path_buf(),
+        request.socket_dir.map(Path::to_path_buf),
         request.log_level.to_string(),
     );
     let outcome = tokio::task::spawn_blocking(move || {
@@ -550,7 +559,7 @@ pub async fn launch(
             name: &owned.0,
             binary: &owned.1,
             table: &owned.2,
-            socket_dir: &owned.3,
+            socket_dir: owned.3.as_deref(),
             log_level: &owned.4,
         })
     })
