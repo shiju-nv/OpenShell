@@ -4390,6 +4390,10 @@ require_client_auth = true
                     .to_string();
                 assert!(error.contains("category=malformed"), "{error}");
                 assert!(error.contains("20-bad.toml"), "{error}");
+                assert!(
+                    error.contains("unknown_field=not_a_field line=4"),
+                    "{error}"
+                );
             });
     }
 

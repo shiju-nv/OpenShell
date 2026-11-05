@@ -7,6 +7,9 @@
 
 use std::path::{Path, PathBuf};
 
+use serde::Deserialize as _;
+use serde_path_to_error::Segment;
+
 use super::{
     ConfigFile, ConfigFileError, ConfigPreflightError, SCHEMA_VERSION, parse_error_detail,
     preflight_error, read_config_contents, validate_loaded, without_quoted_strings,
@@ -71,11 +74,14 @@ fn parse_table(path: &Path, contents: &str) -> Result<toml::Table, ConfigFileErr
 /// A failed layer load with what preflight needs to report it.
 struct LayerFailure {
     error: ConfigFileError,
-    /// The file that caused the failure, or the base or directory when the
-    /// failure belongs to the merged result.
-    path: PathBuf,
-    /// The version the failing file or merged result declares.
-    version: String,
+    preflight: Box<ConfigPreflightError>,
+}
+
+impl LayerFailure {
+    fn new(path: &Path, version: String, error: ConfigFileError) -> Self {
+        let preflight = Box::new(preflight_error(path, version, &error));
+        Self { error, preflight }
+    }
 }
 
 /// The `[openshell]` table's `version` value. The outer error is `true` when
@@ -151,11 +157,7 @@ fn read_drop_in_contents(path: &Path, dir: &Path) -> Result<String, ConfigFileEr
 /// Everything else is checked on the merged result, because a drop-in may set
 /// only some keys of a table whose required keys live in another file.
 fn load_layer(path: &Path, drop_in_dir: Option<&Path>) -> Result<Layer, LayerFailure> {
-    let fail = |error: ConfigFileError, version: String| LayerFailure {
-        error,
-        path: path.to_path_buf(),
-        version,
-    };
+    let fail = |error, version| LayerFailure::new(path, version, error);
     let contents = drop_in_dir
         .map_or_else(
             || read_config_contents(path),
@@ -197,11 +199,8 @@ fn load_layered_inner(
         layers.push(load_layer(base, None)?);
     }
     if let Some(dir) = dir {
-        let listed = drop_in_paths(dir).map_err(|error| LayerFailure {
-            error,
-            path: dir.to_path_buf(),
-            version: "unavailable".to_string(),
-        })?;
+        let listed = drop_in_paths(dir)
+            .map_err(|error| LayerFailure::new(dir, "unavailable".to_string(), error))?;
         for path in listed {
             layers.push(load_layer(&path, Some(dir))?);
         }
@@ -211,12 +210,20 @@ fn load_layered_inner(
     for layer in &layers {
         merge_tables(&mut merged, layer.table.clone());
     }
-    let version = table_version(&merged);
-    let file = finish_layered(&layers, merged).map_err(|error| LayerFailure {
-        path: error.file().map_or(origin, Path::to_path_buf),
-        error,
-        version,
-    })?;
+    let fail = |error: ConfigFileError| {
+        let path = error.file().unwrap_or(&origin);
+        let preflight = Box::new(preflight_error(path, table_version(&merged), &error));
+        LayerFailure { error, preflight }
+    };
+    check_version(&merged).map_err(fail)?;
+    let file =
+        serde_path_to_error::deserialize(toml::Value::Table(merged.clone())).map_err(|error| {
+            let (source, location) = attribute_parse(&layers, &merged, &error);
+            let mut failure = fail(source);
+            failure.preflight.unknown_field = location.unwrap_or_default();
+            failure
+        })?;
+    let file = validate_loaded(file).map_err(|error| fail(attribute_semantic(&layers, error)))?;
     Ok(LayeredConfig {
         file,
         sources: layers.into_iter().map(|layer| layer.path).collect(),
@@ -266,22 +273,90 @@ fn describe_layers(layers: &[Layer]) -> String {
         .join(", ")
 }
 
-/// Report a deserialization error against the file that holds the key.
+/// Format a line only when the parser's span covers the rejected key itself.
+fn unknown_field_location(contents: &str, error: &toml::de::Error) -> Option<String> {
+    let rejected = error.message().strip_prefix("unknown field `")?;
+    let span = error.span()?;
+    let before = contents.get(..span.start)?;
+    let token = contents.get(span)?;
+    let bare = !token.is_empty()
+        && token
+            .bytes()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, b'_' | b'-'));
+    if bare {
+        rejected.strip_prefix(token)?.strip_prefix('`')?;
+    } else {
+        // Tagged enums can point to a table or value. Only a single quoted key
+        // can identify a line, and its decoded text must stay out of the error.
+        if !token.starts_with(['\'', '"'])
+            || token.starts_with("'''")
+            || token.starts_with("\"\"\"")
+        {
+            return None;
+        }
+        let decoded = String::deserialize(toml::de::ValueDeserializer::new(token)).ok()?;
+        rejected.strip_prefix(&decoded)?.strip_prefix('`')?;
+    }
+    let line = before.matches('\n').count() + 1;
+    Some(if bare {
+        format!(" unknown_field={token} line={line}")
+    } else {
+        format!(" unknown_field line={line}")
+    })
+}
+
+/// Compare path segments because quoted TOML keys may contain dots and brackets.
+fn same_error_path(a: &serde_path_to_error::Path, b: &serde_path_to_error::Path) -> bool {
+    a.iter().len() == b.iter().len()
+        && a.iter().zip(b).all(|(a, b)| match (a, b) {
+            (Segment::Map { key: a }, Segment::Map { key: b })
+            | (Segment::Enum { variant: a }, Segment::Enum { variant: b }) => a == b,
+            (Segment::Seq { index: a }, Segment::Seq { index: b }) => a == b,
+            _ => false,
+        })
+}
+
+/// Attribute the runtime error and retain only safe location text for preflight.
 fn attribute_parse(
     layers: &[Layer],
     merged: &toml::Table,
     error: &serde_path_to_error::Error<toml::de::Error>,
-) -> ConfigFileError {
+) -> (ConfigFileError, Option<String>) {
     // With one file nothing was merged, so reread it with spans and report the
     // line and column of the problem.
     if let [layer] = layers
         && let Err(spanned) = toml::from_str::<ConfigFile>(&layer.contents)
     {
-        return ConfigFileError::Parse {
+        let source = ConfigFileError::Parse {
             path: layer.path.clone(),
             detail: parse_error_detail(&layer.contents, &spanned),
         };
+        return (source, unknown_field_location(&layer.contents, &spanned));
     }
+    let source = attribute_merged_parse(layers, merged, error);
+    // A partial drop-in may fail differently on its own. Its span belongs to
+    // the merged error only when both the rejected field and its path agree.
+    let location = if error.inner().message().starts_with("unknown field `")
+        && let Some(owner) = source.file()
+        && let Some(layer) = layers.iter().find(|layer| layer.path == owner)
+        && let Err(spanned) = serde_path_to_error::deserialize::<_, ConfigFile>(
+            toml::de::Deserializer::new(&layer.contents),
+        )
+        && error.inner().message() == spanned.inner().message()
+        && same_error_path(error.path(), spanned.path())
+    {
+        unknown_field_location(&layer.contents, spanned.inner())
+    } else {
+        None
+    };
+    (source, location)
+}
+
+fn attribute_merged_parse(
+    layers: &[Layer],
+    merged: &toml::Table,
+    error: &serde_path_to_error::Error<toml::de::Error>,
+) -> ConfigFileError {
     let message = error.inner().message().trim_end();
     let mut detail = without_quoted_strings(message);
     // The merged table has no spans, so give the key path instead. It holds
@@ -293,7 +368,7 @@ fn attribute_parse(
         .path()
         .iter()
         .map_while(|segment| match segment {
-            serde_path_to_error::Segment::Map { key } => Some(key.clone()),
+            Segment::Map { key } => Some(key.clone()),
             _ => None,
         })
         .collect();
@@ -303,7 +378,7 @@ fn attribute_parse(
     if error
         .path()
         .iter()
-        .any(|segment| matches!(segment, serde_path_to_error::Segment::Seq { .. }))
+        .any(|segment| matches!(segment, Segment::Seq { .. }))
         && let Some(owner) = locate(layers, &path, false)
     {
         return ConfigFileError::Parse {
@@ -315,7 +390,9 @@ fn attribute_parse(
         .strip_prefix("unknown field `")
         .and_then(|rest| rest.split('`').next());
     if let Some(name) = unknown
-        && path.last().map(String::as_str) != Some(name)
+        && !path
+            .last()
+            .is_some_and(|key| message.starts_with(&format!("unknown field `{key}`")))
     {
         path.push(name.to_string());
     }
@@ -373,14 +450,6 @@ fn attribute_semantic(layers: &[Layer], error: ConfigFileError) -> ConfigFileErr
     }
 }
 
-/// Deserialize and validate the merged table.
-fn finish_layered(layers: &[Layer], merged: toml::Table) -> Result<ConfigFile, ConfigFileError> {
-    check_version(&merged)?;
-    let file: ConfigFile = serde_path_to_error::deserialize(toml::Value::Table(merged.clone()))
-        .map_err(|error| attribute_parse(layers, &merged, &error))?;
-    validate_loaded(file).map_err(|error| attribute_semantic(layers, error))
-}
-
 /// Layered counterpart of [`preflight`].
 ///
 /// Validates the base and drop-in configs without starting the gateway. The
@@ -391,6 +460,5 @@ pub fn preflight_layered(
     base: Option<&Path>,
     dir: Option<&Path>,
 ) -> Result<LayeredConfig, ConfigPreflightError> {
-    load_layered_inner(base, dir)
-        .map_err(|failure| preflight_error(&failure.path, failure.version, failure.error))
+    load_layered_inner(base, dir).map_err(|failure| *failure.preflight)
 }
