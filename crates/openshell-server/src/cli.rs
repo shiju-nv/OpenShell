@@ -4390,7 +4390,51 @@ require_client_auth = true
                     .to_string();
                 assert!(error.contains("category=malformed"), "{error}");
                 assert!(error.contains("20-bad.toml"), "{error}");
+                assert!(
+                    error.contains("unknown_field=not_a_field line=4"),
+                    "{error}"
+                );
             });
+    }
+
+    #[test]
+    fn preflight_names_the_unknown_key_in_the_recreated_table() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().join("gateway.toml");
+        let dir = tmp.path().join("gateway.d");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(
+            &base,
+            "[openshell]\nversion = 2\n[openshell.gateway]\nguest_tls_cert = 'discarded-value'\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("10-reset.toml"),
+            "[openshell]\nversion = 2\ngateway = false\n",
+        )
+        .unwrap();
+        let recreated = dir.join("20-recreate.toml");
+        std::fs::write(
+            &recreated,
+            "[openshell]\nversion = 2\n\n[openshell.gateway]\nguest_tls_cert = 'active-value'\n",
+        )
+        .unwrap();
+        let args = super::ConfigPreflightArgs {
+            path: Some(base),
+            config_dir: Some(dir),
+            ..Default::default()
+        };
+        let (run, matches) = parse_with_args(&["openshell-gateway", "--disable-tls"]);
+        let error = super::run_config_preflight(args, run, &matches)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("20-recreate.toml"), "{error}");
+        assert!(
+            error.contains("unknown_field=guest_tls_cert line=5"),
+            "{error}"
+        );
+        assert!(!error.contains("discarded-value"), "{error}");
+        assert!(!error.contains("active-value"), "{error}");
     }
 
     #[test]
