@@ -1398,6 +1398,9 @@ message SandboxStatus {
   // failures before a configured endpoint or credential could be selected.
   // Matching grant success or a policy, provider, or supervisor reset clears it.
   TokenGrantFailureObservation last_token_grant_failure = 17;
+  // The driver's decision at creation. Legacy forwarding omits this field.
+  // A gateway that requires a decision but has none reports UNSPECIFIED.
+  openshell.sandbox.v1.SandboxIngressAdmission ingress_admission = 19;
 }
 
 // User-facing sandbox condition derived from platform or gateway observations.
@@ -1484,6 +1487,8 @@ message CreateSandboxRequest {
   // registered after the sandbox has been persisted and route only while the
   // sandbox is ready.
   repeated SandboxServiceExposure service_exposures = 9;
+  // Local forward targets to check before provisioning. The client opens the listeners.
+  repeated uint32 forward_ports = 10;
 }
 
 // Update selected configuration of a stopped sandbox. Omitted fields are unchanged.

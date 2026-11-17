@@ -110,6 +110,7 @@ struct SshSessionConfig {
     target: SshTarget,
     client: GrpcClient,
     main_terminal: bool,
+    ingress_admission: Option<openshell_core::proto::SandboxIngressAdmission>,
 }
 
 impl SshSessionConfig {
@@ -157,6 +158,7 @@ async fn ssh_session_config(
     Ok(SshSessionConfig {
         target,
         client,
+        ingress_admission: sandbox.status.and_then(|status| status.ingress_admission),
         main_terminal: sandbox.spec.as_ref().is_none_or(|spec| spec.tty),
     })
 }
@@ -688,9 +690,18 @@ pub async fn sandbox_forward(
     tls: &TlsOptions,
     workspace: &str,
 ) -> Result<()> {
-    openshell_core::forward::check_port_available(spec)?;
-
     let session = ssh_session_config(server, name, tls, workspace).await?;
+    let scope = openshell_core::ingress::IngressAdmission::from_status(
+        session.ingress_admission.as_ref(),
+        false,
+    )
+    .and_then(|admission| admission.admit_port(u32::from(spec.port)))
+    .map_err(|error| miette::miette!("{error}"))?;
+    if scope == openshell_core::proto::IngressScope::SharedHostLoopback {
+        eprintln!("Target is an admitted shared-host loopback service.");
+    }
+
+    openshell_core::forward::check_port_available(spec)?;
 
     let proxy = session.prepare().await?;
     let command = TokioCommand::from(ssh_forward_command(

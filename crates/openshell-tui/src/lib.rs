@@ -24,7 +24,9 @@ use openshell_bootstrap::list_gateways_with_source;
 use openshell_core::auth::EdgeAuthInterceptor;
 use openshell_core::metadata::{ObjectId, ObjectLabels, ObjectName, ObjectWorkspace};
 use openshell_core::proto::open_shell_client::OpenShellClient;
-use openshell_core::proto::{SandboxPhase, SandboxRestartPolicy};
+use openshell_core::proto::{
+    IngressScope, SandboxIngressAdmission, SandboxPhase, SandboxRestartPolicy,
+};
 use openshell_core::ssh_handoff::{SshCleanup, SshTarget};
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
@@ -44,6 +46,12 @@ const DRAFT_COUNT_REFRESH_CONCURRENCY: usize = 16;
 
 type ProviderProfileCache = HashMap<(String, String), openshell_core::proto::ProviderProfile>;
 type TuiClient = OpenShellClient<InterceptedService<Channel, EdgeAuthInterceptor>>;
+
+#[derive(Debug)]
+pub(crate) struct CreatedSandbox {
+    target: SshTarget,
+    message: String,
+}
 
 #[derive(Debug)]
 pub(crate) struct ListRefreshResult {
@@ -176,12 +184,7 @@ pub async fn run_with_gateway_insecure(
                 }
                 if app.pending_create_sandbox {
                     app.pending_create_sandbox = false;
-                    spawn_create_sandbox(
-                        &mut app,
-                        events.sender(),
-                        &mut create_tasks,
-                        &ssh_cleanup,
-                    );
+                    spawn_create_sandbox(&app, events.sender(), &mut create_tasks, &ssh_cleanup);
                     start_anim_ticker(&mut app, events.sender());
                 }
                 // --- Provider CRUD ---
@@ -384,9 +387,6 @@ pub async fn run_with_gateway_insecure(
                 }
                 fetch_sandbox_detail(&mut app).await;
             }
-            Some(Event::ForwardWarnings(warnings)) => {
-                app.status_text = format!("port forward issues: {}", warnings.join("; "));
-            }
             Some(Event::Mouse(mouse)) => match mouse.kind {
                 MouseEventKind::ScrollUp if app.focus == Focus::SandboxLogs => {
                     app.scroll_logs(-3);
@@ -445,33 +445,23 @@ pub async fn run_with_gateway_insecure(
                             h.abort();
                         }
                         match result {
-                            Some(Ok(target)) => {
+                            Some(Ok(CreatedSandbox { target, message })) => {
                                 app.create_form = None;
-                                let ports = std::mem::take(&mut app.pending_forward_ports);
                                 let command = std::mem::take(&mut app.pending_exec_command);
-                                let port_info = if ports.is_empty() {
-                                    String::new()
+                                if command.is_empty() {
+                                    app.status_text = message;
                                 } else {
-                                    let list = ports
-                                        .iter()
-                                        .map(ToString::to_string)
-                                        .collect::<Vec<_>>()
-                                        .join(", ");
-                                    format!(" (forwarding port(s) {list})")
-                                };
-                                app.status_text =
-                                    format!("Created sandbox: {}{port_info}", target.name);
-
-                                // If a command was specified, suspend TUI and exec it.
-                                if !command.is_empty() {
                                     run_sandbox_ssh(
                                         &mut app,
                                         &mut terminal,
                                         &mut events,
                                         &target,
                                         &command,
+                                        Some(&message),
                                     )
                                     .await?;
+                                    app.status_text.push_str(". ");
+                                    app.status_text.push_str(&message);
                                 }
                                 app.cancel_list_refresh();
                                 spawn_list_refresh(&mut app, events.sender());
@@ -1000,7 +990,7 @@ async fn handle_shell_connect(
     );
     target.cleanup.clone_from(cleanup);
     target.gateway_insecure = app.gateway_insecure;
-    run_sandbox_ssh(app, terminal, events, &target, &[]).await
+    run_sandbox_ssh(app, terminal, events, &target, &[], None).await
 }
 
 async fn run_sandbox_ssh(
@@ -1009,6 +999,7 @@ async fn run_sandbox_ssh(
     events: &mut EventHandler,
     target: &SshTarget,
     args: &[String],
+    create_message: Option<&str>,
 ) -> Result<()> {
     if target.gateway_name != app.gateway_name
         || target.endpoint != app.endpoint
@@ -1064,6 +1055,9 @@ async fn run_sandbox_ssh(
             .into_diagnostic()?;
             disable_raw_mode().into_diagnostic()?;
 
+            if let Some(message) = create_message {
+                eprintln!("{message}");
+            }
             if let Some(warning) = &unverified_warning {
                 eprintln!("{warning}");
             }
@@ -1358,7 +1352,7 @@ fn start_anim_ticker(app: &mut App, tx: mpsc::UnboundedSender<Event>) {
 // ---------------------------------------------------------------------------
 
 fn spawn_create_sandbox(
-    app: &mut App,
+    app: &App,
     tx: mpsc::UnboundedSender<Event>,
     create_tasks: &mut tokio::task::JoinSet<()>,
     cleanup: &SshCleanup,
@@ -1367,9 +1361,6 @@ fn spawn_create_sandbox(
     let Some((name, image, selected_providers, ports)) = app.create_form_data() else {
         return;
     };
-
-    // Stash ports so we can include them in the status text.
-    app.pending_forward_ports.clone_from(&ports);
 
     let endpoint = app.endpoint.clone();
     let gateway_name = app.gateway_name.clone();
@@ -1415,6 +1406,7 @@ fn spawn_create_sandbox(
             await_main_process_attachment: false,
             workload_template: String::new(),
             service_exposures: Vec::new(),
+            forward_ports: ports.iter().map(|spec| u32::from(spec.port)).collect(),
         };
 
         let created =
@@ -1447,27 +1439,34 @@ fn spawn_create_sandbox(
         );
         target.cleanup = cleanup;
         target.gateway_insecure = gateway_insecure;
+        let mut message = format!("Created sandbox: {}", target.name);
         // If ports or command are set, wait for Ready before finishing.
         if need_ready {
-            if let Err(error) = wait_for_ssh_target(&mut client, &mut target).await {
-                let _ = tx.send(Event::CreateResult(Err(error.to_string())));
-                return;
-            }
-
-            // Start port forwards if requested.
-            if !ports.is_empty() {
-                let forward_warnings = start_port_forwards(&target, &client, &ports).await;
-                if !forward_warnings.is_empty() {
-                    let _ = tx.send(Event::ForwardWarnings(forward_warnings));
+            let admission = match wait_for_ssh_target(&mut client, &mut target).await {
+                Ok(admission) => admission,
+                Err(error) => {
+                    let _ = tx.send(Event::CreateResult(Err(error.to_string())));
+                    return;
                 }
+            };
+
+            if !ports.is_empty() {
+                let details =
+                    start_port_forwards(&target, &client, &ports, admission.as_ref()).await;
+                message.push_str(" (");
+                message.push_str(&details.join(". "));
+                message.push(')');
             }
         }
 
-        let _ = tx.send(Event::CreateResult(Ok(target)));
+        let _ = tx.send(Event::CreateResult(Ok(CreatedSandbox { target, message })));
     });
 }
 
-async fn wait_for_ssh_target(client: &mut TuiClient, target: &mut SshTarget) -> Result<()> {
+async fn wait_for_ssh_target(
+    client: &mut TuiClient,
+    target: &mut SshTarget,
+) -> Result<Option<SandboxIngressAdmission>> {
     tokio::time::timeout(Duration::from_mins(5), async {
         loop {
             tokio::time::sleep(Duration::from_secs(2)).await;
@@ -1485,7 +1484,11 @@ async fn wait_for_ssh_target(client: &mut TuiClient, target: &mut SshTarget) -> 
             };
             let phase = target.observe_lookup(&response)?.phase();
             if phase == SandboxPhase::Ready as i32 {
-                return Ok(());
+                return Ok(response
+                    .into_inner()
+                    .sandbox
+                    .and_then(|sandbox| sandbox.status)
+                    .and_then(|status| status.ingress_admission));
             }
             if phase == SandboxPhase::Error as i32 {
                 return Err(miette::miette!("sandbox entered error state"));
@@ -1504,8 +1507,24 @@ async fn start_port_forwards(
     target: &SshTarget,
     client: &TuiClient,
     specs: &[openshell_core::forward::ForwardSpec],
+    admission: Option<&SandboxIngressAdmission>,
 ) -> Vec<String> {
-    let mut warnings = Vec::new();
+    let admission = match openshell_core::ingress::IngressAdmission::from_status(admission, false) {
+        Ok(admission) => admission,
+        Err(error) => return vec![format!("Forwarding skipped: {error}")],
+    };
+    for spec in specs {
+        if let Err(error) = admission.admit_port(u32::from(spec.port)) {
+            return vec![format!(
+                "Forwarding skipped for port {}: {error}",
+                spec.port
+            )];
+        }
+    }
+    let mut details = Vec::new();
+    if admission.scope() == IngressScope::SharedHostLoopback {
+        details.push("Target uses shared-host loopback".to_string());
+    }
     let sandbox_id = &target.id;
     for spec in specs {
         let proxy = match tokio::time::timeout(
@@ -1516,21 +1535,21 @@ async fn start_port_forwards(
         {
             Ok(Ok(proxy)) => proxy,
             Ok(Err(error)) => {
-                warnings.push(format!(
+                details.push(format!(
                     "SSH session failed for forwards: {}",
                     first_line(&error)
                 ));
                 break;
             }
             Err(_) => {
-                warnings.push("SSH session timed out for forwards".into());
+                details.push("SSH session timed out for forwards".into());
                 break;
             }
         };
         if let Some(warning) = proxy.command().unverified_warning()
-            && !warnings.contains(&warning)
+            && !details.contains(&warning)
         {
-            warnings.push(warning);
+            details.push(warning);
         }
         let ssh_forward_arg = spec.ssh_forward_arg();
         let port_val = spec.port;
@@ -1541,6 +1560,8 @@ async fn start_port_forwards(
             .args(sandbox_ssh_args(proxy.command(), "ERROR"))
             .arg("-o")
             .arg("ConnectTimeout=15")
+            .arg("-o")
+            .arg("ExitOnForwardFailure=yes")
             .arg("-N")
             .arg("-f")
             .arg("-o")
@@ -1568,6 +1589,7 @@ async fn start_port_forwards(
 
         match result {
             Ok(true) => {
+                details.push(format!("Forwarding {spec}"));
                 if let Some(pid) = openshell_core::forward::find_ssh_forward_pid(
                     &target.workspace,
                     &target.name,
@@ -1585,13 +1607,13 @@ async fn start_port_forwards(
                 }
             }
             Ok(false) => {
-                warnings.push(format!("SSH forward exited with error for port {port_val}"));
+                details.push(format!("SSH forward exited with error for port {port_val}"));
             }
-            Err(e) => warnings.push(format!("forward failed for port {port_val}: {e}")),
+            Err(e) => details.push(format!("forward failed for port {port_val}: {e}")),
         }
     }
 
-    warnings
+    details
 }
 
 // ---------------------------------------------------------------------------

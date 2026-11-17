@@ -84,7 +84,7 @@ use crate::persistence::current_time_ms;
 const TCP_FORWARD_CHUNK_SIZE: usize = 64 * 1024;
 const NO_LOGIN_SHELL_ENV: (&str, &str) = ("OPENSHELL_NO_LOGIN_SHELL", "1");
 const MAX_TEMPLATES_PER_WORKSPACE: u32 = 1000;
-const MAX_CREATE_SERVICE_EXPOSURES: usize = 32;
+const MAX_CREATE_INGRESS_PORTS: usize = 32;
 const SANDBOX_CAS_RETRY_LIMIT: usize = 16;
 
 #[cfg(test)]
@@ -370,7 +370,7 @@ pub(super) async fn handle_update_sandbox(
     Ok(Response::new(SandboxResponse {
         application_service_urls: HashMap::new(),
         gateway_service_urls: HashMap::new(),
-        sandbox: Some(sandbox),
+        sandbox: Some(project_public_sandbox(state, sandbox)),
         service_urls: HashMap::new(),
     }))
 }
@@ -783,12 +783,18 @@ async fn handle_create_sandbox_inner(
     state
         .compute
         .validate_launch_signer_configured(state.sandbox_session_jwt_authority.is_some())?;
-    state
+    let ingress_admission = state
         .compute
         .validate_sandbox_create_with_runtime_inputs(
             &sandbox,
             &runtime_inputs,
             await_main_process_attachment,
+            request.forward_ports.iter().copied().chain(
+                request
+                    .service_exposures
+                    .iter()
+                    .map(|exposure| exposure.target_port),
+            ),
         )
         .await
         .map_err(|status| {
@@ -826,8 +832,8 @@ async fn handle_create_sandbox_inner(
         sandbox_token,
         await_main_process_attachment,
         runtime_inputs,
-        sandbox_lifecycle_guard,
-        mutation_guard,
+        ingress_admission,
+        (sandbox_lifecycle_guard, mutation_guard),
     ))
     .await?;
 
@@ -894,9 +900,16 @@ async fn handle_create_sandbox_inner(
     Ok(Response::new(SandboxResponse {
         application_service_urls,
         gateway_service_urls,
-        sandbox: Some(sandbox),
+        sandbox: Some(project_public_sandbox(state, sandbox)),
         service_urls,
     }))
+}
+
+/// Project gateway-owned evidence on every outward sandbox value without
+/// rewriting retained legacy records or accepting driver-supplied evidence.
+fn project_public_sandbox(state: &ServerState, mut sandbox: Sandbox) -> Sandbox {
+    state.compute.project_ingress_admission(&mut sandbox);
+    sandbox
 }
 
 fn validate_create_sandbox_request_pre_io(
@@ -907,9 +920,23 @@ fn validate_create_sandbox_request_pre_io(
     crate::grpc::validation::validate_labels(&request.labels)?;
     crate::grpc::validation::validate_caller_annotations(&request.annotations, "annotations")?;
 
-    if request.service_exposures.len() > MAX_CREATE_SERVICE_EXPOSURES {
+    if request.forward_ports.len() > MAX_CREATE_INGRESS_PORTS {
         return Err(Status::invalid_argument(format!(
-            "service_exposures must contain at most {MAX_CREATE_SERVICE_EXPOSURES} entries"
+            "forward_ports must contain at most {MAX_CREATE_INGRESS_PORTS} entries"
+        )));
+    }
+    if request
+        .forward_ports
+        .iter()
+        .any(|port| !(1..=65535).contains(port))
+    {
+        return Err(Status::invalid_argument(
+            "forward_ports must be between 1 and 65535",
+        ));
+    }
+    if request.service_exposures.len() > MAX_CREATE_INGRESS_PORTS {
+        return Err(Status::invalid_argument(format!(
+            "service_exposures must contain at most {MAX_CREATE_INGRESS_PORTS} entries"
         )));
     }
     let mut service_names = HashSet::with_capacity(request.service_exposures.len());
@@ -1101,7 +1128,7 @@ pub(super) async fn handle_get_sandbox(
     let mut response = Response::new(SandboxResponse {
         application_service_urls: HashMap::new(),
         gateway_service_urls: HashMap::new(),
-        sandbox: Some(sandbox),
+        sandbox: Some(project_public_sandbox(state, sandbox)),
         service_urls: HashMap::new(),
     });
     if let Some(value) = owner.and_then(|owner| owner.parse().ok()) {
@@ -1163,11 +1190,14 @@ pub(super) async fn handle_list_sandboxes(
             label_selector: selector,
         },
     };
-    let page = state
+    let mut page = state
         .store
         .list_message_page::<Sandbox>(query, after.as_ref(), pagination.page_size())
         .await
         .map_err(|e| Status::internal(format!("list sandboxes failed: {e}")))?;
+    for sandbox in &mut page.messages {
+        state.compute.project_ingress_admission(sandbox);
+    }
     let next_page_token = pagination.next_object_token(page.next_cursor.as_ref());
     Ok(Response::new(ListSandboxesResponse {
         sandboxes: page.messages,
@@ -1695,7 +1725,7 @@ pub(super) async fn handle_attach_sandbox_provider(
     );
 
     Ok(Response::new(AttachSandboxProviderResponse {
-        sandbox: Some(sandbox),
+        sandbox: Some(project_public_sandbox(state, sandbox)),
         attached,
         receipt: Some(receipt),
     }))
@@ -1823,7 +1853,7 @@ pub(super) async fn handle_detach_sandbox_provider(
     );
 
     Ok(Response::new(DetachSandboxProviderResponse {
-        sandbox: Some(sandbox),
+        sandbox: Some(project_public_sandbox(state, sandbox)),
         detached,
         receipt: Some(receipt),
     }))
@@ -1935,7 +1965,7 @@ async fn handle_stop_sandbox_inner(
     Ok(Response::new(SandboxResponse {
         application_service_urls: HashMap::new(),
         gateway_service_urls: HashMap::new(),
-        sandbox: Some(sandbox),
+        sandbox: Some(project_public_sandbox(state, sandbox)),
         service_urls: HashMap::new(),
     }))
 }
@@ -1995,7 +2025,7 @@ async fn handle_start_sandbox_inner(
     Ok(Response::new(SandboxResponse {
         application_service_urls: HashMap::new(),
         gateway_service_urls: HashMap::new(),
-        sandbox: Some(sandbox),
+        sandbox: Some(project_public_sandbox(state, sandbox)),
         service_urls: HashMap::new(),
     }))
 }
@@ -2038,7 +2068,7 @@ async fn handle_suspend_sandbox_inner(
     Ok(Response::new(SandboxResponse {
         application_service_urls: HashMap::new(),
         gateway_service_urls: HashMap::new(),
-        sandbox: Some(sandbox),
+        sandbox: Some(project_public_sandbox(state, sandbox)),
         service_urls: HashMap::new(),
     }))
 }
@@ -2099,7 +2129,7 @@ async fn handle_resume_sandbox_inner(
     Ok(Response::new(SandboxResponse {
         application_service_urls: HashMap::new(),
         gateway_service_urls: HashMap::new(),
-        sandbox: Some(sandbox),
+        sandbox: Some(project_public_sandbox(state, sandbox)),
         service_urls: HashMap::new(),
     }))
 }
@@ -2297,7 +2327,7 @@ pub(super) async fn handle_watch_sandbox(
                         .send(Ok(SandboxStreamEvent {
                             payload: Some(
                                 openshell_core::proto::sandbox_stream_event::Payload::Sandbox(
-                                    sandbox.clone(),
+                                    project_public_sandbox(&state, sandbox.clone()),
                                 ),
                             ),
                             // Status snapshots are re-read, not resumed by cursor.
@@ -2577,7 +2607,7 @@ pub(super) async fn handle_watch_sandbox(
                                 match state.store.get_message::<Sandbox>(&sandbox_id).await {
                                     Ok(Some(sandbox)) => {
                                         state.sandbox_index.update_from_sandbox(&sandbox);
-                                        if tx.send(Ok(SandboxStreamEvent { payload: Some(openshell_core::proto::sandbox_stream_event::Payload::Sandbox(sandbox.clone())), cursor: String::new() })).await.is_err() {
+                                        if tx.send(Ok(SandboxStreamEvent { payload: Some(openshell_core::proto::sandbox_stream_event::Payload::Sandbox(project_public_sandbox(&state, sandbox.clone()))), cursor: String::new() })).await.is_err() {
                                             return;
                                         }
                                         if stop_on_terminal {
@@ -2948,6 +2978,10 @@ pub(super) async fn handle_forward_tcp(
         MinWorkspaceRole::User,
     )
     .await?;
+
+    if let relay_open::Target::Tcp(target) = &target {
+        state.compute.admit_ingress_port(&sandbox, target.port)?;
+    }
 
     // The main process may finish between minting the SSH token and opening
     // its transport. Keep the relay reachable until terminal delivery is
@@ -4613,6 +4647,241 @@ mod tests {
         assert_eq!(error.code(), tonic::Code::FailedPrecondition, "{error:?}");
         assert!(error.message().contains("without Cedar"), "{error:?}");
         assert!(driver.calls().is_empty(), "{:?}", driver.calls());
+    }
+
+    async fn ingress_test_state(
+        negotiated: bool,
+        admission: Option<openshell_core::proto::SandboxIngressAdmission>,
+    ) -> (
+        Arc<ServerState>,
+        Arc<crate::test_support::FakeComputeDriver>,
+    ) {
+        use openshell_core::proto::compute::v1::ValidateSandboxCreateResponse;
+        let driver = Arc::new(crate::test_support::FakeComputeDriver::new());
+        driver.set_validate_create_response(negotiated.then_some(ValidateSandboxCreateResponse {
+            ingress_admission: admission,
+        }));
+        let mut state = test_server_state().await;
+        let compute = crate::compute::ComputeRuntime::from_driver(
+            "test".into(),
+            driver.clone(),
+            None,
+            state.store.clone(),
+            crate::sandbox_index::SandboxIndex::new(),
+            crate::sandbox_watch::SandboxWatchBus::new(),
+            crate::tracing_bus::TracingLogBus::new(),
+            Arc::new(crate::supervisor_session::SupervisorSessionRegistry::new()),
+        )
+        .await
+        .unwrap();
+        Arc::get_mut(&mut state).unwrap().compute = compute;
+        (state, driver)
+    }
+
+    #[tokio::test]
+    async fn create_checks_forward_and_http_ports_before_provisioning() {
+        use crate::test_support::FakeComputeDriverCall;
+        use openshell_core::proto::{IngressScope, SandboxIngressAdmission};
+        use tonic::Code;
+
+        let exact = SandboxIngressAdmission {
+            scope: IngressScope::SharedHostLoopback as i32,
+            ports: vec![8080],
+            all_ports: false,
+        };
+        let denied = Some((
+            Code::FailedPrecondition,
+            "the compute driver does not allow this target port",
+        ));
+        // Both request fields must reject a denied port before the driver creates anything.
+        for (negotiated, admission, port, forward, error) in [
+            (true, Some(exact.clone()), 8080, false, None),
+            (true, Some(exact.clone()), 8080, true, None),
+            (true, Some(exact.clone()), 8081, false, denied),
+            (true, Some(exact.clone()), 8081, true, denied),
+            (false, None, 8081, true, None),
+            (
+                true,
+                None,
+                8080,
+                true,
+                Some((
+                    Code::FailedPrecondition,
+                    "advertised service port checks but returned no decision",
+                )),
+            ),
+            (
+                true,
+                Some(SandboxIngressAdmission::default()),
+                8080,
+                true,
+                Some((
+                    Code::FailedPrecondition,
+                    "allowed service ports are unavailable for this sandbox. Recreate the sandbox",
+                )),
+            ),
+            (
+                true,
+                Some(SandboxIngressAdmission::UNSUPPORTED),
+                8080,
+                true,
+                Some((
+                    Code::FailedPrecondition,
+                    "does not support service forwarding",
+                )),
+            ),
+            (
+                true,
+                Some(exact),
+                0,
+                true,
+                Some((
+                    Code::InvalidArgument,
+                    "forward_ports must be between 1 and 65535",
+                )),
+            ),
+            (
+                true,
+                Some(SandboxIngressAdmission::ALL_ISOLATED_LOOPBACK_PORTS),
+                8081,
+                true,
+                None,
+            ),
+        ] {
+            let (state, driver) = ingress_test_state(negotiated, admission.clone()).await;
+            let result = handle_create_sandbox(
+                &state,
+                authed_request(CreateSandboxRequest {
+                    name: "ingress".into(),
+                    workspace_scope: Some(openshell_core::proto::workspace_selector("default")),
+                    spec: Some(SandboxSpec {
+                        policy: Some(openshell_policy::restrictive_default_policy()),
+                        ..Default::default()
+                    }),
+                    forward_ports: if forward { vec![port] } else { vec![] },
+                    service_exposures: if forward {
+                        vec![]
+                    } else {
+                        vec![SandboxServiceExposure {
+                            target_port: port,
+                            ..Default::default()
+                        }]
+                    },
+                    ..Default::default()
+                }),
+            )
+            .await;
+            if let Some((code, diagnostic)) = error {
+                let status = result.unwrap_err();
+                assert_eq!(status.code(), code, "{status}");
+                assert!(status.message().contains(diagnostic), "{status}");
+            } else {
+                result.unwrap();
+            }
+            let accepted = error.is_none();
+            let provisioned = driver
+                .calls()
+                .iter()
+                .any(|call| matches!(call, FakeComputeDriverCall::CreateSandbox { .. }));
+            assert_eq!(provisioned, accepted);
+            let stored = state
+                .store
+                .get_message_by_name::<Sandbox>("default", "ingress")
+                .await
+                .unwrap();
+            assert_eq!(stored.is_some(), accepted);
+            if accepted {
+                let sandbox = stored.unwrap();
+                assert_eq!(
+                    sandbox.status.as_ref().unwrap().ingress_admission,
+                    admission
+                );
+                if let Some(approved) = &admission {
+                    assert_eq!(
+                        state.compute.ingress_admission(&sandbox).unwrap().scope() as i32,
+                        approved.scope
+                    );
+                }
+                if forward && admission.as_ref().is_some_and(|ingress| !ingress.all_ports) {
+                    let status = super::super::service::expose_service_endpoint(
+                        &state,
+                        "default",
+                        &sandbox,
+                        "unadmitted",
+                        8081,
+                        ServiceAuthorizationMode::Strip,
+                        ServiceBackendHttpVersion::Http1,
+                    )
+                    .await
+                    .unwrap_err();
+                    assert_eq!(status.code(), Code::FailedPrecondition);
+                    assert!(
+                        status
+                            .message()
+                            .contains("the compute driver does not allow this target port")
+                    );
+                    assert!(
+                        state
+                            .store
+                            .get_message_by_name::<ServiceEndpoint>(
+                                "default",
+                                "ingress--unadmitted"
+                            )
+                            .await
+                            .unwrap()
+                            .is_none()
+                    );
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn direct_create_validates_driver_ports_before_saving_them() {
+        use openshell_core::proto::{IngressScope, SandboxIngressAdmission};
+
+        let approved = SandboxIngressAdmission {
+            scope: IngressScope::SharedHostLoopback as i32,
+            ports: vec![8080],
+            all_ports: false,
+        };
+        let duplicate = SandboxIngressAdmission {
+            ports: vec![8080, 8080],
+            ..approved.clone()
+        };
+        let conflicting = SandboxIngressAdmission {
+            all_ports: true,
+            ..approved.clone()
+        };
+        for (admission, error) in [
+            (Some(approved), None),
+            (None, None),
+            (
+                Some(duplicate),
+                Some("allowed service ports must be unique and between 1 and 65535"),
+            ),
+            (
+                Some(conflicting),
+                Some("invalid service port list from the compute driver"),
+            ),
+        ] {
+            let (state, _) = ingress_test_state(admission.is_some(), admission.clone()).await;
+            let mut sandbox = test_sandbox("direct-create", vec![]);
+            sandbox.status.as_mut().unwrap().ingress_admission =
+                Some(SandboxIngressAdmission::ALL_ISOLATED_LOOPBACK_PORTS);
+            let id = sandbox.object_id().to_owned();
+            let result = state.compute.create_sandbox(sandbox, None, false).await;
+            let stored = state.store.get_message::<Sandbox>(&id).await.unwrap();
+            if let Some(reason) = error {
+                let status = result.unwrap_err();
+                assert_eq!(status.code(), tonic::Code::FailedPrecondition);
+                assert_eq!(status.message(), reason);
+                assert!(stored.is_none());
+            } else {
+                result.unwrap();
+                assert_eq!(stored.unwrap().status.unwrap().ingress_admission, admission);
+            }
+        }
     }
 
     #[tokio::test]
@@ -7562,6 +7831,7 @@ mod tests {
                 await_main_process_attachment: false,
                 workload_template: String::new(),
                 service_exposures: Vec::new(),
+                forward_ports: Vec::new(),
             }),
         )
         .await
@@ -7637,6 +7907,7 @@ mod tests {
                 await_main_process_attachment: false,
                 workload_template: String::new(),
                 service_exposures: Vec::new(),
+                forward_ports: Vec::new(),
             }),
         )
         .await
@@ -7675,6 +7946,7 @@ mod tests {
                 await_main_process_attachment: false,
                 workload_template: String::new(),
                 service_exposures: Vec::new(),
+                forward_ports: Vec::new(),
             }),
         )
         .await
@@ -7757,6 +8029,7 @@ mod tests {
                 await_main_process_attachment: false,
                 workload_template: String::new(),
                 service_exposures: Vec::new(),
+                forward_ports: Vec::new(),
             }),
         )
         .await
@@ -8154,6 +8427,7 @@ mod tests {
                 await_main_process_attachment: false,
                 workload_template: String::new(),
                 service_exposures: Vec::new(),
+                forward_ports: Vec::new(),
             }),
         )
         .await
@@ -8217,6 +8491,7 @@ mod tests {
                 await_main_process_attachment: false,
                 workload_template: String::new(),
                 service_exposures: Vec::new(),
+                forward_ports: Vec::new(),
             }),
         )
         .await
@@ -8542,6 +8817,7 @@ mod tests {
                 await_main_process_attachment: false,
                 workload_template: String::new(),
                 service_exposures: Vec::new(),
+                forward_ports: Vec::new(),
             }),
         )
         .await
@@ -8613,6 +8889,7 @@ mod tests {
                 await_main_process_attachment: false,
                 workload_template: String::new(),
                 service_exposures: Vec::new(),
+                forward_ports: Vec::new(),
             }),
         )
         .await
@@ -8664,6 +8941,7 @@ mod tests {
                 await_main_process_attachment: false,
                 workload_template: String::new(),
                 service_exposures: Vec::new(),
+                forward_ports: Vec::new(),
             }),
         )
         .await
@@ -8708,6 +8986,7 @@ mod tests {
                     await_main_process_attachment: false,
                     workload_template: String::new(),
                     service_exposures: Vec::new(),
+                    forward_ports: Vec::new(),
                 }),
             )
             .await
@@ -9368,6 +9647,7 @@ mod tests {
                 workload_template: "gpu-kata".to_string(),
                 await_main_process_attachment: false,
                 service_exposures: Vec::new(),
+                forward_ports: Vec::new(),
             }),
         )
         .await
@@ -9457,6 +9737,7 @@ mod tests {
                 workload_template: "default-image".to_string(),
                 await_main_process_attachment: false,
                 service_exposures: Vec::new(),
+                forward_ports: Vec::new(),
             }),
         )
         .await
@@ -9511,6 +9792,7 @@ mod tests {
                 workload_template: "default-gpu".to_string(),
                 await_main_process_attachment: false,
                 service_exposures: Vec::new(),
+                forward_ports: Vec::new(),
             }),
         )
         .await
@@ -9552,6 +9834,7 @@ mod tests {
                 workload_template: "corrupt-template".to_string(),
                 await_main_process_attachment: false,
                 service_exposures: Vec::new(),
+                forward_ports: Vec::new(),
             }),
         )
         .await
@@ -9594,6 +9877,7 @@ mod tests {
                 workload_template: "gpu-kata".to_string(),
                 await_main_process_attachment: false,
                 service_exposures: Vec::new(),
+                forward_ports: Vec::new(),
             }),
         )
         .await
@@ -9621,6 +9905,7 @@ mod tests {
                 workload_template: "Invalid_Template_Name".to_string(),
                 await_main_process_attachment: false,
                 service_exposures: Vec::new(),
+                forward_ports: Vec::new(),
             }),
         )
         .await
@@ -9651,6 +9936,7 @@ mod tests {
                 workload_template: "missing-template".to_string(),
                 await_main_process_attachment: false,
                 service_exposures: Vec::new(),
+                forward_ports: Vec::new(),
             }),
         )
         .await
@@ -9681,6 +9967,7 @@ mod tests {
                 workload_template: String::new(),
                 await_main_process_attachment: false,
                 service_exposures: Vec::new(),
+                forward_ports: Vec::new(),
             }),
         )
         .await

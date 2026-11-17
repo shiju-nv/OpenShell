@@ -10,7 +10,7 @@ use crate::paths::{create_dir_restricted, xdg_config_dir};
 use crate::ssh_host_key::HostKeyCheck;
 use miette::{IntoDiagnostic, Result, WrapErr};
 use std::borrow::Cow;
-use std::net::TcpListener;
+use std::net::ToSocketAddrs;
 use std::path::{Component, PathBuf};
 use std::process::Command;
 
@@ -751,9 +751,25 @@ impl std::fmt::Display for ForwardSpec {
 pub fn check_port_available(spec: &ForwardSpec) -> Result<()> {
     let port = spec.port;
 
-    // Fast path: try binding on the requested address.  If this fails, the
-    // port is definitely taken on this address family.
-    let bind_ok = TcpListener::bind((spec.bind_addr.as_str(), port)).is_ok();
+    // Probe local availability before sandbox creation without opening a listener.
+    let bind_ok = (spec.bind_addr.as_str(), port)
+        .to_socket_addrs()
+        .is_ok_and(|mut addrs| {
+            addrs.any(|addr| {
+                let socket = if addr.is_ipv4() {
+                    tokio::net::TcpSocket::new_v4()
+                } else {
+                    tokio::net::TcpSocket::new_v6()
+                };
+                socket
+                    .and_then(|socket| {
+                        #[cfg(not(windows))]
+                        socket.set_reuseaddr(true)?;
+                        socket.bind(addr)
+                    })
+                    .is_ok()
+            })
+        });
 
     // Also ask the OS whether *any* process is listening on this port,
     // regardless of address family.  This catches situations where e.g. a
@@ -1129,6 +1145,7 @@ mod tests {
     use super::*;
     use crate::ssh_host_key::KnownHostsPin;
     use crate::test_environment::Environment;
+    use std::net::TcpListener;
 
     #[test]
     fn direct_ssh_requires_one_explicit_capability_value() {
@@ -1554,7 +1571,7 @@ mod tests {
     }
 
     #[test]
-    fn check_port_available_free_port() {
+    fn local_forward_accepts_a_released_port() {
         // Bind to port 0 to get an OS-assigned free port, then drop the
         // listener so the port is released before we test it. On busy CI
         // hosts, another process can claim that single ephemeral port before
@@ -1581,42 +1598,20 @@ mod tests {
     }
 
     #[test]
-    fn check_port_available_occupied_port() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        // Keep the listener alive so the port stays occupied.
-
-        let result = check_port_available(&ForwardSpec::new(port));
-        assert!(result.is_err());
-        let msg = result.unwrap_err().to_string();
-        assert!(
-            msg.contains("already in use"),
-            "expected 'already in use' in error message, got: {msg}"
-        );
-    }
-
-    #[cfg(not(target_os = "windows"))]
-    #[test]
-    fn check_port_available_occupied_ipv6_wildcard() {
-        // Bind on [::]:0 (IPv6 wildcard) — this simulates a server like
-        // `python3 -m http.server` which listens on [::] by default.  The
-        // IPv4-only TcpListener::bind("127.0.0.1", port) might succeed, but
-        // lsof should detect the listener and the check should still fail.
-        let Ok(listener) = TcpListener::bind("[::]:0") else {
-            return; // IPv6 not available, skip
-        };
-        let port = listener.local_addr().unwrap().port();
-
-        let result = check_port_available(&ForwardSpec::new(port));
-        assert!(
-            result.is_err(),
-            "expected error for IPv6-occupied port {port}"
-        );
-        let msg = result.unwrap_err().to_string();
-        assert!(
-            msg.contains("already in use"),
-            "expected 'already in use' in error message, got: {msg}"
-        );
+    fn local_forward_rejects_ports_already_in_use() {
+        let ipv4 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let listeners = std::iter::once(ipv4);
+        // An IPv6 wildcard listener can also occupy the requested IPv4 port.
+        #[cfg(not(target_os = "windows"))]
+        let listeners = listeners.chain(TcpListener::bind("[::]:0").ok());
+        for listener in listeners {
+            let address = listener.local_addr().unwrap();
+            let error = check_port_available(&ForwardSpec::new(address.port())).unwrap_err();
+            assert!(
+                error.to_string().contains("already in use"),
+                "{address}: {error}"
+            );
+        }
     }
 
     #[test]

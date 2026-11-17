@@ -1225,6 +1225,11 @@ pub async fn sandbox_create(
         )),
         await_main_process_attachment,
         workload_template: template.unwrap_or_default().to_string(),
+        forward_ports: forward
+            .as_ref()
+            .map(|spec| u32::from(spec.port))
+            .into_iter()
+            .collect(),
         service_exposures: expose
             .map(|target_port| SandboxServiceExposure {
                 service: String::new(),
@@ -2227,6 +2232,17 @@ where
     println!("  {} {}", "Id:".dimmed(), id);
     println!("  {} {}", "Name:".dimmed(), name);
     println!("  {} {}", "Phase:".dimmed(), phase_name(sandbox.phase()));
+    println!(
+        "  {} {}",
+        "Service ports:".dimmed(),
+        service_port_summary(
+            sandbox
+                .status
+                .as_ref()
+                .and_then(|s| s.ingress_admission.as_ref())
+        ),
+    );
+
     if let Some(status) = sandbox.status.as_ref() {
         for condition in &status.conditions {
             if matches!(
@@ -2708,8 +2724,12 @@ pub async fn service_forward_tcp(
     let (bind_addr, bind_port) = parse_tcp_forward_spec(local, target_port)?;
     let mut client = grpc_client(server, tls).await?;
 
-    let mut replica = fetch_ready_sandbox_for_forward(&mut client, name, workspace).await?;
+    let (mut replica, scope) =
+        fetch_ready_sandbox_for_forward(&mut client, name, workspace, target_port).await?;
 
+    if scope == openshell_core::proto::IngressScope::SharedHostLoopback {
+        eprintln!("Target is an admitted shared-host loopback service.");
+    }
     let listener = tokio::net::TcpListener::bind((bind_addr.as_str(), bind_port))
         .await
         .into_diagnostic()
@@ -2742,7 +2762,12 @@ pub async fn service_forward_tcp(
             }
 
             _ = health_check.tick() => {
-                replica = fetch_ready_sandbox_for_forward(&mut client, name, workspace).await?;
+                let (owner, current_scope) =
+                    fetch_ready_sandbox_for_forward(&mut client, name, workspace, target_port).await?;
+                if current_scope != scope {
+                    return Err(miette::miette!("sandbox ingress scope changed to {}; restart the service forward", ingress_scope_name(current_scope as i32)));
+                }
+                replica = owner;
             }
 
             accepted = listener.accept() => {
@@ -2813,7 +2838,11 @@ async fn fetch_ready_sandbox_for_forward(
     client: &mut GrpcClient,
     name: &str,
     workspace: &str,
-) -> Result<Option<AsciiMetadataValue>> {
+    target_port: u16,
+) -> Result<(
+    Option<AsciiMetadataValue>,
+    openshell_core::proto::IngressScope,
+)> {
     let response = match client
         .get_sandbox(with_owner_hint(GetSandboxRequest {
             name: name.to_string(),
@@ -2846,7 +2875,17 @@ async fn fetch_ready_sandbox_for_forward(
         ));
     }
 
-    Ok(replica)
+    let scope = openshell_core::ingress::IngressAdmission::from_status(
+        sandbox
+            .status
+            .as_ref()
+            .and_then(|status| status.ingress_admission.as_ref()),
+        false,
+    )
+    .and_then(|admission| admission.admit_port(u32::from(target_port)))
+    .map_err(|error| miette::miette!("{error}"))?;
+
+    Ok((replica, scope))
 }
 
 #[derive(Debug)]
@@ -3551,6 +3590,44 @@ fn configuration_failure_message(sandbox: &Sandbox) -> Option<&str> {
         .filter(|message| !message.is_empty())
 }
 
+fn ingress_scope_name(scope: i32) -> &'static str {
+    use openshell_core::proto::IngressScope;
+    match IngressScope::try_from(scope) {
+        Ok(IngressScope::IsolatedLoopback) => "isolated_loopback",
+        Ok(IngressScope::SharedHostLoopback) => "shared_host_loopback",
+        Ok(IngressScope::Unsupported) => "unsupported",
+        Ok(IngressScope::Unspecified) | Err(_) => "unknown",
+    }
+}
+
+fn service_port_summary(
+    admission: Option<&openshell_core::proto::SandboxIngressAdmission>,
+) -> String {
+    use openshell_core::proto::IngressScope;
+    let Some(admission) = admission else {
+        return "unknown (legacy forwarding)".into();
+    };
+    let target = match IngressScope::try_from(admission.scope) {
+        Ok(IngressScope::IsolatedLoopback) => "sandbox loopback",
+        Ok(IngressScope::SharedHostLoopback) => "shared host loopback",
+        Ok(IngressScope::Unsupported) => return "unsupported".into(),
+        Ok(IngressScope::Unspecified) | Err(_) => return "unavailable".into(),
+    };
+    let ports = if admission.all_ports {
+        "all".into()
+    } else if admission.ports.is_empty() {
+        "none".into()
+    } else {
+        admission
+            .ports
+            .iter()
+            .map(u32::to_string)
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    format!("{ports} ({target})")
+}
+
 fn sandbox_to_json(sandbox: &Sandbox) -> serde_json::Value {
     use openshell_core::proto::ConfigurationAdmissionState;
 
@@ -3662,6 +3739,11 @@ fn sandbox_to_json(sandbox: &Sandbox) -> serde_json::Value {
         "conditions": conditions,
         "endpoint_statuses": endpoint_statuses,
         "last_token_grant_failure": last_token_grant_failure,
+        "ingress_admission": sandbox.status.as_ref().and_then(|status| status.ingress_admission.as_ref()).map(|ingress| serde_json::json!({
+            "scope": ingress_scope_name(ingress.scope),
+            "all_ports": ingress.all_ports,
+            "ports": ingress.ports,
+        })),
         "configuration_admission": admission,
         "provisioning": provisioning,
         "created_from_workload_template": created_from_workload_template,
@@ -9910,6 +9992,49 @@ mod tests {
             .error
             .clear();
         assert_eq!(super::configuration_failure_message(&sandbox), None);
+        assert!(super::sandbox_to_json(&sandbox)["ingress_admission"].is_null());
+        let mut admission = openshell_core::proto::SandboxIngressAdmission::default();
+        assert_eq!(super::service_port_summary(Some(&admission)), "unavailable");
+        admission.scope = openshell_core::proto::IngressScope::SharedHostLoopback as i32;
+        assert_eq!(
+            super::service_port_summary(Some(&admission)),
+            "none (shared host loopback)"
+        );
+        admission.ports.push(8080);
+        assert_eq!(
+            super::service_port_summary(Some(&admission)),
+            "8080 (shared host loopback)"
+        );
+        for (scope, expected) in [
+            (
+                openshell_core::proto::IngressScope::IsolatedLoopback as i32,
+                "isolated_loopback",
+            ),
+            (
+                openshell_core::proto::IngressScope::SharedHostLoopback as i32,
+                "shared_host_loopback",
+            ),
+            (
+                openshell_core::proto::IngressScope::Unsupported as i32,
+                "unsupported",
+            ),
+            (0, "unknown"),
+            (99, "unknown"),
+        ] {
+            sandbox.status.as_mut().unwrap().ingress_admission =
+                Some(openshell_core::proto::SandboxIngressAdmission {
+                    scope,
+                    ports: vec![8080],
+                    all_ports: false,
+                });
+            let output = super::sandbox_to_json(&sandbox);
+            assert_eq!(output["ingress_admission"]["scope"], expected);
+            assert_eq!(
+                output["ingress_admission"]["ports"],
+                serde_json::json!([8080])
+            );
+            assert_eq!(output["ingress_admission"]["all_ports"], false);
+        }
     }
 
     #[test]

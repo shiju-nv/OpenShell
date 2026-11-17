@@ -17,6 +17,27 @@ import "datamodel.proto";
 // - Public sandbox resource types live in `openshell.proto`.
 // - Internal compute-driver sandbox observation types live in `compute_driver.proto`.
 
+// Where service forwards connect and which target ports the driver allows.
+message SandboxIngressAdmission {
+  IngressScope scope = 1;
+  // Allows every target port. Leave ports empty when true.
+  bool all_ports = 2;
+  // Unique TCP ports from 1 to 65535. An empty list with all_ports false allows none.
+  repeated uint32 ports = 3;
+}
+
+// Identifies whose loopback a forwarded connection reaches.
+enum IngressScope {
+  // The gateway has no saved decision for this sandbox. Forwarding is unavailable.
+  INGRESS_SCOPE_UNSPECIFIED = 0;
+  // The backend cannot forward service connections. It must allow no ports.
+  INGRESS_SCOPE_UNSUPPORTED = 1;
+  // A service inside the sandbox's network.
+  INGRESS_SCOPE_ISOLATED_LOOPBACK = 2;
+  // A service on the compute host's loopback that the operator allowed.
+  INGRESS_SCOPE_SHARED_HOST_LOOPBACK = 3;
+}
+
 // Sandbox security policy configuration.
 message SandboxPolicy {
   // Policy version.

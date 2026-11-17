@@ -323,6 +323,8 @@ pub struct SandboxSpec {
     pub tty: bool,
     /// Loopback HTTP services to expose when the sandbox is created.
     pub service_exposures: Vec<ServiceExposure>,
+    /// Target ports the gateway checks before creating the sandbox.
+    pub forward_ports: Vec<u16>,
     /// Restart behavior after the canonical main process exits.
     pub restart_policy: SandboxRestartPolicy,
 }
@@ -374,6 +376,8 @@ pub struct SandboxTemplateCreateSpec {
     pub tty: bool,
     /// Loopback HTTP services to expose when the sandbox is created.
     pub service_exposures: Vec<ServiceExposure>,
+    /// Target ports the gateway checks before creating the sandbox.
+    pub forward_ports: Vec<u16>,
     /// Create-time sandbox policy. The named workload template supplies runtime
     /// workload fields; policy remains part of the sandbox's governance spec.
     pub policy: Option<proto::SandboxPolicy>,
@@ -415,6 +419,8 @@ pub struct SandboxTemplateListOptions {
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub struct SandboxRef {
+    /// Service ports the driver allows. Legacy forwarding leaves this field empty.
+    pub ingress_admission: Option<proto::SandboxIngressAdmission>,
     pub id: String,
     pub name: String,
     pub workspace: String,
@@ -474,6 +480,7 @@ impl SandboxRef {
             });
         let meta = sandbox.metadata.unwrap_or_default();
         Self {
+            ingress_admission: sandbox.status.and_then(|status| status.ingress_admission),
             id: meta.id,
             name: meta.name,
             workspace: meta.workspace,

@@ -733,6 +733,23 @@ async fn proxy_to_endpoint(
         return Err(err);
     }
 
+    if state
+        .compute
+        .admit_ingress_port(&sandbox, endpoint.target_port)
+        .is_err()
+    {
+        let err = ServiceRouteError::endpoint_unavailable();
+        emit_service_http_failure(
+            &state,
+            &req,
+            &sandbox_name,
+            &service_name,
+            Some(&endpoint),
+            &err,
+        );
+        return Err(err);
+    }
+
     let websocket_upgrade = is_websocket_upgrade(&req);
     let downstream_upgrade = websocket_upgrade.then(|| hyper::upgrade::on(&mut req));
 
@@ -2422,19 +2439,53 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn pool_hands_back_a_ready_upstream() {
-        let pool = ServiceUpstreamPool::default();
-        let (sender, _sandbox) = test_upstream().await;
-
-        pool.put("ep-a|8080", sender);
-
-        assert!(
-            pool.take("ep-a|8080").is_some(),
-            "put upstream should be reusable"
+    async fn denied_service_port_leaves_the_pooled_connection_available() {
+        use openshell_core::proto::{IngressScope, SandboxIngressAdmission};
+        let state = crate::grpc::test_support::test_server_state().await;
+        let endpoint = endpoint();
+        let mut sandbox = Sandbox {
+            metadata: Some(openshell_core::proto::datamodel::v1::ObjectMeta {
+                id: endpoint.sandbox_id.clone(),
+                name: endpoint.sandbox.clone(),
+                workspace: "default".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        sandbox.set_phase(SandboxPhase::Ready as i32);
+        sandbox.status.as_mut().unwrap().ingress_admission = Some(SandboxIngressAdmission {
+            scope: IngressScope::SharedHostLoopback as i32,
+            all_ports: false,
+            ports: vec![9090],
+        });
+        state.store.put_message(&sandbox).await.unwrap();
+        state.store.put_message(&endpoint).await.unwrap();
+        let key = upstream_pool_key(endpoint.object_id(), 8080);
+        let (sender, _peer) = test_upstream().await;
+        state.service_upstreams.put(&key, sender);
+        let result = tokio::time::timeout(
+            Duration::from_millis(250),
+            proxy_to_endpoint(
+                state.clone(),
+                Request::builder().uri("/").body(Body::empty()).unwrap(),
+                "default",
+                endpoint.sandbox,
+                endpoint.name,
+            ),
+        )
+        .await
+        .expect("an unadmitted route must reject before pooled I/O");
+        assert_eq!(
+            result.unwrap_err().reason,
+            ServiceRouteError::endpoint_unavailable().reason
         );
         assert!(
-            pool.take("ep-a|8080").is_none(),
-            "an upstream in use must not be handed out twice"
+            state.service_upstreams.take(&key).is_some(),
+            "admission must precede taking any pooled connection"
+        );
+        assert!(
+            state.service_upstreams.take(&key).is_none(),
+            "a pooled connection can only be checked out once"
         );
     }
 

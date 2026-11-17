@@ -348,6 +348,7 @@ impl compute_driver_server::ComputeDriver for DriverService {
             [
                 extension_protocol::COMPUTE_LAUNCH_AUTHENTICATION.into(),
                 extension_protocol::COMPUTE_ISOLATION_BACKEND.into(),
+                extension_protocol::COMPUTE_INGRESS_ADMISSION.into(),
             ],
         );
         extension
@@ -384,7 +385,9 @@ impl compute_driver_server::ComputeDriver for DriverService {
                 .as_ref()
                 .ok_or_else(|| Status::invalid_argument("sandbox required"))?,
         )?;
-        Ok(Response::new(ValidateSandboxCreateResponse {}))
+        Ok(Response::new(ValidateSandboxCreateResponse {
+            ingress_admission: Some(openshell_core::proto::SandboxIngressAdmission::UNSUPPORTED),
+        }))
     }
     async fn create_sandbox(
         &self,

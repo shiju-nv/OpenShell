@@ -39,6 +39,11 @@ accept an operator-selected `IsolationBackendRegistration`, including its Unix,
 TCP, or vsock endpoint. The driver provisions the resource and delivers the
 backend's trusted launch metadata to the supervisor.
 
+Drivers that advertise `openshell.compute.ingress-admission` return the allowed
+ports and loopback destination from `ValidateSandboxCreate`. The gateway checks
+TCP and HTTP routes. The isolation backend checks each SSH forwarding target
+because the gateway carries an encrypted SSH session.
+
 ## Who Owns What
 
 | Component | Owns |

@@ -324,7 +324,7 @@ pub struct CreateSandboxForm {
     /// When the create animation started (for pacman timing).
     pub anim_start: Option<Instant>,
     /// Buffered create result — held until min display time elapses.
-    pub create_result: Option<Result<openshell_core::ssh_handoff::SshTarget, String>>,
+    pub create_result: Option<Result<crate::CreatedSandbox, String>>,
 }
 
 // ---------------------------------------------------------------------------
@@ -720,8 +720,6 @@ pub struct App {
     // Create sandbox modal
     pub create_form: Option<CreateSandboxForm>,
     pub pending_create_sandbox: bool,
-    /// Forward specs to apply after sandbox creation completes.
-    pub pending_forward_ports: Vec<openshell_core::forward::ForwardSpec>,
     /// Parsed arguments to exec via SSH after sandbox creation completes.
     pub pending_exec_command: Vec<String>,
     /// Animation ticker handle — aborted when animation stops.
@@ -1080,7 +1078,6 @@ impl App {
             policy_viewport_height: 0,
             create_form: None,
             pending_create_sandbox: false,
-            pending_forward_ports: Vec::new(),
             pending_exec_command: Vec::new(),
             anim_handle: None,
             sandbox_log_lines: Vec::new(),

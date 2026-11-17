@@ -46,9 +46,9 @@ use openshell_core::proto::compute::v1::{
     compute_driver_server::ComputeDriver, watch_sandboxes_event,
 };
 use openshell_core::proto::{
-    PlatformEvent, Sandbox, SandboxCondition, SandboxPhase, SandboxPolicy as ProtoSandboxPolicy,
-    SandboxRestartPolicy, SandboxSpec, SandboxStatus, SandboxTemplate, SandboxWorkloadTemplate,
-    ServiceEndpoint, SshSession,
+    PlatformEvent, Sandbox, SandboxCondition, SandboxIngressAdmission, SandboxPhase,
+    SandboxPolicy as ProtoSandboxPolicy, SandboxRestartPolicy, SandboxSpec, SandboxStatus,
+    SandboxTemplate, SandboxWorkloadTemplate, ServiceEndpoint, SshSession,
 };
 use openshell_core::rpc_error::{is_mutation_lock_timeout, rebuild_with_message};
 use openshell_core::telemetry::TelemetryComputeDriver;
@@ -99,6 +99,12 @@ pub type SharedComputeDriverConfigurationUpdates = Arc<
         + Send
         + Sync,
 >;
+
+fn supports_ingress_admission(capabilities: &[String]) -> bool {
+    capabilities.iter().any(|capability| {
+        capability == openshell_core::extension_protocol::COMPUTE_INGRESS_ADMISSION
+    })
+}
 
 fn supports_isolation_registration(capabilities: &[String]) -> bool {
     capabilities.iter().any(|capability| {
@@ -1116,7 +1122,7 @@ struct RemoteComputeDriver {
     client: RemoteComputeDriverClient,
     app_endpoints_client: openshell_core::proto::compute::v1::compute_driver_app_endpoints_client::ComputeDriverAppEndpointsClient<tonic::service::interceptor::InterceptedService<Channel, TraceContextInterceptor>>,
     configuration_updates_client: openshell_core::proto::compute::v1::compute_driver_configuration_updates_client::ComputeDriverConfigurationUpdatesClient<tonic::service::interceptor::InterceptedService<Channel, TraceContextInterceptor>>,
-    admission_acknowledgement: Arc<StdMutex<Option<String>>>,
+    admission_handshake: Arc<OnceLock<(String, bool)>>,
 }
 
 type RemoteComputeDriverClient = ComputeDriverClient<
@@ -1129,7 +1135,7 @@ impl RemoteComputeDriver {
             client: ComputeDriverClient::with_interceptor(channel.clone(), TraceContextInterceptor),
             app_endpoints_client: openshell_core::proto::compute::v1::compute_driver_app_endpoints_client::ComputeDriverAppEndpointsClient::with_interceptor(channel.clone(), TraceContextInterceptor),
             configuration_updates_client: openshell_core::proto::compute::v1::compute_driver_configuration_updates_client::ComputeDriverConfigurationUpdatesClient::with_interceptor(channel, TraceContextInterceptor),
-            admission_acknowledgement: Arc::new(StdMutex::new(None)),
+            admission_handshake: Arc::new(OnceLock::new()),
         }
     }
 
@@ -1138,11 +1144,9 @@ impl RemoteComputeDriver {
     }
 
     async fn verify_admission_policy(&self, external_isolation: bool) -> Result<(), Status> {
-        let expected = self
-            .admission_acknowledgement
-            .lock()
-            .map_err(|_| Status::internal("admission handshake lock poisoned"))?
-            .clone()
+        let (expected, negotiated_ingress) = self
+            .admission_handshake
+            .get()
             .ok_or_else(|| Status::failed_precondition("driver admission handshake required"))?;
         let current = self
             .client()
@@ -1160,7 +1164,16 @@ impl RemoteComputeDriver {
                 "remote compute driver no longer supports isolation backend registration; restart the gateway after upgrading the driver",
             ));
         }
-        if current.resource_admission_policy != expected {
+        let current_ingress = current
+            .extension
+            .as_ref()
+            .is_some_and(|metadata| supports_ingress_admission(&metadata.supported_capabilities));
+        if current_ingress != *negotiated_ingress {
+            return Err(Status::failed_precondition(
+                "remote compute driver ingress admission capability changed; restart the gateway to renegotiate",
+            ));
+        }
+        if &current.resource_admission_policy != expected {
             return Err(Status::failed_precondition(
                 "remote driver admission policy changed; restart gateway after configuring matching policy",
             ));
@@ -1197,10 +1210,13 @@ impl ComputeDriver for RemoteComputeDriver {
     {
         let mut client = self.client();
         let response = client.get_capabilities(request).await?;
-        self.admission_acknowledgement
-            .lock()
-            .map_err(|_| Status::internal("admission handshake lock poisoned"))?
-            .get_or_insert_with(|| response.get_ref().resource_admission_policy.clone());
+        self.admission_handshake.get_or_init(|| {
+            let capabilities = response.get_ref();
+            let ingress = capabilities.extension.as_ref().is_some_and(|metadata| {
+                supports_ingress_admission(&metadata.supported_capabilities)
+            });
+            (capabilities.resource_admission_policy.clone(), ingress)
+        });
         Ok(response)
     }
 
@@ -1918,13 +1934,51 @@ impl ComputeRuntime {
         }
     }
 
+    pub(crate) fn supports_ingress_admission(&self) -> bool {
+        supports_ingress_admission(&self.driver_info.negotiated_extension.supported_capabilities)
+    }
+
+    pub(crate) fn ingress_admission(
+        &self,
+        sandbox: &Sandbox,
+    ) -> Result<openshell_core::ingress::IngressAdmission, Status> {
+        openshell_core::ingress::IngressAdmission::from_status(
+            sandbox
+                .status
+                .as_ref()
+                .and_then(|status| status.ingress_admission.as_ref()),
+            self.supports_ingress_admission(),
+        )
+        .map_err(Status::failed_precondition)
+    }
+
+    pub(crate) fn admit_ingress_port(&self, sandbox: &Sandbox, port: u32) -> Result<(), Status> {
+        self.ingress_admission(sandbox)?
+            .admit_port(port)
+            .map(|_| ())
+            .map_err(Status::failed_precondition)
+    }
+
+    pub(crate) fn project_ingress_admission(&self, sandbox: &mut Sandbox) {
+        if self.supports_ingress_admission() {
+            // Older sandboxes can lack a saved decision even when the driver now requires one.
+            sandbox
+                .status
+                .get_or_insert_with(Default::default)
+                .ingress_admission
+                .get_or_insert_with(Default::default);
+        }
+    }
+
     pub async fn validate_sandbox_create(&self, sandbox: &Sandbox) -> Result<(), Status> {
         self.validate_sandbox_create_with_runtime_inputs(
             sandbox,
             &SandboxCreateRuntimeInputs::default(),
             false,
+            [],
         )
         .await
+        .map(|_| ())
     }
 
     pub(crate) async fn validate_sandbox_create_with_runtime_inputs(
@@ -1932,7 +1986,8 @@ impl ComputeRuntime {
         sandbox: &Sandbox,
         runtime_inputs: &SandboxCreateRuntimeInputs,
         await_main_process_attachment: bool,
-    ) -> Result<(), Status> {
+        requested_ports: impl IntoIterator<Item = u32>,
+    ) -> Result<Option<SandboxIngressAdmission>, Status> {
         self.validate_caller_driver_config(
             sandbox
                 .spec
@@ -1954,7 +2009,8 @@ impl ComputeRuntime {
             let staged = self.rootfs_tar_staging.peek(&token)?;
             set_rootfs_tar_path(&mut driver_sandbox, &staged);
         }
-        self.driver
+        let response = self
+            .driver
             .call(
                 openshell_otel::rpc::VALIDATE_SANDBOX_CREATE,
                 Some(sandbox.object_id()),
@@ -1966,8 +2022,26 @@ impl ComputeRuntime {
                         .await
                 },
             )
-            .await
-            .map(|_| ())
+            .await?
+            .into_inner();
+        let admission = if self.supports_ingress_admission() {
+            Some(response.ingress_admission.ok_or_else(|| {
+                Status::failed_precondition(
+                    "compute driver advertised service port checks but returned no decision",
+                )
+            })?)
+        } else {
+            None
+        };
+        let allowed =
+            openshell_core::ingress::IngressAdmission::from_status(admission.as_ref(), false)
+                .map_err(Status::failed_precondition)?;
+        for port in requested_ports {
+            allowed
+                .admit_port(port)
+                .map_err(|reason| Status::failed_precondition(format!("port {port}: {reason}")))?;
+        }
+        Ok(admission)
     }
 
     pub async fn create_sandbox(
@@ -2050,8 +2124,8 @@ impl ComputeRuntime {
                 launch_authentication,
                 ..Default::default()
             },
-            lifecycle_guard,
-            mutation_guard,
+            None,
+            (lifecycle_guard, mutation_guard),
         ))
         .await
     }
@@ -2075,8 +2149,8 @@ impl ComputeRuntime {
             sandbox_token,
             await_main_process_attachment,
             runtime_inputs,
-            lifecycle_guard,
-            mutation_guard,
+            None,
+            (lifecycle_guard, mutation_guard),
         ))
         .await
     }
@@ -2087,8 +2161,8 @@ impl ComputeRuntime {
         sandbox_token: Option<String>,
         await_main_process_attachment: bool,
         runtime_inputs: SandboxCreateRuntimeInputs,
-        lifecycle_guard: SandboxLifecycleGuard,
-        mutation_guard: MutationGuard,
+        validated_ingress: Option<SandboxIngressAdmission>,
+        (lifecycle_guard, mutation_guard): (SandboxLifecycleGuard, MutationGuard),
     ) -> Result<Sandbox, Status> {
         // Defend the internal create path too, before consuming a staged archive
         // or persisting the sandbox. The gRPC handler checks before driver validation.
@@ -2114,6 +2188,25 @@ impl ComputeRuntime {
             ISOLATION_BACKEND_ANNOTATION.into(),
             self.isolation_backend_name().into(),
         );
+
+        let admission = match validated_ingress {
+            None if self.supports_ingress_admission() => {
+                self.validate_sandbox_create_with_runtime_inputs(
+                    &sandbox,
+                    &runtime_inputs,
+                    await_main_process_attachment,
+                    [],
+                )
+                .await?
+            }
+            admission => admission,
+        };
+        if admission.is_some() || sandbox.status.is_some() {
+            sandbox
+                .status
+                .get_or_insert_with(Default::default)
+                .ingress_admission = admission;
+        }
 
         // Strip the staging token from the public sandbox before anything
         // persists it: the object store copy is readable by every member of the
@@ -8279,6 +8372,7 @@ fn public_status_from_driver(
         next_restart_time: None,
         main_process_started_time: None,
         last_token_grant_failure: None,
+        ingress_admission: None,
     }
 }
 
@@ -8435,6 +8529,9 @@ fn apply_driver_snapshot(
             .configuration_admission
             .clone_from(&current_status.configuration_admission);
         status.configuration_activated = current_status.configuration_activated;
+        status
+            .ingress_admission
+            .clone_from(&current_status.ingress_admission);
         status.provisioning.clone_from(&current_status.provisioning);
     }
     if old_phase != phase {
@@ -9176,7 +9273,7 @@ impl ComputeDriver for NoopTestDriver {
         Status,
     > {
         Ok(tonic::Response::new(
-            openshell_core::proto::compute::v1::ValidateSandboxCreateResponse {},
+            openshell_core::proto::compute::v1::ValidateSandboxCreateResponse::default(),
         ))
     }
 
@@ -10075,7 +10172,9 @@ mod tests {
                 .lock()
                 .expect("validated sandbox observation lock poisoned")
                 .push(request.into_inner().sandbox.expect("validation sandbox"));
-            Ok(tonic::Response::new(ValidateSandboxCreateResponse {}))
+            Ok(tonic::Response::new(
+                ValidateSandboxCreateResponse::default(),
+            ))
         }
 
         async fn get_sandbox(
@@ -10626,7 +10725,9 @@ mod tests {
             &self,
             _request: Request<ValidateSandboxCreateRequest>,
         ) -> Result<tonic::Response<ValidateSandboxCreateResponse>, Status> {
-            Ok(tonic::Response::new(ValidateSandboxCreateResponse {}))
+            Ok(tonic::Response::new(
+                ValidateSandboxCreateResponse::default(),
+            ))
         }
 
         async fn get_sandbox(
@@ -11037,7 +11138,12 @@ mod tests {
             });
             let inputs = SandboxCreateRuntimeInputs::default();
             runtime
-                .validate_sandbox_create_with_runtime_inputs(&sandbox, &inputs, attachment_expected)
+                .validate_sandbox_create_with_runtime_inputs(
+                    &sandbox,
+                    &inputs,
+                    attachment_expected,
+                    [],
+                )
                 .await
                 .expect("preflight");
             runtime
@@ -17584,59 +17690,78 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn apply_sandbox_update_without_status_preserves_existing_status() {
-        let runtime = test_runtime(Arc::new(TestDriver::default())).await;
-        let mut sandbox = sandbox_record("sb-1", "sandbox-a", SandboxPhase::Ready);
-        sandbox.status = Some(SandboxStatus {
-            conditions: vec![SandboxCondition {
-                r#type: "Ready".to_string(),
-                status: "True".to_string(),
-                reason: "DependenciesReady".to_string(),
-                message: "Pod is Ready".to_string(),
-                transition_time: None,
-            }],
-            current_policy_version: 7,
-            ..Default::default()
-        });
-        sandbox.set_phase(SandboxPhase::Ready as i32);
-        runtime.store.put_message(&sandbox).await.unwrap();
+    async fn driver_updates_preserve_gateway_owned_sandbox_status() {
+        for observed_status in [
+            None,
+            Some(make_driver_status(DriverCondition {
+                status: "True".into(),
+                ..make_driver_condition("DependenciesReady", "Pod is Ready")
+            })),
+        ] {
+            let mut runtime = test_runtime(Arc::new(TestDriver::default())).await;
+            runtime.driver_info.driver_reports_runtime_readiness = true;
+            let mut sandbox = sandbox_record("sb-1", "sandbox-a", SandboxPhase::Ready);
+            sandbox.status = Some(SandboxStatus {
+                conditions: vec![SandboxCondition {
+                    r#type: "Ready".to_string(),
+                    status: "True".to_string(),
+                    reason: "DependenciesReady".to_string(),
+                    message: "Pod is Ready".to_string(),
+                    transition_time: None,
+                }],
+                current_policy_version: 7,
+                ..Default::default()
+            });
+            sandbox.set_phase(SandboxPhase::Ready as i32);
+            let ingress = SandboxIngressAdmission {
+                scope: openshell_core::proto::IngressScope::SharedHostLoopback as i32,
+                all_ports: false,
+                ports: vec![8080],
+            };
+            sandbox.status.as_mut().unwrap().ingress_admission = Some(ingress.clone());
+            runtime.store.put_message(&sandbox).await.unwrap();
 
-        runtime
-            .apply_sandbox_update(DriverSandbox {
-                id: "sb-1".to_string(),
-                name: "sandbox-a".to_string(),
-                namespace: "default".to_string(),
-                spec: None,
-                status: None,
-                workspace: "default".to_string(),
-            })
-            .await
-            .unwrap();
+            runtime
+                .apply_sandbox_update(DriverSandbox {
+                    id: "sb-1".to_string(),
+                    name: "sandbox-a".to_string(),
+                    namespace: "default".to_string(),
+                    spec: None,
+                    status: observed_status,
+                    workspace: "default".to_string(),
+                })
+                .await
+                .unwrap();
 
-        let stored = runtime
-            .store
-            .get_message::<Sandbox>("sb-1")
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            SandboxPhase::try_from(stored.phase()).unwrap(),
-            SandboxPhase::Ready
-        );
-        assert_eq!(stored.current_policy_version(), 7);
-        let ready = stored
-            .status
-            .as_ref()
-            .and_then(|status| {
-                status
-                    .conditions
-                    .iter()
-                    .find(|condition| condition.r#type == "Ready")
-            })
-            .unwrap();
-        assert_eq!(ready.status, "True");
-        assert_eq!(ready.reason, "DependenciesReady");
-        assert_eq!(ready.message, "Pod is Ready");
+            let stored = runtime
+                .store
+                .get_message::<Sandbox>("sb-1")
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                SandboxPhase::try_from(stored.phase()).unwrap(),
+                SandboxPhase::Ready
+            );
+            assert_eq!(stored.current_policy_version(), 7);
+            assert_eq!(
+                stored.status.as_ref().unwrap().ingress_admission.as_ref(),
+                Some(&ingress)
+            );
+            let ready = stored
+                .status
+                .as_ref()
+                .and_then(|status| {
+                    status
+                        .conditions
+                        .iter()
+                        .find(|condition| condition.r#type == "Ready")
+                })
+                .unwrap();
+            assert_eq!(ready.status, "True");
+            assert_eq!(ready.reason, "DependenciesReady");
+            assert_eq!(ready.message, "Pod is Ready");
+        }
     }
 
     #[tokio::test]
@@ -20103,59 +20228,71 @@ endpoint = { kind = "unix", socket_path = "/run/agent-substrate/isolation.sock" 
 
     #[tokio::test]
     #[cfg(unix)]
-    async fn remote_compute_driver_rejects_policy_changes_before_forwarding() {
+    async fn changed_driver_port_support_or_resource_policy_blocks_mutations() {
         use crate::test_support::{FakeComputeDriver, FakeComputeDriverCall};
-        let dir = tempfile::tempdir().unwrap();
-        let socket_path = dir.path().join("admission.sock");
-        let driver = FakeComputeDriver::new();
-        let _server = driver.serve_uds(&socket_path).unwrap();
-        let endpoint = connect_remote_compute_driver("external-test", &socket_path)
-            .await
-            .unwrap();
-        let remote = RemoteComputeDriver::new(endpoint.channel);
-        remote
-            .get_capabilities(Request::new(GetCapabilitiesRequest {
-                gateway: Some(gateway_metadata(ExtensionFamily::Compute)),
-            }))
-            .await
-            .unwrap();
-        driver.set_admission_acknowledgement(String::new());
-        driver.clear_calls();
-        let sandbox = DriverSandbox::default();
-        let status = remote
-            .validate_sandbox_create(Request::new(ValidateSandboxCreateRequest {
-                sandbox: Some(sandbox.clone()),
-            }))
-            .await
-            .unwrap_err();
-        assert_eq!(status.code(), Code::FailedPrecondition);
-        assert!(
+        for (initial_ingress, current_ingress) in [(true, true), (true, false), (false, true)] {
+            let dir = tempfile::tempdir().unwrap();
+            let socket_path = dir.path().join("admission.sock");
+            let driver = FakeComputeDriver::new();
+            driver.set_validate_create_response(
+                initial_ingress.then(ValidateSandboxCreateResponse::default),
+            );
+            let _server = driver.serve_uds(&socket_path).unwrap();
+            let endpoint = connect_remote_compute_driver("external-test", &socket_path)
+                .await
+                .unwrap();
+            let remote = RemoteComputeDriver::new(endpoint.channel);
             remote
-                .create_sandbox(Request::new(CreateSandboxRequest {
-                    sandbox: Some(sandbox)
+                .get_capabilities(Request::new(GetCapabilitiesRequest {
+                    gateway: Some(gateway_metadata(ExtensionFamily::Compute)),
                 }))
                 .await
-                .is_err()
-        );
-        assert!(
-            remote
-                .start_sandbox(Request::new(StartSandboxRequest::default()))
+                .unwrap();
+            if initial_ingress == current_ingress {
+                driver.set_admission_acknowledgement(String::new());
+            } else {
+                driver.set_validate_create_response(
+                    current_ingress.then(ValidateSandboxCreateResponse::default),
+                );
+            }
+            driver.clear_calls();
+            let sandbox = DriverSandbox::default();
+            let status = remote
+                .validate_sandbox_create(Request::new(ValidateSandboxCreateRequest {
+                    sandbox: Some(sandbox.clone()),
+                }))
                 .await
-                .is_err()
-        );
-        let status = openshell_core::compute::ComputeDriver::update_sandbox_configuration(
-            &remote,
-            Request::new(
-                openshell_core::proto::compute::v1::UpdateSandboxConfigurationRequest::default(),
-            ),
-        )
-        .await
-        .unwrap_err();
-        assert_eq!(status.code(), Code::FailedPrecondition);
-        assert_eq!(
-            driver.calls(),
-            vec![FakeComputeDriverCall::GetCapabilities; 4]
-        );
+                .unwrap_err();
+            assert_eq!(status.code(), Code::FailedPrecondition);
+            assert!(
+                remote
+                    .create_sandbox(Request::new(CreateSandboxRequest {
+                        sandbox: Some(sandbox)
+                    }))
+                    .await
+                    .is_err()
+            );
+            assert!(
+                remote
+                    .start_sandbox(Request::new(StartSandboxRequest::default()))
+                    .await
+                    .is_err()
+            );
+            let status = openshell_core::compute::ComputeDriver::update_sandbox_configuration(
+                &remote,
+                Request::new(
+                    openshell_core::proto::compute::v1::UpdateSandboxConfigurationRequest::default(
+                    ),
+                ),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(status.code(), Code::FailedPrecondition);
+            assert_eq!(
+                driver.calls(),
+                vec![FakeComputeDriverCall::GetCapabilities; 4]
+            );
+        }
     }
 
     #[tokio::test]

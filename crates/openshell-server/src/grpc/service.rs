@@ -132,6 +132,7 @@ pub(super) async fn expose_service_endpoint(
         })
         .ok_or_else(|| Status::not_found("sandbox removed"))?;
     let sandbox = &current;
+    state.compute.admit_ingress_port(sandbox, target_port)?;
     let sandbox_name = sandbox.object_name();
 
     let now = crate::persistence::current_time_ms();
@@ -454,6 +455,10 @@ pub(super) fn configured_app_routes_from_endpoints(
     if !state.config.supervisor_app_listener.enabled {
         return Ok(Vec::new());
     }
+    let Ok(admission) = state.compute.ingress_admission(sandbox) else {
+        // Withhold routes while continuing to deliver the sandbox's policy.
+        return Ok(Vec::new());
+    };
     let mut service_routes: Vec<_> = endpoints
         .into_iter()
         .filter(|ep| {
@@ -463,6 +468,7 @@ pub(super) fn configured_app_routes_from_endpoints(
                     .metadata
                     .as_ref()
                     .is_none_or(|m| m.deletion_time.is_none())
+                && admission.admit_port(ep.target_port).is_ok()
         })
         .map(|ep| {
             Ok(openshell_core::proto::SandboxServiceRoute {
@@ -902,16 +908,30 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        let sandbox = state
+        let mut sandbox = state
             .store
             .get_message::<Sandbox>(&stored.sandbox_id)
             .await
             .unwrap()
             .unwrap();
-        let routes = configured_app_routes_from_endpoints(&state, &sandbox, vec![stored]).unwrap();
+        let routes =
+            configured_app_routes_from_endpoints(&state, &sandbox, vec![stored.clone()]).unwrap();
         assert_eq!(
             routes[0].backend_http_version,
             ServiceBackendHttpVersion::Http2 as i32
+        );
+
+        // A retained endpoint may predate the sandbox's current ingress contract.
+        sandbox.status.as_mut().unwrap().ingress_admission =
+            Some(openshell_core::proto::SandboxIngressAdmission {
+                scope: openshell_core::proto::IngressScope::IsolatedLoopback as i32,
+                ports: vec![8080],
+                all_ports: false,
+            });
+        assert!(
+            configured_app_routes_from_endpoints(&state, &sandbox, vec![stored])
+                .unwrap()
+                .is_empty()
         );
     }
 

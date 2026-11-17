@@ -1,14 +1,13 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Compile-time source-compatibility fixture for the v0.1.5 public status shape.
+//! Checks the full raw `SandboxStatus` literal for the next minor release.
 
 use openshell_sdk::raw::proto::SandboxStatus;
 
 #[test]
-fn baseline_exhaustive_sandbox_status_literal_still_compiles() {
-    // Intentionally no `..Default::default()`: adding even an optional public
-    // field breaks existing downstream Rust exhaustive struct literals.
+fn sandbox_status_supports_an_exhaustive_rust_literal() {
+    // List every field so a schema change fails to compile here.
     let status = SandboxStatus {
         agent_pod: String::new(),
         agent_fd: String::new(),
@@ -26,6 +25,7 @@ fn baseline_exhaustive_sandbox_status_literal_still_compiles() {
         next_restart_time: None,
         main_process_started_time: None,
         last_token_grant_failure: None,
+        ingress_admission: None,
     };
     assert_eq!(status, SandboxStatus::default());
 }

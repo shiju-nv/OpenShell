@@ -449,7 +449,11 @@ message ValidateSandboxCreateRequest {
   DriverSandbox sandbox = 1;
 }
 
-message ValidateSandboxCreateResponse {}
+message ValidateSandboxCreateResponse {
+  // Drivers advertising openshell.compute.ingress-admission must return a concrete
+  // scope and the ports their configuration allows for this sandbox's lifetime.
+  openshell.sandbox.v1.SandboxIngressAdmission ingress_admission = 1;
+}
 
 message GetSandboxRequest {
   // Stable sandbox ID stored by the gateway.

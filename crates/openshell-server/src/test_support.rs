@@ -167,6 +167,7 @@ pub struct FakeComputeDriver {
 #[derive(Debug)]
 struct FakeComputeDriverState {
     capabilities: GetCapabilitiesResponse,
+    validate_create_response: Option<ValidateSandboxCreateResponse>,
     sandboxes: HashMap<String, DriverSandbox>,
     calls: Vec<FakeComputeDriverCall>,
     traceparents: Vec<String>,
@@ -189,10 +190,16 @@ impl FakeComputeDriver {
         self
     }
 
+    /// Configuring a validation reply also advertises the driver's service-port capability.
+    pub fn set_validate_create_response(&self, response: Option<ValidateSandboxCreateResponse>) {
+        self.with_state(|state| state.validate_create_response = response);
+    }
+
     #[must_use]
     pub fn new() -> Self {
         Self {
             state: Arc::new(Mutex::new(FakeComputeDriverState {
+                validate_create_response: None,
                 capabilities: GetCapabilitiesResponse {
                     resource_admission_policy:
                         openshell_core::resource_admission::DriverAdmissionConfig::default()
@@ -446,7 +453,15 @@ impl ComputeDriver for FakeComputeDriver {
         self.record_traceparent(request.metadata());
         let response = self.with_state(|state| {
             state.calls.push(FakeComputeDriverCall::GetCapabilities);
-            state.capabilities.clone()
+            let mut response = state.capabilities.clone();
+            if state.validate_create_response.is_some()
+                && let Some(extension) = &mut response.extension
+            {
+                extension
+                    .supported_capabilities
+                    .push(openshell_core::extension_protocol::COMPUTE_INGRESS_ADMISSION.into());
+            }
+            response
         });
         Ok(Response::new(response))
     }
@@ -457,14 +472,15 @@ impl ComputeDriver for FakeComputeDriver {
     ) -> Result<Response<ValidateSandboxCreateResponse>, Status> {
         self.record_traceparent(request.metadata());
         let request = request.into_inner();
-        self.with_state(|state| {
+        let response = self.with_state(|state| {
             state
                 .calls
                 .push(FakeComputeDriverCall::ValidateSandboxCreate {
                     sandbox: request.sandbox,
                 });
+            state.validate_create_response.clone().unwrap_or_default()
         });
-        Ok(Response::new(ValidateSandboxCreateResponse {}))
+        Ok(Response::new(response))
     }
 
     async fn get_sandbox(

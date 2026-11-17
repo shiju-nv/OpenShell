@@ -268,3 +268,7 @@ These helpers use the raw client's authentication slot. They do not perform OIDC
 - Async-only. Tonic is async-native; callers needing a blocking call can wrap
   with their own runtime.
 - The curated surface will grow as more RPCs graduate from `raw`.
+
+## Next minor API migration
+
+Full Rust struct literals for `SandboxSpec`, `SandboxTemplateCreateSpec`, and raw `CreateSandboxRequest` now need `forward_ports`. Use `vec![]` for no local forwards. Raw `SandboxStatus` and `ValidateSandboxCreateResponse` also gain `ingress_admission`. Drivers advertising port admission must return `Some(...)`.

@@ -24,8 +24,8 @@ pub enum Event {
     ListRefreshCompleted(crate::ListRefreshResult),
     /// Completed per-sandbox draft-count refresh from a background task.
     DraftCountsRefreshCompleted(crate::DraftCountsRefreshResult),
-    /// Identity returned by the create sandbox request.
-    CreateResult(Result<openshell_core::ssh_handoff::SshTarget, String>),
+    /// The created sandbox and its forwarding results.
+    CreateResult(Result<crate::CreatedSandbox, String>),
     /// Result of creating a provider on the gateway: `Ok(name)` or `Err(message)`.
     ProviderCreateResult(Result<String, String>),
     /// Provider detail fetched from gateway.
@@ -55,8 +55,6 @@ pub enum Event {
     SandboxSettingSetResult(Result<u64, String>),
     /// Sandbox setting delete result: `Ok(revision)` or `Err(message)`.
     SandboxSettingDeleteResult(Result<u64, String>),
-    /// Non-fatal warnings from port-forward setup after sandbox creation.
-    ForwardWarnings(Vec<String>),
 }
 
 pub struct EventHandler {

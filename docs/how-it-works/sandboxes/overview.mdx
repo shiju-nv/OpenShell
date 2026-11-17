@@ -837,6 +837,13 @@ Press `c` in the Sandboxes panel to create a sandbox. In the optional Command fi
 
 ## Port Forwarding
 
+`openshell sandbox create --forward <port>` checks the target before creating
+the sandbox. `openshell sandbox get` shows which ports the driver allows and
+whether they reach the sandbox or the compute host's loopback.
+
+Upgrade gateway replicas together. If an existing sandbox reports
+`Service ports: unavailable` after the upgrade, recreate it.
+
 Forward a local port to a running sandbox to access services inside it, such as a web server or database:
 
 ```shell
