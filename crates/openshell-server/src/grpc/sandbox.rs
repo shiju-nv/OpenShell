@@ -4885,6 +4885,198 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn old_sandboxes_report_unavailable_ports_on_read_watch_and_replay() {
+        use futures::StreamExt as _;
+        use openshell_core::proto::SandboxIngressAdmission;
+        use openshell_core::proto::open_shell_server::OpenShell as _;
+
+        let (mut state, _) = ingress_test_state(true, None).await;
+        let directory = tempfile::tempdir().unwrap();
+        let key = directory.path().join("private-key");
+        std::fs::write(&key, b"test-only stable fingerprint material").unwrap();
+        Arc::get_mut(&mut state).unwrap().config.gateway_jwt =
+            Some(openshell_core::config::GatewayJwtConfig {
+                signing_key_path: key,
+                public_key_path: directory.path().join("public"),
+                kid_path: directory.path().join("kid"),
+                gateway_id: "test".into(),
+                ttl_secs: None,
+            });
+        let mut legacy = Sandbox {
+            metadata: Some(ObjectMeta {
+                id: "legacy-ingress".into(),
+                name: "legacy-ingress".into(),
+                workspace: "default".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        legacy.set_phase(SandboxPhase::Ready as i32);
+        state.store.put_message(&legacy).await.unwrap();
+        let retained = state
+            .store
+            .get_message::<Sandbox>("legacy-ingress")
+            .await
+            .unwrap()
+            .unwrap();
+        let get = handle_get_sandbox(
+            &state,
+            authed_request(GetSandboxRequest {
+                name: "legacy-ingress".into(),
+                workspace_scope: Some(openshell_core::proto::workspace_selector("default")),
+            }),
+        )
+        .await
+        .unwrap()
+        .into_inner()
+        .sandbox
+        .unwrap();
+        let unavailable = Some(SandboxIngressAdmission::default());
+        assert_eq!(get.status.unwrap().ingress_admission, unavailable);
+
+        let service = crate::grpc::OpenShellService::new(state.clone());
+        let start = StartSandboxRequest {
+            name: "legacy-ingress".into(),
+            workspace_scope: Some(openshell_core::proto::workspace_selector("default")),
+            request_id: uuid::Uuid::new_v4().to_string(),
+        };
+        for replay in [false, true] {
+            let started = service
+                .start_sandbox(authed_request(start.clone()))
+                .await
+                .unwrap();
+            assert_eq!(
+                started.metadata().contains_key("openshell-replayed"),
+                replay
+            );
+            assert_eq!(
+                started
+                    .into_inner()
+                    .sandbox
+                    .unwrap()
+                    .status
+                    .unwrap()
+                    .ingress_admission,
+                unavailable
+            );
+        }
+        let mut stream = handle_watch_sandbox(
+            &state,
+            authed_request(WatchSandboxRequest {
+                sandbox: "legacy-ingress".into(),
+                workspace_scope: Some(openshell_core::proto::workspace_selector("default")),
+                follow_status: true,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+        for updated in [false, true] {
+            if updated {
+                state.sandbox_watch_bus.notify("legacy-ingress");
+            }
+            let event = tokio::time::timeout(std::time::Duration::from_secs(1), stream.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            let Some(openshell_core::proto::sandbox_stream_event::Payload::Sandbox(snapshot)) =
+                event.payload
+            else {
+                panic!("expected status snapshot")
+            };
+            assert_eq!(snapshot.status.unwrap().ingress_admission, unavailable);
+        }
+        assert!(
+            openshell_core::ingress::IngressAdmission::from_status(unavailable.as_ref(), false)
+                .is_err()
+        );
+        assert_eq!(
+            state
+                .store
+                .get_message::<Sandbox>("legacy-ingress")
+                .await
+                .unwrap()
+                .unwrap(),
+            retained
+        );
+    }
+
+    #[tokio::test]
+    async fn tcp_relay_checks_allowed_ports_and_leaves_ssh_independent() {
+        use openshell_core::proto::open_shell_client::OpenShellClient;
+        use openshell_core::proto::open_shell_server::OpenShellServer;
+        use openshell_core::proto::{IngressScope, SandboxIngressAdmission, tcp_forward_frame};
+        use tokio_stream::wrappers::TcpListenerStream;
+
+        let state = test_server_state().await;
+        let mut sandbox = Sandbox {
+            metadata: Some(ObjectMeta {
+                id: "ingress-live".into(),
+                name: "ingress-live".into(),
+                workspace: "default".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        sandbox.set_phase(SandboxPhase::Stopped as i32);
+        sandbox.status.as_mut().unwrap().ingress_admission = Some(SandboxIngressAdmission {
+            scope: IngressScope::SharedHostLoopback as i32,
+            all_ports: false,
+            ports: vec![8080],
+        });
+        state.store.put_message(&sandbox).await.unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(
+            tonic::transport::Server::builder()
+                .add_service(OpenShellServer::with_interceptor(
+                    crate::OpenShellService::new(state),
+                    crate::test_support::authenticate_as_dev_user,
+                ))
+                .serve_with_incoming(TcpListenerStream::new(listener)),
+        );
+        let mut client = OpenShellClient::connect(format!("http://{address}"))
+            .await
+            .unwrap();
+        for (target, diagnostic) in [
+            (
+                tcp_forward_init::Target::Tcp(TcpRelayTarget {
+                    host: "127.0.0.1".into(),
+                    port: 8081,
+                }),
+                "the compute driver does not allow this target port",
+            ),
+            (
+                tcp_forward_init::Target::Tcp(TcpRelayTarget {
+                    host: "127.0.0.1".into(),
+                    port: 8080,
+                }),
+                "sandbox is not ready",
+            ),
+            (
+                tcp_forward_init::Target::Ssh(SshRelayTarget::default()),
+                "sandbox is not ready",
+            ),
+        ] {
+            let error = client
+                .forward_tcp(tokio_stream::iter([TcpForwardFrame {
+                    payload: Some(tcp_forward_frame::Payload::Init(TcpForwardInit {
+                        sandbox: "ingress-live".into(),
+                        workspace: "default".into(),
+                        target: Some(target),
+                        ..Default::default()
+                    })),
+                }]))
+                .await
+                .unwrap_err();
+            assert!(error.message().contains(diagnostic), "{error}");
+        }
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn missing_launch_signer_precedes_driver_validation_and_preserves_staged_archive() {
         let directory = tempfile::tempdir().unwrap();
         let mut state = test_server_state().await;

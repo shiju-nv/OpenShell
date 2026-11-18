@@ -3291,6 +3291,35 @@ mod provider_profile_pagination_tests {
 }
 
 #[cfg(test)]
+mod forward_tests {
+    use super::*;
+    use openshell_core::forward::ForwardSpec;
+
+    #[tokio::test]
+    async fn one_denied_port_skips_all_requested_forwards() {
+        let channel = Endpoint::from_static("http://127.0.0.1:1").connect_lazy();
+        let client = OpenShellClient::with_interceptor(channel, EdgeAuthInterceptor::noop());
+        let target = SshTarget::new("http://127.0.0.1:1", "local", "app", "default", "app-id");
+        let admission = SandboxIngressAdmission {
+            scope: IngressScope::SharedHostLoopback as i32,
+            ports: vec![8080],
+            all_ports: false,
+        };
+        let details = start_port_forwards(
+            &target,
+            &client,
+            &[ForwardSpec::new(8080), ForwardSpec::new(9090)],
+            Some(&admission),
+        )
+        .await;
+        assert_eq!(details.len(), 1);
+        assert!(details[0].starts_with(
+            "Forwarding skipped for port 9090: the compute driver does not allow this target port"
+        ));
+    }
+}
+
+#[cfg(test)]
 mod sandbox_notes_tests {
     use super::sandbox_notes;
     use openshell_core::proto::{Sandbox, SandboxCondition, SandboxStatus};
