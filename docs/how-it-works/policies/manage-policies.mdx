@@ -52,6 +52,128 @@ openshell sandbox create --name my-sandbox
 Without either, the sandbox uses a policy from its image or the restrictive
 [default policy](/how-it-works/policies/default-policy).
 
+## Freeze a Sandbox Policy
+
+Use `--frozen` to keep a sandbox's first accepted effective policy and provider
+authorization until the sandbox is deleted.
+
+```shell
+openshell sandbox create --name review-bot \
+  --policy ./approved-policy.yaml --provider github --frozen --detach
+```
+
+The command returns once the sandbox is ready and prints the frozen policy
+hash. It fails, and never falls back to an ordinary sandbox, when the gateway
+does not support frozen policies or when the sandbox is ready but its policy did
+not freeze. You cannot enable or disable freezing on an existing sandbox.
+
+### What Freezes
+
+The snapshot includes any global override and attached provider profiles and
+authorization. Later global-policy or profile changes leave it unchanged, even
+across restarts. Sandbox and image policies receive required proxy filesystem
+paths before the snapshot is captured. A global policy must already include
+those [baseline paths](/how-it-works/policies/default-policy#baseline-filesystem-paths);
+otherwise initialization is rejected until you repair it.
+An upgraded runtime that requires additional paths refuses to start a captured
+policy. Review the required paths and recreate the sandbox instead of extending
+its existing access. Cedar policies in development builds are the exception:
+the runtime adds those paths at each start, and they are not part of the
+snapshot.
+
+After the configuration is accepted, policy edits, proposal approvals, and
+provider attach or detach fail with `sandbox '<name>' is frozen; delete and
+recreate it to change its policy or providers`. Agent policy proposals are off
+for a frozen sandbox from creation, and enabling them on it is rejected.
+Develop the policy on a sandbox that is not frozen, then create the frozen one
+with it.
+
+### What Does Not Freeze
+
+- Everything, until the sandbox accepts its first configuration. While
+  `sandbox get` shows `pending freeze`, policy edits and provider attach or
+  detach still succeed and become part of what freezes.
+- Credential values and tokens, which still rotate. Replacing a credential
+  with a different secret is delivered like a rotation. Freezing fixes
+  OpenShell's rules, not what a token can do upstream.
+- The image, command, environment, labels, exposed services, and sandbox or
+  global settings, including logging settings.
+
+### Verify What Froze
+
+Read the state back before you rely on it:
+
+```shell
+openshell sandbox get review-bot -o json > frozen.json
+jq -e '.policy_state == "frozen"' frozen.json
+jq -r '.frozen_policy.policy_hash' frozen.json
+jq '.frozen_policy.providers' frozen.json
+openshell sandbox get review-bot --policy-only > frozen-policy.yaml
+```
+
+`policy_state` is `pending` until the capture and `frozen` afterward; `frozen`
+is `true` only afterward. `frozen-policy.yaml` is the effective policy: your
+policy plus `_provider_*` network rules from attached providers and the
+baseline filesystem paths. Compare it with the approved policy as data, since
+OpenShell writes it in its own order. `frozen_policy.providers` lists each
+captured provider's type, configuration, and profile for comparison with the
+approved profiles.
+
+The hash identifies that effective policy. It is not a digest of your policy
+file. The same image, policy, and provider profiles produce the same hash, so
+record the hash and providers from a reviewed sandbox and compare later
+sandboxes against them.
+
+Verify approved policy and profile artifacts in a trusted deployment step.
+Freezing preserves the accepted policy; it does not verify approval or
+provide a pre-launch approval gate. To enforce approval at creation, use a
+[gateway interceptor](/extensibility/gateway-interceptors) and bind it to the
+frozen create RPC as well as `CreateSandbox`.
+
+### Find Frozen Sandboxes
+
+```shell
+openshell sandbox list --frozen --all-workspaces
+```
+
+The list shows `frozen` or `pending freeze` for each sandbox created with
+`--frozen` and skips pages that have none. When it prints a next page token,
+pass the token with `--page-token` to see the rest. `policy get <name>` also
+marks a frozen policy, and a global policy change names the sandboxes that
+keep theirs.
+
+### Recover a Frozen Sandbox
+
+Changing a provider's identity, type, profile scope, configuration, or
+authorization withholds that provider's credentials from a frozen sandbox
+without changing its policy. Token grants then fail with `configuration_error`.
+`sandbox get` names each withheld provider and what changed. Restore the
+type, profile scope, and configuration in `frozen_policy.providers` to resume
+delivery. A replaced provider or a changed authorization needs a new sandbox.
+Authorizing the provider again does not help: it is one of the changes that
+withholds credentials.
+
+When a frozen sandbox cannot start, `sandbox get` shows the reason on its
+`Configuration` line. Check the sandbox logs with `openshell logs <name>` for
+the cause. A captured policy cannot be repaired, so recreate the sandbox.
+While the freeze is pending under a global policy, a platform administrator
+repairs that policy instead.
+
+Recreating starts a new sandbox. Copy the files you need first with
+`openshell sandbox download`.
+
+### Gateway Versions and Clients
+
+Upgrade every gateway that shares the store before you create the first frozen
+sandbox. An older gateway does not know about the freeze: it serves the live
+policy, accepts policy changes, and reports no freeze state. Before a
+downgrade, list the frozen sandboxes, following every next page token, and
+delete them.
+
+The CLI and the Rust SDK create and inspect frozen sandboxes. The terminal UI
+shows a sandbox's freeze state but creates only ordinary sandboxes. Other
+clients can call the `openshell.v1.FrozenSandboxPolicies` gRPC service.
+
 ## Ship a Policy in an Image
 
 To include a policy in a sandbox image, add it at `/etc/openshell/policy.yaml`:
@@ -70,9 +192,9 @@ does not fall back to the default policy.
 
 A sandbox's policy has two views. The base policy is the policy you set for the
 sandbox. The effective policy is the base policy plus any rules that attached
-providers add, and the sandbox enforces it once the latest revision loads. While
-a global policy is active, both views show the global policy. `--base` shows the
-base policy, and `--full` shows the effective policy:
+providers add, and the sandbox enforces it once the latest revision loads.
+While a global policy is active, non-frozen sandboxes show it in both views.
+`--base` shows the base policy, and `--full` shows the effective policy:
 
 ```shell
 openshell policy get my-sandbox --base
@@ -331,10 +453,10 @@ filesystem and process changes still apply.
 
 ## Apply a Global Policy
 
-A gateway administrator can apply one policy to every sandbox on the gateway.
-The global policy replaces each sandbox's policy and blocks sandbox policy
-changes until you delete it. These commands require the platform administrator
-role:
+A gateway administrator can apply one policy across the gateway. Sandboxes with
+a frozen policy keep their accepted snapshot. For other sandboxes, the global
+policy replaces the sandbox policy and blocks sandbox policy changes until you
+delete it. These commands require the platform administrator role:
 
 | Task | Command |
 |---|---|
@@ -343,9 +465,10 @@ role:
 | View global policy history. | `openshell policy list --global` |
 | Remove the global policy and restore normal policy selection. | `openshell policy delete --global` |
 
-The set and delete commands ask for confirmation, because each one changes the
-network access of every sandbox on the gateway. Running sandboxes load a new
-global policy at their next configuration check, within about 10 seconds.
+The set and delete commands ask for confirmation and name the frozen sandboxes
+that keep their policy. A sandbox that froze under a global policy keeps that
+policy after you replace or delete it. Running sandboxes without a
+frozen policy load a new global policy within about 10 seconds.
 `--wait` is not available for global policies, so test traffic in a sandbox to
 confirm a change. After you delete the global policy, `policy get --global`
 still shows the last one, with the status `Superseded`. Deleting the global

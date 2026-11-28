@@ -107,6 +107,8 @@ Start with the invariant the interceptor must preserve, then identify every gate
 
 To gate sandbox activation, bind `validate` to `CreateSandbox`, `StartSandbox`, and `ResumeSandbox`. Bind `post_commit` to `StopSandbox` and `SuspendSandbox` to observe successful stop and suspend requests.
 
+Frozen sandbox creation and the CLI's global policy changes use `openshell.v1.FrozenSandboxPolicies/CreateSandbox` and `openshell.v1.FrozenSandboxPolicies/UpdateGlobalConfig`. They carry the same operations and request fields as `CreateSandbox` and `UpdateConfig`. When an interceptor modifies or validates `CreateSandbox` or `UpdateConfig`, bind the matching frozen RPC too. Until you do, the gateway rejects that frozen RPC with `FAILED_PRECONDITION`, so a caller cannot use it to skip the gate.
+
 The gateway maintains the canonical [interceptable route allowlist](https://github.com/ai-openshell/openshell/blob/main/crates/openshell-gateway-interceptors/src/routes.rs). Read the interceptor manifest and gateway startup diagnostics when selecting bindings. Unknown, streaming, read-only, and non-allowlisted RPCs cannot be intercepted.
 
 Choose a phase by intent:

@@ -18,6 +18,43 @@ Retries reuse that generation and session, including after gateway restart.
 Credential renewal retains both; credentials for an older launch cannot
 authorize the new one.
 
+## Frozen sandbox policy
+
+`FrozenSandboxPolicies.CreateSandbox` chooses frozen mode atomically with
+creation, using a gateway-private `StoredFrozenSandboxPolicy` record keyed by
+sandbox ID. First unary configuration acceptance captures the policy and
+non-secret provider authorization in the same transaction as the sandbox CAS.
+Session admission cannot activate a pending freeze. Existing public sandbox
+messages and the `PolicySource` enum retain their source shape.
+
+Configuration, credential and token delivery share the captured policy and
+profile catalog. Reads spanning first capture reload that authority before
+returning. Credential values remain fresh; changed provider identity,
+configuration or refresh authorization withholds credentials. Policy writes
+are fenced again inside their storage transaction; sandbox deletion removes
+the private record atomically.
+
+The additive runtime configuration response carries requested and captured
+state together. A captured YAML policy cannot gain implicit filesystem paths on
+restart. An incompatible runtime rejects launch with recreation guidance;
+initial frozen global policies must already contain required proxy paths.
+A Cedar policy derives its filesystem grants from policy text, so the runtime
+adds its proxy baseline paths at each start, outside the snapshot.
+All gateways sharing the store must support freezing before use. Older binary
+versions do not enforce the private feature, so mixed-version fleets and
+subsequent downgrade are unsupported while frozen sandboxes exist.
+
+`GetPolicy` also reports the captured providers whose credentials are withheld
+now and what changed, using the comparison that delivery uses. Their token
+grants fail as a configuration error, never as authorization required:
+authorizing again cannot restore a frozen grant. `ListSandboxes` wraps the
+ordinary list and adds the freeze state of each listed sandbox. A rejected
+configuration of a frozen sandbox gets a frozen-specific public diagnostic on
+the configuration read and the configuration report, because a captured policy
+and its providers cannot be repaired in place. The gateway logs each capture
+at info with the sandbox name. Delivery evaluates withheld providers on every
+poll, so it logs them at debug only.
+
 ## Shared supervisor pool
 
 The `SharedSupervision` the gateway hands a compute driver that asks for it

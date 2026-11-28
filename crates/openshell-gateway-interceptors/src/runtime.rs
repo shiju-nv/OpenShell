@@ -118,6 +118,16 @@ impl GatewayInterceptorRuntime {
         self.plan.should_intercept(&selector)
     }
 
+    /// The gated ordinary RPC, as `service/method`, that the frozen-policy RPC
+    /// at `path` would let a caller skip. The gateway refuses such a call.
+    #[must_use]
+    pub fn skipped_gate(&self, path: &str) -> Option<String> {
+        let selector = RpcSelector::from_grpc_path(path)?;
+        self.plan
+            .skipped_gate(&selector)
+            .map(|ordinary| ordinary.rpc())
+    }
+
     pub async fn evaluate_request(
         &self,
         path: &str,

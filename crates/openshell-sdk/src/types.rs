@@ -327,6 +327,111 @@ pub struct SandboxSpec {
     pub restart_policy: SandboxRestartPolicy,
 }
 
+/// Create a sandbox whose first accepted effective policy is retained for its lifetime.
+#[derive(Clone, Debug, Default)]
+pub struct FrozenSandboxCreateSpec {
+    pub sandbox: SandboxSpec,
+    /// Omit to discover the initial policy from the image.
+    pub policy: Option<proto::SandboxPolicy>,
+}
+
+/// Freeze request and accepted snapshot, queried independently of sandbox status.
+#[derive(Clone, Debug, Default, PartialEq)]
+#[non_exhaustive]
+pub struct FrozenPolicyState {
+    pub requested: bool,
+    /// Absent until initialization successfully accepts a configuration.
+    pub policy: Option<FrozenSandboxPolicy>,
+    /// Captured providers whose credentials the gateway withholds now.
+    pub withheld_providers: Vec<FrozenWithheldProvider>,
+}
+
+/// Immutable accepted policy, its provenance, and the provider authorization
+/// captured with it.
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
+pub struct FrozenSandboxPolicy {
+    pub policy: Option<proto::SandboxPolicy>,
+    pub version: u32,
+    pub policy_hash: String,
+    pub frozen_at_ms: Option<i64>,
+    pub policy_source: proto::PolicySource,
+    pub global_policy_version: u32,
+    /// Compare these with the approved provider and profile artifacts.
+    pub providers: Vec<FrozenProvider>,
+}
+
+/// Provider authorization a frozen sandbox captured. It holds no credential
+/// value or handle, and omits the gateway's internal provider identity.
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
+pub struct FrozenProvider {
+    pub name: String,
+    pub r#type: String,
+    /// Workspace that supplied the profile. Empty selects the platform scope.
+    pub profile_workspace: String,
+    pub config: HashMap<String, String>,
+    /// The profile as captured. A later profile change does not apply.
+    pub profile: Option<proto::ProviderProfile>,
+}
+
+/// A captured provider that changed after the policy was frozen.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct FrozenWithheldProvider {
+    pub provider: String,
+    /// Reverting a `Config` change restores delivery. Other changes need a
+    /// new sandbox.
+    pub change: proto::FrozenProviderChange,
+}
+
+impl From<proto::FrozenSandboxPolicyState> for FrozenPolicyState {
+    fn from(value: proto::FrozenSandboxPolicyState) -> Self {
+        Self {
+            requested: value.requested,
+            policy: value.policy.map(|policy| FrozenSandboxPolicy {
+                policy: policy.policy,
+                version: policy.version,
+                policy_hash: policy.policy_hash,
+                frozen_at_ms: policy
+                    .frozen_time
+                    .as_ref()
+                    .and_then(|time| openshell_core::time::timestamp_to_millis(time).ok()),
+                policy_source: proto::PolicySource::try_from(policy.policy_source)
+                    .unwrap_or_default(),
+                global_policy_version: policy.global_policy_version,
+                providers: policy
+                    .providers
+                    .into_iter()
+                    .map(|provider| FrozenProvider {
+                        name: provider.provider,
+                        r#type: provider.r#type,
+                        profile_workspace: provider.profile_workspace,
+                        config: provider.config,
+                        profile: provider.profile,
+                    })
+                    .collect(),
+            }),
+            withheld_providers: value
+                .withheld_providers
+                .into_iter()
+                .map(|withheld| FrozenWithheldProvider {
+                    change: withheld.change(),
+                    provider: withheld.provider,
+                })
+                .collect(),
+        }
+    }
+}
+
+/// Global mutation result including sandboxes retaining their frozen policy.
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
+pub struct FrozenGlobalConfigUpdate {
+    pub update: proto::UpdateConfigResponse,
+    pub frozen_sandboxes: Vec<String>,
+}
+
 /// A loopback HTTP service to expose during sandbox creation.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ServiceExposure {

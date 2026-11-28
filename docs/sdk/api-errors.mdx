@@ -155,7 +155,7 @@ documented exception, and the CLI enables it by default.
 
 ## Durable request admission
 
-Thirty-one user-callable unary RPCs accept an optional `request_id` in their protobuf requests.
+Thirty-three user-callable unary RPCs accept an optional `request_id` in their protobuf requests.
 
 | Resource | RPCs |
 |---|---|
@@ -167,9 +167,11 @@ Thirty-one user-callable unary RPCs accept an optional `request_id` in their pro
 | Provider | `CreateProvider`, `UpdateProvider`, `DeleteProvider`, `ConfigureProviderRefresh`, `DeleteProviderRefresh`, `RotateProviderCredential` |
 | Provider profile | `ImportProviderProfiles`, `UpdateProviderProfiles`, `DeleteProviderProfile` |
 | Policy and config | `UpdateConfig`, `ApproveDraftChunk`, `RejectDraftChunk`, `EditDraftChunk`, `UndoDraftChunk`, `ApproveAllDraftChunks`, `ClearDraftChunks` |
+| Frozen policy | `FrozenSandboxPolicies.CreateSandbox`, `FrozenSandboxPolicies.UpdateGlobalConfig` |
 
 `UpdateSandbox` belongs to the separate `openshell.v1.SandboxUpdates` service
-on the same authenticated gateway listener. The other RPCs above remain on
+and the two frozen-policy RPCs to `openshell.v1.FrozenSandboxPolicies`, both on
+the same authenticated gateway listener. The other RPCs above remain on
 `openshell.v1.OpenShell`.
 
 Use a nonzero, hyphenated UUID of exactly 36 characters. Uppercase and lowercase

@@ -36,6 +36,11 @@ mod workspace_secret {
 }
 pub(crate) use workspace_secret::{StoredSecretRefreshUse, StoredWorkspaceSecret};
 
+mod frozen_policy {
+    include!(concat!(env!("OUT_DIR"), "/openshell.storage.frozen.v1.rs"));
+}
+pub(crate) use frozen_policy::StoredFrozenSandboxPolicy;
+
 pub(crate) const STORAGE_FILE_DESCRIPTOR_SET: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/storage_descriptor.bin"));
 
@@ -230,6 +235,13 @@ mod tests {
     // Cedar policies keep their current behavior.
     // SupervisorHello and GetSandboxConfigRequest negotiate Cedar support with
     // public-only capability fields; durable schemas remain unchanged.
+    // Frozen mode and first-accepted policy live in a separate private record;
+    // existing public SandboxSpec/Status and storage.v1 retain their source shape.
+    // The private snapshot holds no credential values or handles. The frozen
+    // create response repeats the two public-only application URL maps.
+    // Frozen reads add public-only messages: the captured providers whose
+    // credentials are withheld, with what changed, and a ListSandboxes
+    // counterpart that reports the freeze state of each listed sandbox.
     // Supervisor middleware binding policy and selectors are public-only. An
     // absent policy preserves dynamic discovery; older supervisors ignore both fields.
     // Suspend/resume adds two public request messages without durable request
@@ -252,13 +264,13 @@ mod tests {
     // The service backend HTTP version is part of both schemas. Legacy
     // endpoint records omit it and continue to use HTTP/1.1.
     const PUBLIC_RPC_SCHEMA_SHA256: &str =
-        "edfc80ad192e77e1a9d1e1d6e3342280e4438f8bf7cb49969f580060df9a056a";
+        "16d2845a4e71066b83a12c3789b9be11c009c855cb8fb2eca66c907373f60dc2";
     // The storage.v2 refresh root adds retired handles and the first mint's
     // provider revision. All fields from the prior root retain their wire tags.
     const DURABLE_SCHEMA_SHA256: &str =
-        "ca31950286327bc385fae933bbb9e34d3c9191214f9b549c558bba40957fcc65";
+        "aac3a31d0a92331f802bcef0ed33a6ec9ebecd72f51313a1491699381c3622dc";
     const PUBLIC_DURABLE_OVERLAP_SHA256: &str =
-        "d0eead2cd403f6f52ecd9b7df73ca7db15e84dd847e11bc9d50469970204e589";
+        "448f8d823f123ddf24c7a82e9adb567729bd39b9aa4127687992ba2135d3ea2c";
     // Encoded with the schema that omitted stable_placeholder. Keep these
     // bytes fixed so the current encoder cannot hide a compatibility change.
     const LEGACY_STATIC_PROFILE: &str = "0a240a116c65676163792d70726f66696c652d6964120d6c65676163792d737461746963280712510a0d6c65676163792d73746174696312184c6567616379207374617469632063726564656e7469616c2a260a076170695f6b65791a1153594e5448455449435f4150495f4b455920012a06626561726572";
@@ -306,6 +318,13 @@ mod tests {
     const PEER_CONFIG_RPC_SIGNATURES: [&str; 1] = [
         "openshell.v1.OpenShell/PeerNotifyConfigUpdate|.openshell.v1.PeerNotifyConfigUpdateRequest|.openshell.v1.PeerNotifyConfigUpdateResponse|false|false",
     ];
+    const FROZEN_POLICY_RPC_SIGNATURES: &[&str] = &[
+        "openshell.v1.FrozenSandboxPolicies/CreateSandbox|.openshell.v1.CreateFrozenSandboxRequest|.openshell.v1.FrozenSandboxResponse|false|false",
+        "openshell.v1.FrozenSandboxPolicies/GetPolicy|.openshell.v1.GetFrozenSandboxPolicyRequest|.openshell.v1.FrozenSandboxPolicyState|false|false",
+        "openshell.v1.FrozenSandboxPolicies/ListSandboxes|.openshell.v1.ListFrozenSandboxesRequest|.openshell.v1.ListFrozenSandboxesResponse|false|false",
+        "openshell.v1.FrozenSandboxPolicies/GetConfig|.openshell.v1.GetFrozenSandboxConfigRequest|.openshell.v1.FrozenSandboxConfigResponse|false|false",
+        "openshell.v1.FrozenSandboxPolicies/UpdateGlobalConfig|.openshell.v1.UpdateFrozenGlobalConfigRequest|.openshell.v1.UpdateFrozenGlobalConfigResponse|false|false",
+    ];
     // Synthetic SandboxSpec bytes with log level, provider, and command fields,
     // emitted before the gateway-owned attachment epoch field was introduced.
     const PRE_READINESS_SANDBOX_SPEC: &str =
@@ -321,6 +340,7 @@ mod tests {
         ".openshell.storage.v1.StoredProviderProfile",
         ".openshell.storage.image.v1.StoredSandboxImageState",
         ".openshell.storage.secret.v1.StoredWorkspaceSecret",
+        ".openshell.storage.frozen.v1.StoredFrozenSandboxPolicy",
         ".openshell.v1.Sandbox",
         ".openshell.v1.SandboxWorkloadTemplate",
         ".openshell.v1.ServiceEndpoint",
@@ -686,7 +706,10 @@ mod tests {
                     (package, service_name),
                     (
                         "openshell.v1",
-                        "OpenShell" | "SandboxUpdates" | "ServiceDiscovery"
+                        "OpenShell"
+                            | "SandboxUpdates"
+                            | "ServiceDiscovery"
+                            | "FrozenSandboxPolicies"
                     ) | ("openshell.inference.v1", "Inference")
                 ) {
                     continue;
@@ -744,6 +767,12 @@ mod tests {
                 "peer config RPC is missing or changed: {signature}"
             );
         }
+        for signature in FROZEN_POLICY_RPC_SIGNATURES {
+            assert!(
+                methods.iter().any(|method| method == signature),
+                "frozen policy RPC is missing or changed: {signature}"
+            );
+        }
         assert_eq!(
             compiled_method_count,
             124 + PROVIDER_READINESS_RPC_SIGNATURES.len()
@@ -751,14 +780,16 @@ mod tests {
                 + PEER_CONFIG_RPC_SIGNATURES.len()
                 + isolation_methods.len()
                 + sandbox_protocol_methods.len()
-                + supervisor_host_methods.len(),
+                + supervisor_host_methods.len()
+                + FROZEN_POLICY_RPC_SIGNATURES.len(),
             "classify every compiled RPC"
         );
         assert_eq!(
             methods.len(),
             91 + PROVIDER_READINESS_RPC_SIGNATURES.len()
                 + PEER_OWNER_RPC_SIGNATURES.len()
-                + PEER_CONFIG_RPC_SIGNATURES.len(),
+                + PEER_CONFIG_RPC_SIGNATURES.len()
+                + FROZEN_POLICY_RPC_SIGNATURES.len(),
             "inventory every public gateway RPC"
         );
         assert_eq!(
@@ -817,9 +848,9 @@ mod tests {
                 overlap_hash.as_str(),
             ),
             (
-                (369, 32),
-                (104, 23),
-                (88, 23),
+                (391, 33),
+                (109, 23),
+                (92, 23),
                 PUBLIC_RPC_SCHEMA_SHA256,
                 DURABLE_SCHEMA_SHA256,
                 PUBLIC_DURABLE_OVERLAP_SHA256

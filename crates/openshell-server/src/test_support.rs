@@ -27,6 +27,13 @@ pub mod grpc {
     include!(concat!(env!("OUT_DIR"), "/test_grpc/openshell.v1.rs"));
 }
 
+/// The reflection service a gateway serves, so a test gateway advertises the
+/// services clients negotiate against.
+pub fn reflection_service() -> crate::reflection::GatewayReflectionServer {
+    crate::reflection::build_gateway_reflection_service(&Config::new(None))
+        .expect("gateway reflection descriptors decode")
+}
+
 use crate::ServerState;
 use crate::auth::identity::{Identity, IdentityProvider};
 use crate::auth::principal::{Principal, UserPrincipal};

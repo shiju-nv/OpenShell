@@ -11,9 +11,15 @@ use crate::{InterceptorError, Result};
 
 const SERVICE_OPEN_SHELL: &str = "openshell.v1.OpenShell";
 const SERVICE_SANDBOX_UPDATES: &str = "openshell.v1.SandboxUpdates";
+const SERVICE_FROZEN_POLICIES: &str = "openshell.v1.FrozenSandboxPolicies";
 
 /// Unary sandbox-update methods that may be targeted by gateway interceptors.
 pub const INTERCEPTABLE_SANDBOX_UPDATE_METHODS: &[&str] = &["UpdateSandbox"];
+
+/// Unary frozen-policy methods that may be targeted by gateway interceptors.
+/// Both carry an ordinary mutation under another name; see
+/// [`OpenShellRouteIndex::ordinary_twin`].
+pub const INTERCEPTABLE_FROZEN_POLICY_METHODS: &[&str] = &["CreateSandbox", "UpdateGlobalConfig"];
 
 /// Unary `openshell.v1.OpenShell` methods that may be targeted by gateway
 /// interceptors. New methods are non-interceptable until deliberately added
@@ -76,12 +82,16 @@ impl OpenShellRouteIndex {
         // SandboxUpdates is an optional extension: baseline descriptor sets
         // still need only OpenShell, but a present extension must be valid.
         let sandbox_updates = pool.get_service_by_name(SERVICE_SANDBOX_UPDATES);
+        let frozen_policies = pool.get_service_by_name(SERVICE_FROZEN_POLICIES);
         let mut all_methods = BTreeSet::new();
         let mut unary_methods = BTreeSet::new();
         let mut input_types = BTreeMap::new();
         let mut output_types = BTreeMap::new();
 
-        for service in std::iter::once(&open_shell).chain(sandbox_updates.as_ref()) {
+        for service in std::iter::once(&open_shell)
+            .chain(sandbox_updates.as_ref())
+            .chain(frozen_policies.as_ref())
+        {
             let service_name = service.full_name();
             for method in service.methods() {
                 let route = format!("{service_name}/{}", method.name());
@@ -107,7 +117,30 @@ impl OpenShellRouteIndex {
                 INTERCEPTABLE_SANDBOX_UPDATE_METHODS,
             )?;
         }
+        if frozen_policies.is_some() {
+            index.validate_interceptable_list(
+                SERVICE_FROZEN_POLICIES,
+                INTERCEPTABLE_FROZEN_POLICY_METHODS,
+            )?;
+        }
         Ok(index)
+    }
+
+    /// The ordinary RPC that a frozen-policy RPC carries under another name.
+    ///
+    /// A gate on the ordinary RPC must not be skipped by calling its twin, so
+    /// the gateway refuses the twin until an interceptor binds it as well.
+    #[must_use]
+    pub fn ordinary_twin(service: &str, method: &str) -> Option<(&'static str, &'static str)> {
+        match (service, method) {
+            (SERVICE_FROZEN_POLICIES, "CreateSandbox") => {
+                Some((SERVICE_OPEN_SHELL, "CreateSandbox"))
+            }
+            (SERVICE_FROZEN_POLICIES, "UpdateGlobalConfig") => {
+                Some((SERVICE_OPEN_SHELL, "UpdateConfig"))
+            }
+            _ => None,
+        }
     }
 
     #[must_use]
@@ -115,6 +148,7 @@ impl OpenShellRouteIndex {
         let allowed = match service {
             SERVICE_OPEN_SHELL => INTERCEPTABLE_METHODS,
             SERVICE_SANDBOX_UPDATES => INTERCEPTABLE_SANDBOX_UPDATE_METHODS,
+            SERVICE_FROZEN_POLICIES => INTERCEPTABLE_FROZEN_POLICY_METHODS,
             _ => return false,
         };
         allowed.contains(&method) && self.unary_methods.contains(&format!("{service}/{method}"))
@@ -342,6 +376,37 @@ mod tests {
             index
                 .input_type(SERVICE_OPEN_SHELL, "UpdateSandbox")
                 .is_none()
+        );
+        // The frozen-policy twins of two ordinary mutations are bindable, and
+        // each names the ordinary RPC it must not let callers skip.
+        for (method, input, twin) in [
+            (
+                "CreateSandbox",
+                "openshell.v1.CreateFrozenSandboxRequest",
+                "CreateSandbox",
+            ),
+            (
+                "UpdateGlobalConfig",
+                "openshell.v1.UpdateFrozenGlobalConfigRequest",
+                "UpdateConfig",
+            ),
+        ] {
+            assert!(index.is_interceptable(SERVICE_FROZEN_POLICIES, method));
+            assert_eq!(
+                index.input_type(SERVICE_FROZEN_POLICIES, method),
+                Some(input)
+            );
+            assert_eq!(
+                OpenShellRouteIndex::ordinary_twin(SERVICE_FROZEN_POLICIES, method),
+                Some((SERVICE_OPEN_SHELL, twin))
+            );
+            assert!(index.is_interceptable(SERVICE_OPEN_SHELL, twin));
+        }
+        assert!(!index.is_interceptable(SERVICE_FROZEN_POLICIES, "GetPolicy"));
+        assert!(!index.is_interceptable(SERVICE_FROZEN_POLICIES, "GetConfig"));
+        assert_eq!(
+            OpenShellRouteIndex::ordinary_twin(SERVICE_OPEN_SHELL, "CreateSandbox"),
+            None
         );
         assert!(index.is_interceptable("openshell.v1.OpenShell", "StopSandbox"));
         assert!(index.is_interceptable("openshell.v1.OpenShell", "StartSandbox"));

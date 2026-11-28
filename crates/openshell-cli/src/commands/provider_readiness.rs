@@ -19,6 +19,8 @@ use std::time::Duration;
 use tokio::time::Instant;
 
 const PROVIDER_WAIT_CONCURRENCY: usize = 16;
+/// Bound on one freeze read behind the frozen-sandbox warning.
+const FROZEN_WARNING_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Output and deadline choices shared by provider mutation and status commands.
 #[derive(Clone, Copy)]
@@ -256,6 +258,62 @@ async fn wait_for_mutation_statuses(
     results.into_iter().map(|(_, result)| result).collect()
 }
 
+/// Name the frozen sandboxes that no longer receive this provider's credentials.
+///
+/// A frozen sandbox keeps the provider authorization it captured. A provider
+/// change that no longer matches it succeeds, and the gateway then withholds
+/// the credentials from that sandbox. The readiness reason is the generic
+/// `credentials_withheld`, so say which sandbox, why, and what repairs it.
+/// Best effort: the mutation or status this follows has already succeeded.
+pub(super) async fn warn_frozen_sandboxes_withholding(
+    server: &str,
+    tls: &TlsOptions,
+    workspace: &str,
+    provider: &str,
+    sandboxes: Vec<String>,
+) {
+    if sandboxes.is_empty() {
+        return;
+    }
+    let Ok(Some(client)) = crate::tls::frozen_policies_client(server, tls).await else {
+        return;
+    };
+    let mut warnings = stream::iter(sandboxes.into_iter().map(|sandbox| {
+        let mut client = client.clone();
+        async move {
+            // Best effort: a slow gateway costs the warning, not the command.
+            let state = tokio::time::timeout(
+                FROZEN_WARNING_TIMEOUT,
+                client.get_policy(openshell_core::proto::GetFrozenSandboxPolicyRequest {
+                    workspace_scope: Some(openshell_core::proto::workspace_selector(workspace)),
+                    name: sandbox.clone(),
+                }),
+            )
+            .await
+            .ok()?
+            .ok()?
+            .into_inner();
+            let withheld = state
+                .withheld_providers
+                .into_iter()
+                .filter(|withheld| withheld.provider == provider)
+                .collect::<Vec<_>>();
+            let line = crate::run::withheld_provider_lines(&withheld)
+                .into_iter()
+                .next()?;
+            Some(format!("frozen sandbox '{workspace}/{sandbox}': {line}"))
+        }
+    }))
+    .buffer_unordered(PROVIDER_WAIT_CONCURRENCY)
+    .filter_map(|warning| async move { warning })
+    .collect::<Vec<_>>()
+    .await;
+    warnings.sort();
+    for warning in warnings {
+        eprintln!("Warning: {warning}");
+    }
+}
+
 /// Show desired/observed provider state, optionally waiting for that exact state.
 pub async fn sandbox_provider_status(
     server: &str,
@@ -313,6 +371,10 @@ pub async fn sandbox_provider_status(
     };
     let complete = result.complete;
     print_statuses(&mutation_id, &[result], options.output)?;
+    // The readiness state lags until the supervisor reports. The freeze
+    // record already knows whether this provider is withheld.
+    warn_frozen_sandboxes_withholding(server, tls, workspace, provider, vec![name.to_string()])
+        .await;
     if options.wait && !complete {
         return Err(miette!(
             "provider readiness wait did not complete; inspect the reported outcome"

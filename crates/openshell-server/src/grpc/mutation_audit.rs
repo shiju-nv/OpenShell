@@ -14,12 +14,13 @@ use openshell_core::proto::{
     DeleteProviderRefreshResponse, DeleteProviderResponse, DeleteSandboxResponse,
     DeleteSandboxTemplateResponse, DeleteSecretResponse, DeleteServiceResponse,
     DeleteWorkspaceResponse, DeletionOutcome, DetachSandboxProviderResponse,
-    EditDraftChunkResponse, ImportProviderProfilesResponse, InlineProviderRefreshSecretsResponse,
-    ProviderCredentialRefreshStatus, ProviderProfile, ProviderResponse, RejectDraftChunkResponse,
-    RemoveWorkspaceMemberResponse, RotateProviderCredentialResponse, Sandbox, SandboxResponse,
-    SandboxTemplateResponse, SecretResponse, ServiceEndpointResponse, UndoDraftChunkResponse,
-    UpdateConfigRequest, UpdateConfigResponse, UpdateProviderProfilesResponse, WorkspaceSelector,
-    setting_value, workspace_selector::Selection,
+    EditDraftChunkResponse, FrozenSandboxResponse, ImportProviderProfilesResponse,
+    InlineProviderRefreshSecretsResponse, ProviderCredentialRefreshStatus, ProviderProfile,
+    ProviderResponse, RejectDraftChunkResponse, RemoveWorkspaceMemberResponse,
+    RotateProviderCredentialResponse, Sandbox, SandboxResponse, SandboxTemplateResponse,
+    SecretResponse, ServiceEndpointResponse, UndoDraftChunkResponse, UpdateConfigRequest,
+    UpdateConfigResponse, UpdateFrozenGlobalConfigResponse, UpdateProviderProfilesResponse,
+    WorkspaceSelector, setting_value, workspace_selector::Selection,
 };
 use openshell_core::proto::{
     CreateSshSessionResponse, ExecSandboxRequest, RevokeSshSessionResponse, SshSession,
@@ -126,6 +127,12 @@ fn stored_sandbox(sandbox: Option<&Sandbox>) -> Vec<Produced<'_>> {
 }
 
 impl Audited for SandboxResponse {
+    fn produced(&self) -> Vec<Produced<'_>> {
+        stored_sandbox(self.sandbox.as_ref())
+    }
+}
+
+impl Audited for FrozenSandboxResponse {
     fn produced(&self) -> Vec<Produced<'_>> {
         stored_sandbox(self.sandbox.as_ref())
     }
@@ -299,6 +306,31 @@ impl Audited for UpdateConfigResponse {
     }
 }
 
+impl Audited for UpdateFrozenGlobalConfigResponse {
+    fn produced(&self) -> Vec<Produced<'_>> {
+        self.update
+            .as_ref()
+            .map_or_else(Vec::new, Audited::produced)
+    }
+}
+
+/// A configuration update that reports whether a delete removed a setting.
+pub(super) trait ConfigUpdate {
+    fn deleted(&self) -> bool;
+}
+
+impl ConfigUpdate for UpdateConfigResponse {
+    fn deleted(&self) -> bool {
+        self.deleted
+    }
+}
+
+impl ConfigUpdate for UpdateFrozenGlobalConfigResponse {
+    fn deleted(&self) -> bool {
+        self.update.as_ref().is_some_and(|update| update.deleted)
+    }
+}
+
 impl Audited for ApproveDraftChunkResponse {
     fn produced(&self) -> Vec<Produced<'_>> {
         stored_policy(&self.policy_hash)
@@ -401,15 +433,15 @@ pub(super) fn deletes_only_a_setting(request: &UpdateConfigRequest) -> bool {
 
 /// Run an `UpdateConfig` call, recording a delete that removed no setting
 /// and changed nothing else as a no-op.
-pub(super) async fn record_absent_delete(
+pub(super) async fn record_absent_delete<T: ConfigUpdate>(
     deleting_only: bool,
-    call: impl Future<Output = Result<Response<UpdateConfigResponse>, Status>>,
-) -> Result<Response<UpdateConfigResponse>, Status> {
+    call: impl Future<Output = Result<Response<T>, Status>>,
+) -> Result<Response<T>, Status> {
     let response = call.await;
     if deleting_only
         && response
             .as_ref()
-            .is_ok_and(|response| !response.get_ref().deleted)
+            .is_ok_and(|response| !response.get_ref().deleted())
     {
         audit::record_outcome(Outcome::Detail("no_op:already_absent"));
     }

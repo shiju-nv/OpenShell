@@ -121,8 +121,11 @@ grpcurl \
   <gateway-host>:<gateway-port> list
 ```
 
-Reflection advertises only `openshell.v1.OpenShell`. It does not advertise
-internal driver, interceptor, or middleware services.
+Reflection advertises the public gateway services: `openshell.v1.OpenShell`,
+`openshell.v1.SandboxUpdates`, `openshell.v1.ServiceDiscovery`, and
+`openshell.v1.FrozenSandboxPolicies`. Clients read this list to detect
+frozen-policy support. It does not advertise internal driver, interceptor, or
+middleware services.
 
 When the gateway gRPC rate limit is enabled, reflection uses a separate counter
 with the same request count and window. Opening the reflection RPC consumes one

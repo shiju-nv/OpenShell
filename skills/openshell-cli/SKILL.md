@@ -112,6 +112,19 @@ openshell sandbox create --from registry.example.com/your-org/claude-agent:lates
 openshell sandbox create --from registry.example.com/your-org/codex-agent:latest --provider codex -- codex
 ```
 
+For fixed access, add `--frozen` at creation. The first accepted effective policy
+and provider authorization remain fixed until deletion; new policy requires
+recreation. The create command prints the frozen hash and fails if the policy
+did not freeze. Check `sandbox get` for `pending freeze` or `frozen`, and
+`sandbox get <name> -o json` for `policy_state`, the hash, and the captured
+providers. `sandbox list --frozen` lists frozen sandboxes; follow each next
+page token. Credential values
+still rotate, and freezing does not limit what a credential can do upstream.
+Do not try to repair a frozen sandbox with policy updates, proposal approvals,
+provider attach/detach, or provider reauthorization. When `sandbox get` shows a
+withheld provider, apply the repair it names or recreate the sandbox.
+Settings, image, command, and environment are not frozen.
+
 The agent will be prompted interactively if credentials are missing.
 
 ### Step 4: Exit and clean up
@@ -349,6 +362,7 @@ Key flags:
 
 - `--provider`: Attach configured credential providers for API keys, tokens, and other secrets (repeatable)
 - `--policy`: Custom policy YAML (otherwise uses built-in default or `OPENSHELL_SANDBOX_POLICY` env var)
+- `--frozen`: Keep the first accepted effective policy and provider authorization fixed until the sandbox is deleted; cannot be changed later
 - `--gpu [COUNT]`: Request the driver's default GPU selection or a specific GPU count
 - `--cpu`, `--memory`: Set per-sandbox compute sizing. Docker/Podman apply limits; Kubernetes applies matching requests and limits.
 - `--driver-config-json`: Pass experimental driver-specific sandbox configuration

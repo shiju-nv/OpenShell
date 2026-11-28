@@ -41,7 +41,8 @@ fn note_lines(app: &App, width: u16) -> Vec<String> {
 
 /// Return the rows needed to render every metadata line without clipping.
 pub(super) fn required_height(app: &App, width: u16) -> u16 {
-    let policy_rows = u16::from(app.sandbox_policy_is_global);
+    let policy_rows =
+        u16::from(app.sandbox_policy_is_global) + u16::from(app.sandbox_freeze.is_some());
     let action_rows = if app.confirm_delete {
         2 // spacer plus confirmation
     } else {
@@ -190,6 +191,22 @@ pub fn draw(frame: &mut Frame<'_>, app: &App, area: Rect) {
         lines.push(Line::from(vec![
             Span::styled("  Policy: ", t.muted),
             Span::styled(version_label, t.status_warn),
+        ]));
+    }
+
+    // A frozen policy refuses edits and approvals, so say so before the user
+    // tries one. A pending freeze still accepts them.
+    if let Some(freeze) = app.sandbox_freeze.as_ref() {
+        let label = match freeze {
+            crate::app::SandboxFreeze::Frozen { policy_hash } => format!(
+                "frozen ({}), recreate the sandbox to change it",
+                policy_hash.get(..12).unwrap_or(policy_hash)
+            ),
+            crate::app::SandboxFreeze::Pending => "pending freeze".to_string(),
+        };
+        lines.push(Line::from(vec![
+            Span::styled("  Freeze: ", t.muted),
+            Span::styled(label, t.status_warn),
         ]));
     }
 

@@ -449,6 +449,28 @@ async fn creates_name_the_resource_they_produced() {
         ])
     );
 
+    let (result, event) = record_at(
+        "/openshell.v1.FrozenSandboxPolicies/CreateSandbox",
+        openshell_core::proto::frozen_sandbox_policies_server::FrozenSandboxPolicies::create_sandbox(
+            &service,
+            authed_request(openshell_core::proto::CreateFrozenSandboxRequest {
+                workspace_scope: Some(workspace_selector("default")),
+                name: "audit-frozen".into(),
+                spec: Some(SandboxSpec::default()),
+                ..Default::default()
+            }),
+        ),
+    )
+    .await;
+    let sandbox = result.unwrap().into_inner().sandbox.unwrap();
+    assert_eq!(
+        event["resources"],
+        json!([
+            default_workspace(),
+            stored_json("sandbox", sandbox.metadata.as_ref().unwrap())
+        ])
+    );
+
     let (result, event) = record(
         "CreateWorkspace",
         service.create_workspace(authed_request(CreateWorkspaceRequest {
@@ -1200,6 +1222,28 @@ async fn deleting_an_absent_global_setting_records_a_no_op() {
     .await;
 
     assert!(!result.unwrap().into_inner().deleted);
+    assert_eq!(event["status_detail"], "no_op:already_absent", "{event}");
+    assert_eq!(
+        event["resources"],
+        json!([{"type": "setting", "name": "ocsf_json_enabled"}])
+    );
+
+    // The frozen-policy global update records the same targets and outcome.
+    let (result, event) = record_at(
+        "/openshell.v1.FrozenSandboxPolicies/UpdateGlobalConfig",
+        openshell_core::proto::frozen_sandbox_policies_server::FrozenSandboxPolicies::update_global_config(
+            &service,
+            authed_request(openshell_core::proto::UpdateFrozenGlobalConfigRequest {
+                global: true,
+                setting_key: "ocsf_json_enabled".into(),
+                delete_setting: true,
+                ..Default::default()
+            }),
+        ),
+    )
+    .await;
+
+    assert!(!result.unwrap().into_inner().update.unwrap().deleted);
     assert_eq!(event["status_detail"], "no_op:already_absent", "{event}");
     assert_eq!(
         event["resources"],

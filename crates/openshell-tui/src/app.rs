@@ -8,6 +8,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use indexmap::IndexMap;
 use openshell_bootstrap::GatewayMetadataSource;
 use openshell_core::auth::EdgeAuthInterceptor;
+use openshell_core::proto::frozen_sandbox_policies_client::FrozenSandboxPoliciesClient;
 use openshell_core::proto::open_shell_client::OpenShellClient;
 use openshell_core::proto::setting_value;
 use openshell_core::settings::{self, SettingValueKind};
@@ -140,6 +141,15 @@ pub struct SettingEditState {
     pub input: String,
     /// Validation error to display.
     pub error: Option<String>,
+}
+
+/// Freeze state of a sandbox created with `--frozen`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SandboxFreeze {
+    /// Policy changes still apply until the sandbox accepts its configuration.
+    Pending,
+    /// Policy and provider changes are refused.
+    Frozen { policy_hash: String },
 }
 
 // ---------------------------------------------------------------------------
@@ -606,6 +616,10 @@ pub struct App {
     pub endpoint: String,
     pub gateway_insecure: bool,
     pub client: OpenShellClient<InterceptedService<Channel, EdgeAuthInterceptor>>,
+    /// The optional frozen-policy service on the same connection. `None` in
+    /// tests; an older gateway answers its calls with an error.
+    pub frozen_client:
+        Option<FrozenSandboxPoliciesClient<InterceptedService<Channel, EdgeAuthInterceptor>>>,
     pub status_text: String,
 
     // Gateway list
@@ -701,6 +715,9 @@ pub struct App {
     pub sandbox_policy_tab: SandboxPolicyTab,
     pub sandbox_policy_is_global: bool,
     pub sandbox_global_policy_version: u32,
+    /// `None` when the selected sandbox was not created frozen, or when the
+    /// gateway does not report freeze state.
+    pub sandbox_freeze: Option<SandboxFreeze>,
     pub sandbox_settings: Vec<SandboxSettingEntry>,
     pub sandbox_settings_selected: usize,
     pub sandbox_setting_edit: Option<SettingEditState>,
@@ -999,6 +1016,7 @@ impl App {
             endpoint,
             gateway_insecure: false,
             client,
+            frozen_client: None,
             status_text: String::from("connecting..."),
             gateways: Vec::new(),
             gateway_selected: 0,
@@ -1066,6 +1084,7 @@ impl App {
             sandbox_policy_tab: SandboxPolicyTab::Policy,
             sandbox_policy_is_global: false,
             sandbox_global_policy_version: 0,
+            sandbox_freeze: None,
             sandbox_settings: Vec::new(),
             sandbox_settings_selected: 0,
             sandbox_setting_edit: None,
@@ -3582,6 +3601,7 @@ impl App {
         self.log_selection_anchor = None;
         self.confirm_delete = false;
         self.sandbox_policy = None;
+        self.sandbox_freeze = None;
         self.sandbox_providers_list.clear();
         self.policy_lines.clear();
         self.policy_scroll = 0;

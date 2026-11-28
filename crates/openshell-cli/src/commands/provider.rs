@@ -3,6 +3,7 @@
 
 use super::provider_readiness::{
     ProviderMutationExpectation, ProviderWaitOptions, finish_provider_mutation,
+    warn_frozen_sandboxes_withholding,
 };
 use crate::color::Colorize;
 use crate::commands::common::{
@@ -1784,6 +1785,8 @@ pub async fn provider_profile_import(
                     "s"
                 }
             );
+            // Warnings, such as frozen sandboxes that keep their captured profile.
+            print_profile_diagnostics(&diagnostics);
             return Ok(());
         }
     }
@@ -1831,6 +1834,8 @@ pub async fn provider_profile_update(
         diagnostics.extend(response.diagnostics);
         if response.updated {
             println!("Updated provider profile.");
+            // Warnings, such as frozen sandboxes that keep their captured profile.
+            print_profile_diagnostics(&diagnostics);
             return Ok(());
         }
     }
@@ -2957,7 +2962,15 @@ pub async fn provider_update(options: ProviderUpdateOptions<'_>) -> Result<()> {
             "gateway did not return a provider mutation receipt; saved credentials cannot establish readiness"
         ));
     }
-    finish_provider_mutation(
+    // Only sandboxes the caller selected: this workspace and this provider.
+    let attached_sandboxes = response
+        .target_receipts
+        .iter()
+        .filter(|receipt| receipt.workspace == workspace && receipt.provider == name)
+        .filter_map(|receipt| receipt.desired.as_ref())
+        .map(|desired| desired.sandbox.clone())
+        .collect();
+    let finished = finish_provider_mutation(
         &client,
         &response.mutation_id,
         response.target_receipts,
@@ -2970,7 +2983,10 @@ pub async fn provider_update(options: ProviderUpdateOptions<'_>) -> Result<()> {
         },
         readiness,
     )
-    .await
+    .await;
+    // The update is saved either way. A frozen sandbox may now be cut off.
+    warn_frozen_sandboxes_withholding(server, tls, workspace, name, attached_sandboxes).await;
+    finished
 }
 
 pub async fn provider_delete(

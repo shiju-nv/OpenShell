@@ -12,7 +12,8 @@ use super::{
     log_token_grant_failure, oauth, perform_intermediate_token_exchange,
     provider_credential_expiration_ms, resolve_subject_token_credential,
     sanitize_token_grant_status, token_exchange_http_client, token_grant_configuration_status,
-    token_grant_dependency_status, token_grant_identity_rejected, token_grant_store_status,
+    token_grant_dependency_status, token_grant_frozen_provider_changed_status,
+    token_grant_identity_rejected, token_grant_store_status,
 };
 use openshell_core::jwt::AuthenticatedSandboxSession;
 use openshell_core::proto::{
@@ -84,9 +85,9 @@ async fn authorize(
 }
 
 /// One configured credential of an attached provider.
-struct ConfiguredGrant {
+pub(super) struct ConfiguredGrant {
     provider: Provider,
-    grant: ProviderCredentialTokenGrant,
+    pub(super) grant: ProviderCredentialTokenGrant,
     /// The gateway's exact key for the credential, including its endpoint owner.
     key: String,
 }
@@ -96,7 +97,7 @@ struct ConfiguredGrant {
 ///
 /// The caller's key must name a configured key exactly, apart from the
 /// generation a supervisor adds; a different or missing owner matches nothing.
-async fn grant_configuration(
+pub(super) async fn grant_configuration(
     state: &ServerState,
     sandbox_id: &str,
     key: &str,
@@ -117,23 +118,52 @@ async fn grant_configuration(
     if !spec.providers.iter().any(|name| name == provider_name) {
         return Err(invalid());
     }
-    let provider = state
-        .store
-        .get_message_by_name::<Provider>(sandbox.object_workspace(), provider_name)
+    let frozen = super::super::policy::frozen::snapshot(state.store.as_ref(), &sandbox)
         .await
-        .map_err(|_| token_grant_store_status())?
+        .map_err(|_| token_grant_store_status())?;
+    let (provider, profile) = if let Some(snapshot) = frozen.as_ref() {
+        // A frozen sandbox mints under its captured provider authorization and
+        // profile. A later provider or profile change never moves the grant.
+        let context =
+            super::super::policy::frozen::provider_context_from_snapshot(state, &sandbox, snapshot)
+                .await
+                .map_err(token_grant_dependency_status)?;
+        if context.withheld_providers.contains(provider_name) {
+            return Err(token_grant_frozen_provider_changed_status());
+        }
+        let provider = context
+            .records
+            .into_iter()
+            .find(|record| record.name == provider_name)
+            .ok_or_else(invalid)?
+            .provider;
+        let profile = get_provider_type_profile_for_scope(
+            &context.catalog,
+            &provider.r#type,
+            &provider.profile_workspace,
+        )
         .ok_or_else(invalid)?;
-    let catalog = state
-        .provider_profile_sources
-        .profile_catalog(&state.store, sandbox.object_workspace(), &provider.r#type)
-        .await
-        .map_err(token_grant_dependency_status)?;
-    let profile = get_provider_type_profile_for_scope(
-        &catalog,
-        &provider.r#type,
-        &provider.profile_workspace,
-    )
-    .ok_or_else(invalid)?;
+        (provider, profile)
+    } else {
+        let provider = state
+            .store
+            .get_message_by_name::<Provider>(sandbox.object_workspace(), provider_name)
+            .await
+            .map_err(|_| token_grant_store_status())?
+            .ok_or_else(invalid)?;
+        let catalog = state
+            .provider_profile_sources
+            .profile_catalog(&state.store, sandbox.object_workspace(), &provider.r#type)
+            .await
+            .map_err(token_grant_dependency_status)?;
+        let profile = get_provider_type_profile_for_scope(
+            &catalog,
+            &provider.r#type,
+            &provider.profile_workspace,
+        )
+        .ok_or_else(invalid)?;
+        (provider, profile)
+    };
     let mut configured = HashMap::new();
     insert_dynamic_credentials_for_profile(
         &mut configured,

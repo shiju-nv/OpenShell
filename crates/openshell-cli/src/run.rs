@@ -42,7 +42,8 @@ pub use crate::commands::secret::{
 use crate::color::Colorize;
 use crate::policy_update::build_policy_update_plan;
 use crate::tls::{
-    GrpcClient, TlsOptions, grpc_client, owner_replica, retry_unrouted, routed_to, with_owner_hint,
+    FrozenPoliciesClient, GrpcClient, TlsOptions, grpc_client, owner_replica, retry_unrouted,
+    routed_to, with_owner_hint,
 };
 use futures::StreamExt;
 use miette::{IntoDiagnostic, Result, WrapErr, miette};
@@ -440,6 +441,7 @@ async fn finalize_sandbox_create_session(
 /// on the function signature, following the `provider_refresh_config(server, input, tls)`
 /// precedent. This struct captures sandbox-specific options.
 #[derive(Debug)]
+#[allow(clippy::struct_excessive_bools)] // Independent command-line switches.
 pub struct SandboxCreateConfig<'a> {
     pub name: Option<&'a str>,
     pub template: Option<&'a str>,
@@ -472,6 +474,9 @@ pub struct SandboxCreateConfig<'a> {
     /// disables retries; `None` reads `OPENSHELL_CREATE_RETRY_TIMEOUT` or the
     /// 60s default.
     pub create_retry_timeout_secs: Option<u32>,
+    /// Create through the frozen-policy service, so the first accepted
+    /// effective policy and provider permissions stay fixed until deletion.
+    pub frozen: bool,
 }
 
 impl Default for SandboxCreateConfig<'_> {
@@ -505,6 +510,7 @@ impl Default for SandboxCreateConfig<'_> {
             restart_policy: "never",
             provision_timeout_secs: None,
             create_retry_timeout_secs: None,
+            frozen: false,
         }
     }
 }
@@ -697,13 +703,67 @@ fn create_conflict_report(
     miette::miette!("{message}")
 }
 
+/// Send one create, through the opt-in frozen service when `frozen` is set.
+///
+/// A frozen create that the gateway does not acknowledge as frozen fails: the
+/// sandbox exists without the requested guarantee, so the error names it for
+/// cleanup. That failure is not a lock timeout, so the retry loop surfaces it.
+async fn send_create(
+    client: &mut GrpcClient,
+    frozen: Option<&mut FrozenPoliciesClient>,
+    request: CreateSandboxRequest,
+    workspace: &str,
+) -> Result<SandboxResponse, Status> {
+    let Some(frozen) = frozen else {
+        return client
+            .create_sandbox(request)
+            .await
+            .map(tonic::Response::into_inner);
+    };
+    let response = frozen
+        .create_sandbox(openshell_core::proto::CreateFrozenSandboxRequest {
+            workspace_scope: request.workspace_scope,
+            spec: request.spec,
+            name: request.name,
+            labels: request.labels,
+            annotations: request.annotations,
+            await_main_process_attachment: request.await_main_process_attachment,
+            workload_template: request.workload_template,
+            request_id: request.request_id,
+            service_exposures: request.service_exposures,
+        })
+        .await?
+        .into_inner();
+    if !response.frozen_policy.is_some_and(|state| state.requested) {
+        let name = response
+            .sandbox
+            .as_ref()
+            .map_or("unknown", ObjectName::object_name);
+        let id = response
+            .sandbox
+            .as_ref()
+            .map_or("unknown", ObjectId::object_id);
+        return Err(Status::failed_precondition(format!(
+            "gateway did not acknowledge frozen creation for sandbox '{name}' (id {id}, workspace {workspace}); inspect it before retrying and remove it with: openshell --workspace {workspace} sandbox delete {name}"
+        )));
+    }
+    Ok(SandboxResponse {
+        sandbox: response.sandbox,
+        service_urls: response.service_urls,
+        application_service_urls: response.application_service_urls,
+        gateway_service_urls: response.gateway_service_urls,
+    })
+}
+
 /// Send one create attempt without retrying.
 async fn create_sandbox_once(
     client: &mut GrpcClient,
+    frozen: Option<&mut FrozenPoliciesClient>,
     request: CreateSandboxRequest,
+    workspace: &str,
 ) -> Result<SandboxResponse> {
-    match client.create_sandbox(request).await {
-        Ok(response) => Ok(response.into_inner()),
+    match send_create(client, frozen, request, workspace).await {
+        Ok(response) => Ok(response),
         Err(status) if status.code() == Code::AlreadyExists => Err(already_exists_report(&status)),
         Err(status) => Err(miette::miette!(status.to_string())),
     }
@@ -717,6 +777,7 @@ async fn create_sandbox_once(
 /// parseable.
 async fn create_sandbox_with_retry(
     client: &mut GrpcClient,
+    mut frozen: Option<&mut FrozenPoliciesClient>,
     request: CreateSandboxRequest,
     workspace: &str,
     retry: CreateRetry,
@@ -740,8 +801,8 @@ async fn create_sandbox_with_retry(
     loop {
         create_attempts += 1;
         let sent = Instant::now();
-        match client.create_sandbox(request.clone()).await {
-            Ok(response) => return Ok(response.into_inner()),
+        match send_create(client, frozen.as_deref_mut(), request.clone(), workspace).await {
+            Ok(response) => return Ok(response),
             // A lock timeout means different things per gateway step. The
             // pre-record creation guard rejects before any write ran, so the
             // request stays repeatable as-is. The SSH identity step also
@@ -1051,6 +1112,7 @@ pub async fn sandbox_create(
         restart_policy,
         provision_timeout_secs,
         create_retry_timeout_secs,
+        frozen,
     } = config;
 
     if editor.is_some() && !command.is_empty() {
@@ -1235,14 +1297,34 @@ pub async fn sandbox_create(
             .collect(),
     };
 
+    let mut frozen_client = if frozen {
+        Some(
+            crate::tls::frozen_policies_client(&effective_server, &effective_tls)
+                .await?
+                .ok_or_else(|| {
+                    miette!(
+                        "this gateway does not support frozen sandbox policies; no sandbox was created. Upgrade every gateway replica to a release that supports --frozen, then retry"
+                    )
+                })?,
+        )
+    } else {
+        None
+    };
     let create_retry_timeout = resolve_create_retry_timeout(create_retry_timeout_secs);
     // Box the attempts: the retry loop carries enough state that inlining it
     // pushes every caller's future past clippy's size lint.
     let response = if create_retry_timeout.is_zero() {
-        Box::pin(create_sandbox_once(&mut client, request)).await?
+        Box::pin(create_sandbox_once(
+            &mut client,
+            frozen_client.as_mut(),
+            request,
+            workspace,
+        ))
+        .await?
     } else {
         Box::pin(create_sandbox_with_retry(
             &mut client,
+            frozen_client.as_mut(),
             request,
             workspace,
             CreateRetry::new(create_retry_timeout, create_retry_seed()),
@@ -1580,6 +1662,38 @@ pub async fn sandbox_create(
             drop(stream);
             drop(client);
 
+            // `--frozen` promises a captured policy, and Ready alone does not
+            // prove one. Confirm it, or fail before anything runs unfrozen.
+            let frozen_state = if frozen {
+                let state = frozen_policy_state(
+                    &effective_server,
+                    &sandbox_name,
+                    workspace,
+                    &effective_tls,
+                )
+                .await
+                .wrap_err_with(|| {
+                    format!(
+                        "sandbox '{sandbox_name}' is ready but its freeze state could not be read; inspect it with: openshell --workspace {workspace} sandbox get {sandbox_name}, or remove it with: openshell --workspace {workspace} sandbox delete {sandbox_name}"
+                    )
+                })?;
+                let Some(policy) = state.policy.as_ref() else {
+                    return Err(miette!(
+                        "sandbox '{sandbox_name}' is ready but its policy is not frozen yet; inspect it with: openshell --workspace {workspace} sandbox get {sandbox_name}, or remove it with: openshell --workspace {workspace} sandbox delete {sandbox_name}"
+                    ));
+                };
+                if !structured_output {
+                    eprintln!(
+                        "  {} Policy frozen (hash: {})",
+                        "\u{2713}".green().bold(),
+                        policy.policy_hash,
+                    );
+                }
+                Some(state)
+            } else {
+                None
+            };
+
             let upload_count = uploads.len();
             for (idx, ((local_path, sandbox_path, _), upload_plan)) in
                 uploads.iter().zip(upload_plans).enumerate()
@@ -1661,6 +1775,9 @@ pub async fn sandbox_create(
 
             if structured_output {
                 let mut value = sandbox_to_json(&last_sandbox);
+                if let Some(state) = frozen_state.as_ref() {
+                    append_frozen_policy_json(&mut value, state)?;
+                }
                 if let Some(object) = value.as_object_mut() {
                     object.insert("service_urls".to_string(), serde_json::json!(service_urls));
                 }
@@ -2207,7 +2324,9 @@ where
         return Ok(());
     }
 
-    let detail_json = sandbox_detail_to_json(&sandbox, &config)?;
+    let frozen_state = frozen_policy_state(server, name, workspace, tls).await?;
+    let mut detail_json = sandbox_detail_to_json(&sandbox, &config)?;
+    append_frozen_policy_json(&mut detail_json, &frozen_state)?;
     if crate::output::print_output_single(output, &detail_json, Clone::clone)? {
         return Ok(());
     }
@@ -2227,6 +2346,27 @@ where
     println!("  {} {}", "Id:".dimmed(), id);
     println!("  {} {}", "Name:".dimmed(), name);
     println!("  {} {}", "Phase:".dimmed(), phase_name(sandbox.phase()));
+    if let Some(frozen) = frozen_state.policy.as_ref() {
+        println!("  {} frozen", "Policy state:".dimmed());
+        println!("  {} {}", "Frozen hash:".dimmed(), frozen.policy_hash);
+        if let Some(time) = &frozen.frozen_time {
+            println!("  {} {}", "Frozen at:".dimmed(), time);
+        }
+        if !frozen.providers.is_empty() {
+            let providers = frozen
+                .providers
+                .iter()
+                .map(|provider| format!("{} ({})", provider.provider, provider.r#type))
+                .collect::<Vec<_>>()
+                .join(", ");
+            println!("  {} {providers}", "Frozen providers:".dimmed());
+        }
+        for line in withheld_provider_lines(&frozen_state.withheld_providers) {
+            println!("  {} {line}", "Withheld:".dimmed());
+        }
+    } else if frozen_state.requested {
+        println!("  {} pending freeze", "Policy state:".dimmed());
+    }
     if let Some(status) = sandbox.status.as_ref() {
         for condition in &status.conditions {
             if matches!(
@@ -2364,11 +2504,7 @@ where
     println!(
         "  {} {}",
         "Policy source:".dimmed(),
-        if policy_from_global {
-            "global"
-        } else {
-            "sandbox"
-        }
+        policy_source_name(config.policy_source)
     );
     let revision = if policy_from_global {
         if config.global_policy_version > 0 {
@@ -3389,6 +3525,14 @@ async fn sandbox_exec_streaming_grpc(
     Ok(exit_code)
 }
 
+/// Which sandboxes `sandbox list` shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SandboxListFilter {
+    All,
+    /// Only sandboxes created with `--frozen`, with their freeze state.
+    Frozen,
+}
+
 /// List sandboxes.
 #[allow(clippy::too_many_arguments)]
 pub async fn sandbox_list(
@@ -3398,28 +3542,96 @@ pub async fn sandbox_list(
     ids_only: bool,
     names_only: bool,
     label_selector: Option<&str>,
+    filter: SandboxListFilter,
     output: &str,
     workspace: &str,
     all_workspaces: bool,
     tls: &TlsOptions,
 ) -> Result<()> {
-    let mut client = grpc_client(server, tls).await?;
+    let frozen_only = filter == SandboxListFilter::Frozen;
+    let workspace_scope = Some(if all_workspaces {
+        openshell_core::proto::all_workspaces_selector()
+    } else {
+        openshell_core::proto::workspace_selector(workspace)
+    });
+    let label_selector = label_selector.unwrap_or("").to_string();
+    // `--frozen` keeps the sandboxes of a page that were created frozen and
+    // skips a page that has none, so an empty answer means none remain. The
+    // freeze state of each sandbox is keyed by workspace and name.
+    let (response, frozen) = if frozen_only {
+        let mut client = crate::tls::frozen_policies_client(server, tls)
+            .await?
+            .ok_or_else(|| miette!("this gateway does not support frozen sandbox policies"))?;
+        let mut page_token = page_token.to_string();
+        loop {
+            let response = match client
+                .list_sandboxes(openshell_core::proto::ListFrozenSandboxesRequest {
+                    workspace_scope: workspace_scope.clone(),
+                    page_size,
+                    page_token,
+                    label_selector: label_selector.clone(),
+                })
+                .await
+            {
+                Ok(response) => response.into_inner(),
+                // A gateway built before the list RPC still has the service.
+                Err(status) if status.code() == Code::Unimplemented => {
+                    return Err(miette!(
+                        "this gateway cannot list frozen sandboxes; upgrade it, or check one sandbox with: openshell sandbox get <name>"
+                    ));
+                }
+                Err(status) => return Err(status).into_diagnostic(),
+            };
+            let frozen = response
+                .frozen_sandboxes
+                .into_iter()
+                .map(|summary| {
+                    (
+                        (summary.workspace.clone(), summary.sandbox.clone()),
+                        summary,
+                    )
+                })
+                .collect::<HashMap<_, _>>();
+            let mut sandboxes = response.sandboxes;
+            sandboxes.retain(|sandbox| {
+                frozen.contains_key(&(
+                    sandbox.object_workspace().to_string(),
+                    sandbox.object_name().to_string(),
+                ))
+            });
+            if sandboxes.is_empty() && !response.next_page_token.is_empty() {
+                page_token = response.next_page_token;
+                continue;
+            }
+            break (
+                openshell_core::proto::ListSandboxesResponse {
+                    sandboxes,
+                    next_page_token: response.next_page_token,
+                },
+                frozen,
+            );
+        }
+    } else {
+        let mut client = grpc_client(server, tls).await?;
+        let response = client
+            .list_sandboxes(ListSandboxesRequest {
+                page_size,
+                page_token: page_token.to_string(),
+                label_selector,
+                workspace_scope,
+            })
+            .await
+            .into_diagnostic()?
+            .into_inner();
+        (response, HashMap::new())
+    };
+    let summary = |sandbox: &Sandbox| {
+        frozen.get(&(
+            sandbox.object_workspace().to_string(),
+            sandbox.object_name().to_string(),
+        ))
+    };
 
-    let response = client
-        .list_sandboxes(ListSandboxesRequest {
-            page_size,
-            page_token: page_token.to_string(),
-            label_selector: label_selector.unwrap_or("").to_string(),
-            workspace_scope: Some(if all_workspaces {
-                openshell_core::proto::all_workspaces_selector()
-            } else {
-                openshell_core::proto::workspace_selector(workspace)
-            }),
-        })
-        .await
-        .into_diagnostic()?;
-
-    let response = response.into_inner();
     let next_page_token = response.next_page_token;
     let sandboxes = response.sandboxes;
 
@@ -3428,7 +3640,30 @@ pub async fn sandbox_list(
         "sandboxes",
         &sandboxes,
         &next_page_token,
-        sandbox_to_json,
+        |sandbox| {
+            let mut value = sandbox_to_json(sandbox);
+            if let (Some(summary), Some(object)) = (summary(sandbox), value.as_object_mut()) {
+                // The same keys `sandbox get` prints, without the policy body.
+                let captured = summary.policy_hash.is_some();
+                object.insert("frozen".into(), serde_json::json!(captured));
+                object.insert(
+                    "policy_state".into(),
+                    serde_json::json!(if captured { "frozen" } else { "pending" }),
+                );
+                object.insert(
+                    "frozen_policy".into(),
+                    if captured {
+                        serde_json::json!({
+                            "policy_hash": summary.policy_hash,
+                            "frozen_time": summary.frozen_time.as_ref().map(ToString::to_string),
+                        })
+                    } else {
+                        serde_json::Value::Null
+                    },
+                );
+            }
+            value
+        },
     )? {
         return Ok(());
     }
@@ -3436,7 +3671,11 @@ pub async fn sandbox_list(
 
     if sandboxes.is_empty() {
         if !ids_only && !names_only {
-            println!("No sandboxes found.");
+            if frozen_only {
+                println!("No frozen sandboxes found.");
+            } else {
+                println!("No sandboxes found.");
+            }
         }
         return Ok(());
     }
@@ -3478,10 +3717,19 @@ pub async fn sandbox_list(
         0
     };
 
+    // `--frozen` adds the freeze state after the phase.
+    let policy_header = if frozen_only {
+        format!("  {}", "POLICY".bold())
+    } else {
+        String::new()
+    };
+    // The widest phase name, so the trailing column stays aligned.
+    let phase_width = if frozen_only { 12 } else { 0 };
+
     // Print header
     if all_workspaces {
         println!(
-            "{:<ws_width$}  {:<name_width$}  {:<created_width$}  {}",
+            "{:<ws_width$}  {:<name_width$}  {:<created_width$}  {:<phase_width$}{policy_header}",
             "WORKSPACE".bold(),
             "NAME".bold(),
             "CREATED".bold(),
@@ -3489,7 +3737,7 @@ pub async fn sandbox_list(
         );
     } else {
         println!(
-            "{:<name_width$}  {:<created_width$}  {}",
+            "{:<name_width$}  {:<created_width$}  {:<phase_width$}{policy_header}",
             "NAME".bold(),
             "CREATED".bold(),
             "PHASE".bold(),
@@ -3520,25 +3768,39 @@ pub async fn sandbox_list(
                 .as_ref()
                 .map_or(0, |m| proto_timestamp_ms(m.created_time.as_ref())),
         );
+        // Pad by the plain phase: color codes would count toward the width.
+        let phase_padding = " ".repeat(phase_width.saturating_sub(phase.len()));
+        let policy = summary(&sandbox).map_or_else(String::new, |summary| {
+            if summary.policy_hash.is_some() {
+                "  frozen".to_string()
+            } else {
+                "  pending freeze".to_string()
+            }
+        });
         if all_workspaces {
             println!(
-                "{:<ws_width$}  {:<name_width$}  {:<created_width$}  {}",
+                "{:<ws_width$}  {:<name_width$}  {:<created_width$}  {phase_colored}{phase_padding}{policy}",
                 sandbox.object_workspace().to_string(),
                 sandbox.object_name().to_string(),
                 created,
-                phase_colored,
             );
         } else {
             println!(
-                "{:<name_width$}  {:<created_width$}  {}",
+                "{:<name_width$}  {:<created_width$}  {phase_colored}{phase_padding}{policy}",
                 sandbox.object_name().to_string(),
                 created,
-                phase_colored,
             );
         }
     }
 
     Ok(())
+}
+
+fn policy_source_name(source: i32) -> &'static str {
+    match PolicySource::try_from(source) {
+        Ok(PolicySource::Global) => "global",
+        _ => "sandbox",
+    }
 }
 
 fn configuration_failure_message(sandbox: &Sandbox) -> Option<&str> {
@@ -3549,6 +3811,166 @@ fn configuration_failure_message(sandbox: &Sandbox) -> Option<&str> {
         .as_ref()
         .map(|admission| admission.error.as_str())
         .filter(|message| !message.is_empty())
+}
+
+async fn frozen_policy_state(
+    server: &str,
+    name: &str,
+    workspace: &str,
+    tls: &TlsOptions,
+) -> Result<openshell_core::proto::FrozenSandboxPolicyState> {
+    let Some(mut client) = crate::tls::frozen_policies_client(server, tls).await? else {
+        return Ok(openshell_core::proto::FrozenSandboxPolicyState::default());
+    };
+    client
+        .get_policy(openshell_core::proto::GetFrozenSandboxPolicyRequest {
+            workspace_scope: Some(openshell_core::proto::workspace_selector(workspace)),
+            name: name.to_string(),
+        })
+        .await
+        .map(tonic::Response::into_inner)
+        .into_diagnostic()
+}
+
+/// `pending` until the first accepted configuration is captured, then `frozen`.
+/// `None` for a sandbox that was not created frozen.
+fn frozen_policy_state_name(
+    state: &openshell_core::proto::FrozenSandboxPolicyState,
+) -> Option<&'static str> {
+    match (state.requested, state.policy.is_some()) {
+        (false, _) => None,
+        (true, false) => Some("pending"),
+        (true, true) => Some("frozen"),
+    }
+}
+
+fn frozen_provider_change_name(
+    change: openshell_core::proto::FrozenProviderChange,
+) -> &'static str {
+    use openshell_core::proto::FrozenProviderChange;
+    match change {
+        FrozenProviderChange::Replaced => "replaced",
+        FrozenProviderChange::Type => "type_changed",
+        FrozenProviderChange::ProfileScope => "profile_scope_changed",
+        FrozenProviderChange::Config => "config_changed",
+        FrozenProviderChange::Authorization => "authorization_changed",
+        FrozenProviderChange::Unspecified => "changed",
+    }
+}
+
+/// One line per withheld provider: what changed and the repair that works.
+/// Authorizing the provider again never restores a frozen sandbox.
+pub(crate) fn withheld_provider_lines(
+    withheld: &[openshell_core::proto::FrozenSandboxWithheldProvider],
+) -> Vec<String> {
+    use openshell_core::proto::FrozenProviderChange;
+    withheld
+        .iter()
+        .map(|withheld| {
+            let (what, repair) = match withheld.change() {
+                FrozenProviderChange::Config => (
+                    "its configuration changed after the freeze",
+                    "restore the frozen configuration, or delete and recreate the sandbox",
+                ),
+                FrozenProviderChange::Replaced => (
+                    "it was deleted or replaced after the freeze",
+                    "delete and recreate the sandbox",
+                ),
+                FrozenProviderChange::Authorization => (
+                    "its authorization changed after the freeze",
+                    "delete and recreate the sandbox",
+                ),
+                FrozenProviderChange::Type => (
+                    "its type changed after the freeze",
+                    "restore the frozen type, or delete and recreate the sandbox",
+                ),
+                FrozenProviderChange::ProfileScope => (
+                    "its profile now comes from another scope",
+                    "restore the profile scope it had at the freeze, or delete and recreate the sandbox",
+                ),
+                FrozenProviderChange::Unspecified => (
+                    "it changed after the freeze",
+                    "delete and recreate the sandbox",
+                ),
+            };
+            format!(
+                "provider '{}' credentials are withheld because {what}; {repair}",
+                withheld.provider
+            )
+        })
+        .collect()
+}
+
+fn append_frozen_policy_json(
+    value: &mut serde_json::Value,
+    state: &openshell_core::proto::FrozenSandboxPolicyState,
+) -> Result<()> {
+    let Some(policy_state) = frozen_policy_state_name(state) else {
+        return Ok(());
+    };
+    let object = value.as_object_mut().expect("sandbox output is an object");
+    // True only once the policy is captured, so a script that gates on it
+    // cannot pass while the freeze is still pending.
+    object.insert("frozen".into(), serde_json::json!(state.policy.is_some()));
+    object.insert("policy_state".into(), serde_json::json!(policy_state));
+    let frozen_policy = match state.policy.as_ref() {
+        None => serde_json::Value::Null,
+        Some(policy) => {
+            // The captured provider authorization, with each profile in the
+            // shape profile commands print, without the gateway's internal ID.
+            let providers = policy
+                .providers
+                .iter()
+                .map(|provider| {
+                    let profile = provider
+                        .profile
+                        .as_ref()
+                        .map(|profile| {
+                            openshell_providers::profile_to_json(
+                                &openshell_providers::ProviderTypeProfile::from_proto(profile),
+                            )
+                            .into_diagnostic()
+                            .and_then(|json| {
+                                serde_json::from_str::<serde_json::Value>(&json).into_diagnostic()
+                            })
+                        })
+                        .transpose()?;
+                    Ok(serde_json::json!({
+                        "name": provider.provider,
+                        "type": provider.r#type,
+                        "profile_workspace": provider.profile_workspace,
+                        "config": provider.config,
+                        "profile": profile,
+                    }))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            serde_json::json!({
+                "version": policy.version,
+                "policy_hash": policy.policy_hash,
+                "frozen_time": policy.frozen_time.as_ref().map(ToString::to_string),
+                "policy_source": policy_source_name(policy.policy_source),
+                "global_policy_version": policy.global_policy_version,
+                "providers": providers,
+            })
+        }
+    };
+    object.insert("frozen_policy".into(), frozen_policy);
+    if !state.withheld_providers.is_empty() {
+        object.insert(
+            "withheld_providers".into(),
+            state
+                .withheld_providers
+                .iter()
+                .map(|withheld| {
+                    serde_json::json!({
+                        "provider": withheld.provider,
+                        "change": frozen_provider_change_name(withheld.change()),
+                    })
+                })
+                .collect(),
+        );
+    }
+    Ok(())
 }
 
 fn sandbox_to_json(sandbox: &Sandbox) -> serde_json::Value {
@@ -3879,11 +4301,7 @@ fn sandbox_detail_to_json(
         );
     }
 
-    let policy_source = if config.policy_source == PolicySource::Global as i32 {
-        "global"
-    } else {
-        "sandbox"
-    };
+    let policy_source = policy_source_name(config.policy_source);
     obj.insert("policy_source".into(), serde_json::json!(policy_source));
 
     let policy_from_global = config.policy_source == PolicySource::Global as i32;
@@ -5926,6 +6344,47 @@ pub async fn sandbox_upload(
 // Sandbox policy commands
 // ---------------------------------------------------------------------------
 
+async fn update_global_config_with_frozen_report(
+    server: &str,
+    tls: &TlsOptions,
+    request: UpdateConfigRequest,
+) -> Result<(openshell_core::proto::UpdateConfigResponse, Vec<String>)> {
+    let Some(mut client) = crate::tls::frozen_policies_client(server, tls).await? else {
+        let update = grpc_client(server, tls)
+            .await?
+            .update_config(request)
+            .await
+            .into_diagnostic()?
+            .into_inner();
+        return Ok((update, Vec::new()));
+    };
+    let response = client
+        .update_global_config(openshell_core::proto::UpdateFrozenGlobalConfigRequest {
+            workspace_scope: request.workspace_scope.clone(),
+            policy: request.policy.clone(),
+            setting_key: request.setting_key.clone(),
+            setting_value: request.setting_value.clone(),
+            delete_setting: request.delete_setting,
+            global: request.global,
+            merge_operations: request.merge_operations.clone(),
+            expected_resource_version: request.expected_resource_version,
+            annotations: request.annotations.clone(),
+            sandbox: request.sandbox.clone(),
+            request_id: request.request_id.clone(),
+        })
+        .await;
+    match response {
+        Ok(response) => {
+            let response = response.into_inner();
+            let update = response
+                .update
+                .ok_or_else(|| miette!("gateway returned no global configuration result"))?;
+            Ok((update, response.frozen_sandboxes))
+        }
+        Err(status) => Err(status).into_diagnostic(),
+    }
+}
+
 pub fn sandbox_policy_lint(policy_path: &str) -> Result<()> {
     let policy = openshell_policy::parse_sandbox_policy_file(Path::new(policy_path))?;
     let size = policy.encoded_len();
@@ -5982,16 +6441,16 @@ pub async fn sandbox_policy_set_global(
     let policy = load_sandbox_policy(Some(policy_path))?
         .ok_or_else(|| miette::miette!("No policy loaded from {policy_path}"))?;
 
-    let mut client = grpc_client(server, tls).await?;
-    let response = client
-        .update_config(UpdateConfigRequest {
+    let (response, frozen_sandboxes) = update_global_config_with_frozen_report(
+        server,
+        tls,
+        UpdateConfigRequest {
             policy: Some(policy),
             global: true,
             ..Default::default()
-        })
-        .await
-        .into_diagnostic()?
-        .into_inner();
+        },
+    )
+    .await?;
 
     eprintln!(
         "{} Global policy configured (hash: {}, settings revision: {})",
@@ -6003,6 +6462,12 @@ pub async fn sandbox_policy_set_global(
         },
         response.settings_revision,
     );
+    if !frozen_sandboxes.is_empty() {
+        eprintln!(
+            "Frozen sandboxes retain their policy: {}",
+            frozen_sandboxes.join(", ")
+        );
+    }
     Ok(())
 }
 
@@ -6032,11 +6497,7 @@ pub async fn sandbox_settings_get(
         return Ok(());
     }
 
-    let policy_source = if response.policy_source == PolicySource::Global as i32 {
-        "global"
-    } else {
-        "sandbox"
-    };
+    let policy_source = policy_source_name(response.policy_source);
 
     println!("Sandbox:       {name}");
     println!("Config Rev:    {}", response.config_revision);
@@ -6108,11 +6569,7 @@ fn settings_to_json_sandbox(
     workspace: &str,
     response: &GetSandboxConfigResponse,
 ) -> serde_json::Value {
-    let policy_source = if response.policy_source == PolicySource::Global as i32 {
-        "global"
-    } else {
-        "sandbox"
-    };
+    let policy_source = policy_source_name(response.policy_source);
 
     let mut settings = serde_json::Map::new();
     let mut keys: Vec<_> = response.settings.keys().cloned().collect();
@@ -6241,17 +6698,17 @@ pub async fn gateway_setting_delete(
 ) -> Result<()> {
     confirm_global_setting_delete(key, yes)?;
 
-    let mut client = grpc_client(server, tls).await?;
-    let response = client
-        .update_config(UpdateConfigRequest {
+    let (response, frozen_sandboxes) = update_global_config_with_frozen_report(
+        server,
+        tls,
+        UpdateConfigRequest {
             setting_key: key.to_string(),
             delete_setting: true,
             global: true,
             ..Default::default()
-        })
-        .await
-        .into_diagnostic()?
-        .into_inner();
+        },
+    )
+    .await?;
 
     if response.deleted {
         println!(
@@ -6262,6 +6719,12 @@ pub async fn gateway_setting_delete(
         );
     } else {
         println!("{} Global setting {} not found", "!".yellow(), key);
+    }
+    if !frozen_sandboxes.is_empty() {
+        eprintln!(
+            "Frozen sandboxes retain their policy: {}",
+            frozen_sandboxes.join(", ")
+        );
     }
     Ok(())
 }
@@ -6796,6 +7259,17 @@ where
     } else {
         config.version
     };
+    // Whoever is about to edit this policy learns here that the edit will be
+    // refused, or that a pending freeze is about to capture it.
+    // The policy itself is already in hand, so a failed freeze read only
+    // costs the marker.
+    let policy_state = match frozen_policy_state(server, name, workspace, tls).await {
+        Ok(state) => frozen_policy_state_name(&state),
+        Err(error) => {
+            eprintln!("Warning: could not read the freeze state of sandbox '{name}': {error}");
+            None
+        }
+    };
 
     match output {
         "json" => {
@@ -6806,6 +7280,9 @@ where
             obj.insert("active_version".to_string(), serde_json::json!(version));
             obj.insert("hash".to_string(), serde_json::json!(config.policy_hash));
             obj.insert("status".to_string(), serde_json::json!("effective"));
+            if let Some(policy_state) = policy_state {
+                obj.insert("policy_state".to_string(), serde_json::json!(policy_state));
+            }
             obj.insert(
                 "config_revision".to_string(),
                 serde_json::json!(config.config_revision),
@@ -6838,6 +7315,19 @@ where
             writeln!(stdout, "Version:      {version}").into_diagnostic()?;
             writeln!(stdout, "Hash:         {}", config.policy_hash).into_diagnostic()?;
             writeln!(stdout, "Status:       Effective").into_diagnostic()?;
+            match policy_state {
+                Some("frozen") => writeln!(
+                    stdout,
+                    "Frozen:       yes (delete and recreate the sandbox to change it)"
+                )
+                .into_diagnostic()?,
+                Some(_) => writeln!(
+                    stdout,
+                    "Frozen:       pending (changes still apply until the sandbox accepts its configuration)"
+                )
+                .into_diagnostic()?,
+                None => {}
+            }
             writeln!(stdout, "Source:       {policy_source_label}").into_diagnostic()?;
             writeln!(stdout, "Config rev:   {}", config.config_revision).into_diagnostic()?;
             if config.global_policy_version > 0 {
@@ -9720,6 +10210,74 @@ mod tests {
             super::sandbox_to_json(&sandbox)["provisioning"]["phase"],
             "admission"
         );
+    }
+
+    #[test]
+    fn sandbox_json_distinguishes_pending_and_frozen_policy() {
+        let sandbox = Sandbox::default();
+        let mut state = openshell_core::proto::FrozenSandboxPolicyState {
+            requested: true,
+            ..Default::default()
+        };
+        let mut pending = super::sandbox_to_json(&sandbox);
+        super::append_frozen_policy_json(&mut pending, &state).unwrap();
+        // A script that gates on `frozen` must not pass before the capture.
+        assert_eq!(pending["frozen"], false);
+        assert_eq!(pending["policy_state"], "pending");
+        assert!(pending["frozen_policy"].is_null());
+        state.policy = Some(openshell_core::proto::FrozenSandboxPolicy {
+            version: 3,
+            policy_hash: "accepted-hash".into(),
+            frozen_time: openshell_core::time::timestamp_from_millis(600_000).ok(),
+            policy_source: PolicySource::Global as i32,
+            global_policy_version: 7,
+            providers: vec![openshell_core::proto::FrozenSandboxProvider {
+                provider: "github".into(),
+                provider_id: "internal-id".into(),
+                r#type: "github".into(),
+                config: std::collections::HashMap::from([("region".to_string(), "eu".to_string())]),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        state.withheld_providers = vec![openshell_core::proto::FrozenSandboxWithheldProvider {
+            provider: "github".into(),
+            change: openshell_core::proto::FrozenProviderChange::Config as i32,
+        }];
+        super::append_frozen_policy_json(&mut pending, &state).unwrap();
+        assert_eq!(pending["frozen"], true);
+        assert_eq!(pending["policy_state"], "frozen");
+        assert_eq!(pending["frozen_policy"]["policy_hash"], "accepted-hash");
+        assert_eq!(pending["frozen_policy"]["policy_source"], "global");
+        assert_eq!(
+            pending["frozen_policy"]["frozen_time"],
+            "1970-01-01T00:10:00Z"
+        );
+        // The captured provider authorization is comparable, and the internal
+        // provider identity stays out of the output.
+        let provider = &pending["frozen_policy"]["providers"][0];
+        assert_eq!(provider["name"], "github");
+        assert_eq!(provider["type"], "github");
+        assert_eq!(provider["config"]["region"], "eu");
+        assert!(!pending.to_string().contains("internal-id"));
+        assert_eq!(pending["withheld_providers"][0]["provider"], "github");
+        assert_eq!(pending["withheld_providers"][0]["change"], "config_changed");
+        // Reauthorizing is the wrong advice, so the repair names what works.
+        let lines = super::withheld_provider_lines(&state.withheld_providers);
+        assert_eq!(
+            lines,
+            [
+                "provider 'github' credentials are withheld because its configuration changed after the freeze; restore the frozen configuration, or delete and recreate the sandbox"
+            ]
+        );
+        let mut live = super::sandbox_to_json(&sandbox);
+        super::append_frozen_policy_json(
+            &mut live,
+            &openshell_core::proto::FrozenSandboxPolicyState::default(),
+        )
+        .unwrap();
+        assert!(live.get("frozen").is_none());
+        assert!(live.get("policy_state").is_none());
     }
 
     #[test]

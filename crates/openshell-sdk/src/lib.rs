@@ -52,10 +52,11 @@ pub use pagination::{Page, Pager};
 pub use refresh::{Refresh, RefreshError, RefreshedToken, TokenSource};
 pub use types::{
     CreateRetryOptions, DeleteOptions, DeletionOutcome, DeletionResult, ExecOptions, ExecResult,
-    Health, ListOptions, LogLine, PlatformEvent, ResumeOptions, SandboxPhase, SandboxRef,
-    SandboxResources, SandboxRestartPolicy, SandboxServiceLevel, SandboxSpec, SandboxStartup,
-    SandboxTemplateCreateSpec, SandboxTemplateListOptions, SandboxWorkloadConfig,
-    SandboxWorkloadTemplate, SandboxWorkloadTemplateProvenance, SandboxWorkloadTemplateSpec,
-    ServiceAuthorizationMode, ServiceExposure, ServiceStatus, WatchEvent, WatchOptions,
-    WorkspaceRef,
+    FrozenGlobalConfigUpdate, FrozenPolicyState, FrozenProvider, FrozenSandboxCreateSpec,
+    FrozenSandboxPolicy, FrozenWithheldProvider, Health, ListOptions, LogLine, PlatformEvent,
+    ResumeOptions, SandboxPhase, SandboxRef, SandboxResources, SandboxRestartPolicy,
+    SandboxServiceLevel, SandboxSpec, SandboxStartup, SandboxTemplateCreateSpec,
+    SandboxTemplateListOptions, SandboxWorkloadConfig, SandboxWorkloadTemplate,
+    SandboxWorkloadTemplateProvenance, SandboxWorkloadTemplateSpec, ServiceAuthorizationMode,
+    ServiceExposure, ServiceStatus, WatchEvent, WatchOptions, WorkspaceRef,
 };

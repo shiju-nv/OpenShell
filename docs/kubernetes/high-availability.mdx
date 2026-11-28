@@ -580,7 +580,12 @@ barrier does not replace the deployment activation checklist.
 Image intent and revision are not new public `SandboxStatus` fields.
 
 Do not downgrade while updates are pending or retained sandboxes require the
-private revision protocol. SQLite supports one gateway process only. For a
+private revision protocol. Frozen sandboxes add the same constraint: every
+replica must support frozen policies before you create one, and an older
+replica would serve a frozen sandbox its live policy. List them with
+`openshell sandbox list --frozen --all-workspaces`, following every next page
+token, and delete them before a downgrade. SQLite supports one
+gateway process only. For a
 SQLite gateway, activation attests that the old process has stopped; a shared
 SQLite file is not an HA deployment.
 

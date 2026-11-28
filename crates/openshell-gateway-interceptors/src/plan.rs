@@ -370,6 +370,23 @@ impl ExecutionPlan {
                 .any(|phase| self.bindings.contains_key(&(selector.clone(), *phase)))
     }
 
+    /// The gated ordinary RPC that `selector` would let a caller skip.
+    ///
+    /// That is the case when `selector` is a frozen-policy twin, an
+    /// interceptor modifies or validates the ordinary RPC, and none does so
+    /// for the twin. A `post_commit` binding observes and cannot gate.
+    pub(crate) fn skipped_gate(&self, selector: &RpcSelector) -> Option<RpcSelector> {
+        let (service, method) =
+            OpenShellRouteIndex::ordinary_twin(&selector.service, &selector.method)?;
+        let ordinary = RpcSelector::new(service, method);
+        let gated = |selector: &RpcSelector| {
+            [Phase::ModifyOperation, Phase::Validate]
+                .iter()
+                .any(|phase| self.bindings.contains_key(&(selector.clone(), *phase)))
+        };
+        (gated(&ordinary) && !gated(selector)).then_some(ordinary)
+    }
+
     pub(crate) fn input_type(&self, selector: &RpcSelector) -> Option<&str> {
         self.routes.input_type(&selector.service, &selector.method)
     }

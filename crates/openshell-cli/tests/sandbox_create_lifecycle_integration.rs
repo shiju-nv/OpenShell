@@ -31,6 +31,9 @@ use openshell_core::proto::{
     tcp_forward_init,
 };
 use openshell_core::rpc_error::StatusExt as _;
+use openshell_server::test_support::grpc::frozen_sandbox_policies_server::{
+    FrozenSandboxPolicies, FrozenSandboxPoliciesServer,
+};
 use openshell_server::test_support::grpc::open_shell_server::{OpenShell, OpenShellServer};
 use std::collections::{HashMap, VecDeque};
 use std::fs;
@@ -74,6 +77,14 @@ struct SandboxState {
     sandbox_config_policy: Arc<Mutex<Option<openshell_core::proto::SandboxPolicy>>>,
     /// Scripted `create_sandbox` failures, oldest first. Empty means success.
     create_failures: Arc<Mutex<VecDeque<Status>>>,
+    /// Every `FrozenSandboxPolicies/CreateSandbox` request, in call order.
+    frozen_create_requests: Arc<Mutex<Vec<openshell_core::proto::CreateFrozenSandboxRequest>>>,
+    /// Answer a frozen create without acknowledging the freeze.
+    frozen_create_unacknowledged: Arc<AtomicBool>,
+    /// Report the freeze as still pending after the sandbox is ready.
+    frozen_policy_pending: Arc<AtomicBool>,
+    /// The page token of every frozen `ListSandboxes` request, in call order.
+    frozen_list_page_tokens: Arc<Mutex<Vec<String>>>,
     /// Delay applied by `create_sandbox` before it answers, to spend a retry
     /// budget the way a slow gateway would.
     create_delay: Arc<Mutex<Option<Duration>>>,
@@ -157,6 +168,184 @@ enum GetSandboxOutcome {
     NoMetadata(SandboxPhase),
 }
 
+impl TestOpenShell {
+    /// Answer a create the way the mock gateway does for either create RPC.
+    async fn answer_create(
+        &self,
+        request: &CreateSandboxRequest,
+    ) -> Result<SandboxResponse, Status> {
+        let name = request.name.clone();
+        let service_urls = request
+            .service_exposures
+            .iter()
+            .map(|exposure| {
+                (
+                    exposure.service.clone(),
+                    "https://default--sandbox.openshell.localhost:17670/".to_string(),
+                )
+            })
+            .collect();
+        let cedar = request
+            .spec
+            .as_ref()
+            .and_then(|spec| spec.policy.as_ref())
+            .is_some_and(openshell_core::proto::SandboxPolicy::is_cedar);
+        if cedar && self.state.reject_cedar_policy.load(Ordering::SeqCst) {
+            return Err(Status::failed_precondition(
+                "this gateway was built without Cedar policy support",
+            ));
+        }
+        let delay = *self.state.create_delay.lock().await;
+        if let Some(delay) = delay {
+            tokio::time::sleep(delay).await;
+        }
+        let failure = self.state.create_failures.lock().await.pop_front();
+        if let Some(status) = failure {
+            return Err(status);
+        }
+        let sandbox_name = if name.is_empty() {
+            "test-sandbox".to_string()
+        } else {
+            name
+        };
+
+        let mut sandbox = Sandbox {
+            metadata: Some(openshell_core::proto::datamodel::v1::ObjectMeta {
+                id: format!("id-{sandbox_name}"),
+                name: sandbox_name,
+                created_time: None,
+                labels: HashMap::new(),
+                resource_version: 0,
+                annotations: HashMap::new(),
+                workspace: String::new(),
+                deletion_time: None,
+            }),
+            ..Sandbox::default()
+        };
+        sandbox.set_phase(
+            if self
+                .state
+                .ready_before_create_returns
+                .load(Ordering::SeqCst)
+            {
+                SandboxPhase::Ready as i32
+            } else {
+                SandboxPhase::Provisioning as i32
+            },
+        );
+        Ok(SandboxResponse {
+            application_service_urls: HashMap::new(),
+            gateway_service_urls: HashMap::new(),
+            sandbox: Some(sandbox),
+            service_urls,
+        })
+    }
+}
+
+#[tonic::async_trait]
+impl FrozenSandboxPolicies for TestOpenShell {
+    async fn create_sandbox(
+        &self,
+        request: tonic::Request<openshell_core::proto::CreateFrozenSandboxRequest>,
+    ) -> Result<Response<openshell_core::proto::FrozenSandboxResponse>, Status> {
+        let request = request.into_inner();
+        self.state
+            .frozen_create_requests
+            .lock()
+            .await
+            .push(request.clone());
+        let response = self
+            .answer_create(&CreateSandboxRequest {
+                workspace_scope: request.workspace_scope,
+                spec: request.spec,
+                name: request.name,
+                labels: request.labels,
+                annotations: request.annotations,
+                await_main_process_attachment: request.await_main_process_attachment,
+                workload_template: request.workload_template,
+                request_id: request.request_id,
+                service_exposures: request.service_exposures,
+            })
+            .await?;
+        let acknowledged = !self
+            .state
+            .frozen_create_unacknowledged
+            .load(Ordering::SeqCst);
+        Ok(Response::new(
+            openshell_core::proto::FrozenSandboxResponse {
+                sandbox: response.sandbox,
+                frozen_policy: acknowledged.then_some(
+                    openshell_core::proto::FrozenSandboxPolicyState {
+                        requested: true,
+                        ..Default::default()
+                    },
+                ),
+                service_urls: response.service_urls,
+                application_service_urls: response.application_service_urls,
+                gateway_service_urls: response.gateway_service_urls,
+            },
+        ))
+    }
+
+    async fn get_policy(
+        &self,
+        _request: tonic::Request<openshell_core::proto::GetFrozenSandboxPolicyRequest>,
+    ) -> Result<Response<openshell_core::proto::FrozenSandboxPolicyState>, Status> {
+        let pending = self.state.frozen_policy_pending.load(Ordering::SeqCst);
+        Ok(Response::new(
+            openshell_core::proto::FrozenSandboxPolicyState {
+                requested: true,
+                policy: (!pending).then(|| openshell_core::proto::FrozenSandboxPolicy {
+                    version: 1,
+                    policy_hash: "frozen-hash".into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        ))
+    }
+
+    /// Two pages: only the second holds a sandbox that was created frozen.
+    async fn list_sandboxes(
+        &self,
+        request: tonic::Request<openshell_core::proto::ListFrozenSandboxesRequest>,
+    ) -> Result<Response<openshell_core::proto::ListFrozenSandboxesResponse>, Status> {
+        let page_token = request.into_inner().page_token;
+        self.state
+            .frozen_list_page_tokens
+            .lock()
+            .await
+            .push(page_token.clone());
+        let sandbox = |name: &str| Sandbox {
+            metadata: Some(openshell_core::proto::datamodel::v1::ObjectMeta {
+                name: name.to_string(),
+                workspace: "default".to_string(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let response = if page_token.is_empty() {
+            openshell_core::proto::ListFrozenSandboxesResponse {
+                sandboxes: vec![sandbox("ordinary")],
+                next_page_token: "page-2".to_string(),
+                frozen_sandboxes: Vec::new(),
+            }
+        } else {
+            openshell_core::proto::ListFrozenSandboxesResponse {
+                sandboxes: vec![sandbox("kept")],
+                next_page_token: String::new(),
+                frozen_sandboxes: vec![openshell_core::proto::FrozenSandboxSummary {
+                    workspace: "default".to_string(),
+                    sandbox: "kept".to_string(),
+                    policy_hash: None,
+                    frozen_time: None,
+                }],
+            }
+        };
+        Ok(Response::new(response))
+    }
+}
+
 #[tonic::async_trait]
 impl OpenShell for TestOpenShell {
     // The rejected-suspend test checks that this error preserves active forwards.
@@ -210,72 +399,12 @@ impl OpenShell for TestOpenShell {
         request: tonic::Request<CreateSandboxRequest>,
     ) -> Result<Response<SandboxResponse>, Status> {
         let request = request.into_inner();
-        let name = request.name.clone();
-        let service_urls = request
-            .service_exposures
-            .iter()
-            .map(|exposure| {
-                (
-                    exposure.service.clone(),
-                    "https://default--sandbox.openshell.localhost:17670/".to_string(),
-                )
-            })
-            .collect();
-        let cedar = request
-            .spec
-            .as_ref()
-            .and_then(|spec| spec.policy.as_ref())
-            .is_some_and(openshell_core::proto::SandboxPolicy::is_cedar);
-        self.state.create_requests.lock().await.push(request);
-        if cedar && self.state.reject_cedar_policy.load(Ordering::SeqCst) {
-            return Err(Status::failed_precondition(
-                "this gateway was built without Cedar policy support",
-            ));
-        }
-        let delay = *self.state.create_delay.lock().await;
-        if let Some(delay) = delay {
-            tokio::time::sleep(delay).await;
-        }
-        let failure = self.state.create_failures.lock().await.pop_front();
-        if let Some(status) = failure {
-            return Err(status);
-        }
-        let sandbox_name = if name.is_empty() {
-            "test-sandbox".to_string()
-        } else {
-            name
-        };
-
-        let mut sandbox = Sandbox {
-            metadata: Some(openshell_core::proto::datamodel::v1::ObjectMeta {
-                id: format!("id-{sandbox_name}"),
-                name: sandbox_name,
-                created_time: None,
-                labels: HashMap::new(),
-                resource_version: 0,
-                annotations: HashMap::new(),
-                workspace: String::new(),
-                deletion_time: None,
-            }),
-            ..Sandbox::default()
-        };
-        sandbox.set_phase(
-            if self
-                .state
-                .ready_before_create_returns
-                .load(Ordering::SeqCst)
-            {
-                SandboxPhase::Ready as i32
-            } else {
-                SandboxPhase::Provisioning as i32
-            },
-        );
-        Ok(Response::new(SandboxResponse {
-            application_service_urls: HashMap::new(),
-            gateway_service_urls: HashMap::new(),
-            sandbox: Some(sandbox),
-            service_urls,
-        }))
+        self.state
+            .create_requests
+            .lock()
+            .await
+            .push(request.clone());
+        self.answer_create(&request).await.map(Response::new)
     }
 
     async fn stop_sandbox(
@@ -1040,6 +1169,12 @@ struct TestServer {
 }
 
 async fn run_server() -> TestServer {
+    run_server_with(false).await
+}
+
+/// Start the mock gateway; `frozen_policies` adds the frozen-policy service
+/// and the reflection service that advertises it.
+async fn run_server_with(frozen_policies: bool) -> TestServer {
     let (ca, ca_key) = build_ca();
     let (server_cert, server_key) = build_server_cert(&ca, &ca_key);
     let (client_cert, client_key) = build_client_cert(&ca, &ca_key);
@@ -1059,13 +1194,16 @@ async fn run_server() -> TestServer {
     let svc_openshell = openshell.clone();
 
     tokio::spawn(async move {
-        Server::builder()
+        let mut router = Server::builder()
             .tls_config(tls_config)
             .unwrap()
-            .add_service(OpenShellServer::new(svc_openshell))
-            .serve_with_incoming(incoming)
-            .await
-            .unwrap();
+            .add_service(OpenShellServer::new(svc_openshell.clone()));
+        if frozen_policies {
+            router = router
+                .add_service(FrozenSandboxPoliciesServer::new(svc_openshell))
+                .add_service(openshell_server::test_support::reflection_service());
+        }
+        router.serve_with_incoming(incoming).await.unwrap();
     });
 
     let dir = helpers::tempdir().unwrap();
@@ -1652,6 +1790,252 @@ async fn sandbox_create_tolerates_an_unreachable_profile_catalog() {
                     .is_none_or(|spec| spec.providers.is_empty()),
                 "no provider should be attached without an explicit --provider"
             );
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn sandbox_create_frozen_retries_through_the_frozen_service() {
+    let server = run_server_with(true).await;
+    let fake_ssh_dir = helpers::tempdir().unwrap();
+    let xdg_dir = helpers::tempdir().unwrap();
+    server
+        .openshell
+        .state
+        .create_failures
+        .lock()
+        .await
+        .push_back(mutation_lock_timeout(Duration::from_millis(1)));
+
+    test_env(&fake_ssh_dir, &xdg_dir)
+        .run_async(async {
+            let tls = test_tls(&server);
+            install_fake_ssh(&fake_ssh_dir);
+            run::sandbox_create(
+                &server.endpoint,
+                "openshell",
+                run::SandboxCreateConfig {
+                    name: Some("frozen-retry"),
+                    command: &["echo".into(), "OK".into()],
+                    create_retry_timeout_secs: Some(5),
+                    frozen: true,
+                    ..test_config()
+                },
+                "default",
+                &tls,
+            )
+            .await
+            .expect("a frozen create should retry a lock timeout inside the budget");
+
+            let frozen = server
+                .openshell
+                .state
+                .frozen_create_requests
+                .lock()
+                .await
+                .clone();
+            assert_eq!(
+                frozen.len(),
+                2,
+                "the frozen create should be sent again after the lock timeout"
+            );
+            assert_eq!(frozen[1].name, "frozen-retry");
+            assert_eq!(frozen[1].request_id, "");
+            // A retry never becomes an ordinary, unfrozen create.
+            assert!(create_requests(&server).await.is_empty());
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn sandbox_create_frozen_fails_when_the_gateway_does_not_acknowledge_the_freeze() {
+    let server = run_server_with(true).await;
+    let fake_ssh_dir = helpers::tempdir().unwrap();
+    let xdg_dir = helpers::tempdir().unwrap();
+    server
+        .openshell
+        .state
+        .frozen_create_unacknowledged
+        .store(true, Ordering::SeqCst);
+
+    test_env(&fake_ssh_dir, &xdg_dir)
+        .run_async(async {
+            let error = run::sandbox_create(
+                &server.endpoint,
+                "openshell",
+                run::SandboxCreateConfig {
+                    name: Some("unacknowledged"),
+                    command: &["/opt/agent".into()],
+                    create_retry_timeout_secs: Some(5),
+                    frozen: true,
+                    ..test_config()
+                },
+                "default",
+                &test_tls(&server),
+            )
+            .await
+            .expect_err("an unacknowledged freeze must stop the client workflow");
+
+            let message = error.to_string();
+            assert!(
+                message
+                    .contains("did not acknowledge frozen creation for sandbox 'unacknowledged'"),
+                "{message}"
+            );
+            assert!(
+                message.contains("sandbox delete unacknowledged"),
+                "{message}"
+            );
+            // The failure is terminal: no retry and no ordinary create.
+            assert_eq!(
+                server
+                    .openshell
+                    .state
+                    .frozen_create_requests
+                    .lock()
+                    .await
+                    .len(),
+                1
+            );
+            assert!(create_requests(&server).await.is_empty());
+            assert_eq!(
+                server
+                    .openshell
+                    .state
+                    .ssh_session_requests
+                    .load(Ordering::SeqCst),
+                0
+            );
+        })
+        .await;
+}
+
+/// Ready does not prove the policy froze. A frozen create that cannot confirm
+/// the capture must fail before the command runs in an unfrozen sandbox.
+#[tokio::test]
+async fn sandbox_create_frozen_fails_when_ready_without_a_captured_policy() {
+    let server = run_server_with(true).await;
+    let fake_ssh_dir = helpers::tempdir().unwrap();
+    let xdg_dir = helpers::tempdir().unwrap();
+    server
+        .openshell
+        .state
+        .frozen_policy_pending
+        .store(true, Ordering::SeqCst);
+
+    test_env(&fake_ssh_dir, &xdg_dir)
+        .run_async(async {
+            let error = run::sandbox_create(
+                &server.endpoint,
+                "openshell",
+                run::SandboxCreateConfig {
+                    name: Some("still-pending"),
+                    command: &["/opt/agent".into()],
+                    frozen: true,
+                    ..test_config()
+                },
+                "default",
+                &test_tls(&server),
+            )
+            .await
+            .expect_err("a ready sandbox with a pending freeze must fail the create");
+
+            let message = error.to_string();
+            assert!(
+                message.contains("'still-pending' is ready but its policy is not frozen yet"),
+                "{message}"
+            );
+            assert!(
+                message.contains("sandbox delete still-pending"),
+                "{message}"
+            );
+            // The command never ran in the unfrozen sandbox.
+            assert_eq!(
+                server
+                    .openshell
+                    .state
+                    .ssh_session_requests
+                    .load(Ordering::SeqCst),
+                0
+            );
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn sandbox_list_frozen_skips_a_page_without_frozen_sandboxes() {
+    let server = run_server_with(true).await;
+    let fake_ssh_dir = helpers::tempdir().unwrap();
+    let xdg_dir = helpers::tempdir().unwrap();
+
+    test_env(&fake_ssh_dir, &xdg_dir)
+        .run_async(async {
+            run::sandbox_list(
+                &server.endpoint,
+                1,
+                "",
+                false,
+                true,
+                None,
+                run::SandboxListFilter::Frozen,
+                "table",
+                "default",
+                false,
+                &test_tls(&server),
+            )
+            .await
+            .expect("frozen list");
+
+            // An empty first page is not the answer while more pages remain.
+            assert_eq!(
+                *server.openshell.state.frozen_list_page_tokens.lock().await,
+                vec![String::new(), "page-2".to_string()]
+            );
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn sandbox_create_frozen_rejects_unsupported_gateway_before_creation() {
+    let server = run_server().await;
+    let fake_ssh_dir = helpers::tempdir().unwrap();
+    let xdg_dir = helpers::tempdir().unwrap();
+
+    test_env(&fake_ssh_dir, &xdg_dir)
+        .run_async(async {
+            // This legacy gateway has no frozen-policy service. No ordinary
+            // create is allowed as a fallback for the explicit frozen request.
+            let error = run::sandbox_create(
+                &server.endpoint,
+                "openshell",
+                run::SandboxCreateConfig {
+                    name: Some("legacy-frozen"),
+                    command: &["/opt/agent".into()],
+                    frozen: true,
+                    ..test_config()
+                },
+                "default",
+                &test_tls(&server),
+            )
+            .await
+            .expect_err("an unsupported freeze must stop the client workflow");
+
+            let message = error.to_string();
+            assert!(
+                message.contains("does not support frozen sandbox policies"),
+                "{message}"
+            );
+            assert!(create_requests(&server).await.is_empty());
+            assert_eq!(
+                server
+                    .openshell
+                    .state
+                    .ssh_session_requests
+                    .load(Ordering::SeqCst),
+                0
+            );
+            assert!(deleted_names(&server).await.is_empty());
+            assert_eq!(load_last_sandbox("openshell", "default"), None);
         })
         .await;
 }

@@ -212,6 +212,13 @@ pub(in crate::grpc) enum Outcome {
         skipped: u32,
         cleared: u32,
     },
+    FrozenGlobalConfig {
+        version: u32,
+        policy_hash: String,
+        settings_revision: u64,
+        deleted: bool,
+        frozen_sandboxes: Vec<String>,
+    },
     Refresh(Refresh),
 }
 
@@ -495,6 +502,106 @@ scoped_mutation!(
     User,
     |response: &Response<SandboxResponse>| sandbox_receipt(response.get_ref(), false),
     restore_sandbox_response
+);
+mutation!(
+    openshell_core::proto::CreateFrozenSandboxRequest,
+    openshell_core::proto::FrozenSandboxResponse,
+    "CreateFrozenSandbox",
+    crate::grpc::frozen_policy::handle_create,
+    async |req: &openshell_core::proto::CreateFrozenSandboxRequest,
+           state: &ServerState,
+           principal: &Principal| {
+        selected_scope(
+            state,
+            principal,
+            req.workspace_scope.as_ref(),
+            MinWorkspaceRole::User,
+        )
+        .await
+    },
+    |response: &Response<openshell_core::proto::FrozenSandboxResponse>| {
+        let response = response.get_ref();
+        Ok(Outcome::Sandbox {
+            id: response
+                .sandbox
+                .as_ref()
+                .ok_or_else(uncertain)?
+                .object_id()
+                .into(),
+            changed: false,
+            service_urls: response.service_urls.clone(),
+            application_service_urls: response.application_service_urls.clone(),
+            gateway_service_urls: Some(response.gateway_service_urls.clone()),
+        })
+    },
+    async |store: &Store, outcome: Outcome| {
+        let response = restore_sandbox_response(store, outcome).await?;
+        let id = response
+            .sandbox
+            .as_ref()
+            .ok_or_else(replay_unavailable)?
+            .object_id();
+        let frozen_policy = crate::grpc::frozen_policy::state_for(store, id).await?;
+        if !frozen_policy.requested {
+            return Err(replay_unavailable());
+        }
+        Ok(openshell_core::proto::FrozenSandboxResponse {
+            sandbox: response.sandbox,
+            frozen_policy: Some(frozen_policy),
+            service_urls: response.service_urls,
+            application_service_urls: response.application_service_urls,
+            gateway_service_urls: response.gateway_service_urls,
+        })
+    },
+    replay_method = "/openshell.v1.FrozenSandboxPolicies/CreateSandbox"
+);
+mutation!(
+    openshell_core::proto::UpdateFrozenGlobalConfigRequest,
+    openshell_core::proto::UpdateFrozenGlobalConfigResponse,
+    "UpdateFrozenGlobalConfig",
+    crate::grpc::frozen_policy::handle_update_global,
+    async |req: &openshell_core::proto::UpdateFrozenGlobalConfigRequest,
+           state: &ServerState,
+           principal: &Principal| {
+        crate::grpc::frozen_policy::validate_global_request(req)?;
+        global_scope(state, principal)
+    },
+    |response: &Response<openshell_core::proto::UpdateFrozenGlobalConfigResponse>| {
+        if !facts(response)?.global {
+            return Err(uncertain());
+        }
+        let update = response.get_ref().update.as_ref().ok_or_else(uncertain)?;
+        Ok(Outcome::FrozenGlobalConfig {
+            version: update.version,
+            policy_hash: update.policy_hash.clone(),
+            settings_revision: update.settings_revision,
+            deleted: update.deleted,
+            frozen_sandboxes: response.get_ref().frozen_sandboxes.clone(),
+        })
+    },
+    async |_store: &Store, outcome: Outcome| {
+        let Outcome::FrozenGlobalConfig {
+            version,
+            policy_hash,
+            settings_revision,
+            deleted,
+            frozen_sandboxes,
+        } = outcome
+        else {
+            return Err(replay_unavailable());
+        };
+        Ok(openshell_core::proto::UpdateFrozenGlobalConfigResponse {
+            update: Some(UpdateConfigResponse {
+                version,
+                policy_hash,
+                settings_revision,
+                deleted,
+                annotations: HashMap::new(),
+            }),
+            frozen_sandboxes,
+        })
+    },
+    replay_method = "/openshell.v1.FrozenSandboxPolicies/UpdateGlobalConfig"
 );
 sandbox_mutation!(
     openshell_core::proto::UpdateSandboxRequest,

@@ -2282,6 +2282,14 @@ pub async fn validate_provider_update_against_attached_sandboxes_with_catalog(
 ) -> Result<(), Status> {
     let provider_name = provider.object_name().to_string();
     for sandbox in sandboxes_using_provider_records(store, workspace, &provider_name).await? {
+        if super::policy::frozen::snapshot(store, &sandbox)
+            .await?
+            .is_some()
+        {
+            // Frozen readers use their captured catalog and withhold credentials
+            // when this provider no longer matches their authorization.
+            continue;
+        }
         let sandbox_name = sandbox.object_name().to_string();
         let Some(spec) = sandbox.spec.as_ref() else {
             continue;
@@ -3413,7 +3421,8 @@ pub(super) async fn handle_update_provider_profiles(
     publish_provider_profile_change(state, &workspace);
 
     Ok(Response::new(UpdateProviderProfilesResponse {
-        diagnostics: Vec::new(),
+        // Warnings only: a frozen sandbox that keeps its captured profile.
+        diagnostics: diagnostics.into_iter().map(proto_diagnostic).collect(),
         profile: Some(profile),
         updated: true,
     }))
@@ -4370,6 +4379,29 @@ async fn profile_attached_sandbox_diagnostics(
         if super::policy::skip_sandbox_with_unsupported_cedar_policy(&sandbox) {
             continue;
         }
+        if let Some(frozen) = super::policy::frozen::snapshot(store, &sandbox).await? {
+            for provider in &frozen.providers {
+                let same_scope = if is_platform_scope {
+                    provider.profile_workspace.is_empty()
+                } else {
+                    provider.profile_workspace == workspace
+                };
+                if same_scope && let Some((source, _)) = candidate_profiles.get(&provider.r#type) {
+                    diagnostics.push(ProfileValidationDiagnostic {
+                        source: source.clone(),
+                        profile_id: provider.r#type.clone(),
+                        field: "sandbox".to_string(),
+                        message: format!(
+                            "sandbox '{}/{}' is frozen and retains its initialized provider policy",
+                            sandbox.object_workspace(),
+                            sandbox.object_name()
+                        ),
+                        severity: "warning".to_string(),
+                    });
+                }
+            }
+            continue;
+        }
         let sandbox_name = sandbox.object_name().to_string();
         let sandbox_workspace = sandbox.object_workspace().to_string();
         let spec = sandbox.spec.as_ref().expect("filtered by scan_sandboxes");
@@ -4752,6 +4784,17 @@ fn token_grant_configuration_status(code: tonic::Code) -> Status {
     .to_status_with_code(code)
 }
 
+/// A frozen sandbox's provider changed after the sandbox captured it.
+/// Authorizing the provider again cannot restore the grant, so this is a
+/// configuration failure: revert the provider change or recreate the sandbox.
+fn token_grant_frozen_provider_changed_status() -> Status {
+    TokenGrantFailure::new(
+        TokenGrantFailureKind::Configuration,
+        TokenGrantStage::GatewayRpc,
+    )
+    .to_status_with_code(tonic::Code::FailedPrecondition)
+}
+
 fn token_grant_store_status() -> Status {
     TokenGrantFailure::new(
         TokenGrantFailureKind::Unavailable,
@@ -4802,6 +4845,65 @@ fn token_grant_dependency_status(status: Status) -> Status {
     TokenGrantFailure::new(kind, TokenGrantStage::GatewayRpc).to_status_with_code(status.code())
 }
 
+async fn load_provider_subject_token_context(
+    state: &ServerState,
+    sandbox: &Sandbox,
+    provider_name: &str,
+) -> Result<(Provider, ProviderProfile), Status> {
+    let mut captured = super::policy::frozen::snapshot(state.store.as_ref(), sandbox).await?;
+    for _ in 0..2 {
+        let (provider, catalog) = if let Some(snapshot) = captured.as_ref() {
+            let context =
+                super::policy::frozen::provider_context_from_snapshot(state, sandbox, snapshot)
+                    .await
+                    .map_err(token_grant_dependency_status)?;
+            if context.withheld_providers.contains(provider_name) {
+                return Err(token_grant_frozen_provider_changed_status());
+            }
+            let provider = context
+                .records
+                .into_iter()
+                .find(|record| record.name == provider_name)
+                .ok_or_else(|| token_grant_configuration_status(tonic::Code::PermissionDenied))?
+                .provider;
+            (provider, context.catalog)
+        } else {
+            let live = async {
+                let workspace = sandbox.object_workspace();
+                let provider = state
+                    .store
+                    .get_message_by_name::<Provider>(workspace, provider_name)
+                    .await
+                    .map_err(|_| token_grant_store_status())?
+                    .ok_or_else(|| token_grant_configuration_status(tonic::Code::NotFound))?;
+                let catalog = state
+                    .provider_profile_sources
+                    .snapshot_catalog(state.store.as_ref(), workspace)
+                    .await
+                    .map_err(token_grant_dependency_status)?;
+                Ok::<_, Status>((provider, catalog))
+            }
+            .await;
+            if let Some(snapshot) =
+                super::policy::frozen::snapshot(state.store.as_ref(), sandbox).await?
+            {
+                captured = Some(snapshot);
+                continue;
+            }
+            live?
+        };
+        let profile = get_provider_type_profile_for_scope(
+            &catalog,
+            &provider.r#type,
+            &provider.profile_workspace,
+        )
+        .ok_or_else(|| token_grant_configuration_status(tonic::Code::FailedPrecondition))?
+        .to_proto();
+        return Ok((provider, profile));
+    }
+    unreachable!("a captured frozen policy cannot transition again")
+}
+
 async fn exchange_provider_subject_token_inner(
     state: &Arc<ServerState>,
     request: Request<ExchangeProviderSubjectTokenRequest>,
@@ -4845,7 +4947,6 @@ async fn exchange_provider_subject_token_inner(
         .await
         .map_err(|_| token_grant_store_status())?
         .ok_or_else(|| token_grant_configuration_status(tonic::Code::NotFound))?;
-    let workspace = sandbox.object_workspace().to_string();
     let spec = sandbox
         .spec
         .as_ref()
@@ -4860,24 +4961,8 @@ async fn exchange_provider_subject_token_inner(
         ));
     }
 
-    let provider = state
-        .store
-        .get_message_by_name::<Provider>(&workspace, &req.provider)
-        .await
-        .map_err(|_| token_grant_store_status())?
-        .ok_or_else(|| token_grant_configuration_status(tonic::Code::NotFound))?;
-    let catalog = state
-        .provider_profile_sources
-        .snapshot_catalog(state.store.as_ref(), &workspace)
-        .await
-        .map_err(token_grant_dependency_status)?;
-    let profile = get_provider_type_profile_for_scope(
-        &catalog,
-        &provider.r#type,
-        &provider.profile_workspace,
-    )
-    .ok_or_else(|| token_grant_configuration_status(tonic::Code::FailedPrecondition))?;
-    let profile_proto = profile.to_proto();
+    let (provider, profile_proto) =
+        load_provider_subject_token_context(state, &sandbox, &req.provider).await?;
     let credential = profile_proto
         .credentials
         .iter()
@@ -6651,6 +6736,502 @@ pub(super) mod tests {
                 assert_generic(&expired, Code::FailedPrecondition).kind(),
                 TokenGrantFailureKind::ProviderAuthorizationRequired
             );
+        }
+
+        fn frozen_exchange_profile(endpoint: &str, subject: &str) -> ProviderProfile {
+            let mut profile = custom_profile("frozen-exchange");
+            profile.credentials = vec![
+                ProviderProfileCredential {
+                    name: subject.to_string(),
+                    ..Default::default()
+                },
+                ProviderProfileCredential {
+                    name: "access_token".to_string(),
+                    auth_style: "bearer".to_string(),
+                    header_name: "Authorization".to_string(),
+                    token_grant: Some(ProviderCredentialTokenGrant {
+                        grant_type: ProviderCredentialTokenGrantType::TokenExchange.into(),
+                        token_endpoint: endpoint.to_string(),
+                        subject_token: Some(ProviderCredentialTokenGrantSubjectToken {
+                            source: "provider_credential".to_string(),
+                            credential: subject.to_string(),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            ];
+            profile
+        }
+
+        async fn frozen_exchange_state(
+            next_profiles: Vec<ProviderProfile>,
+        ) -> (
+            Arc<ServerState>,
+            Sandbox,
+            Provider,
+            Arc<std::sync::atomic::AtomicUsize>,
+        ) {
+            frozen_exchange_state_with(
+                frozen_exchange_profile("https://original.example/token", "subject_token"),
+                next_profiles,
+            )
+            .await
+        }
+
+        async fn frozen_exchange_state_with(
+            original: ProviderProfile,
+            next_profiles: Vec<ProviderProfile>,
+        ) -> (
+            Arc<ServerState>,
+            Sandbox,
+            Provider,
+            Arc<std::sync::atomic::AtomicUsize>,
+        ) {
+            use openshell_core::proto::{FrozenSandboxPolicy, FrozenSandboxProvider};
+            let fetches = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let mut state = test_server_state_without_provider_profiles().await;
+            Arc::get_mut(&mut state).unwrap().provider_profile_sources =
+                ProviderProfileSources::from_test_snapshot_sequence(
+                    vec![
+                        ("original".to_string(), vec![original]),
+                        ("replacement".to_string(), next_profiles),
+                    ],
+                    Arc::clone(&fetches),
+                );
+            let mut provider = provider_with_values("frozen-exchange-provider", "frozen-exchange");
+            provider.metadata.as_mut().unwrap().id = "frozen-exchange-provider-id".to_string();
+            provider.credentials = HashMap::from([
+                ("subject_token".to_string(), "original-subject".to_string()),
+                ("live_subject".to_string(), "live-subject".to_string()),
+            ]);
+            state.store.put_message(&provider).await.unwrap();
+            let catalog = state
+                .provider_profile_sources
+                .snapshot_catalog(state.store.as_ref(), "default")
+                .await
+                .unwrap();
+            let captured_profile = catalog
+                .get_profile_for_scope(&provider.r#type, &provider.profile_workspace)
+                .unwrap();
+            let sandbox = Sandbox {
+                metadata: Some(openshell_core::proto::datamodel::v1::ObjectMeta {
+                    id: "frozen-exchange-sandbox".to_string(),
+                    name: "frozen-exchange-sandbox".to_string(),
+                    workspace: "default".to_string(),
+                    ..Default::default()
+                }),
+                spec: Some(SandboxSpec {
+                    providers: vec![provider.object_name().to_string()],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            state.store.create_frozen_sandbox(&sandbox).await.unwrap();
+            let stored = state
+                .store
+                .get_message::<Sandbox>(sandbox.object_id())
+                .await
+                .unwrap()
+                .unwrap();
+            state
+                .store
+                .accept_frozen_sandbox_configuration(
+                    stored,
+                    FrozenSandboxPolicy {
+                        providers: vec![FrozenSandboxProvider {
+                            provider: provider.object_name().to_string(),
+                            provider_id: provider.object_id().to_string(),
+                            r#type: provider.r#type.clone(),
+                            config: provider.config.clone(),
+                            profile_workspace: provider.profile_workspace.clone(),
+                            profile: Some(captured_profile),
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+            (state, sandbox, provider, fetches)
+        }
+
+        fn frozen_exchange_request(
+            sandbox: &Sandbox,
+            provider: &Provider,
+        ) -> Request<ExchangeProviderSubjectTokenRequest> {
+            let mut request = Request::new(ExchangeProviderSubjectTokenRequest {
+                sandbox_id: sandbox.object_id().to_string(),
+                provider: provider.object_name().to_string(),
+                credential_key: "access_token".to_string(),
+                supervisor_jwt_svid: "unused-before-subject-authorization".to_string(),
+            });
+            request
+                .extensions_mut()
+                .insert(Principal::Sandbox(SandboxPrincipal {
+                    sandbox_id: sandbox.object_id().to_string(),
+                    source: SandboxIdentitySource::BootstrapJwt {
+                        issuer: "test".to_string(),
+                        auth_epoch: None,
+                    },
+                    trust_domain: None,
+                }));
+            request
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn frozen_exchange_capture_during_live_lookup_uses_captured_profile() {
+            use crate::persistence::frozen_policy::{FROZEN_POLICY_OBJECT_TYPE, frozen_policy_id};
+            let (state, sandbox, provider, _) = frozen_exchange_state(Vec::new()).await;
+            let snapshot = state
+                .store
+                .get_sandbox_frozen_policy(sandbox.object_id())
+                .await
+                .unwrap()
+                .unwrap()
+                .policy
+                .unwrap();
+            // Build the pending fixture from the same captured inputs; the
+            // production operation below performs the only transition under test.
+            let pending = crate::storage_proto::StoredFrozenSandboxPolicy {
+                sandbox_id: sandbox.object_id().into(),
+                policy: None,
+            };
+            let private_id = frozen_policy_id(sandbox.object_id());
+            let private = state
+                .store
+                .get(FROZEN_POLICY_OBJECT_TYPE, &private_id)
+                .await
+                .unwrap()
+                .unwrap();
+            state
+                .store
+                .write_atomically(&[crate::persistence::AtomicWrite::Update {
+                    object_type: FROZEN_POLICY_OBJECT_TYPE.into(),
+                    id: private_id,
+                    payload: pending.encode_to_vec(),
+                    expected_version: private.resource_version,
+                }])
+                .await
+                .unwrap();
+            let (sources, gate) =
+                ProviderProfileSources::from_test_profiles_blocked(vec![frozen_exchange_profile(
+                    "https://changed.example/token",
+                    "live_subject",
+                )]);
+            let mut server = Arc::try_unwrap(state).ok().unwrap();
+            server.provider_profile_sources = sources;
+            let state = Arc::new(server);
+            let reader = Arc::clone(&state);
+            let requested_sandbox = sandbox.clone();
+            let name = provider.object_name().to_string();
+            let read = tokio::spawn(async move {
+                load_provider_subject_token_context(&reader, &requested_sandbox, &name)
+                    .await
+                    .unwrap()
+            });
+            gate.entered().await;
+            let current = state
+                .store
+                .get_message::<Sandbox>(sandbox.object_id())
+                .await
+                .unwrap()
+                .unwrap();
+            state
+                .store
+                .accept_frozen_sandbox_configuration(current, snapshot)
+                .await
+                .unwrap();
+            gate.release();
+            let (_, profile) = read.await.unwrap();
+            let grant = profile
+                .credentials
+                .iter()
+                .find(|credential| credential.name == "access_token")
+                .unwrap()
+                .token_grant
+                .as_ref()
+                .unwrap();
+            assert_eq!(grant.token_endpoint, "https://original.example/token");
+            assert_eq!(
+                grant.subject_token.as_ref().unwrap().credential,
+                "subject_token"
+            );
+        }
+
+        #[tokio::test]
+        async fn frozen_exchange_uses_captured_profile_and_rotated_subject_without_live_sources() {
+            use std::sync::atomic::Ordering;
+            for next_profiles in [
+                vec![frozen_exchange_profile(
+                    "https://changed.example/token",
+                    "live_subject",
+                )],
+                Vec::new(),
+            ] {
+                let (state, sandbox, mut provider, fetches) =
+                    frozen_exchange_state(next_profiles).await;
+                provider
+                    .credentials
+                    .insert("subject_token".to_string(), "rotated-subject".to_string());
+                state.store.put_message(&provider).await.unwrap();
+                let (selected_provider, selected_profile) =
+                    load_provider_subject_token_context(&state, &sandbox, provider.object_name())
+                        .await
+                        .unwrap();
+                let grant = selected_profile
+                    .credentials
+                    .iter()
+                    .find(|credential| credential.name == "access_token")
+                    .unwrap()
+                    .token_grant
+                    .as_ref()
+                    .unwrap();
+                assert_eq!(grant.token_endpoint, "https://original.example/token");
+                assert_eq!(
+                    grant.subject_token.as_ref().unwrap().credential,
+                    "subject_token"
+                );
+                assert_eq!(
+                    resolve_subject_token_credential(
+                        &state.credentials,
+                        &selected_provider,
+                        "subject_token"
+                    )
+                    .await
+                    .unwrap(),
+                    "rotated-subject"
+                );
+                assert_eq!(selected_provider.object_id(), provider.object_id());
+                assert_eq!(selected_provider.config, provider.config);
+
+                // The actual RPC selects the captured, now-expired subject;
+                // it must stop before SPIFFE acquisition or an HTTP exchange.
+                provider
+                    .credential_expiration_times
+                    .insert("subject_token".to_string(), ts(0));
+                state.store.put_message(&provider).await.unwrap();
+                let error = handle_exchange_provider_subject_token(
+                    &state,
+                    frozen_exchange_request(&sandbox, &provider),
+                )
+                .await
+                .unwrap_err();
+                assert_eq!(
+                    assert_generic(&error, Code::FailedPrecondition).kind(),
+                    TokenGrantFailureKind::ProviderAuthorizationRequired
+                );
+                assert_eq!(
+                    fetches.load(Ordering::SeqCst),
+                    1,
+                    "frozen exchange must never fetch the live source"
+                );
+            }
+        }
+
+        #[tokio::test]
+        async fn frozen_exchange_rejects_changed_authorization_before_subject_lookup() {
+            use std::sync::atomic::Ordering;
+            for change in ["configuration", "identity", "refresh authorization"] {
+                let (state, sandbox, mut provider, fetches) =
+                    frozen_exchange_state(Vec::new()).await;
+                provider.credentials.clear();
+                provider.credential_handles.insert(
+                    "subject_token".to_string(),
+                    CredentialHandle {
+                        driver: "unconfigured-driver-must-not-be-called".to_string(),
+                        handle: "unresolved-subject".to_string(),
+                        ..Default::default()
+                    },
+                );
+                match change {
+                    "configuration" => {
+                        provider
+                            .config
+                            .insert("region".to_string(), "changed".to_string());
+                    }
+                    "identity" => {
+                        state
+                            .store
+                            .delete(Provider::object_type(), provider.object_id())
+                            .await
+                            .unwrap();
+                        provider.metadata.as_mut().unwrap().id = "replacement-provider".to_string();
+                    }
+                    _ => {
+                        crate::provider_refresh::put_refresh_state(
+                            state.store.as_ref(),
+                            &StoredProviderCredentialRefreshState {
+                                metadata: Some(openshell_core::proto::datamodel::v1::ObjectMeta {
+                                    id: "new-refresh-authorization".to_string(),
+                                    name: crate::provider_refresh::refresh_state_name(
+                                        provider.object_id(),
+                                        "subject_token",
+                                    ),
+                                    workspace: "default".to_string(),
+                                    ..Default::default()
+                                }),
+                                provider_id: provider.object_id().to_string(),
+                                provider_name: provider.object_name().to_string(),
+                                credential_key: "subject_token".to_string(),
+                                authorization_epoch: "new-authorization".to_string(),
+                                ..Default::default()
+                            },
+                        )
+                        .await
+                        .unwrap();
+                    }
+                }
+                state.store.put_message(&provider).await.unwrap();
+                let error = handle_exchange_provider_subject_token(
+                    &state,
+                    frozen_exchange_request(&sandbox, &provider),
+                )
+                .await
+                .unwrap_err();
+                // Reauthorizing cannot restore a frozen grant, so the failure
+                // must not carry the reauthorize recovery.
+                assert_eq!(
+                    assert_generic(&error, Code::FailedPrecondition).kind(),
+                    TokenGrantFailureKind::Configuration,
+                    "{change}"
+                );
+                assert_eq!(fetches.load(Ordering::SeqCst), 1, "{change}");
+            }
+        }
+
+        /// The brokered access-token RPC resolves a frozen sandbox's grant from
+        /// its snapshot, as the subject-token exchange does.
+        #[tokio::test]
+        async fn frozen_access_token_grant_uses_captured_profile_and_withholds_changes() {
+            use std::sync::atomic::Ordering;
+            // The live profile keeps the endpoint, so the credential key still
+            // matches, and widens only the grant.
+            let profile = |scope: &str| {
+                let mut profile =
+                    frozen_exchange_profile("https://original.example/token", "subject_token");
+                profile.endpoints.push(NetworkEndpoint {
+                    host: "api.example.com".to_string(),
+                    port: 443,
+                    protocol: "rest".to_string(),
+                    access: openshell_core::proto::NetworkAccessPreset::ReadWrite as i32,
+                    ..Default::default()
+                });
+                profile.credentials[1].token_grant.as_mut().unwrap().scopes =
+                    vec![scope.to_string()];
+                profile
+            };
+            let (state, sandbox, mut provider, fetches) =
+                frozen_exchange_state_with(profile("read"), vec![profile("admin")]).await;
+            let captured = state
+                .store
+                .get_sandbox_frozen_policy(sandbox.object_id())
+                .await
+                .unwrap()
+                .unwrap()
+                .policy
+                .unwrap();
+            let catalog = EffectiveProviderProfileCatalog::from_frozen_profiles(&[captured
+                .providers[0]
+                .profile
+                .clone()
+                .unwrap()])
+            .unwrap();
+            let mut configured = HashMap::new();
+            insert_dynamic_credentials_for_profile(
+                &mut configured,
+                &get_provider_type_profile_for_scope(
+                    &catalog,
+                    &provider.r#type,
+                    &provider.profile_workspace,
+                )
+                .unwrap(),
+                provider.object_name(),
+                provider.object_id(),
+            )
+            .unwrap();
+            let key = configured.into_keys().next().unwrap();
+
+            let grant = access_token::grant_configuration(&state, sandbox.object_id(), &key)
+                .await
+                .unwrap()
+                .grant;
+            assert_eq!(grant.scopes, ["read"]);
+            assert_eq!(fetches.load(Ordering::SeqCst), 1);
+
+            provider
+                .config
+                .insert("region".to_string(), "changed".to_string());
+            state.store.put_message(&provider).await.unwrap();
+            let error = access_token::grant_configuration(&state, sandbox.object_id(), &key)
+                .await
+                .err()
+                .unwrap();
+            assert_eq!(
+                assert_generic(&error, Code::FailedPrecondition).kind(),
+                TokenGrantFailureKind::Configuration
+            );
+            assert_eq!(fetches.load(Ordering::SeqCst), 1);
+        }
+
+        /// The frozen loader applies the live loader's guard: a static value
+        /// that a GitHub App grant superseded is not delivered before its
+        /// first mint.
+        #[tokio::test]
+        async fn frozen_provider_context_withholds_a_superseded_github_app_output() {
+            let (state, sandbox, provider, _) = frozen_exchange_state(Vec::new()).await;
+            let mut grant = StoredProviderCredentialRefreshState {
+                metadata: Some(openshell_core::proto::datamodel::v1::ObjectMeta {
+                    id: "github-app-grant".to_string(),
+                    name: crate::provider_refresh::refresh_state_name(
+                        provider.object_id(),
+                        "subject_token",
+                    ),
+                    workspace: "default".to_string(),
+                    ..Default::default()
+                }),
+                provider_id: provider.object_id().to_string(),
+                provider_name: provider.object_name().to_string(),
+                credential_key: "subject_token".to_string(),
+                authorization_epoch: "app-epoch".to_string(),
+                strategy: ProviderCredentialRefreshStrategy::GithubAppInstallation as i32,
+                ..Default::default()
+            };
+            crate::provider_refresh::put_refresh_state(state.store.as_ref(), &grant)
+                .await
+                .unwrap();
+            let mut snapshot = state
+                .store
+                .get_sandbox_frozen_policy(sandbox.object_id())
+                .await
+                .unwrap()
+                .unwrap()
+                .policy
+                .unwrap();
+            // The grant existed at capture, so its epoch is part of the snapshot.
+            snapshot.providers[0].refresh_authorization_epochs =
+                HashMap::from([("subject_token".to_string(), "app-epoch".to_string())]);
+            let delivered = || async {
+                let context = crate::grpc::policy::frozen::provider_context_from_snapshot(
+                    &state, &sandbox, &snapshot,
+                )
+                .await
+                .unwrap();
+                assert!(context.withheld_providers.is_empty());
+                context.records[0].provider.credentials.clone()
+            };
+
+            let pending = delivered().await;
+            assert!(!pending.contains_key("subject_token"));
+            assert!(pending.contains_key("live_subject"));
+
+            // After the first mint under this provider revision, it is delivered.
+            grant.first_mint_provider_version = 1;
+            crate::provider_refresh::put_refresh_state(state.store.as_ref(), &grant)
+                .await
+                .unwrap();
+            assert!(delivered().await.contains_key("subject_token"));
         }
 
         #[test]

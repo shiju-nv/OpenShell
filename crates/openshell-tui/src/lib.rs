@@ -23,6 +23,7 @@ use miette::{IntoDiagnostic, Result};
 use openshell_bootstrap::list_gateways_with_source;
 use openshell_core::auth::EdgeAuthInterceptor;
 use openshell_core::metadata::{ObjectId, ObjectLabels, ObjectName, ObjectWorkspace};
+use openshell_core::proto::frozen_sandbox_policies_client::FrozenSandboxPoliciesClient;
 use openshell_core::proto::open_shell_client::OpenShellClient;
 use openshell_core::proto::{SandboxPhase, SandboxRestartPolicy};
 use openshell_core::ssh_handoff::{SshCleanup, SshTarget};
@@ -127,6 +128,8 @@ pub async fn run_with_gateway_insecure(
     // after our own enable_raw_mode() would conflict.
     let detected_theme = theme::detect(theme_mode);
 
+    let frozen_client =
+        FrozenSandboxPoliciesClient::with_interceptor(channel.clone(), interceptor.clone());
     let client = OpenShellClient::with_interceptor(channel, interceptor);
     let mut app = App::new(
         client,
@@ -135,6 +138,7 @@ pub async fn run_with_gateway_insecure(
         workspace.to_string(),
         detected_theme,
     );
+    app.frozen_client = Some(frozen_client);
     app.gateway_insecure = gateway_insecure;
 
     enable_raw_mode().into_diagnostic()?;
@@ -425,6 +429,10 @@ pub async fn run_with_gateway_insecure(
                 // changes, and policy version bumps are reflected live.
                 if app.screen == Screen::Sandbox {
                     refresh_sandbox_policy(&mut app).await;
+                    // A pending freeze becomes frozen without a policy change.
+                    if app.sandbox_freeze == Some(app::SandboxFreeze::Pending) {
+                        fetch_sandbox_freeze(&mut app).await;
+                    }
                     refresh_draft_chunks(&mut app).await;
                 }
             }
@@ -590,6 +598,10 @@ async fn handle_gateway_switch(app: &mut App, tx: mpsc::UnboundedSender<Event>) 
 
     match connect_to_gateway(&name, &endpoint).await {
         Ok((channel, interceptor)) => {
+            app.frozen_client = Some(FrozenSandboxPoliciesClient::with_interceptor(
+                channel.clone(),
+                interceptor.clone(),
+            ));
             app.client = OpenShellClient::with_interceptor(channel, interceptor);
             app.gateway_name = name;
             app.endpoint = endpoint;
@@ -964,9 +976,43 @@ async fn fetch_sandbox_detail(app: &mut App) {
                 app.status_text = "sandbox policy request timed out".to_string();
             }
         }
+        // A newly opened sandbox must not show the previous one's state.
+        app.sandbox_freeze = None;
+        fetch_sandbox_freeze(app).await;
     }
 
     app.policy_scroll = 0;
+}
+
+/// Read the selected sandbox's freeze state for the detail pane.
+///
+/// A gateway without the frozen-policy service answers with an error. An
+/// error keeps the last known state, so a pending freeze keeps refreshing.
+async fn fetch_sandbox_freeze(app: &mut App) {
+    let Some(name) = app.selected_sandbox_name().map(str::to_string) else {
+        return;
+    };
+    let request = openshell_core::proto::GetFrozenSandboxPolicyRequest {
+        workspace_scope: Some(openshell_core::proto::workspace_selector(
+            app.selected_sandbox_workspace(),
+        )),
+        name,
+    };
+    let Some(client) = app.frozen_client.as_mut() else {
+        return;
+    };
+    if let Ok(Ok(response)) =
+        tokio::time::timeout(Duration::from_secs(5), client.get_policy(request)).await
+    {
+        let state = response.into_inner();
+        app.sandbox_freeze = match (state.requested, state.policy) {
+            (false, _) => None,
+            (true, None) => Some(app::SandboxFreeze::Pending),
+            (true, Some(policy)) => Some(app::SandboxFreeze::Frozen {
+                policy_hash: policy.policy_hash,
+            }),
+        };
+    }
 }
 
 // ---------------------------------------------------------------------------

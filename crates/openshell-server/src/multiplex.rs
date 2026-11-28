@@ -17,6 +17,7 @@ use hyper_util::{
     service::TowerToHyperService,
 };
 use metrics::{counter, histogram};
+use openshell_core::proto::frozen_sandbox_policies_server::FrozenSandboxPoliciesServer;
 use openshell_core::proto::open_shell_server::OpenShellServer;
 use openshell_core::proto::sandbox_updates_server::SandboxUpdatesServer;
 use openshell_core::proto::service_discovery_server::ServiceDiscoveryServer;
@@ -328,12 +329,21 @@ impl MultiplexService {
             self.state.gateway_interceptors.clone(),
             Some(self.state.clone()),
         );
+        let frozen_policies =
+            FrozenSandboxPoliciesServer::new(OpenShellService::new(self.state.clone()))
+                .max_decoding_message_size(MAX_GRPC_DECODE_SIZE);
+        let frozen_policies = GatewayInterceptorGrpcService::new(
+            frozen_policies,
+            self.state.gateway_interceptors.clone(),
+            Some(self.state.clone()),
+        );
         let authz_policy = self.state.config.oidc.as_ref().map(AuthzPolicy::from);
         let authenticator_chain = build_authenticator_chain(&self.state);
         let grpc_service = AuthGrpcRouter::with_peer_identity(
             GrpcRouter::new(openshell, reflection)
                 .with_sandbox_updates(sandbox_updates)
-                .with_discovery(discovery),
+                .with_discovery(discovery)
+                .with_frozen_policies(frozen_policies),
             authenticator_chain,
             authz_policy,
             self.state
@@ -505,6 +515,16 @@ where
             };
 
             let path = req.uri().path().to_string();
+            // A frozen-policy RPC carries an ordinary mutation under another
+            // name. It must not skip an interceptor that gates that mutation.
+            if let Some(gated) = interceptors.skipped_gate(&path) {
+                let rpc = path.trim_start_matches('/');
+                warn!(%rpc, %gated, "refused an RPC that would skip a gateway interceptor");
+                return Ok(tonic::Status::failed_precondition(format!(
+                    "gateway interceptors gate {gated}; bind an interceptor to {rpc} before using it"
+                ))
+                .into_http());
+            }
             if !interceptors.should_intercept_path(&path) {
                 return inner.ready().await?.call(req).await;
             }
@@ -1021,11 +1041,12 @@ where
 
 /// Combined gRPC service for public gateway services and reflection.
 #[derive(Clone)]
-pub struct GrpcRouter<N, R, U = N, D = N> {
+pub struct GrpcRouter<N, R, U = N, D = N, F = N> {
     openshell: N,
     reflection: R,
     sandbox_updates: Option<U>,
     discovery: Option<D>,
+    frozen_policies: Option<F>,
 }
 
 impl<N, R> GrpcRouter<N, R> {
@@ -1035,6 +1056,7 @@ impl<N, R> GrpcRouter<N, R> {
             reflection,
             sandbox_updates: None,
             discovery: None,
+            frozen_policies: None,
         }
     }
 
@@ -1044,24 +1066,36 @@ impl<N, R> GrpcRouter<N, R> {
             reflection: self.reflection,
             sandbox_updates: Some(sandbox_updates),
             discovery: self.discovery,
+            frozen_policies: self.frozen_policies,
         }
     }
 }
 
-impl<N, R, U, D> GrpcRouter<N, R, U, D> {
-    fn with_discovery<T>(self, discovery: T) -> GrpcRouter<N, R, U, T> {
+impl<N, R, U, D, F> GrpcRouter<N, R, U, D, F> {
+    fn with_discovery<T>(self, discovery: T) -> GrpcRouter<N, R, U, T, F> {
         GrpcRouter {
             openshell: self.openshell,
             reflection: self.reflection,
             sandbox_updates: self.sandbox_updates,
             discovery: Some(discovery),
+            frozen_policies: self.frozen_policies,
+        }
+    }
+
+    fn with_frozen_policies<T>(self, frozen_policies: T) -> GrpcRouter<N, R, U, D, T> {
+        GrpcRouter {
+            openshell: self.openshell,
+            reflection: self.reflection,
+            sandbox_updates: self.sandbox_updates,
+            discovery: self.discovery,
+            frozen_policies: Some(frozen_policies),
         }
     }
 }
 
 pub const REFLECTION_PATH_PREFIX: &str = "/grpc.reflection.v1.";
 
-impl<N, R, U, D, B> tower::Service<Request<B>> for GrpcRouter<N, R, U, D>
+impl<N, R, U, D, F, B> tower::Service<Request<B>> for GrpcRouter<N, R, U, D, F>
 where
     N: tower::Service<Request<B>> + Clone + Send + 'static,
     N::Response: Send,
@@ -1082,6 +1116,11 @@ where
         + Send
         + 'static,
     D::Future: Send,
+    F: tower::Service<Request<B>, Response = N::Response, Error = N::Error>
+        + Clone
+        + Send
+        + 'static,
+    F::Future: Send,
     B: Send + 'static,
 {
     type Response = N::Response;
@@ -1108,6 +1147,13 @@ where
             .path()
             .starts_with("/openshell.v1.ServiceDiscovery/")
             && let Some(mut svc) = self.discovery.clone()
+        {
+            Box::pin(async move { svc.ready().await?.call(req).await })
+        } else if req
+            .uri()
+            .path()
+            .starts_with("/openshell.v1.FrozenSandboxPolicies/")
+            && let Some(mut svc) = self.frozen_policies.clone()
         {
             Box::pin(async move { svc.ready().await?.call(req).await })
         } else {
@@ -2093,6 +2139,177 @@ mod tests {
         let collected = response.into_body().collect().await.unwrap();
         assert_eq!(collected.to_bytes(), committed_body);
         interceptor_task.abort();
+    }
+
+    /// Validates every RPC it is bound to and counts the calls.
+    #[derive(Clone)]
+    struct GateTestInterceptor {
+        rpcs: &'static [&'static str],
+        validations: Arc<AtomicUsize>,
+    }
+
+    #[tonic::async_trait]
+    impl GatewayInterceptor for GateTestInterceptor {
+        async fn describe(
+            &self,
+            request: tonic::Request<DescribeRequest>,
+        ) -> Result<tonic::Response<InterceptorManifest>, tonic::Status> {
+            let mut manifest = PostCommitTestInterceptor(CREATE_SANDBOX_RPC)
+                .describe(request)
+                .await?
+                .into_inner();
+            manifest.bindings = self
+                .rpcs
+                .iter()
+                .enumerate()
+                .map(|(index, rpc)| InterceptorBinding {
+                    id: format!("gate-{index}"),
+                    selector: Some(InterceptorSelector {
+                        rpc: (*rpc).to_string(),
+                        service: String::new(),
+                        method: String::new(),
+                    }),
+                    phases: vec![GatewayInterceptorPhase::Validate.into()],
+                    failure_policy: "fail_closed".into(),
+                })
+                .collect();
+            Ok(tonic::Response::new(manifest))
+        }
+
+        async fn evaluate(
+            &self,
+            _request: tonic::Request<InterceptorEvaluation>,
+        ) -> Result<tonic::Response<InterceptorResult>, tonic::Status> {
+            self.validations.fetch_add(1, Ordering::SeqCst);
+            Ok(tonic::Response::new(InterceptorResult {
+                allowed: true,
+                ..InterceptorResult::default()
+            }))
+        }
+
+        async fn snapshot_provider_profiles(
+            &self,
+            _request: tonic::Request<ProviderProfileSnapshotRequest>,
+        ) -> Result<tonic::Response<ProviderProfileSnapshot>, tonic::Status> {
+            Err(tonic::Status::unimplemented("not a profile source"))
+        }
+    }
+
+    /// Send `body` to `path` through the interceptor wrapper. Returns the gRPC
+    /// status and message, how often the interceptor validated, and how often
+    /// the request reached the gateway service.
+    async fn call_through_gate(
+        rpcs: &'static [&'static str],
+        path: &'static str,
+        body: Vec<u8>,
+    ) -> (String, String, usize, usize) {
+        let validations = Arc::new(AtomicUsize::new(0));
+        let interceptor = GateTestInterceptor {
+            rpcs,
+            validations: validations.clone(),
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            tonic::transport::Server::builder()
+                .add_service(GatewayInterceptorServer::new(interceptor))
+                .serve_with_incoming(TcpListenerStream::new(listener))
+                .await
+                .unwrap();
+        });
+        let runtime = openshell_gateway_interceptors::initialize(vec![GatewayInterceptorConfig {
+            name: "post-commit-test".into(),
+            grpc_endpoint: format!("http://{address}"),
+            ..Default::default()
+        }])
+        .await
+        .unwrap();
+        let reached = Arc::new(AtomicUsize::new(0));
+        let reached_for_service = reached.clone();
+        let inner = tower::service_fn(move |_request: Request<BoxBody>| {
+            let reached = reached_for_service.clone();
+            async move {
+                reached.fetch_add(1, Ordering::SeqCst);
+                let mut trailers = http::HeaderMap::new();
+                trailers.insert("grpc-status", HeaderValue::from_static("0"));
+                Ok::<_, Infallible>(Response::new(tonic_body_from_bytes_and_trailers(
+                    Bytes::new(),
+                    Some(trailers),
+                )))
+            }
+        });
+        let mut service = GatewayInterceptorGrpcService::new(inner, runtime, None);
+        let request = Request::builder()
+            .uri(path)
+            .body(boxed_body_from_bytes(grpc_frame(&body)))
+            .unwrap();
+        let response = service.ready().await.unwrap().call(request).await.unwrap();
+        task.abort();
+        let message = response
+            .headers()
+            .get("grpc-message")
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default()
+            .to_string();
+        (
+            grpc_status_from_response(&response),
+            message,
+            validations.load(Ordering::SeqCst),
+            reached.load(Ordering::SeqCst),
+        )
+    }
+
+    #[tokio::test]
+    async fn frozen_policy_rpc_cannot_skip_a_gate_on_its_ordinary_twin() {
+        use openshell_core::proto::{CreateFrozenSandboxRequest, UpdateFrozenGlobalConfigRequest};
+        const FAILED_PRECONDITION: &str = "9";
+        let frozen_create = CreateFrozenSandboxRequest::default().encode_to_vec();
+        let frozen_update = UpdateFrozenGlobalConfigRequest::default().encode_to_vec();
+
+        // Gated only on the ordinary RPC: the twin is refused before any
+        // interceptor or handler runs.
+        for (gate, path, body, ordinary) in [
+            (
+                &[CREATE_SANDBOX_RPC][..],
+                "/openshell.v1.FrozenSandboxPolicies/CreateSandbox",
+                frozen_create.clone(),
+                CREATE_SANDBOX_RPC,
+            ),
+            (
+                &["openshell.v1.OpenShell/UpdateConfig"][..],
+                "/openshell.v1.FrozenSandboxPolicies/UpdateGlobalConfig",
+                frozen_update,
+                "openshell.v1.OpenShell/UpdateConfig",
+            ),
+        ] {
+            let (status, message, validations, reached) = call_through_gate(gate, path, body).await;
+            assert_eq!(status, FAILED_PRECONDITION, "{path}: {message}");
+            assert!(message.contains(ordinary), "{message}");
+            assert_eq!((validations, reached), (0, 0), "{path}");
+        }
+
+        // Bound as well: the twin is validated and reaches the handler.
+        let (status, message, validations, reached) = call_through_gate(
+            &[
+                CREATE_SANDBOX_RPC,
+                "openshell.v1.FrozenSandboxPolicies/CreateSandbox",
+            ],
+            "/openshell.v1.FrozenSandboxPolicies/CreateSandbox",
+            frozen_create.clone(),
+        )
+        .await;
+        assert_eq!(status, "0", "{message}");
+        assert_eq!((validations, reached), (1, 1));
+
+        // No gate on the ordinary RPC: the twin passes through untouched.
+        let (status, message, validations, reached) = call_through_gate(
+            &["openshell.v1.OpenShell/DeleteSandbox"],
+            "/openshell.v1.FrozenSandboxPolicies/CreateSandbox",
+            frozen_create,
+        )
+        .await;
+        assert_eq!(status, "0", "{message}");
+        assert_eq!((validations, reached), (0, 1));
     }
 
     #[derive(Clone, Default)]
@@ -3121,13 +3338,15 @@ mod tests {
         };
         let mut router = GrpcRouter::new(service("openshell"), service("reflection"))
             .with_sandbox_updates(service("sandbox_updates"))
-            .with_discovery(service("discovery"));
+            .with_discovery(service("discovery"))
+            .with_frozen_policies(service("frozen_policies"));
 
         for path in [
             "/openshell.v1.OpenShell/Health",
             "/openshell.v1.SandboxUpdates/UpdateSandbox",
             "/openshell.v1.ServiceDiscovery/GetServiceRouteSnapshot",
             "/openshell.v1.ServiceDiscovery/WatchServiceRoutes",
+            "/openshell.v1.FrozenSandboxPolicies/GetConfig",
             "/grpc.reflection.v1.ServerReflection/ServerReflectionInfo",
         ] {
             router
@@ -3148,6 +3367,7 @@ mod tests {
                 "sandbox_updates",
                 "discovery",
                 "discovery",
+                "frozen_policies",
                 "reflection"
             ]
         );
@@ -3249,6 +3469,7 @@ mod tests {
         assert_eq!(
             names,
             vec![
+                "openshell.v1.FrozenSandboxPolicies",
                 "openshell.v1.OpenShell",
                 "openshell.v1.SandboxUpdates",
                 "openshell.v1.ServiceDiscovery"
