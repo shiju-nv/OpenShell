@@ -103,3 +103,26 @@ its own infrastructure evidence alongside the coordinator's verdict, and
 delivers the token into the Secret the supervisor Pod mounts. The supervisor
 (`openshell-supervisor`) consumes only the registration and status types; it
 owns admission, per-instance runtime, routing, and cleanup.
+
+## External drivers
+
+An external compute driver reaches the same coordination through the
+`openshell.compute.v1.SharedSupervisionBridge` service
+([`compute_shared_supervision.proto`](../../proto/compute_shared_supervision.proto)).
+A driver that lists `openshell.compute.shared-supervision` among its required
+capabilities serves the bridge on its socket; the gateway constructs the
+`SharedSupervision`, serves the pool members' `Attach` streams exactly as for
+an in-process driver, and opens one bridge stream to the driver
+(`openshell-server`'s `compute::shared_supervision_bridge`). Over it the
+gateway pushes every supervisor token and answers the driver's launch,
+withdraw, recovery, and supervision requests by calling this crate's
+coordinator, so validation, pool placement and its limits, recovery, and the
+interpretation of observations stay in the gateway.
+
+A launch is sent only after the driver persisted its launch material. The
+gateway additionally requires every launched or recovered generation to be the
+runtime generation its durable sandbox record names; a recovery pass excludes
+other generations and reports them back to the driver as stale. A recovery
+pass is begun before the driver lists its records and fails closed like an
+in-process one.
+

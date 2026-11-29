@@ -2597,10 +2597,13 @@ async fn build_compute_runtime(
         .transpose()
         .map_err(|error| Error::config(format!("openshell.gateway.supervisor_pool: {error}")))?
         .unwrap_or_default();
+    let supervisor_recovery_timeout_secs =
+        supervisor_pool.and_then(|pool| pool.recovery_timeout_secs);
     let runtime = match driver {
         ConfiguredComputeDriver::Registered(registration) => {
             let shared_supervision = OnceLock::new();
             let app_endpoint_resolver = OnceLock::new();
+            let bridge_shutdown_rx = shutdown_rx.clone();
             let build_context = ComputeDriverBuildContext {
                 config: ComputeDriverConfigContext {
                     driver_name: &registration.name,
@@ -2612,8 +2615,7 @@ async fn build_compute_runtime(
                 shutdown_rx,
                 shared_supervision: &shared_supervision,
                 app_endpoint_resolver: &app_endpoint_resolver,
-                supervisor_recovery_timeout_secs: supervisor_pool
-                    .and_then(|pool| pool.recovery_timeout_secs),
+                supervisor_recovery_timeout_secs,
                 supervisor_pool_limits,
                 detected: registration.detected.clone(),
                 image_preparation_timeout: Duration::from_secs(u64::from(
@@ -2655,6 +2657,7 @@ async fn build_compute_runtime(
                 }
                 ComputeDriverInstance::ManagedRemote(mut endpoint) => {
                     endpoint.name = registration.name;
+                    let bridge_channel = endpoint.channel.clone();
                     ComputeRuntime::new_remote_driver(
                         endpoint,
                         store,
@@ -2667,6 +2670,12 @@ async fn build_compute_runtime(
                     .map_err(|error| {
                         Error::execution(format!("failed to create compute runtime: {error}"))
                     })?
+                    .with_external_shared_supervision(
+                        bridge_channel,
+                        bridge_shutdown_rx,
+                        supervisor_pool_limits,
+                        supervisor_recovery_timeout_secs,
+                    )
                 }
             }
         }
@@ -2681,6 +2690,7 @@ async fn build_compute_runtime(
             let endpoint = compute::connect_remote_compute_driver(name, &remote_config.socket_path)
                 .await
                 .map_err(|e| Error::execution(format!("failed to create compute runtime: {e}")))?;
+            let bridge_channel = endpoint.channel.clone();
             ComputeRuntime::new_remote_driver(
                 endpoint,
                 store,
@@ -2691,6 +2701,12 @@ async fn build_compute_runtime(
             )
             .await
             .map_err(|e| Error::execution(format!("failed to create compute runtime: {e}")))?
+            .with_external_shared_supervision(
+                bridge_channel,
+                shutdown_rx,
+                supervisor_pool_limits,
+                supervisor_recovery_timeout_secs,
+            )
         }
     };
 

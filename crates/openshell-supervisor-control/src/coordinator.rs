@@ -255,6 +255,23 @@ impl SharedSupervision {
         })
     }
 
+    /// Assign a generation whose launch material its driver already
+    /// persisted: the same validation, encoding, and pool placement as
+    /// [`Self::launch`], for an external driver that persists before it asks
+    /// the gateway to assign.
+    pub async fn assign_persisted(
+        &self,
+        registration: &SandboxInstanceRegistration,
+    ) -> Result<(), LaunchError<std::convert::Infallible>> {
+        self.launch(registration, |_| async { Ok(()) }).await
+    }
+
+    /// Withdraw every instance of `sandbox_id`; see
+    /// [`SupervisorHostController::withdraw_sandbox`].
+    pub fn withdraw_sandbox(&self, sandbox_id: &str) -> usize {
+        self.controller.withdraw_sandbox(sandbox_id)
+    }
+
     /// Withdraw a generation's sandbox instance so its owner stops it. The
     /// gateway removes the instance's durable record right after.
     pub fn withdraw(&self, route: &str) {
@@ -541,5 +558,37 @@ mod tests {
             supervision.controller().pool_withdrawals(),
             ["rt-stale-0123456789"]
         );
+    }
+
+    #[test]
+    fn withdrawing_a_sandbox_removes_its_assigned_instances() {
+        let assignment = |route: &str, sandbox_id: &str| SandboxInstanceAssignment {
+            route: route.to_string(),
+            sandbox_id: sandbox_id.to_string(),
+            generation: "gen".to_string(),
+            launch_material: b"opaque".to_vec(),
+            ..Default::default()
+        };
+        let supervision = SharedSupervision::new();
+        let controller = supervision.controller();
+        controller
+            .assign(assignment("rt-a-0123456789", "sandbox-a"))
+            .unwrap();
+        controller
+            .assign(assignment("rt-b-0123456789", "sandbox-b"))
+            .unwrap();
+        controller
+            .assign(assignment("rt-c-0123456789", "sandbox-b"))
+            .unwrap();
+        assert_eq!(supervision.withdraw_sandbox("sandbox-a"), 1);
+        assert!(controller.assignment("rt-a-0123456789").is_none());
+        assert!(controller.assignment("rt-b-0123456789").is_some());
+        let revision = controller.revision();
+        assert_eq!(supervision.withdraw_sandbox("sandbox-b"), 2);
+        assert!(controller.revision() > revision);
+        assert!(controller.assignment("rt-c-0123456789").is_none());
+        let revision = controller.revision();
+        assert_eq!(supervision.withdraw_sandbox("sandbox-b"), 0);
+        assert_eq!(controller.revision(), revision);
     }
 }

@@ -10,6 +10,7 @@ mod mutation_guard;
 pub mod provisioning_deadline;
 mod provisioning_operation;
 pub mod rootfs_tar;
+mod shared_supervision_bridge;
 
 pub use mutation_guard::MutationScope;
 use mutation_guard::{LocalMutationGuard, LocalMutationLocks, MutationGuard};
@@ -1390,6 +1391,9 @@ pub struct ComputeRuntime {
     service_route_index: Arc<OnceLock<Arc<crate::service_routing::ServiceRouteIndex>>>,
     #[cfg(test)]
     sandbox_update_conflict_hook: Arc<sandbox_update_conflict_hook::SandboxUpdateConflictHook>,
+    /// Gateway-owned fence over an external driver's shared supervision: stop
+    /// and delete completion withdraw the sandbox's instances through it.
+    shared_supervision_fence: Option<shared_supervision_bridge::SupervisionFence>,
 }
 
 impl fmt::Debug for ComputeRuntime {
@@ -1511,6 +1515,7 @@ impl ComputeRuntime {
             sandbox_update_conflict_hook: Arc::new(
                 sandbox_update_conflict_hook::SandboxUpdateConflictHook::default(),
             ),
+            shared_supervision_fence: None,
         })
     }
 
@@ -1522,6 +1527,53 @@ impl ComputeRuntime {
     ) -> Self {
         self.supervisor_host = supervisor_host;
         self
+    }
+
+    /// Serve the gateway's shared supervision to an external driver that
+    /// negotiated `openshell.compute.shared-supervision`, through the
+    /// `SharedSupervisionBridge` service on its socket. The gateway keeps the
+    /// coordinator and serves the host's assignment stream exactly as for an
+    /// in-process driver. Other drivers are returned unchanged.
+    pub(crate) fn with_external_shared_supervision(
+        self,
+        channel: Channel,
+        shutdown_rx: watch::Receiver<bool>,
+        pool_limits: openshell_supervisor_control::PoolLimits,
+        recovery_timeout_secs: Option<u32>,
+    ) -> Self {
+        let extension = &self.driver_info.negotiated_extension;
+        let negotiated = extension
+            .supported_capabilities
+            .iter()
+            .chain(&extension.required_capabilities)
+            .any(|capability| {
+                capability == openshell_core::extension_protocol::COMPUTE_SHARED_SUPERVISION
+            });
+        if !negotiated {
+            return self;
+        }
+        info!(
+            driver = %self.driver_info.name,
+            "external compute driver uses the gateway's shared supervision"
+        );
+        let supervision = openshell_supervisor_control::SharedSupervision::new();
+        if let Some(recovery_timeout_secs) = recovery_timeout_secs {
+            supervision.set_recovery_timeout_secs(recovery_timeout_secs);
+        }
+        supervision.set_pool_limits(pool_limits);
+        let fence = shared_supervision_bridge::SupervisionFence::new(supervision.clone());
+        shared_supervision_bridge::spawn(channel, fence.clone(), self.store.clone(), shutdown_rx);
+        let mut runtime = self.with_supervisor_host(Some(supervision.controller().clone()));
+        runtime.shared_supervision_fence = Some(fence);
+        runtime
+    }
+
+    /// Withdraw every shared-supervisor instance of a sandbox whose stop or
+    /// delete the gateway committed, independently of the driver.
+    pub(crate) async fn retire_shared_instances(&self, sandbox_id: &str) {
+        if let Some(fence) = &self.shared_supervision_fence {
+            fence.retire_sandbox(sandbox_id).await;
+        }
     }
 
     /// Gateway-owned assignments of the shared supervisor host, if any.
@@ -2722,6 +2774,9 @@ impl ComputeRuntime {
             Ok(()) => {
                 let _sandbox_guard = self.lock_sandbox_for_lifecycle(&lifecycle_guard).await;
                 let settled = self.commit_sandbox_quiesced(operation, &sandbox_id).await?;
+                // The stop is committed: no instance of it may stay assigned,
+                // whatever the driver did.
+                self.retire_shared_instances(&sandbox_id).await;
                 self.cleanup_stopped_sandbox_sessions(&settled)
                     .await
                     .map_err(Status::internal)?;
@@ -3998,6 +4053,7 @@ impl ComputeRuntime {
 
         match result {
             Ok(response) => {
+                self.retire_shared_instances(&target.sandbox_id).await;
                 let deleted = response.into_inner().deleted;
                 let completed = if deleted {
                     self.cleanup_local_state_if_sandbox_absent(&delete_guard, &target.sandbox_id)
@@ -9402,6 +9458,7 @@ pub fn new_test_runtime_with_driver(
         sandbox_update_conflict_hook: Arc::new(
             sandbox_update_conflict_hook::SandboxUpdateConflictHook::default(),
         ),
+        shared_supervision_fence: None,
     }
 }
 
@@ -10946,6 +11003,7 @@ mod tests {
             sandbox_update_conflict_hook: Arc::new(
                 sandbox_update_conflict_hook::SandboxUpdateConflictHook::default(),
             ),
+            shared_supervision_fence: None,
         }
     }
 

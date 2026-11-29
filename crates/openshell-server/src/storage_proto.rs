@@ -641,6 +641,7 @@ mod tests {
         let mut sandbox_protocol_methods = BTreeSet::new();
         let mut supervisor_host_methods = BTreeSet::new();
         let mut driver_launch_methods = BTreeSet::new();
+        let mut shared_supervision_bridge_methods = BTreeSet::new();
         for file in &public.file {
             let package = file.package.as_deref().unwrap_or_default();
             for service in &file.service {
@@ -662,6 +663,16 @@ mod tests {
                             .name
                             .as_deref()
                             .expect("sandbox protocol method name")
+                    }));
+                }
+                // Served by external compute drivers on their socket and
+                // called by the gateway; never part of the public SDK surface.
+                if package == "openshell.compute.v1" && service_name == "SharedSupervisionBridge" {
+                    shared_supervision_bridge_methods.extend(service.method.iter().map(|method| {
+                        method
+                            .name
+                            .as_deref()
+                            .expect("shared supervision bridge method name")
                     }));
                 }
                 // Private gateway-to-shared-supervisor protocol: served by the
@@ -726,6 +737,7 @@ mod tests {
             driver_launch_methods,
             BTreeSet::from(["Configure", "GetLaunchInfo", "Shutdown"])
         );
+        assert_eq!(shared_supervision_bridge_methods, BTreeSet::from(["Open"]));
         for signature in PROVIDER_READINESS_RPC_SIGNATURES {
             assert!(
                 methods.iter().any(|method| method == signature),
@@ -751,7 +763,8 @@ mod tests {
                 + PEER_CONFIG_RPC_SIGNATURES.len()
                 + isolation_methods.len()
                 + sandbox_protocol_methods.len()
-                + supervisor_host_methods.len(),
+                + supervisor_host_methods.len()
+                + shared_supervision_bridge_methods.len(),
             "classify every compiled RPC"
         );
         assert_eq!(

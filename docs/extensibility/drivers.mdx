@@ -66,6 +66,24 @@ active driver and negotiated capabilities. See the
 [Extension Driver configuration reference](/how-it-works/gateways/configuration#extension-driver)
 for configuration details.
 
+### Shared Supervision for External Drivers
+
+An external compute driver can place sandboxes on the gateway's shared
+supervisor pool instead of running a supervisor per sandbox. The driver lists
+`openshell.compute.shared-supervision` in its required extension capabilities
+and serves the `SharedSupervisionBridge` service from
+[`compute_shared_supervision.proto`](https://github.com/NVIDIA/OpenShell/blob/main/proto/compute_shared_supervision.proto)
+on the same Unix socket as `ComputeDriver`.
+
+The gateway then serves the pool's assignment streams, mints the supervisor
+token, and opens a bridge stream to the driver. The gateway keeps ownership of
+the assignment set, validates launch material, and accepts only the runtime
+generation its sandbox record names. The driver persists launch material
+before requesting an assignment, delivers the supervisor token that the
+gateway pushes over the bridge, and runs a recovery pass after every new bridge
+stream. Shared supervision requires gateway TLS and `gateway_jwt` signing
+material. A gateway without the bridge refuses drivers that require it.
+
 ## Credential Drivers
 
 Credential drivers store provider credentials behind opaque handles. The

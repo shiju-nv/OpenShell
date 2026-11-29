@@ -783,6 +783,29 @@ impl SupervisorHostController {
             .send_modify(|changes| *changes = changes.wrapping_add(1));
     }
 
+    /// Withdraw every instance of `sandbox_id`, assigned here or loaded from
+    /// the pool's records, so its owner stops them; returns how many routes
+    /// were withdrawn. The gateway uses this to fence a sandbox it stopped or
+    /// deleted regardless of which driver assigned the instance.
+    pub fn withdraw_sandbox(&self, sandbox_id: &str) -> usize {
+        let routes = {
+            let desired = lock(&self.inner.desired);
+            let pool = lock(&self.inner.pool);
+            desired
+                .assignments
+                .values()
+                .map(|assigned| &assigned.assignment)
+                .chain(pool.view.assignments.values())
+                .filter(|assignment| assignment.sandbox_id == sandbox_id)
+                .map(|assignment| assignment.route.clone())
+                .collect::<BTreeSet<_>>()
+        };
+        for route in &routes {
+            self.unassign(route);
+        }
+        routes.len()
+    }
+
     /// Whether a host session is currently connected.
     #[must_use]
     pub fn host_connected(&self) -> bool {

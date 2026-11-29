@@ -55,6 +55,13 @@ pub const COMPUTE_UPDATE_SANDBOX_CONFIGURATION: &str =
 /// `Describe` instead of calling the deprecated legacy HTTP hooks.
 pub const SUPERVISOR_MIDDLEWARE_HTTP_HOOKS: &str = "openshell.supervisor-middleware.http-hooks";
 
+/// External driver uses the gateway's shared supervisor.
+///
+/// The driver serves `openshell.compute.v1.SharedSupervisionBridge` on its
+/// socket. Drivers that depend on it list it as required, so a gateway without
+/// the bridge refuses them instead of running without shared supervision.
+pub const COMPUTE_SHARED_SUPERVISION: &str = "openshell.compute.shared-supervision";
+
 const MAX_IMPLEMENTATION_NAME_BYTES: usize = 128;
 const MAX_IMPLEMENTATION_VERSION_BYTES: usize = 128;
 const MAX_CAPABILITY_BYTES: usize = 128;
@@ -160,6 +167,7 @@ pub fn gateway_metadata(family: ExtensionFamily) -> PeerMetadata {
             supported_capabilities.push(COMPUTE_LAUNCH_AUTHENTICATION.to_string());
             supported_capabilities.push(COMPUTE_ISOLATION_BACKEND.to_string());
             supported_capabilities.push(COMPUTE_UPDATE_SANDBOX_CONFIGURATION.to_string());
+            supported_capabilities.push(COMPUTE_SHARED_SUPERVISION.to_string());
         }
         ExtensionFamily::SupervisorMiddleware => {
             supported_capabilities.push(SUPERVISOR_MIDDLEWARE_HTTP_HOOKS.to_string());
