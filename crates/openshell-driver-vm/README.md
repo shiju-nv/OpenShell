@@ -306,7 +306,9 @@ create TAP devices or install nftables/iptables rules.
   before `openshell sandbox create --from <image>`; the VM driver exports the
   image via the local container engine.
   The VM driver tries Docker first, including Docker Desktop's per-user socket
-  at `~/.docker/run/docker.sock` on macOS. If Docker is unavailable, it tries
+  at `~/.docker/run/docker.sock` on macOS. If your Docker context uses a socket
+  outside the standard paths, set `DOCKER_HOST=unix:///absolute/path/to/docker.sock`
+  in the gateway service environment. If Docker is unavailable, the driver tries
   Podman. On Linux, enable the Podman API socket with
   `systemctl --user start podman.socket`
 - `gh` CLI (used by `mise run vm:setup` to download pre-built runtime artifacts)

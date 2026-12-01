@@ -5884,7 +5884,13 @@ async fn connect_engine_socket(
     engine: &str,
     detect_socket: impl FnOnce() -> Option<PathBuf> + Send + 'static,
 ) -> Option<Docker> {
-    let socket = tokio::task::spawn_blocking(detect_socket).await.ok()??;
+    let socket = match tokio::task::spawn_blocking(detect_socket).await {
+        Ok(socket) => socket?,
+        Err(err) => {
+            warn!(engine, error = %err, "vm driver: socket discovery task failed");
+            return None;
+        }
+    };
     let docker =
         Docker::connect_with_unix(socket.to_str()?, 120, bollard::API_DEFAULT_VERSION).ok()?;
     docker.ping().await.ok()?;
@@ -8409,6 +8415,7 @@ mod tests {
 
     #[test]
     fn container_engine_discovers_docker_before_podman() {
+        // Keep the socket paths under /tmp because macOS's TMPDIR can be too long for a Unix socket.
         let dir = tempfile::tempdir_in("/tmp").unwrap();
         let docker = dir.path().join("docker.sock");
         let podman = dir.path().join("podman.sock");
@@ -8424,7 +8431,7 @@ mod tests {
     }
 
     #[test]
-    fn container_engine_handles_missing_and_stale_sockets() {
+    fn container_engine_handles_socket_discovery_failures() {
         let dir = tempfile::tempdir_in("/tmp").unwrap();
         let podman = dir.path().join("podman.sock");
         with_engine_sockets(&dir.path().join("absent.sock"), &podman, async {
@@ -8449,6 +8456,28 @@ mod tests {
                 connect_container_engine(move || Some(stale), || None)
                     .await
                     .is_none()
+            );
+
+            let log = dir.path().join("discovery.log");
+            let subscriber = tracing_subscriber::fmt()
+                .with_max_level(tracing::Level::WARN)
+                .with_ansi(false)
+                .with_writer(fs::File::create(&log).unwrap())
+                .finish();
+            let _tracing = tracing::subscriber::set_default(subscriber);
+            let podman = podman.clone();
+            let engine =
+                connect_container_engine(|| panic!("test probe panic"), move || Some(podman))
+                    .await
+                    .unwrap();
+            assert_eq!(engine.ping().await.unwrap(), "podman");
+            let warnings = fs::read_to_string(log).unwrap();
+            assert!(
+                warnings
+                    .lines()
+                    .any(|line| line.contains("engine=\"Docker\"")
+                        && line.contains("test probe panic")),
+                "{warnings}"
             );
         });
     }
