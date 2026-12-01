@@ -9,9 +9,16 @@ COPY --from=uv /uv /uvx /usr/local/bin/
 # Supplied from .python-version by the build task for cloudpickle compatibility.
 ARG PYTHON_VERSION
 # curl and openssl also support the Rust Docker tests sharing this fixture.
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends \
-        bash ca-certificates curl git openssl python3 python3-pip python3-venv python-is-python3 \
+# If an Ubuntu archive is unavailable, retry against the Azure mirror used by CI.
+RUN install_packages() { \
+        apt-get update && apt-get install -y --no-install-recommends \
+            bash ca-certificates curl git openssl python3 python3-pip python3-venv python-is-python3; \
+    }; \
+    if ! install_packages; then \
+        sed -Ei 's@^URIs: http://(archive|security)\.ubuntu\.com/@URIs: http://azure.archive.ubuntu.com/@' \
+            /etc/apt/sources.list.d/ubuntu.sources \
+        && install_packages; \
+    fi \
     && rm -rf /var/lib/apt/lists/* \
     && if getent passwd ubuntu >/dev/null; then userdel ubuntu; fi \
     && if getent group ubuntu >/dev/null; then groupdel ubuntu; fi \
