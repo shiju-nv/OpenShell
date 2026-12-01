@@ -185,7 +185,6 @@ pub async fn spawn(
             name: "vm",
             binary: &binary,
             table: &plan.table,
-            socket_dir: None,
             log_level: gateway_log_level,
         },
         configure,

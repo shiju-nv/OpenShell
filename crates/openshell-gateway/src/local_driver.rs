@@ -107,11 +107,7 @@ impl LocalDriver {
     /// starting it, which makes it check the table and its backend before it
     /// binds. The running driver is kept: if it is selected, this same process
     /// is configured.
-    pub fn detect(
-        self,
-        context: &DriverDetectionContext<'_>,
-        socket_dir: &Path,
-    ) -> DriverDetection {
+    pub fn detect(self, context: &DriverDetectionContext<'_>) -> DriverDetection {
         let plan = match self.plan(context.table.clone(), context.driver_dir) {
             Ok(plan) => plan,
             Err(error) => return DriverDetection::InvalidConfig(error.to_string()),
@@ -124,7 +120,6 @@ impl LocalDriver {
             name: self.name,
             binary: &binary,
             table: &plan.table,
-            socket_dir: Some(socket_dir),
             log_level: context.gateway_log_level,
         }) {
             Ok(StartOutcome::Started(started)) => {
@@ -145,7 +140,6 @@ impl LocalDriver {
         self,
         plan: &LaunchPlan,
         detected: Option<Started>,
-        socket_dir: &Path,
         gateway_log_level: &str,
         inputs: &ConfigureInputs<'_>,
     ) -> Result<AcquiredRemoteDriverEndpoint> {
@@ -160,7 +154,6 @@ impl LocalDriver {
                 name,
                 binary: &binary,
                 table: &plan.table,
-                socket_dir: Some(socket_dir),
                 log_level: gateway_log_level,
             };
             let outcome = match self.retry_unavailable {
@@ -189,17 +182,6 @@ impl LocalDriver {
             launched.channel,
             launched.process,
         ))
-    }
-
-    /// The directory for this driver's launch sockets. The launcher owns it
-    /// and restricts it to the gateway's user, so nothing else should use it.
-    #[must_use]
-    pub fn socket_dir(self) -> PathBuf {
-        let name = self.name;
-        openshell_core::paths::openshell_state_dir().map_or_else(
-            |_| PathBuf::from("target/openshell/run").join(name),
-            |dir| dir.join("run").join(name),
-        )
     }
 }
 

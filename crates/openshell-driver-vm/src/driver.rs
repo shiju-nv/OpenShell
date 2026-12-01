@@ -6868,12 +6868,17 @@ fn create_sandbox_socket_dir(
         Ok(()) | Err(rustix::io::Errno::EXIST) => {}
         Err(e) => return Err(e.into()),
     }
+    tracing::debug!(sandbox_id, socket_dir = %dir.display(), "prepared VM sandbox socket directory");
     Ok(dir)
 }
 
 fn remove_sandbox_socket_dir(root_fd: &OwnedFd, sandbox_id: &str) {
-    let Ok(leaf) = sandbox_socket_leaf(sandbox_id) else {
-        return;
+    let leaf = match sandbox_socket_leaf(sandbox_id) {
+        Ok(leaf) => leaf,
+        Err(error) => {
+            warn!(sandbox_id, %error, "could not derive VM socket directory name for cleanup");
+            return;
+        }
     };
     if let Ok(leaf_fd) = rustix::fs::openat(
         root_fd,

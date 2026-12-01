@@ -1580,7 +1580,7 @@ When no driver is selected, the gateway tries Kubernetes, then Podman, then Dock
 
 On shutdown, the gateway stops sandboxes through each launched driver and then releases the driver with the launch protocol's `Shutdown` call. A driver defers a `SIGTERM` or `SIGINT` that reaches it from elsewhere, such as the signal a service manager sends to every process of the gateway's unit, until the gateway releases it, the gateway exits, or 30 seconds pass. Sandboxes therefore stop even when the whole unit is signalled.
 
-Each launch gets its own private socket directory, which goes away with the driver. If a launched driver exits while the gateway is running, the gateway logs an error and exits with a nonzero status. Running sandboxes continue.
+The gateway creates a private directory under `/tmp` for each driver control socket and removes it when it releases the driver. Docker, Podman, and VM can launch even when the gateway state directory exceeds the Unix socket path limit. If a launched driver exits while the gateway is running, the gateway logs an error and exits with a nonzero status. Running sandboxes continue.
 
 `openshell-gateway config preflight` runs `openshell-driver-<name> preflight` with the table. The driver checks the table and contacts no backend.
 

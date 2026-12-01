@@ -283,9 +283,10 @@ mod tests {
             validate_config(&ExtensionChannelConfig::new("unix://relative.sock")),
             Err(TransportError::InvalidUnixPath)
         ));
-        let long = format!("unix:///{}", "a".repeat(crate::unix_socket_path::MAX_LEN));
+        let long = std::path::absolute("a".repeat(crate::unix_socket_path::MAX_LEN)).unwrap();
+        let config = ExtensionChannelConfig::new(format!("unix://{}", long.display()));
         assert!(matches!(
-            validate_config(&ExtensionChannelConfig::new(long)),
+            validate_config(&config),
             Err(TransportError::UnixPathTooLong(_))
         ));
     }

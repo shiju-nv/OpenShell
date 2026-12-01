@@ -22,7 +22,7 @@ pub const DOCKER: LocalDriver = LocalDriver {
 /// Detect Docker by starting its driver with the operator's table, so a
 /// configured `socket_path` is honoured.
 pub fn detect(context: &DriverDetectionContext<'_>) -> DriverDetection {
-    DOCKER.detect(context, &DOCKER.socket_dir())
+    DOCKER.detect(context)
 }
 
 #[cfg(test)]

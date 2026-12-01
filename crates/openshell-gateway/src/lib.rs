@@ -407,13 +407,7 @@ impl openshell_server::ComputeDriverFactory for DockerFactory {
         // Auto-detection already started the driver; configure that process.
         let detected = context.take_detected_driver::<launcher::Started>();
         let endpoint = docker::DOCKER
-            .spawn(
-                &plan,
-                detected,
-                &docker::DOCKER.socket_dir(),
-                context.gateway_log_level(),
-                &inputs,
-            )
+            .spawn(&plan, detected, context.gateway_log_level(), &inputs)
             .await?;
         Ok(openshell_server::ComputeDriverInstance::ManagedRemote(
             endpoint,
@@ -470,13 +464,7 @@ impl openshell_server::ComputeDriverFactory for PodmanFactory {
         )
         .with_configure_timeout(context.image_preparation_timeout());
         let endpoint = podman::PODMAN
-            .spawn(
-                &plan,
-                detected,
-                &podman::PODMAN.socket_dir(),
-                context.gateway_log_level(),
-                &inputs,
-            )
+            .spawn(&plan, detected, context.gateway_log_level(), &inputs)
             .await?;
         Ok(openshell_server::ComputeDriverInstance::ManagedRemote(
             endpoint,

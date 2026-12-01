@@ -33,14 +33,11 @@ fn detect_with(body: &str, extra: &str) -> DriverDetection {
     let dir = tempfile::tempdir().unwrap();
     driver(dir.path(), body);
     let table = table(extra);
-    DOCKER.detect(
-        &DriverDetectionContext {
-            table: &table,
-            driver_dir: Some(dir.path()),
-            gateway_log_level: "info",
-        },
-        &dir.path().join("run"),
-    )
+    detect(&DriverDetectionContext {
+        table: &table,
+        driver_dir: Some(dir.path()),
+        gateway_log_level: "info",
+    })
 }
 
 #[test]
@@ -96,11 +93,13 @@ fn detection_keeps_the_driver_it_started_and_stops_it_if_unused() {
     let bin = dir.path().join("bin");
     std::fs::create_dir(&bin).unwrap();
     let pid_file = dir.path().join("pid");
+    let socket_file = dir.path().join("socket");
     driver(
         &bin,
         &format!(
-            "echo $$ > '{}'\nexec /usr/bin/python3 -c \"import socket,sys; s=socket.socket(socket.AF_UNIX); s.bind(sys.argv[1]); s.listen(); import time; time.sleep(30)\" \"$3\"",
-            pid_file.display()
+            "echo $$ > '{}'\nprintf '%s' \"$3\" > '{}'\nexec /usr/bin/python3 -c \"import socket,sys; s=socket.socket(socket.AF_UNIX); s.bind(sys.argv[1]); s.listen(); import time; time.sleep(30)\" \"$3\"",
+            pid_file.display(),
+            socket_file.display()
         ),
     );
     let table = table("");
@@ -110,11 +109,14 @@ fn detection_keeps_the_driver_it_started_and_stops_it_if_unused() {
         gateway_log_level: "info",
     };
 
-    let result = DOCKER.detect(&context, &dir.path().join("run"));
+    let result = detect(&context);
 
     let DriverDetection::Available(Some(detected)) = result else {
         panic!("a driver that binds its socket is available and kept");
     };
+    let socket = PathBuf::from(std::fs::read_to_string(socket_file).unwrap());
+    let launch_dir = socket.parent().unwrap();
+    assert_eq!(launch_dir.parent(), Some(Path::new("/tmp")));
     let pid = std::fs::read_to_string(&pid_file).unwrap();
     let alive = || {
         std::process::Command::new("kill")
@@ -131,6 +133,7 @@ fn detection_keeps_the_driver_it_started_and_stops_it_if_unused() {
 
     // Dropping it without building stops it.
     drop(detected);
+    assert!(!launch_dir.exists());
     std::thread::sleep(std::time::Duration::from_millis(200));
     assert!(!alive(), "an unused detected driver must be stopped");
 }
@@ -139,14 +142,11 @@ fn detection_keeps_the_driver_it_started_and_stops_it_if_unused() {
 fn a_missing_driver_binary_is_unavailable() {
     let dir = tempfile::tempdir().unwrap();
     let table = table("");
-    let result = DOCKER.detect(
-        &DriverDetectionContext {
-            table: &table,
-            driver_dir: Some(dir.path()),
-            gateway_log_level: "info",
-        },
-        &dir.path().join("run"),
-    );
+    let result = detect(&DriverDetectionContext {
+        table: &table,
+        driver_dir: Some(dir.path()),
+        gateway_log_level: "info",
+    });
     assert!(matches!(result, DriverDetection::Unavailable(reason) if reason.contains("not found")));
 }
 
@@ -175,10 +175,4 @@ fn a_launch_error_stops_detection_instead_of_looking_like_an_absent_backend() {
     );
     drop(dir);
     assert!(matches!(result, DriverDetection::Failed(reason) if reason.contains("claims absent")));
-}
-
-#[test]
-fn each_driver_launches_from_its_own_socket_directory() {
-    let docker = DOCKER.socket_dir();
-    assert!(docker.ends_with("run/docker"), "{}", docker.display());
 }

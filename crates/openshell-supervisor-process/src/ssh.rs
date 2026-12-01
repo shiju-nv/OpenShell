@@ -2473,7 +2473,10 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn ssh_server_abstract_socket_cannot_be_replaced_while_bound() {
-        let socket = PathBuf::from(format!("@openshell-ssh-test-{}", uuid::Uuid::new_v4()));
+        // Linux accepts 107 name bytes after the leading NUL. The configured
+        // spelling is one byte longer than a filesystem socket path may be.
+        let name = format!("openshell-ssh-test-{}", uuid::Uuid::new_v4());
+        let socket = PathBuf::from(format!("@{name:-<107}"));
         let (listener, _, _) = ssh_server_init(
             &socket,
             &None,
