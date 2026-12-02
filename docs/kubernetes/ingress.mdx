@@ -99,6 +99,33 @@ helm upgrade --install openshell \
 
 The existing Gateway listener must allow routes from the OpenShell release namespace.
 
+## Configure Envoy timeouts for sandbox watches
+
+If you use Envoy Gateway, apply a `BackendTrafficPolicy` to the OpenShell `GRPCRoute`. Without it, Envoy can close `WatchSandbox` after 15 seconds. This interrupts log streaming and can make the CLI report a creation error while the sandbox is still provisioning. A watch timeout does not undo an accepted create request. Check the sandbox status before retrying.
+
+Apply the following policy from [the OpenShell Envoy manifest](https://github.com/ai-openshell/openshell/blob/main/deploy/kube/manifests/envoy-gateway-openshell.yaml). Set `metadata.namespace` to the release namespace and `targetRefs[0].name` to the chart-generated `GRPCRoute` name, not the parent Gateway name. Both values are `openshell` for the installation above.
+
+```yaml
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: BackendTrafficPolicy
+metadata:
+  name: openshell-grpc-timeouts
+  namespace: openshell
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: GRPCRoute
+      name: openshell
+  timeout:
+    http:
+      requestTimeout: 0s
+      maxStreamDuration: 0s
+```
+
+The `0s` values disable Envoy's request timeout and maximum stream duration for all RPCs on this route. Other routes on the Gateway keep their own settings. For a different Gateway API implementation, use its route timeout configuration instead.
+
+Inspect the policy's `status.ancestors` and confirm that Envoy reports `Accepted=True` for the route's parent Gateway. After registering the external address below, tail the logs of a running sandbox through that address. Leave the stream open for at least 30 seconds. It should stay connected past the 15-second mark, even if there are no new logs.
+
 ## Get the external address
 
 With the Envoy Gateway example above, the controller creates a LoadBalancer service in the `openshell` namespace. Wait for it to get an external address:
