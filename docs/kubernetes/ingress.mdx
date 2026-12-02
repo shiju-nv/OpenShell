@@ -99,6 +99,35 @@ helm upgrade --install openshell \
 
 The existing Gateway listener must allow routes from the OpenShell release namespace.
 
+## Configure Envoy Gateway timeouts for OpenShell watches
+
+Without a timeout override, Envoy Gateway can end a `WatchSandbox` stream after 15 seconds. This interrupts log tailing and can cause the CLI to report a creation error during slow provisioning. If the gateway already accepted `CreateSandbox`, the watch failure does not cancel provisioning. Check the sandbox status before retrying.
+
+Apply this `BackendTrafficPolicy` to the OpenShell `GRPCRoute` to disable the request timeout and maximum stream duration for that route. Set `metadata.namespace` to the route's namespace (the Helm release namespace) and `spec.targetRefs[0].name` to the route's name (the chart fullname). Both are `openshell` in this example. Use the route's values even if its parent Gateway has a different name or namespace.
+
+```yaml
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: BackendTrafficPolicy
+metadata:
+  name: openshell-grpc-timeouts
+  namespace: openshell
+  labels:
+    app.kubernetes.io/name: openshell
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: GRPCRoute
+      name: openshell
+  timeout:
+    http:
+      requestTimeout: 0s
+      maxStreamDuration: 0s
+```
+
+On Envoy Gateway 1.8.1, the reporter observed `idle_timeout: 0s` in the effective Envoy route configuration.
+
+Check the policy status for an `Accepted` condition with status `True`. Then connect the CLI through Envoy and tail the logs of a sandbox that emits logs. Verify that you continue to receive log entries beyond 15 seconds.
+
 ## Get the external address
 
 With the Envoy Gateway example above, the controller creates a LoadBalancer service in the `openshell` namespace. Wait for it to get an external address:
