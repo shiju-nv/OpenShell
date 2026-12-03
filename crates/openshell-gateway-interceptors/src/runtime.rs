@@ -330,22 +330,12 @@ async fn evaluate_plan(
 
     let start = Instant::now();
     let deadline = tokio::time::Instant::now() + plan.timeout;
-    let evaluate = || {
+    let result = call_interceptor(plan.failure_policy, deadline, || {
         let mut client = plan.client.clone();
         let request = Request::new(request.clone());
         async move { client.evaluate(request).await }
-    };
-    // A fail-open binding is bypassed on its first failure, so a service
-    // that is down does not delay the operation.
-    let result = tokio::time::timeout_at(deadline, async {
-        match plan.failure_policy {
-            FailurePolicy::FailClosed => call_with_retries(Some(deadline), evaluate).await,
-            FailurePolicy::FailOpen => evaluate().await,
-        }
     })
-    .await
-    .map_err(|_| InterceptorError::Transport("evaluation timed out".to_string()))?
-    .map_err(|status| InterceptorError::Transport(status.to_string()))?
+    .await?
     .into_inner();
     let encoded_len = result.encoded_len();
     histogram!("openshell_gateway_interceptor_latency_seconds")
@@ -357,6 +347,27 @@ async fn evaluate_plan(
         )));
     }
     Ok(result)
+}
+
+async fn call_interceptor<T, Fut>(
+    failure_policy: FailurePolicy,
+    deadline: tokio::time::Instant,
+    mut evaluate: impl FnMut() -> Fut,
+) -> Result<T>
+where
+    Fut: Future<Output = std::result::Result<T, Status>>,
+{
+    // A fail-open binding is bypassed on its first failure, so a service
+    // that is down does not delay the operation.
+    tokio::time::timeout_at(deadline, async {
+        match failure_policy {
+            FailurePolicy::FailClosed => call_with_retries(Some(deadline), evaluate).await,
+            FailurePolicy::FailOpen => evaluate().await,
+        }
+    })
+    .await
+    .map_err(|_| InterceptorError::Transport("evaluation timed out".to_string()))?
+    .map_err(|status| InterceptorError::Transport(status.to_string()))
 }
 
 fn phase_evaluation(
@@ -752,29 +763,35 @@ mod tests {
         }
     }
 
-    /// The test plan's endpoint refuses connections. A fail-closed binding
-    /// keeps trying until its timeout and reports the transport failure; a
-    /// fail-open binding fails on the first attempt.
     #[tokio::test]
     async fn an_unreachable_service_is_retried_only_for_a_fail_closed_binding() {
-        let context = EvaluationContext {
-            principal: BTreeMap::new(),
-            validate_current_state: None,
-        };
-        for (failure_policy, retried) in [
-            (FailurePolicy::FailClosed, true),
-            (FailurePolicy::FailOpen, false),
-        ] {
-            let plan = test_modify_plan(failure_policy);
-            let started = Instant::now();
-            let error = evaluate_plan(&plan, serde_json::json!({}), &context)
-                .await
-                .expect_err("the service is unreachable")
-                .to_string();
-            let elapsed = started.elapsed();
-            assert!(!error.contains("timed out"), "{error}");
-            assert_eq!(elapsed > plan.timeout / 2, retried, "{elapsed:?}: {error}");
-            assert!(elapsed < plan.timeout * 2, "{elapsed:?}");
+        let refused = std::io::Error::from(std::io::ErrorKind::ConnectionRefused);
+        let status = Status::from_error(Box::new(tonic::ConnectError(refused.into())));
+        for policy in [FailurePolicy::FailClosed, FailurePolicy::FailOpen] {
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_mins(1);
+            let mut attempts = 0;
+            let result = call_interceptor(policy, deadline, || {
+                attempts += 1;
+                std::future::ready(if attempts == 1 {
+                    Err(status.clone())
+                } else {
+                    Ok(())
+                })
+            })
+            .await;
+            match policy {
+                FailurePolicy::FailClosed => {
+                    result.expect("the second call succeeds");
+                    assert_eq!(attempts, 2);
+                }
+                FailurePolicy::FailOpen => {
+                    let Err(InterceptorError::Transport(cause)) = result else {
+                        panic!("expected the connection refusal, got {result:?}");
+                    };
+                    assert_eq!(cause, status.to_string());
+                    assert_eq!(attempts, 1);
+                }
+            }
         }
     }
 

@@ -223,10 +223,15 @@ where
             Ok(response) => return Ok(response),
             Err(status) => status,
         };
-        if !call_was_not_processed(&status) || tokio::time::Instant::now() + pause > give_up {
+        let retry_at = tokio::time::Instant::now() + pause;
+        if !call_was_not_processed(&status) || retry_at >= give_up {
             return Err(status);
         }
-        tokio::time::sleep(pause).await;
+        tokio::time::sleep_until(retry_at).await;
+        // The task can wake after the deadline even when the backoff timer expired before it.
+        if tokio::time::Instant::now() >= give_up {
+            return Err(status);
+        }
         pause = (pause * 2).min(UNPROCESSED_RETRY_MAX_PAUSE);
     }
 }
@@ -544,6 +549,23 @@ mod tests {
             assert!(elapsed <= timeout);
             assert!(elapsed + UNPROCESSED_RETRY_MAX_PAUSE > timeout);
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_backoff_that_wakes_at_the_deadline_returns_the_last_failure() {
+        let timeout = Duration::from_millis(50);
+        let deadline = tokio::time::Instant::now() + timeout;
+        let mut attempts = 0;
+        let call = call_with_retries(Some(deadline), || {
+            attempts += 1;
+            ready(Err::<(), _>(connect_failure(
+                io::ErrorKind::ConnectionRefused,
+            )))
+        });
+        // Poll the call into its backoff before advancing directly to the deadline.
+        let (result, ()) = tokio::join!(biased; call, tokio::time::advance(timeout));
+        assert!(call_was_not_processed(&result.unwrap_err()));
+        assert_eq!(attempts, 1);
     }
 
     #[test]

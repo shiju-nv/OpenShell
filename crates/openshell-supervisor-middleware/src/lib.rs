@@ -3812,11 +3812,12 @@ mod tests {
         }
     }
 
-    /// A middleware that records every evaluation it receives and allows the
-    /// request, for asserting what the supervisor actually sends to services.
+    /// Records requests at the protobuf boundary, optionally returning a supplied failure.
+    #[derive(Default)]
     struct RecordingService {
         validated: std::sync::Mutex<Vec<ValidateConfigRequest>>,
         received: std::sync::Mutex<Vec<HttpRequestEvaluation>>,
+        error: Option<tonic::Status>,
     }
 
     #[tonic::async_trait]
@@ -3879,6 +3880,9 @@ mod tests {
                 .lock()
                 .expect("recording lock")
                 .push(request.into_inner());
+            if let Some(status) = &self.error {
+                return Err(status.clone());
+            }
             Ok(tonic::Response::new(allow_result()))
         }
     }
@@ -4124,10 +4128,7 @@ mod tests {
         // while the upstream still receives every original value, creating an
         // inspection differential. The service must see each entry in wire
         // order.
-        let service = Arc::new(RecordingService {
-            validated: std::sync::Mutex::new(Vec::new()),
-            received: std::sync::Mutex::new(Vec::new()),
-        });
+        let service = Arc::new(RecordingService::default());
         let recorder: Arc<MiddlewareService> = service.clone();
         let runner = ChainRunner::new_protobuf_for_tests(recorder);
         let validation_config = prost_types::Struct {
@@ -5056,14 +5057,6 @@ mod tests {
             .await
             .expect("join test middleware")
             .expect("serve");
-        let offline = runner.evaluate(&entries, input("hello")).await.unwrap();
-        assert!(!offline.allowed);
-        assert_eq!(
-            offline.failure_kind,
-            Some(HttpRequestFailureKind::Unavailable)
-        );
-        assert_eq!(offline.applied[0].failure_kind, offline.failure_kind);
-        assert_eq!(offline.reason, "middleware_failed: external_service_error");
     }
 
     #[tokio::test]
@@ -7117,37 +7110,45 @@ mod tests {
         drop(held);
     }
 
-    /// A service that refuses connections is tried again until the timeout,
-    /// and the transport failure is reported in place of a timeout. With
-    /// retries off the first failure is returned.
     #[tokio::test(start_paused = true)]
     async fn an_unreachable_service_is_retried_until_the_timeout_unless_retries_are_off() {
-        for (unprocessed, retried) in [(Unprocessed::Retry, true), (Unprocessed::Fail, false)] {
-            let mut attempts = 0;
+        let refused = std::io::Error::from(std::io::ErrorKind::ConnectionRefused);
+        let status = tonic::Status::from_error(Box::new(tonic::ConnectError(refused.into())));
+        for on_error in [OnError::FailClosed, OnError::FailOpen] {
+            let service = Arc::new(RecordingService {
+                error: Some(status.clone()),
+                ..Default::default()
+            });
+            let registration = external_registration(4096);
+            let entry = ChainEntry {
+                name: "guard".into(),
+                implementation: registration.name.clone(),
+                order: 0,
+                config: prost_types::Struct::default(),
+                on_error,
+            };
+            let registry = registry_with_external(service.clone(), registration).await;
+            let runner = ChainRunner::from_registry(registry);
             let started = tokio::time::Instant::now();
-            let status = call_with_timeout(
-                DEFAULT_MIDDLEWARE_TIMEOUT,
-                "EvaluateHttpRequest",
-                unprocessed,
-                || {
-                    attempts += 1;
-                    async {
-                        Err::<tonic::Response<()>, _>(tonic::Status::from_error(Box::new(
-                            std::io::Error::new(std::io::ErrorKind::ConnectionRefused, "refused"),
-                        )))
-                    }
-                },
-            )
-            .await
-            .expect_err("the service is unreachable");
-            assert_ne!(status.code(), tonic::Code::DeadlineExceeded, "{status}");
-            assert_eq!(attempts > 1, retried);
-            assert_eq!(
-                started.elapsed() > DEFAULT_MIDDLEWARE_TIMEOUT / 2,
-                retried,
-                "{:?}",
-                started.elapsed()
-            );
+            let outcome = runner.evaluate(&[entry], input("hello")).await.unwrap();
+            let attempts = service.received.lock().unwrap().len();
+            let unavailable = Some(HttpRequestFailureKind::Unavailable);
+            assert_eq!(outcome.applied[0].failure_kind, unavailable);
+            match on_error {
+                OnError::FailClosed => {
+                    assert!(!outcome.allowed);
+                    assert_eq!(outcome.failure_kind, unavailable);
+                    assert_eq!(outcome.reason, "middleware_failed: external_service_error");
+                    assert!(attempts > 1);
+                    assert!(started.elapsed() > DEFAULT_MIDDLEWARE_TIMEOUT / 2);
+                }
+                OnError::FailOpen => {
+                    assert!(outcome.allowed);
+                    assert_eq!(outcome.failure_kind, None);
+                    assert_eq!(attempts, 1);
+                    assert_eq!(started.elapsed(), Duration::ZERO);
+                }
+            }
         }
     }
 }
