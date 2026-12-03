@@ -103,9 +103,10 @@ The existing Gateway listener must allow routes from the OpenShell release names
 
 Without a timeout override, Envoy Gateway can end a `WatchSandbox` stream after 15 seconds. This interrupts log tailing and can cause the CLI to report a creation error during slow provisioning. If the gateway already accepted `CreateSandbox`, the watch failure does not cancel provisioning. Check the sandbox status before retrying.
 
-Apply this `BackendTrafficPolicy` to the OpenShell `GRPCRoute` to disable the request timeout and maximum stream duration for that route. Set `metadata.namespace` to the route's namespace (the Helm release namespace) and `spec.targetRefs[0].name` to the route's name (the chart fullname). Both are `openshell` in this example. Use the route's values even if its parent Gateway has a different name or namespace.
+For Envoy Gateway, apply the following `BackendTrafficPolicy` after installing the OpenShell chart. It disables the request timeout and maximum stream duration for all RPCs on the OpenShell `GRPCRoute`, without changing other routes. Set `metadata.namespace` to the route's namespace (the Helm release namespace) and `spec.targetRefs[0].name` to the route's name (the chart fullname). Both are `openshell` in this example. Use the route's values even if its parent Gateway has a different name or namespace.
 
-```yaml
+```shell
+kubectl apply -f - <<'EOF'
 apiVersion: gateway.envoyproxy.io/v1alpha1
 kind: BackendTrafficPolicy
 metadata:
@@ -122,11 +123,24 @@ spec:
     http:
       requestTimeout: 0s
       maxStreamDuration: 0s
+EOF
+```
+
+Check that Envoy Gateway accepted the policy for the target route. Look under `status.ancestors` for the Envoy Gateway controller's `Accepted` condition with status `True`:
+
+```shell
+kubectl -n openshell get backendtrafficpolicy openshell-grpc-timeouts -o yaml
 ```
 
 To verify the policy in the Envoy proxy, inspect the effective route configuration for the OpenShell `GRPCRoute`. Check that the request timeout and maximum stream duration are disabled. The policy does not explicitly set an idle timeout. The tested Envoy Gateway 1.8.1 deployment also showed `idle_timeout: 0s` on this route.
 
-Check the policy status for an `Accepted` condition with status `True`. Then connect the CLI through Envoy and tail the logs of a sandbox that emits logs. Verify that you continue to receive log entries beyond 15 seconds.
+After connecting the CLI through Envoy (not directly to the OpenShell Service), tail a running sandbox's logs:
+
+```shell
+openshell logs <sandbox-name> --tail
+```
+
+Leave the stream open for at least 30 seconds. It should stay connected past the previous 15-second cutoff. A `sandbox create` that takes longer than 15 seconds to reach Ready should likewise report success without a retry.
 
 ## Get the external address
 
