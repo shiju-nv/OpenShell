@@ -124,7 +124,7 @@ spec:
       maxStreamDuration: 0s
 ```
 
-On Envoy Gateway 1.8.1, the effective Envoy route configuration also shows `idle_timeout: 0s`, so this policy turns off three limits for this route: the request timeout, the maximum stream duration, and the idle timeout. As a result, those three timeouts no longer cause Envoy to close the stream on this route, though client cancellation or a closed connection still ends it.
+To verify the policy in the Envoy proxy, inspect the effective route configuration for the OpenShell `GRPCRoute`. Check that the request timeout and maximum stream duration are disabled. The policy does not explicitly set an idle timeout. The tested Envoy Gateway 1.8.1 deployment also showed `idle_timeout: 0s` on this route.
 
 Check the policy status for an `Accepted` condition with status `True`. Then connect the CLI through Envoy and tail the logs of a sandbox that emits logs. Verify that you continue to receive log entries beyond 15 seconds.
 
