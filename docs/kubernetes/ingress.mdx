@@ -134,13 +134,13 @@ kubectl -n openshell get backendtrafficpolicy openshell-grpc-timeouts -o yaml
 
 To verify the policy in the Envoy proxy, inspect the effective route configuration for the OpenShell `GRPCRoute`. Check that the request timeout and maximum stream duration are disabled. The policy does not explicitly set an idle timeout. The tested Envoy Gateway 1.8.1 deployment also showed `idle_timeout: 0s` on this route.
 
-After connecting the CLI through Envoy (not directly to the OpenShell Service), tail a running sandbox's logs:
+After connecting the CLI through Envoy (not directly to the OpenShell Service), tail the logs of a sandbox that writes a new log line every five seconds:
 
 ```shell
 openshell logs <sandbox-name> --tail
 ```
 
-Leave the stream open for at least 30 seconds. It should stay connected past the previous 15-second cutoff. A `sandbox create` that takes longer than 15 seconds to reach Ready should likewise report success without a retry.
+Leave the stream open for at least 30 seconds. Confirm that a new log entry appears more than 15 seconds after the command starts. A `sandbox create` that takes longer than 15 seconds to reach Ready should likewise report success without a retry.
 
 ## Get the external address
 
