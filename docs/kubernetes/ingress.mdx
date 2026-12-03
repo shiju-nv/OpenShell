@@ -124,7 +124,7 @@ spec:
       maxStreamDuration: 0s
 ```
 
-On Envoy Gateway 1.8.1, the reporter observed `idle_timeout: 0s` in the effective Envoy route configuration.
+On Envoy Gateway 1.8.1, the effective Envoy route configuration also shows `idle_timeout: 0s`, so this policy turns off three limits for this route: the request timeout, the maximum stream duration, and the idle timeout. As a result, the proxy no longer closes a stalled or abandoned stream on this route.
 
 Check the policy status for an `Accepted` condition with status `True`. Then connect the CLI through Envoy and tail the logs of a sandbox that emits logs. Verify that you continue to receive log entries beyond 15 seconds.
 
