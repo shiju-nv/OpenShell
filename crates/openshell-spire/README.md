@@ -3,8 +3,10 @@
 SPIFFE Broker API adapter for gateway-owned sandbox identities. Only the
 gateway obtains sandbox JWT-SVIDs; supervisors receive final provider tokens.
 
-`SpireSandboxIdentity` implements `SandboxIdentityProvider` using
-`openshell_core::token_grant_failure::TokenGrantFailure` as its error type.
+`SpireSandboxIdentity` implements
+`openshell_core::sandbox_identity::SandboxIdentityProvider`. The
+`SandboxIdentityAssertion` it returns is a JWT-SVID, and its `identity` is the
+sandbox's stable SPIFFE ID.
 Startup selects it from `[openshell.gateway.spiffe_broker]`. The provider-token
 broker owns session authorization, provider configuration, exchange, and caching.
 

@@ -19,8 +19,8 @@ use openshell_core::proto::{
     GetSandboxProviderAccessTokenRequest, GetSandboxProviderAccessTokenResponse,
     ProviderCredentialTokenGrant,
 };
+use openshell_core::sandbox_identity::SandboxIdentityProvider;
 use openshell_core::token_grant_failure::BROKERED_TOKEN_GATEWAY_DEADLINE;
-use openshell_spiffe::SandboxIdentityProvider;
 use std::time::Duration;
 
 static ACCESS_TOKENS: LazyLock<IntermediateTokenCache> = LazyLock::new(IntermediateTokenCache::new);
@@ -382,7 +382,7 @@ async fn acquire(
     state: &ServerState,
     bearer: &str,
     session: &AuthenticatedSandboxSession,
-    identity: &dyn SandboxIdentityProvider<Error = TokenGrantFailure>,
+    identity: &dyn SandboxIdentityProvider,
     gateway_id: &str,
     grant: &ProviderCredentialTokenGrant,
     subject: Option<&Subject>,
@@ -406,8 +406,8 @@ async fn acquire(
                 .get(crate::compute::COMPUTE_RUNTIME_IDENTITY_ANNOTATION)
         })
         .map_or("", String::as_str);
-    let svid = identity
-        .fetch_jwt_svid(
+    let assertion = identity
+        .issue_assertion(
             gateway_id,
             session.sandbox_id.as_str(),
             &audience,
@@ -435,7 +435,7 @@ async fn acquire(
                 client_assertion_type: &grant.client_assertion_type,
                 subject_token: &subject.value,
                 subject_token_type: &subject.token_type,
-                audience: &svid.spiffe_id,
+                audience: &assertion.identity,
                 scopes: &[],
                 requested_token_type: &grant.requested_token_type,
             },
@@ -447,7 +447,7 @@ async fn acquire(
             client,
             &grant.token_endpoint,
             &TokenExchangeParams {
-                client_assertion: &svid.token,
+                client_assertion: &assertion.token,
                 client_assertion_type: &grant.client_assertion_type,
                 subject_token: &intermediate.access_token,
                 subject_token_type: oauth::ACCESS_TOKEN_TYPE,
@@ -464,7 +464,7 @@ async fn acquire(
             client,
             &grant.token_endpoint,
             &oauth::TokenGrantParams {
-                client_assertion: &svid.token,
+                client_assertion: &assertion.token,
                 client_assertion_type: &grant.client_assertion_type,
                 audience: &grant.audience,
                 scopes: &grant.scopes,
@@ -478,7 +478,7 @@ async fn acquire(
     let identity_expires_at_ms = session
         .expires_at
         .saturating_mul(1000)
-        .min(svid.expires_at.saturating_mul(1000))
+        .min(assertion.expires_at.saturating_mul(1000))
         .min(subject_expiry.unwrap_or(i64::MAX));
     let serve_until_ms =
         serve_until_ms(&token, ttl_override, obtained_at_ms, identity_expires_at_ms).ok_or_else(
@@ -498,12 +498,12 @@ async fn acquire(
 /// or `None` when it is already expired.
 ///
 /// The issuer's `expires_in`, a parseable JWT `exp` of the access token, and
-/// the session, SVID, and subject expiries each bound the token; `exp` can
-/// only shorten it. Serving stops the usual skew before the earliest bound,
-/// after at least one second, and never later than the default cache lifetime
-/// (whose fallback applies when the issuer omits `expires_in`). A configured
-/// cache TTL may shorten that lifetime but, unlike a dedicated supervisor's
-/// cache, never extends it.
+/// the session, identity assertion, and subject expiries each bound the token;
+/// `exp` can only shorten it. Serving stops the usual skew before the earliest
+/// bound, after at least one second, and never later than the default cache
+/// lifetime (whose fallback applies when the issuer omits `expires_in`). A
+/// configured cache TTL may shorten that lifetime but, unlike a dedicated
+/// supervisor's cache, never extends it.
 fn serve_until_ms(
     token: &oauth::OAuthTokenResponse,
     ttl_override: Option<Duration>,

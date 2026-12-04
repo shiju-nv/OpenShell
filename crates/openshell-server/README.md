@@ -373,8 +373,8 @@ revision, the matched configured key and grant, and the subject token, which is
 resolved before every lookup so its revocation or rotation also applies to
 cached tokens. Concurrent misses for one cache key wait for a single
 acquisition, then use its cached token. A token is served until the usual skew
-before the earliest of its `expires_in`, its JWT `exp`, and the session, SVID,
-and subject expiries, and no longer than the default cache lifetime; a
+before the earliest of its `expires_in`, its JWT `exp`, and the session,
+identity assertion, and subject expiries, and no longer than the default cache lifetime; a
 configured cache TTL can only shorten that. The response reports the remaining
 lifetime. The session is authorized again around each SPIRE and
 token-service call. A cache hit and a fresh token then pass the same final
@@ -383,9 +383,10 @@ authorized. A fresh token is cached only after that check. Startup validates
 the Broker API settings, and gateway state construction builds the
 [`openshell-spire`](../openshell-spire/README.md) adapter once and returns a
 configuration error when they are invalid. The broker depends only on
-[`openshell-spiffe`](../openshell-spiffe/README.md)'s `SandboxIdentityProvider`
-with `TokenGrantFailure` as its error, which returns a JWT-SVID
-verified for the requested gateway, sandbox, and audience; each cache miss
+[`openshell-core`](../openshell-core/README.md)'s `SandboxIdentityProvider`,
+which returns an identity assertion
+verified for the requested gateway, sandbox, and audience. With the SPIRE
+adapter the assertion is a JWT-SVID; each cache miss
 fetches a new SVID and the agent's current JWT bundle. SPIRE attests the referenced Sandbox resource UID and enforces the gateway's
 `impersonate-via-spire` authorization for that object.
 

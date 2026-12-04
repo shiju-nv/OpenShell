@@ -9,8 +9,7 @@
 use std::sync::Arc;
 
 use openshell_core::config::{Config, SpiffeBrokerConfig};
-use openshell_core::token_grant_failure::TokenGrantFailure;
-use openshell_spiffe::SandboxIdentityProvider;
+use openshell_core::sandbox_identity::SandboxIdentityProvider;
 
 /// Check the broker settings `config` enables without building them.
 ///
@@ -29,7 +28,7 @@ pub fn validate_config(config: &Config) -> Result<(), String> {
 /// Rejects what [`validate_config`] rejects.
 pub fn sandbox_identity_provider(
     config: &Config,
-) -> Result<Option<Arc<dyn SandboxIdentityProvider<Error = TokenGrantFailure>>>, String> {
+) -> Result<Option<Arc<dyn SandboxIdentityProvider>>, String> {
     let Some(broker) = enabled(config)? else {
         return Ok(None);
     };

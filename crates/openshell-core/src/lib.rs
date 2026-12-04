@@ -62,6 +62,7 @@ pub mod resource_admission;
 pub mod rpc_error;
 pub mod sandbox_env;
 pub mod sandbox_generation;
+pub mod sandbox_identity;
 pub mod sandbox_session;
 pub mod sandbox_update;
 pub mod secrets;

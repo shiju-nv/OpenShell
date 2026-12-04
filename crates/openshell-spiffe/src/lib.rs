@@ -3,11 +3,10 @@
 
 //! Shared SPIFFE helpers used by the gateway and sandbox supervisor.
 //!
-//! Protocol types, unverified claim parsing, stable sandbox identity mapping,
-//! and the sandbox identity provider interface. Signature verification and
-//! SPIRE access belong to the crates that implement the interface.
+//! Protocol types, unverified claim parsing, and stable sandbox identity
+//! mapping. This crate verifies no signatures and has no Workload API or
+//! Broker API client.
 
-use std::fmt;
 use std::path::Path;
 
 use base64::Engine as _;
@@ -144,56 +143,6 @@ impl SandboxSpiffeIdPrefix {
     }
 }
 
-/// A JWT-SVID verified for a sandbox's stable SPIFFE ID and one audience.
-#[derive(Clone)]
-pub struct SandboxJwtSvid {
-    /// The stable SPIFFE ID the token was issued and verified for.
-    pub spiffe_id: String,
-    /// The signed token. It is a credential and never printed.
-    pub token: String,
-    /// The verified `exp` claim, in Unix seconds.
-    pub expires_at: i64,
-}
-
-impl fmt::Debug for SandboxJwtSvid {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("SandboxJwtSvid")
-            .field("spiffe_id", &self.spiffe_id)
-            .field("token", &"[REDACTED]")
-            .field("expires_at", &self.expires_at)
-            .finish()
-    }
-}
-
-/// Source of verified sandbox JWT-SVIDs for the gateway's provider broker.
-///
-/// The gateway authorizes the sandbox session and the provider credential
-/// before each request; implementations own issuance and verification only.
-#[async_trait::async_trait]
-pub trait SandboxIdentityProvider: fmt::Debug + Send + Sync {
-    /// Failure the implementation reports. It must not carry credentials or
-    /// upstream diagnostics.
-    type Error;
-
-    /// Obtain a JWT-SVID for `audience` whose identity is exactly the stable
-    /// SPIFFE ID of `sandbox_id` under `gateway_id`.
-    /// `runtime_identity` is the compute driver's immutable runtime reference
-    /// persisted by the gateway. It must never come from a workload request;
-    /// adapters use it to bind issuance to the attested backing object.
-    ///
-    /// # Errors
-    ///
-    /// Fails when issuance or verification fails, or when the IDs cannot
-    /// form a stable SPIFFE ID.
-    async fn fetch_jwt_svid(
-        &self,
-        gateway_id: &str,
-        sandbox_id: &str,
-        audience: &str,
-        runtime_identity: &str,
-    ) -> Result<SandboxJwtSvid, Self::Error>;
-}
-
 /// A non-empty SPIFFE path segment other than `.` and `..`.
 #[must_use]
 pub fn is_spiffe_path_segment(segment: &str) -> bool {
@@ -311,18 +260,6 @@ mod tests {
         for (gateway, sandbox) in [("gw/x", "a"), ("gw", "a/b"), ("gw", ".."), ("", "a")] {
             assert!(prefix.sandbox_spiffe_id(gateway, sandbox).is_err());
         }
-    }
-
-    #[test]
-    fn sandbox_jwt_svid_debug_redacts_the_token() {
-        let svid = SandboxJwtSvid {
-            spiffe_id: "spiffe://example.org/openshell/gateway/gw/sandbox/sb".into(),
-            token: "secret-token".into(),
-            expires_at: 1,
-        };
-        let printed = format!("{svid:?}");
-        assert!(!printed.contains("secret-token"));
-        assert!(printed.contains("sandbox/sb"));
     }
 
     #[test]

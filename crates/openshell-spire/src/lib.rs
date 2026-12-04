@@ -6,13 +6,17 @@
 mod broker;
 
 use openshell_core::config::SpiffeBrokerConfig;
+use openshell_core::sandbox_identity::{SandboxIdentityAssertion, SandboxIdentityProvider};
 use openshell_core::token_grant_failure::{
     TokenGrantFailure, TokenGrantFailureKind, TokenGrantStage,
 };
-use openshell_spiffe::{SandboxIdentityProvider, SandboxJwtSvid, SandboxSpiffeIdPrefix};
+use openshell_spiffe::SandboxSpiffeIdPrefix;
 
 /// SPIRE Broker API adapter. Each acquisition gets current Workload API
 /// credentials and verifies an exact sandbox identity and audience.
+///
+/// The assertion it issues is a JWT-SVID, and the assertion's identity is the
+/// sandbox's stable SPIFFE ID.
 #[derive(Debug)]
 pub struct SpireSandboxIdentity {
     config: SpiffeBrokerConfig,
@@ -37,15 +41,13 @@ impl SpireSandboxIdentity {
 
 #[async_trait::async_trait]
 impl SandboxIdentityProvider for SpireSandboxIdentity {
-    type Error = TokenGrantFailure;
-
-    async fn fetch_jwt_svid(
+    async fn issue_assertion(
         &self,
         gateway_id: &str,
         sandbox_id: &str,
         audience: &str,
         runtime_identity: &str,
-    ) -> Result<SandboxJwtSvid, TokenGrantFailure> {
+    ) -> Result<SandboxIdentityAssertion, TokenGrantFailure> {
         let expected = self
             .prefix
             .sandbox_spiffe_id(gateway_id, sandbox_id)

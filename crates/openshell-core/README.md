@@ -104,3 +104,13 @@ Use `openshell_core::proto_struct` when crossing between `serde_json` values and
 `prost_types::{Struct, Value}`. Both conversion directions live in this module;
 JSON-to-protobuf conversion is fallible so callers cannot silently replace an
 unrepresentable number.
+
+## Sandbox Identity
+
+`sandbox_identity::SandboxIdentityProvider` is the gateway's interface for
+obtaining a `SandboxIdentityAssertion`: a signed assertion of a sandbox's stable
+identity, verified for one audience. The gateway passes its persisted driver
+runtime identity as the workload reference. The implementation decides the
+assertion's format and how it is verified. The interface reports the sanitized
+`TokenGrantFailure`, and `SandboxIdentityAssertion` omits the token from `Debug`
+output. `openshell-spire` implements the interface.

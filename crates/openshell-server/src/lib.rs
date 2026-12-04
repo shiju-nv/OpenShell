@@ -74,14 +74,13 @@ use hyper_util::{
     service::TowerToHyperService,
 };
 use openshell_core::net::set_tcp_nodelay_best_effort;
+use openshell_core::sandbox_identity::SandboxIdentityProvider;
 use openshell_core::telemetry::TelemetryComputeDriver;
-use openshell_core::token_grant_failure::TokenGrantFailure;
 use openshell_core::{Config, Error, NetworkSupervisorTrustBundle, ObjectLabels, Result};
 use openshell_extension_core::{
     BearerTokenSlot, ExtensionAudience, ExtensionCallerKind, ExtensionKind, MAX_EXTENSION_TOKEN_TTL,
 };
 use openshell_ocsf::{ConfigStateChangeBuilder, SeverityId, StateId, StatusId};
-use openshell_spiffe::SandboxIdentityProvider;
 use openshell_supervisor_middleware::MiddlewareRegistry;
 use std::collections::{BTreeMap, HashMap};
 use std::io::ErrorKind;
@@ -453,10 +452,9 @@ pub struct ServerState {
     /// on demand when the user source is configured.
     pub(crate) provider_profile_sources: provider_profile_sources::ProviderProfileSources,
 
-    /// Source of sandbox JWT-SVIDs for brokered provider tokens, built once
-    /// from the SPIRE broker settings. `None` when disabled.
-    pub(crate) sandbox_identity:
-        Option<Arc<dyn SandboxIdentityProvider<Error = TokenGrantFailure>>>,
+    /// Source of sandbox identity assertions for brokered provider tokens,
+    /// built once from the SPIRE broker settings. `None` when disabled.
+    pub(crate) sandbox_identity: Option<Arc<dyn SandboxIdentityProvider>>,
 
     /// OIDC admin role name for workspace-level authorization.
     /// Empty when OIDC is not configured — `authorize_workspace()` treats
