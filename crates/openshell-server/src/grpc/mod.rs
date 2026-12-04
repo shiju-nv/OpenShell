@@ -11,6 +11,8 @@ pub mod provider;
 mod provider_credentials;
 pub mod provider_readiness;
 mod sandbox;
+pub mod secret;
+pub use sandbox::sandbox_spec_from_stored_workload_template;
 pub mod supervisor_host;
 pub use sandbox::mint_persisted_authentication;
 mod service;
@@ -72,6 +74,12 @@ use openshell_core::proto::{
     UpdateProviderProfilesRequest, UpdateProviderProfilesResponse, UpdateProviderRequest,
     WatchSandboxRequest, open_shell_server::OpenShell,
 };
+use openshell_core::proto::{
+    CreateSecretRequest, DeleteSecretRequest, DeleteSecretResponse, GetSecretRequest,
+    InlineProviderRefreshSecretsRequest, InlineProviderRefreshSecretsResponse, ListSecretsRequest,
+    ListSecretsResponse, RevealSecretRequest, RevealSecretResponse, SecretResponse,
+    UpdateSecretRequest,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::pin::Pin;
@@ -107,7 +115,7 @@ pub fn persistence_error_to_status(
             current_resource_version,
         ),
         PersistenceError::LockTimeout(_) => openshell_core::rpc_error::unavailable(
-            "MUTATION_LOCK_TIMEOUT",
+            openshell_core::rpc_error::MUTATION_LOCK_TIMEOUT,
             format!("{operation} timed out waiting for a concurrent mutation; retry the request"),
             std::time::Duration::from_secs(1),
         ),
@@ -591,6 +599,7 @@ impl OpenShell for OpenShellService {
         &self,
         request: Request<ExecSandboxRequest>,
     ) -> Result<Response<Self::ExecSandboxStream>, Status> {
+        mutation_audit::record_exec_targets(request.get_ref());
         mutation_replay::run(&self.state, request).await
     }
 
@@ -619,7 +628,18 @@ impl OpenShell for OpenShellService {
         &self,
         request: Request<CreateSshSessionRequest>,
     ) -> Result<Response<CreateSshSessionResponse>, Status> {
-        sandbox::handle_create_ssh_session(&self.state, request).await
+        let targets = {
+            let request = request.get_ref();
+            mutation_audit::scoped(
+                request.workspace_scope.as_ref(),
+                [mutation_audit::requested("sandbox", &request.sandbox)],
+            )
+        };
+        mutation_audit::audited(
+            targets,
+            sandbox::handle_create_ssh_session(&self.state, request),
+        )
+        .await
     }
 
     async fn expose_service(
@@ -674,7 +694,11 @@ impl OpenShell for OpenShellService {
         &self,
         request: Request<RevokeSshSessionRequest>,
     ) -> Result<Response<RevokeSshSessionResponse>, Status> {
-        sandbox::handle_revoke_ssh_session(&self.state, request).await
+        mutation_audit::audited(
+            Vec::new(),
+            sandbox::handle_revoke_ssh_session(&self.state, request),
+        )
+        .await
     }
 
     // --- Providers ---
@@ -822,6 +846,23 @@ impl OpenShell for OpenShellService {
         mutation_audit::audited(targets, mutation_replay::run(&self.state, request)).await
     }
 
+    async fn inline_provider_refresh_secrets(
+        &self,
+        request: Request<InlineProviderRefreshSecretsRequest>,
+    ) -> Result<Response<InlineProviderRefreshSecretsResponse>, Status> {
+        let targets = {
+            let request = request.get_ref();
+            mutation_audit::scoped(
+                request.workspace_scope.as_ref(),
+                [
+                    mutation_audit::requested("provider", &request.provider),
+                    mutation_audit::requested("provider_credential", &request.credential_key),
+                ],
+            )
+        };
+        mutation_audit::audited(targets, mutation_replay::run(&self.state, request)).await
+    }
+
     async fn delete_provider_refresh(
         &self,
         request: Request<DeleteProviderRefreshRequest>,
@@ -865,6 +906,78 @@ impl OpenShell for OpenShellService {
             )
         };
         mutation_audit::audited(targets, mutation_replay::run(&self.state, request)).await
+    }
+
+    // --- Workspace secrets ---
+
+    async fn create_secret(
+        &self,
+        request: Request<CreateSecretRequest>,
+    ) -> Result<Response<SecretResponse>, Status> {
+        let targets = {
+            let request = request.get_ref();
+            mutation_audit::scoped(
+                request.workspace_scope.as_ref(),
+                [mutation_audit::requested("secret", &request.name)],
+            )
+        };
+        mutation_audit::audited(targets, mutation_replay::run(&self.state, request)).await
+    }
+
+    async fn get_secret(
+        &self,
+        request: Request<GetSecretRequest>,
+    ) -> Result<Response<SecretResponse>, Status> {
+        secret::handle_get_secret(&self.state, request).await
+    }
+
+    async fn list_secrets(
+        &self,
+        request: Request<ListSecretsRequest>,
+    ) -> Result<Response<ListSecretsResponse>, Status> {
+        secret::handle_list_secrets(&self.state, request).await
+    }
+
+    async fn update_secret(
+        &self,
+        request: Request<UpdateSecretRequest>,
+    ) -> Result<Response<SecretResponse>, Status> {
+        let targets = {
+            let request = request.get_ref();
+            mutation_audit::scoped(
+                request.workspace_scope.as_ref(),
+                [mutation_audit::requested("secret", &request.name)],
+            )
+        };
+        mutation_audit::audited(targets, mutation_replay::run(&self.state, request)).await
+    }
+
+    async fn delete_secret(
+        &self,
+        request: Request<DeleteSecretRequest>,
+    ) -> Result<Response<DeleteSecretResponse>, Status> {
+        let targets = {
+            let request = request.get_ref();
+            mutation_audit::scoped(
+                request.workspace_scope.as_ref(),
+                [mutation_audit::requested("secret", &request.name)],
+            )
+        };
+        mutation_audit::audited(targets, mutation_replay::run(&self.state, request)).await
+    }
+
+    async fn reveal_secret(
+        &self,
+        request: Request<RevealSecretRequest>,
+    ) -> Result<Response<RevealSecretResponse>, Status> {
+        let targets = {
+            let request = request.get_ref();
+            mutation_audit::scoped(
+                request.workspace_scope.as_ref(),
+                [mutation_audit::requested("secret", &request.name)],
+            )
+        };
+        mutation_audit::audited(targets, secret::handle_reveal_secret(&self.state, request)).await
     }
 
     // --- Config / Policy ---
@@ -1005,7 +1118,11 @@ impl OpenShell for OpenShellService {
                 ],
             )
         };
-        mutation_audit::audited(targets, mutation_replay::run(&self.state, request)).await
+        Box::pin(mutation_audit::audited(
+            targets,
+            mutation_replay::run(&self.state, request),
+        ))
+        .await
     }
 
     async fn reject_draft_chunk(
@@ -1373,6 +1490,8 @@ pub mod test_support {
         Legacy,
         /// Applies and acknowledges streamed configuration.
         Apply,
+        /// Applies streamed configuration but cannot enforce Cedar policies.
+        ApplyWithoutCedar,
     }
 
     /// Serve `state` on loopback and open a supervisor stream whose hello
@@ -1436,11 +1555,18 @@ pub mod test_support {
                     supports_service_advertisements: false,
                     sandbox_id: sandbox_id.into(),
                     instance_id: "instance".into(),
-                    supports_config_push: features == StreamFeatures::Apply,
+                    supports_config_push: matches!(
+                        features,
+                        StreamFeatures::Apply | StreamFeatures::ApplyWithoutCedar
+                    ),
                     connection_epoch,
                     supports_provider_readiness: false,
                     redirected: false,
                     supports_session_redirect: false,
+                    supported_capabilities: openshell_core::extension_protocol::capabilities_if(
+                        openshell_core::extension_protocol::POLICY_CEDAR_V1,
+                        features == StreamFeatures::Apply,
+                    ),
                 })),
             })
             .await
@@ -1618,6 +1744,21 @@ pub mod test_support {
             None,
         )))
     }
+
+    /// A Cedar policy that permits one network endpoint and loads without
+    /// warnings.
+    #[cfg(not(feature = "experimental"))]
+    pub fn cedar_policy() -> openshell_core::proto::SandboxPolicy {
+        openshell_core::proto::SandboxPolicy {
+            version: 1,
+            cedar_policy: Some(openshell_core::proto::CedarPolicy {
+                source: r#"permit (principal, action == Sandbox::Action::"NetworkConnect",
+                resource == Sandbox::NetworkEndpoint::"pypi.org:443");"#
+                    .to_string(),
+            }),
+            ..Default::default()
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1626,6 +1767,8 @@ pub mod test_support {
 
 #[cfg(test)]
 mod mutation_tests;
+#[cfg(test)]
+mod secret_refresh_tests;
 
 #[cfg(test)]
 mod tests {

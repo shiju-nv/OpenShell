@@ -9,7 +9,7 @@ keywords: "Generative AI, Cybersecurity, AI Agents, Gateway Interceptors, Extens
 ---
 Gateway interceptors let operators add deployment-specific governance to OpenShell control-plane operations without modifying the gateway. An external gRPC service can modify or validate selected API writes before the gateway handles them, then observe successful responses after commit.
 
-See the [governance interceptor example](https://github.com/NVIDIA/OpenShell/tree/main/examples/governance-interceptor) for a complete service that vends provider profiles, applies a signed policy to new sandboxes, and rejects attempts to weaken that policy.
+See the [governance interceptor example](https://github.com/ai-openshell/openshell/tree/main/examples/governance-interceptor) for a complete service that vends provider profiles, applies a signed policy to new sandboxes, and rejects attempts to weaken that policy.
 
 ## When to Use Gateway Interceptors
 
@@ -43,7 +43,7 @@ The gateway runs built-in operation and driver validation after `modify_operatio
 
 ## Implement an Interceptor Service
 
-An interceptor implements the `openshell.gateway_interceptor.v1.GatewayInterceptor` gRPC service defined in [`proto/gateway_interceptor.proto`](https://github.com/NVIDIA/OpenShell/blob/main/proto/gateway_interceptor.proto):
+An interceptor implements the `openshell.gateway_interceptor.v1.GatewayInterceptor` gRPC service defined in [`proto/gateway_interceptor.proto`](https://github.com/ai-openshell/openshell/blob/main/proto/gateway_interceptor.proto):
 
 - `Describe` declares the service's bindings and capabilities.
 - `Evaluate` handles one selected operation phase.
@@ -107,7 +107,7 @@ Start with the invariant the interceptor must preserve, then identify every gate
 
 To gate sandbox activation, bind `validate` to `CreateSandbox`, `StartSandbox`, and `ResumeSandbox`. Bind `post_commit` to `StopSandbox` and `SuspendSandbox` to observe successful stop and suspend requests.
 
-The gateway maintains the canonical [interceptable route allowlist](https://github.com/NVIDIA/OpenShell/blob/main/crates/openshell-gateway-interceptors/src/routes.rs). Read the interceptor manifest and gateway startup diagnostics when selecting bindings. Unknown, streaming, read-only, and non-allowlisted RPCs cannot be intercepted.
+The gateway maintains the canonical [interceptable route allowlist](https://github.com/ai-openshell/openshell/blob/main/crates/openshell-gateway-interceptors/src/routes.rs). Read the interceptor manifest and gateway startup diagnostics when selecting bindings. Unknown, streaming, read-only, and non-allowlisted RPCs cannot be intercepted.
 
 Choose a phase by intent:
 
@@ -137,6 +137,20 @@ A valid deny result during `modify_operation` or `validate` always rejects the o
 Bindings that include `post_commit` must resolve to `fail_open`. The gateway rejects fail-closed post-commit configuration at startup because an observer cannot revoke an already committed response. A post-commit observation or evaluation failure is logged and counted without replacing the successful gateway response.
 
 Use `fail_open` only when bypassing an unavailable or invalid interceptor preserves the intended governance boundary.
+
+### Service Restarts
+
+The gateway sends a call again until the configured `timeout` when the transport shows that the service never started processing it:
+
+- The connection attempt failed.
+- The connection closed while the call was still queued in the gateway.
+- The service refused the call while shutting down gracefully.
+
+A call that reached a handler is never sent twice. If the connection drops after the gateway sent a call and before the answer arrives, the outcome is unknown and the call follows the failure policy.
+
+Evaluations for a `fail_open` binding are not sent again: the binding is bypassed on its first failure, so a service that is down does not delay the operation. `Describe` and the provider profile snapshot are sent again for every interceptor.
+
+To replace a fail-closed service without failed operations, start the new instance before the old one stops accepting connections, and have the old instance shut down gracefully. An endpoint that refuses connections until `timeout` fails the operations issued during that time, and the gateway reports the connection failure, not a timeout.
 
 ## Vend Provider Profiles
 

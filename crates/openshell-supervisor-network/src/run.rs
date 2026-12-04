@@ -36,7 +36,6 @@ use crate::l7::tls::{
     write_ca_files,
 };
 use crate::l7::token_grant_injection::TokenGrantResolver;
-use crate::opa::OpaEngine;
 use crate::policy_local::{DenialLogSource, PolicyLocalContext};
 use crate::proxy::ProxyHandle;
 pub use crate::token_grant::ProviderIdentitySource;
@@ -94,6 +93,9 @@ impl std::fmt::Debug for ProxyListenerConfig {
             .finish()
     }
 }
+
+pub use openshell_core::PolicyDnsIpv6Egress;
+pub use openshell_core::net::nat64::Nat64Prefix;
 
 #[cfg(target_os = "linux")]
 pub struct TransparentRuntimeSetup {
@@ -304,14 +306,13 @@ pub struct Networking {
 ///
 /// # Errors
 ///
-/// Returns an error if proxy mode is requested but the proxy configuration,
-/// OPA engine, or identity cache is missing, or if the proxy server fails to
-/// start.
+/// Returns an error if proxy mode is requested but the proxy configuration
+/// or policy engine is missing, or if the proxy server fails to start.
 #[allow(clippy::too_many_arguments)]
 pub async fn run_networking(
     policy: &SandboxPolicy,
     proxy_bind_ip: Option<IpAddr>,
-    opa_engine: Option<&Arc<OpaEngine>>,
+    network_engine: Option<&crate::policy_engine::PolicyEngine>,
     retained_proto: Option<&ProtoSandboxPolicy>,
     entrypoint_pid: Arc<AtomicU32>,
     process_enabled: bool,
@@ -324,12 +325,19 @@ pub async fn run_networking(
     workspace_rx: tokio::sync::watch::Receiver<String>,
     upstream_proxy_args: &crate::upstream_proxy::UpstreamProxyArgs,
     additional_ca_bundle: Option<&str>,
+    policy_dns_ipv6_egress: PolicyDnsIpv6Egress,
+    nat64_prefixes: Vec<Nat64Prefix>,
     host_gateway_ip: Option<IpAddr>,
     #[cfg(target_os = "linux")] transparent_runtime: Option<TransparentRuntimeSetup>,
     network_mediation_source: Option<Arc<NetworkMediationSource>>,
     proxy_listener: Option<ProxyListenerConfig>,
     reserved_destination: Option<crate::proxy::ReservedDestination>,
 ) -> Result<Networking> {
+    // The authoritative engine: Cedar for a Cedar-authored policy, otherwise
+    // OPA. It also supplies middleware and per-tunnel evaluators; see
+    // `crate::policy_engine`.
+    let network_engine = network_engine.cloned();
+
     // Build the policy-local route context. The orchestrator's policy poll
     // loop also holds an `Arc` clone (via `Networking::policy_local_ctx`) so
     // it can publish updated policy snapshots after a successful reload.
@@ -373,7 +381,7 @@ pub async fn run_networking(
     // listener immediately (so the OS backlog queues early SYN packets) but
     // defers `accept()` until symlink resolution completes. This eliminates
     // the race where an in-flight request observes a generation transition
-    // during the OPA engine reload.
+    // during the policy engine's symlink resolution.
     let (engine_ready_tx, engine_ready_rx) = tokio::sync::watch::channel(false);
     #[cfg(target_os = "linux")]
     let transparent_engine_ready_rx = engine_ready_rx.clone();
@@ -384,7 +392,7 @@ pub async fn run_networking(
     // namespace becomes accessible via /proc/<pid>/root/. The task starts
     // before run_process spawns the child, so first wait for the orchestrator
     // to publish a non-zero PID, then poll for proc-root readiness.
-    if let (Some(engine), Some(proto)) = (opa_engine, retained_proto) {
+    if let (Some(engine), Some(proto)) = (network_engine.as_ref(), retained_proto) {
         if process_enabled {
             let resolve_engine = engine.clone();
             let resolve_proto = proto.clone();
@@ -425,21 +433,7 @@ pub async fn run_networking(
                             attempt = attempt,
                             "Container filesystem accessible, resolving policy binary symlinks"
                         );
-                        match resolve_engine.reload_from_proto_with_pid(&resolve_proto, pid) {
-                            Ok(_) => {
-                                info!(
-                                    pid = pid,
-                                    "Policy binary symlink resolution complete \
-                                 (check logs above for per-binary results)"
-                                );
-                            }
-                            Err(e) => {
-                                warn!(
-                                    "Failed to rebuild OPA engine with symlink resolution \
-                                 (non-fatal, falling back to literal path matching): {e}"
-                                );
-                            }
-                        }
+                        resolve_policy_binary_symlinks(&resolve_engine, &resolve_proto, pid);
                         let _ = engine_ready_tx.send(true);
                         return;
                     }
@@ -467,9 +461,11 @@ pub async fn run_networking(
         let _ = engine_ready_tx.send(true);
     }
 
-    // Identity cache for SHA256 TOFU when OPA is active. Only consumed by
-    // the proxy, so it's owned here.
-    let identity_cache = opa_engine.map(|_| Arc::new(BinaryIdentityCache::new()));
+    // Identity cache for SHA256 TOFU when a policy engine is active. Only
+    // consumed by the proxy, so it's owned here.
+    let identity_cache = network_engine
+        .as_ref()
+        .map(|_| Arc::new(BinaryIdentityCache::new()));
 
     // Load a provisioned CA when the boundary lifetime outlives this control
     // process; otherwise generate an ephemeral CA.
@@ -589,15 +585,33 @@ pub async fn run_networking(
         (None, None)
     };
 
+    // Register NAT64 prefixes before any egress path starts, so SSRF checks
+    // classify translated addresses by their embedded IPv4 address.
+    configure_nat64(nat64_prefixes).await;
+
+    // One decision for every policy DNS runtime this supervisor starts.
+    let ipv6_egress = crate::policy_dns::Ipv6EgressDecision::resolve(
+        policy_dns_ipv6_egress,
+        crate::policy_dns::DefaultRoutes::read(),
+    );
+    #[cfg(target_os = "linux")]
+    let policy_dns_active = network_mediation_source.is_some() || transparent_runtime.is_some();
+    #[cfg(not(target_os = "linux"))]
+    let policy_dns_active = network_mediation_source.is_some();
+    if policy_dns_active {
+        crate::telemetry::egress_emit!(ipv6_egress.event());
+    }
+
     let mediated_policy_dns = if let Some(source) = network_mediation_source.clone() {
-        let engine = opa_engine
-            .cloned()
-            .ok_or_else(|| miette::miette!("Mediated DNS requires an OPA engine"))?;
+        let engine = network_engine.clone().ok_or_else(|| {
+            miette::miette!("Mediated DNS requires a network policy engine (OPA or Cedar)")
+        })?;
         Some(crate::policy_dns::PolicyDnsRuntime::start_mediated(
             engine,
             source,
             host_gateway_ip,
-            crate::policy_dns::PolicyDnsRuntimeConfig::for_epoch(0)?,
+            crate::policy_dns::PolicyDnsRuntimeConfig::for_epoch(0)?
+                .with_ipv6_egress(ipv6_egress.enabled),
             engine_ready_rx.clone(),
         )?)
     } else {
@@ -609,12 +623,10 @@ pub async fn run_networking(
             miette::miette!("Network mode is set to proxy but no proxy configuration was provided")
         })?;
 
-        let engine = opa_engine.cloned().ok_or_else(|| {
-            miette::miette!("Proxy mode requires an OPA engine (--rego-policy and --rego-data)")
-        })?;
-
         let cache = identity_cache.clone().ok_or_else(|| {
-            miette::miette!("Proxy mode requires an identity cache (OPA engine must be configured)")
+            miette::miette!(
+                "Proxy mode requires an identity cache (a policy engine must be configured)"
+            )
         })?;
 
         // If the orchestrator gave us a proxy bind IP (the host-side veth IP
@@ -632,10 +644,14 @@ pub async fn run_networking(
                 })
             });
 
+        let active_network_engine = network_engine.clone().ok_or_else(|| {
+            miette::miette!("Proxy mode requires a network policy engine (OPA or Cedar)")
+        })?;
+
         let proxy_handle = ProxyHandle::start_with_bind_addr(
             proxy_policy,
             bind_addr,
-            engine,
+            active_network_engine,
             cache,
             entrypoint_pid.clone(),
             tls_state,
@@ -662,25 +678,25 @@ pub async fn run_networking(
 
     #[cfg(target_os = "linux")]
     let (policy_dns, transparent_tcp) = if let Some(runtime) = transparent_runtime {
-        let engine = opa_engine
-            .cloned()
-            .ok_or_else(|| miette::miette!("transparent TCP requires an OPA policy engine"))?;
+        let active_network_engine = network_engine.clone().ok_or_else(|| {
+            miette::miette!("transparent TCP requires a network policy engine (OPA or Cedar)")
+        })?;
         let cache = identity_cache
             .clone()
             .ok_or_else(|| miette::miette!("transparent TCP requires a process identity cache"))?;
         let trusted_gateway = crate::proxy::detect_trusted_host_gateway();
         let dns = crate::policy_dns::PolicyDnsRuntime::start(
-            engine.clone(),
+            active_network_engine.clone(),
             runtime.dns_udp,
             runtime.dns_tcp,
             trusted_gateway,
-            runtime.config,
+            runtime.config.with_ipv6_egress(ipv6_egress.enabled),
             policy_dns_engine_ready_rx,
         )?;
         let transparent = crate::proxy::TransparentTcpHandle::start(
             runtime.listeners,
             dns.service.clone(),
-            engine,
+            active_network_engine,
             cache,
             entrypoint_pid,
             agent_proposals,
@@ -688,6 +704,7 @@ pub async fn run_networking(
             activity_tx,
             upstream_proxy_args,
             transparent_engine_ready_rx,
+            trusted_gateway,
         )?;
         (Some(dns), Some(transparent))
     } else {
@@ -704,6 +721,25 @@ pub async fn run_networking(
         #[cfg(target_os = "linux")]
         _transparent_tcp: transparent_tcp,
     })
+}
+
+/// Resolves the policy's binary symlinks once the entrypoint process is known.
+///
+/// A YAML sandbox rebuilds its OPA engine from `proto` with symlink
+/// resolution. A Cedar sandbox resolves the binary paths its policies test in
+/// `context.binary_aliases`; it builds no OPA engine. Failures are non-fatal:
+/// binary paths are then matched literally.
+fn resolve_policy_binary_symlinks(
+    engine: &crate::policy_engine::PolicyEngine,
+    proto: &ProtoSandboxPolicy,
+    pid: u32,
+) {
+    match engine.resolve_binary_symlinks(proto, pid) {
+        Ok(()) => info!(pid, "Policy binary symlink resolution complete"),
+        Err(error) => {
+            warn!(%error, "Failed to resolve policy binary symlinks (non-fatal, falling back to literal paths)");
+        }
+    }
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -793,4 +829,29 @@ mod transparent_runtime_tests {
     fn generate_test_ca_pem() -> String {
         SandboxCa::generate().unwrap().cert_pem().to_string()
     }
+}
+
+/// Register configured NAT64 prefixes and discover the network's prefix
+/// through the trusted resolver, then report the prefixes in effect.
+async fn configure_nat64(configured: Vec<Nat64Prefix>) {
+    let setup = match crate::policy_dns::trusted_resolver_from_resolv_conf() {
+        Ok(server) => {
+            crate::policy_dns::Nat64Setup::apply(
+                configured,
+                &crate::policy_dns::SocketTrustedResolver::new(server),
+            )
+            .await
+        }
+        Err(error) => {
+            for prefix in &configured {
+                openshell_core::net::nat64::register_network_prefix(*prefix);
+            }
+            crate::policy_dns::Nat64Setup {
+                configured,
+                discovered: Vec::new(),
+                discovery_error: Some(error.to_string()),
+            }
+        }
+    };
+    crate::telemetry::egress_emit!(setup.event());
 }

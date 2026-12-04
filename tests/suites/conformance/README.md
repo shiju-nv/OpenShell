@@ -2,9 +2,11 @@
 
 The `conformance` crate holds the testkit suites for sandbox behavior that every
 compute driver must provide. The family is this one crate, its own workspace.
-It is a library: each module in `src/` is one suite, and `cargo test` and
-nextest run the tests as the library's unit tests. The crate also builds the
-`openshell-conformance` program, which runs the same tests.
+It is a library of suites, one module each in `src/`, and the
+`openshell-conformance` program that runs them. The program is the crate's test
+target (`harness = false`), so `openshell-conformance run`,
+`cargo test --bin openshell-conformance` and
+`cargo nextest run --bin openshell-conformance` all run the same code.
 
 | Suite | Covers |
 |---|---|
@@ -18,23 +20,36 @@ nextest run the tests as the library's unit tests. The crate also builds the
 | `policy-advisor` | `policy.local` accepts a proposed rule; a denied address or hostname yields one draft rule |
 | `file-transfer` | `sandbox upload` and `download`: round trips, file modes and symlinks outside the workspace, `.gitignore` filtering, workspace-escape and option-looking names, a large upload |
 | `create-upload` | `sandbox create --upload`: directory basename and nested files, multiple uploads, a single file |
-| `credential-gating` | Provider credentials: admission of credentialed endpoints, REST body placeholders and rewriting, WebSocket binary frames, live policy binding |
+| `credential-gating` | Provider credentials: admission of credentialed endpoints, REST header and body placeholders and rewriting, WebSocket text and binary frames, live policy binding, static credentials bound to their profile endpoints |
+| `network` | Direct connections that bypass the proxy are denied; reserved destinations fail with `EACCES`; localhost works without proxy settings; closed listeners release their ports |
+| `network-l7` | REST, GraphQL, JSON-RPC, and MCP rules allow and deny requests; REST upgrades are refused |
+| `network-egress` | Transparent egress: policy reloads close open connections, ambiguous updates are rejected, `tls: skip` relays raw bytes, middleware redacts or blocks traffic, pipelined requests are authorized one at a time |
+| `policy-update` | `policy set` and `policy update`: revisions and versions, repeated updates, scoped endpoint changes, the revision for a sparse initial policy |
+| `port-forward` | `forward start` reaches a server on the sandbox's loopback; `forward stop` closes the port |
+| `providers` | Provider profile files: path, mode, config update, detach; `sandbox create --auto-providers` creates a provider from local credentials and injects a placeholder |
 | `image` | A sandbox runs the default image or the one it is created from |
 | `labels` | Labels are stored and select sandboxes in `sandbox list` |
 | `templates` | A sandbox created from a template uses its workload; duplicate, deleted and missing templates return the right errors |
 | `settings` | Sandbox-scoped settings |
 | `workspaces` | Workspace create, get, list and delete; a template is scoped to its workspace; a workspace holding a resource goes Terminating, rejects creates and deletes once empty |
 | `process` | Core dumps are disabled for sandbox processes |
+| `signals-scheduling` | Scheduling, priority, resource-limit and signal calls succeed on the workload's own thread group and fail with `EPERM` on any other process |
+| `policy-dns-ipv6` | The supervisor reads its routing tables and reports the policy DNS IPv6 egress decision; `auto` turns it on only on an IPv6-only network |
 | `filesystem-policy` | Landlock: a hard requirement accepts added device paths; a replaced policy path rejects the next launch |
+| `policy-validation` | Create refuses a root workload user, `..` in a filesystem path, a writable `/`, and endpoints pinned to different addresses; an MCP endpoint without a version is stored and served with the default |
+| `policy-enforcement` | Landlock allows and refuses reads, writes and cross-directory renames per the policy; connections no rule allows fail with `EPERM` or `EACCES` |
+| `provider-credentials` | A credential in a request location its profile doesn't name is refused; the Google Cloud metadata server returns a placeholder token, or 503 without a binding; create refuses an unknown provider; credentials stay out of the stored sandbox spec |
 
 `smoke` is the smallest end-to-end check that the runner can run a real test in a
 tmachine environment on CI. The other suites are ports of the old
-`conformance/cli` scenarios and of Evan Lezar's suites in NVIDIA/OpenShell#4629
-(credited in each file). `file-transfer` runs `git` on the machine that runs the
+`conformance/cli` scenarios, of Evan Lezar's suites in ai-openshell/openshell#4629
+(credited in each file), and of the Python E2E suites (`policy-validation`,
+`policy-enforcement` and `provider-credentials`). `file-transfer` runs `git` on the machine that runs the
 tests, so a test environment needs it installed
 (`tests/tmachine/ansible/playbooks/test-tools.yaml` does that for the tmachine
-environments). `credential-gating`, ported from NVIDIA/OpenShell#5264, starts
-servers (`tests/support/host-server`) on the machine that runs the tests and
+environments). `credential-gating`, `network`, `network-l7`, `network-egress`,
+and `provider-credentials` start servers (`tests/support/host-server`) on the machine
+that runs the tests and
 reaches them from sandboxes created from `testkit::python_image()` through
 `host.openshell.internal`. `ssh` runs `ssh` and `ssh-keygen` there and needs a named
 gateway, which `sandbox ssh-config` writes into its `ProxyCommand`.
@@ -60,17 +75,23 @@ tests/suites/conformance/target/debug/openshell-conformance run --junit conforma
 The program runs only this suite: passing it means a gateway meets the
 conformance contract below. The machine that runs it must be reachable from
 sandboxes as `host.openshell.internal`, which rules out a gateway on a remote
-Kubernetes cluster ([#5409](https://github.com/NVIDIA/OpenShell/issues/5409)).
+Kubernetes cluster ([#5409](https://github.com/ai-openshell/openshell/issues/5409)).
 Feature and driver suites are not part of it. The
 [testkit README](../../testkit/README.md#test-programs) describes the commands
 and exit codes. `tasks/scripts/check-conformance-program.sh` checks that it
 lists the same tests as nextest.
+
+See [Unsupported tests](../../testkit/README.md#unsupported-tests) to skip a
+test in specific CI environments.
 
 ## Adding a test
 
 Add a `#[testkit::test]` function to a suite, or for a new area, a new file in
 `src/` and a `mod` line for it in `src/lib.rs`. `openshell-conformance`
 includes every test in the crate.
+
+Tests must be safe to run concurrently on a shared gateway; see
+[What a conformance test may assert](../../../TESTING.md#what-a-conformance-test-may-assert).
 
 ## What a test may assert
 

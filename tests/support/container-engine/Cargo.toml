@@ -6,12 +6,12 @@ name = "container-engine-support"
 description = "Access to the container engine behind a Docker or Podman gateway, for test suites"
 version = "0.0.0"
 edition = "2024"
-rust-version = "1.94"
+rust-version = "1.95"
 license = "Apache-2.0"
-repository = "https://github.com/NVIDIA/OpenShell"
+repository = "https://github.com/ai-openshell/openshell"
 publish = false
 
 [dependencies]
 openshell-testkit = { path = "../../testkit/testkit" }
 tempfile = "3"
-tokio = { version = "1.43", features = ["process"] }
+tokio = { version = "1.43", features = ["process", "time"] }

@@ -1096,6 +1096,7 @@ mod tests {
                     200,
                     &HttpStageDiagnostics {
                         invocations: vec![HttpStageInvocation {
+                            failure_kind: None,
                             config_name: "guard".into(),
                             implementation: "test/guard".into(),
                             outcome,
@@ -1240,6 +1241,7 @@ mod tests {
         };
         let diagnostics = HttpStageDiagnostics {
             invocations: vec![HttpStageInvocation {
+                failure_kind: None,
                 config_name: "guard".into(),
                 implementation: "test/guard".into(),
                 outcome: HttpStageOutcome::Deny,

@@ -90,7 +90,7 @@ Install or upgrade OpenShell:
 
 ```shell
 helm upgrade --install openshell \
-  oci://ghcr.io/nvidia/openshell/helm-chart \
+  oci://quay.io/ai-openshell/charts/openshell \
   --version <version> \
   --namespace openshell \
   --values values-ha.yaml \
@@ -303,6 +303,14 @@ lock held longer than 10 seconds.
 
 ## Scale the Gateway
 
+The chart sets no gateway resource requests or limits. For production, set
+`resources` for your traffic, sandbox count, and the sessions a surviving
+replica takes over during failover; `500m` CPU and `512Mi` memory requests suit
+an initial deployment. Gateway memory also grows as per-sandbox log tails fill;
+a full tail can retain about `4Mi` of heap per sandbox in addition to
+connections and runtime overhead. Monitor container memory when increasing
+load. If you set limits, keep each at or above its request.
+
 Scale the gateway by changing a fixed replica count or by letting a
 HorizontalPodAutoscaler choose one. In both cases, keep at least two ready
 replicas when availability must survive one gateway pod failure, and size
@@ -314,7 +322,7 @@ Change `replicaCount` in `values-ha.yaml`, then apply the release again:
 
 ```shell
 helm upgrade openshell \
-  oci://ghcr.io/nvidia/openshell/helm-chart \
+  oci://quay.io/ai-openshell/charts/openshell \
   --version <version> \
   --namespace openshell \
   --values values-ha.yaml \
@@ -503,13 +511,14 @@ sandboxes at once. During a rollout, replicas from an earlier release still
 take a fleet-wide lock for that step, so it can wait on other sandboxes' steps
 until the rollout finishes. Each replica runs at most half of
 `database_max_connections` of these steps and provider refreshes at once, and a
-step that can't start within 10 seconds returns `UNAVAILABLE`. For other
-mutations, a lock wait longer than 10 seconds returns `UNAVAILABLE` with the
-reason `MUTATION_LOCK_TIMEOUT`, and clients can retry the request. A request
-that carried a `request_id` leaves its admission unresolved, like any other
-error, so a retry with the same ID returns `REQUEST_OUTCOME_UNCERTAIN`. Observe
-resource state and reconcile effects, then send a new request with a new
-`request_id`. Refer to
+step that can't start within 10 seconds returns `UNAVAILABLE` with the reason
+`MUTATION_LOCK_TIMEOUT`. Other mutations that wait longer than 10 seconds for a
+lock return the same reason. The CLI and the Rust SDK's retrying sandbox-create
+methods retry that reason automatically within a bounded budget; other clients
+retry the request explicitly. A request that carried a `request_id` leaves its
+admission unresolved, like any other error, so a retry with the same ID returns
+`REQUEST_OUTCOME_UNCERTAIN`. Observe resource state and reconcile effects, then
+send a new request with a new `request_id`. Refer to
 [Durable Request Admission](/sdk/api-errors#durable-request-admission).
 
 ### Upgrade from an Earlier Release
@@ -669,6 +678,55 @@ window. If your release uses older values, upgrade with
 `--reset-then-reuse-values` as described in
 [Autoscale with a HorizontalPodAutoscaler](#autoscale-with-a-horizontalpodautoscaler).
 When you disable the HPA, set `supervisor.replicas` in the same upgrade.
+
+### Size Sandbox Capacity
+
+Three values set how many sandboxes the cluster can run:
+
+| Value | Default | Range | Meaning |
+|---|---|---|---|
+| `supervisor.pool.maxInstancesPerMember` | `128` | `1` to `1024` | Sandboxes one supervisor runs. |
+| `supervisor.pool.maxMembersPerGateway` | `32` | `1` or more | Supervisors one gateway replica serves. |
+| `replicaCount` | `1` | | Gateway replicas. |
+
+The pool runs at most `replicaCount` × `maxMembersPerGateway` ×
+`maxInstancesPerMember` sandboxes, and never more than 131,072. The gateway
+places each new sandbox on the supervisor running the fewest. When either
+limit is reached, `openshell sandbox create` fails at once with
+`sandbox capacity reached`.
+Rendering fails when
+`supervisor.replicas` or `supervisor.autoscaling.maxReplicas` exceeds
+`replicaCount` × `maxMembersPerGateway`; with gateway autoscaling, the chart
+uses `autoscaling.minReplicas`.
+
+To run more supervisors, raise `replicaCount` or `maxMembersPerGateway`. More
+than one gateway replica needs an external PostgreSQL database and a
+Deployment workload; refer to
+[Size PostgreSQL Connections](#size-postgresql-connections). For example,
+three gateways serve up to 96 supervisors at the default 32 each:
+
+```shell
+helm install openshell <chart> -n openshell \
+  --set replicaCount=3 --set workload.kind=deployment \
+  --set server.externalDbSecret=<secret> --set supervisor.replicas=80
+```
+
+Supervisor memory grows with the sandboxes it runs. The chart sets no
+`supervisor.resources` by default. For 128 sandboxes per supervisor, request
+`250m` CPU and `768Mi` memory, scale memory with `maxInstancesPerMember`, and
+leave capacity for a member failure.
+
+The chart ships `values-scale-10k.yaml` as a starting point for about 10,000
+sandboxes: 2 gateway replicas with up to 40 supervisors each, and a supervisor
+HPA from 10 to 80 replicas at 128 sandboxes each. It needs an external
+database. Set measured gateway requests for your workload before production
+use. Pull the chart to get the file, then install from the extracted copy:
+
+```shell
+helm pull oci://quay.io/ai-openshell/charts/openshell --version <version> --untar
+helm install openshell ./openshell -n openshell \
+  -f openshell/values-scale-10k.yaml --set server.externalDbSecret=<secret>
+```
 
 ## Next Steps
 

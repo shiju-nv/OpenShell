@@ -60,9 +60,9 @@ e2e_openshell_conformance_bin() {
   echo "${program}"
 }
 
-# Run the conformance suite with openshell-conformance. The JUnit report goes
+# Run the conformance suite with nextest. The JUnit report goes
 # to OPENSHELL_CONFORMANCE_JUNIT, else results/conformance-<gateway>.xml.
-e2e_run_openshell_conformance() {
+e2e_run_openshell_conformance() (
   local gateway_label=${1:-OpenShell}
   local root program junit
   root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -72,13 +72,33 @@ e2e_run_openshell_conformance() {
   junit="${OPENSHELL_CONFORMANCE_JUNIT:-${root}/results/conformance-$(echo "${gateway_label}" | tr '[:upper:]' '[:lower:]').xml}"
   mkdir -p "$(dirname "${junit}")" || return
 
+  # The tests this lane can't pass yet, from tests/suites/unsupported.yaml.
+  # A caller that sets OPENSHELL_TEST_UNSUPPORTED keeps its value.
+  if [[ -z "${OPENSHELL_TEST_UNSUPPORTED:-}" ]]; then
+    OPENSHELL_TEST_UNSUPPORTED="$("${root}/tasks/scripts/suite-unsupported.sh" "$(echo "${gateway_label}" | tr '[:upper:]' '[:lower:]')")" || return
+    export OPENSHELL_TEST_UNSUPPORTED
+  fi
+
   # The program finds the gateway as the CLI does: OPENSHELL_GATEWAY_ENDPOINT,
   # else OPENSHELL_GATEWAY, else the active gateway. The gateway wrappers set
   # these for the gateway they started.
   echo "==> Running conformance suites against the ${gateway_label} gateway"
   "${program}" ready || return
-  "${program}" run --junit "${junit}"
-}
+  local work status=0
+  work="$(mktemp -d)" || return
+  trap 'rm -rf "${work}"' EXIT
+  "${program}" nextest-metadata "${work}" || return
+  # The profile the runner also uses for prebuilt programs.
+  cargo-nextest nextest run \
+    --cargo-metadata "${work}/cargo-metadata.json" \
+    --binaries-metadata "${work}/binaries-metadata.json" \
+    --config-file "${root}/tests/runner/src/program-nextest.toml" \
+    --profile openshell --no-tests fail || status=$?
+  if [[ -f "${work}/target/nextest/openshell/junit.xml" ]]; then
+    mv "${work}/target/nextest/openshell/junit.xml" "${junit}" || return
+  fi
+  return "${status}"
+)
 
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
   e2e_run_openshell_conformance

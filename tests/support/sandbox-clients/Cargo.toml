@@ -6,9 +6,9 @@ name = "sandbox-clients-support"
 description = "Network clients that tests run in a sandbox, and typed probes for their results"
 version = "0.0.0"
 edition = "2024"
-rust-version = "1.94"
+rust-version = "1.95"
 license = "Apache-2.0"
-repository = "https://github.com/NVIDIA/OpenShell"
+repository = "https://github.com/ai-openshell/openshell"
 publish = false
 
 [dependencies]

@@ -68,7 +68,7 @@ clap = { workspace = true }
 miette = { workspace = true }
 thiserror = { workspace = true }
 anyhow = { workspace = true }
-chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+jiff = { workspace = true }
 
 # Logging
 tracing = { workspace = true }
@@ -92,6 +92,7 @@ bytes = { workspace = true }
 pin-project-lite = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+serde_path_to_error = { workspace = true }
 toml = { workspace = true }
 tokio-stream = { workspace = true }
 sqlx = { workspace = true }
@@ -120,6 +121,8 @@ notify = "8"
 
 [features]
 default = ["telemetry"]
+# Opt-in bundle for experimental features; stable builds leave it off.
+experimental = ["openshell-policy/experimental"]
 ## Compile in anonymous telemetry emission (forwards to openshell-core/telemetry).
 ## On by default; build with `--no-default-features` for a telemetry-free gateway
 ## that contains no telemetry endpoint, HTTP client, or emission code.

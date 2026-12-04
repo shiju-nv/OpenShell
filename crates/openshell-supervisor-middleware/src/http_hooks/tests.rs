@@ -150,6 +150,7 @@ enum Preflight {
     Inspect(HttpBodyMode),
     Deny(&'static str),
     Fail(tonic::Code),
+    Stall,
 }
 
 /// What a scripted stage does with the body it selected.
@@ -345,6 +346,7 @@ impl InProcessMiddleware for ScriptedStage {
                                 }))
                             }
                             Preflight::Fail(code) => Err(tonic::Status::new(*code, "scripted")),
+                            Preflight::Stall => futures::future::pending().await,
                         }
                     }
                     Some(http_request_hook_event::Event::Begin(started)) => {
@@ -393,7 +395,11 @@ impl InProcessMiddleware for ScriptedStage {
                         }
                         result(http_request_hook_result::Result::OutputChunk(
                             HttpOutputChunk {
-                                data: chunk.data.to_ascii_uppercase(),
+                                data: if let Body::Replace(bytes) = body {
+                                    bytes.to_vec()
+                                } else {
+                                    chunk.data.to_ascii_uppercase()
+                                },
                             },
                         ))
                     }
@@ -1005,53 +1011,53 @@ async fn waiting_for_a_stream_slot_does_not_hold_a_preflight_slot() {
     assert_eq!(free_slots(&runner), (MAX_HTTP_HOOK_BUFFERING_SLOTS, 0),);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn failures_name_the_failed_stage_and_a_platform_code() {
-    for (case, preflight, code) in [
-        // No status means "cannot inspect": a proxy between OpenShell and the
-        // service may rewrite status codes.
+    use crate::HttpRequestFailureKind as Kind;
+    use tonic::Code;
+    let service_failure = |status, code| {
         (
-            "FAILED_PRECONDITION",
-            Preflight::Fail(tonic::Code::FailedPrecondition),
-            HttpFailureCode::Unavailable,
-        ),
+            Preflight::Fail(status),
+            crate::DEFAULT_MIDDLEWARE_TIMEOUT,
+            code,
+            Kind::InProcessService,
+        )
+    };
+    for (preflight, timeout, code, kind) in [
+        service_failure(Code::FailedPrecondition, HttpFailureCode::Unavailable),
+        service_failure(Code::DeadlineExceeded, HttpFailureCode::Timeout),
+        service_failure(Code::Unimplemented, HttpFailureCode::LifecycleViolation),
+        service_failure(Code::Unavailable, HttpFailureCode::Unavailable),
+        service_failure(Code::Internal, HttpFailureCode::Unavailable),
         (
-            "DEADLINE_EXCEEDED",
-            Preflight::Fail(tonic::Code::DeadlineExceeded),
+            Preflight::Stall,
+            std::time::Duration::from_millis(5),
             HttpFailureCode::Timeout,
+            Kind::StageTimeout,
         ),
         (
-            "UNIMPLEMENTED",
-            Preflight::Fail(tonic::Code::Unimplemented),
-            HttpFailureCode::LifecycleViolation,
-        ),
-        // The reason keeps an in-process service's status text; the code
-        // the sandbox sees does not.
-        (
-            "UNAVAILABLE",
-            Preflight::Fail(tonic::Code::Unavailable),
-            HttpFailureCode::Unavailable,
-        ),
-        (
-            "INTERNAL",
-            Preflight::Fail(tonic::Code::Internal),
-            HttpFailureCode::Unavailable,
+            Preflight::Stall,
+            MAX_MIDDLEWARE_CHAIN_TIMEOUT * 2,
+            HttpFailureCode::Timeout,
+            Kind::ChainTimeout,
         ),
     ] {
-        let (runner, described) =
+        let (runner, mut described) =
             scripted_chain(vec![scripted("example/a", preflight, Body::Unchanged)]).await;
-        let preflight = runner
+        described[0].timeout = timeout;
+        let result = runner
             .preflight_described_http_request(described, request_input(b"hello"))
             .await
             .expect("preflight");
-        assert!(!preflight.allowed, "{case}");
+        assert!(!result.allowed, "{kind:?}");
+        assert_eq!(result.diagnostics.failure_kind, Some(kind));
+        assert_eq!(result.diagnostics.applied()[0].failure_kind, Some(kind));
         assert_eq!(
-            preflight.failure,
+            result.failure,
             Some(MiddlewareFailureDetail {
                 config_name: Some("example/a-config".into()),
                 code,
-            }),
-            "{case}"
+            })
         );
     }
 
@@ -1067,51 +1073,110 @@ async fn failures_name_the_failed_stage_and_a_platform_code() {
         .expect("preflight");
     assert!(denied.denial.is_some());
     assert!(denied.failure.is_none());
+    assert_eq!(denied.diagnostics.failure_kind, None);
+    assert_eq!(denied.diagnostics.applied()[0].failure_kind, None);
 }
 
 #[tokio::test]
-async fn failure_reasons_map_to_a_closed_set_of_sandbox_codes() {
+async fn stage_failures_retain_their_sandbox_code_and_compacted_cause() {
+    use crate::HttpRequestFailureKind::{
+        Capacity, ChainTimeout, InvalidResult, Io, StageTimeout, StreamIdleTimeout, Unavailable,
+        WholeBodyTimeout,
+    };
+    use crate::PlatformFailure as Failure;
     let (_, described) = scripted_chain(vec![scripted(
         "example/a",
         Preflight::Continue,
         Body::Unchanged,
     )])
     .await;
-    for (reason, code) in [
-        ("middleware_cannot_inspect", "middleware_cannot_inspect"),
-        ("head_input_over_capacity", "middleware_cannot_inspect"),
+    let cannot_inspect = "middleware_cannot_inspect";
+    let timeout = "middleware_timeout";
+    let unavailable = "middleware_unavailable";
+    let body_limit = "body_over_limit";
+    let lifecycle = "middleware_lifecycle_violation";
+    for (cause, code, kind) in [
+        (Failure::HeadInputOverCapacity, cannot_inspect, Capacity),
         (
-            "response_input_unrepresentable",
-            "middleware_cannot_inspect",
+            Failure::ResponseInputUnrepresentable,
+            cannot_inspect,
+            InvalidResult,
         ),
-        ("middleware_timeout", "middleware_timeout"),
-        ("middleware_chain_timeout", "middleware_timeout"),
-        ("middleware_body_timeout", "middleware_timeout"),
-        ("middleware_stall_timeout", "stream_idle_timeout"),
-        ("binding_not_described", "middleware_unavailable"),
-        ("session_capacity_exhausted", "middleware_unavailable"),
-        ("buffered_input_over_capacity", "body_over_limit"),
-        ("buffered_output_over_capacity", "body_over_limit"),
-        ("request_output_over_capacity", "body_over_limit"),
+        (Failure::StageTimeout, timeout, StageTimeout),
+        (Failure::ChainTimeout, timeout, ChainTimeout),
+        (Failure::WholeBodyTimeout, timeout, WholeBodyTimeout),
         (
+            Failure::StreamIdleTimeout,
+            "stream_idle_timeout",
+            StreamIdleTimeout,
+        ),
+        (Failure::BindingNotDescribed, unavailable, Unavailable),
+        (Failure::SessionCapacityExhausted, unavailable, Capacity),
+        (
+            Failure::BodyOverLimit("buffered_input_over_capacity"),
+            body_limit,
+            Capacity,
+        ),
+        (
+            Failure::BodyOverLimit("buffered_output_over_capacity"),
+            body_limit,
+            Capacity,
+        ),
+        (
+            Failure::BodyOverLimit("request_output_over_capacity"),
+            body_limit,
+            Capacity,
+        ),
+        (
+            Failure::HookVersionsMixed,
             "middleware_hook_versions_mixed",
-            "middleware_hook_versions_mixed",
-        ),
-        ("middleware_unimplemented", "middleware_lifecycle_violation"),
-        (
-            "middleware_result_stream_closed",
-            "middleware_lifecycle_violation",
+            InvalidResult,
         ),
         (
-            "stream_output_length_mismatch",
-            "middleware_lifecycle_violation",
+            Failure::StreamClosed("middleware_result_stream_closed"),
+            lifecycle,
+            Io,
         ),
-        ("preflight_result_unknown", "middleware_lifecycle_violation"),
+        (
+            Failure::InvalidResult("stream_output_length_mismatch"),
+            lifecycle,
+            InvalidResult,
+        ),
+        (
+            Failure::InvalidResult("preflight_result_unknown"),
+            lifecycle,
+            InvalidResult,
+        ),
+        (
+            Failure::Capacity("diagnostics_reason_over_capacity"),
+            lifecycle,
+            Capacity,
+        ),
+        (
+            Failure::StreamClosed("middleware_stream_closed"),
+            lifecycle,
+            Io,
+        ),
     ] {
-        let failure = entry_failure(&described[0], reason)
-            .failure
-            .expect("failure detail");
-        assert_eq!(failure.code.as_str(), code, "{reason}");
+        let failure = entry_failure(&described[0], cause);
+        assert_eq!(failure.failure.unwrap().code.as_str(), code, "{cause:?}");
+        assert_eq!(failure.kind, Some(kind), "{cause:?}");
+        let mut diagnostics = crate::HttpStageDiagnostics {
+            failure_kind: Some(crate::HttpRequestFailureKind::RequestBodyTimeout),
+            ..Default::default()
+        };
+        diagnostics.invocations.push(super::pipeline::invocation(
+            &described[0],
+            HttpStageOutcome::Duplex,
+            None,
+        ));
+        diagnostics.extend(*failure.diagnostics);
+        diagnostics.extend(crate::HttpStageDiagnostics::default());
+        assert_eq!(diagnostics.failure_kind, Some(kind), "{cause:?}");
+        let applied = diagnostics.applied();
+        assert_eq!(applied.len(), 1);
+        assert!(applied[0].failed);
+        assert_eq!(applied[0].failure_kind, Some(kind), "{cause:?}");
     }
 }
 
@@ -1517,6 +1582,30 @@ async fn adjacent_buffered_stages_share_capacity_instead_of_deadlocking() {
     );
 }
 
+async fn finish_request_body(
+    session: crate::HttpRequestPipeline,
+    body: &[u8],
+) -> Result<crate::HttpPipelineFinish, crate::HttpMiddlewareFailure> {
+    let (input, inputs) = mpsc::channel(4);
+    input
+        .send(HttpBodyInput::Chunk(body.to_vec()))
+        .await
+        .unwrap();
+    input
+        .send(HttpBodyInput::End {
+            trailers: Vec::new(),
+        })
+        .await
+        .unwrap();
+    let (output, mut outputs) = mpsc::channel(4);
+    let collect = async { while outputs.recv().await.is_some() {} };
+    let (finish, ()) = tokio::join!(
+        session.run_with_body_policy(inputs, output, TransformedBodyPolicy::NotPolicyRelevant),
+        collect
+    );
+    finish
+}
+
 #[tokio::test(start_paused = true)]
 async fn deferred_preflight_capacity_wait_is_bounded_and_releases_the_stream_slot() {
     let first = scripted(
@@ -1538,29 +1627,10 @@ async fn deferred_preflight_capacity_wait_is_bounded_and_releases_the_stream_slo
         .acquire_many_owned(u32::try_from(MAX_HTTP_HOOK_BUFFERING_SLOTS).unwrap())
         .await
         .unwrap();
-    let (input, inputs) = mpsc::channel(4);
-    input
-        .send(HttpBodyInput::Chunk(b"hello".to_vec()))
-        .await
-        .unwrap();
-    input
-        .send(HttpBodyInput::End {
-            trailers: Vec::new(),
-        })
-        .await
-        .unwrap();
-    let (output, mut outputs) = mpsc::channel(4);
-    let collect = async { while outputs.recv().await.is_some() {} };
-    let (finish, ()) = tokio::join!(
-        preflight.pipeline.unwrap().run_with_body_policy(
-            inputs,
-            output,
-            TransformedBodyPolicy::NotPolicyRelevant
-        ),
-        collect
-    );
+    let finish = finish_request_body(preflight.pipeline.unwrap(), b"hello").await;
     let failure = finish.expect_err("no preflight capacity");
     assert_eq!(failure.failure.unwrap().code, HttpFailureCode::Unavailable);
+    assert_eq!(failure.kind, Some(crate::HttpRequestFailureKind::Capacity));
     assert!(second.preflights.lock().unwrap().is_empty());
     drop(held);
     assert_eq!(
@@ -1694,5 +1764,49 @@ async fn stages_cannot_change_headers_that_reference_credentials() {
             "{case}: {}",
             result.reason
         );
+    }
+}
+
+#[tokio::test]
+async fn duplex_chunk_capacity_is_distinct_from_invalid_output() {
+    use crate::HttpRequestFailureKind;
+    for (chunk, expected) in [
+        (&[b'x'; 1024][..], None),
+        (&[b'x'; 1025][..], Some(HttpRequestFailureKind::Capacity)),
+        (&[][..], Some(HttpRequestFailureKind::InvalidResult)),
+    ] {
+        let stage = scripted(
+            "example/a",
+            Preflight::Inspect(HttpBodyMode::Duplex),
+            Body::Replace(chunk),
+        );
+        let (runner, described) = scripted_chain(vec![stage]).await;
+        let preflight = runner
+            .preflight_described_http_request(described, request_input(b"a"))
+            .await
+            .expect("preflight");
+        let finish = finish_request_body(preflight.pipeline.unwrap(), b"a").await;
+        match expected {
+            None => assert_eq!(
+                finish.expect("exact chunk limit").diagnostics.failure_kind,
+                None
+            ),
+            Some(expected) => {
+                let failure = finish.expect_err("invalid chunk");
+                assert_eq!(failure.kind, Some(expected));
+                assert_eq!(
+                    failure.diagnostics.applied()[0].failure_kind,
+                    Some(expected)
+                );
+                assert_eq!(
+                    failure.reason,
+                    "middleware_failed: stream_output_chunk_invalid"
+                );
+                assert_eq!(
+                    failure.failure.unwrap().code,
+                    HttpFailureCode::LifecycleViolation
+                );
+            }
+        }
     }
 }

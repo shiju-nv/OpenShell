@@ -265,7 +265,7 @@ Override it with any image visible to the active compute driver:
 openshell sandbox create --from registry.example.com/agents/my-agent:1.0
 ```
 
-Refer to [Default Policy](/how-it-works/policies/default-policy), [Run Your First Agent](/about/run-your-first-agent), and the [bring-your-own-container example](https://github.com/NVIDIA/OpenShell/tree/main/examples/bring-your-own-container).
+Refer to [Default Policy](/how-it-works/policies/default-policy), [Run Your First Agent](/about/run-your-first-agent), and the [bring-your-own-container example](https://github.com/ai-openshell/openshell/tree/main/examples/bring-your-own-container).
 
 ## Connect to a Sandbox
 
@@ -407,6 +407,8 @@ openshell sandbox create --env-from AGENT_TOKEN=SESSION_TOKEN -- my-agent
 `--env-from` changes only how the CLI receives the value. The resulting variable is still available to processes in the sandbox, just like `--env`.
 
 When an `--env` key looks like a credential — a known provider variable, or a name whose underscore-separated segments include a credential word such as `TOKEN`, `SECRET`, `PASSWORD`, `CREDENTIAL`, `API_KEY`, `ACCESS_KEY`, or `SECRET_KEY` (for example `DB_TOKEN` or `MY_ACCESS_KEY`) — `sandbox create` prints a non-blocking warning. Matching is on whole segments, so unrelated names like `TOKENIZERS_PARALLELISM` or `PASSWORDLESS_LOGIN` do not warn. The agent inside the sandbox can read plain environment values directly, so to hide a secret from the agent, attach it through a [profile-backed provider](/how-it-works/providers/profiles) with `--provider` instead. Suppress the warning with `--no-credential-warnings`. Detection uses the key name only; values are never inspected or printed.
+
+Choose the suggested profile that matches how you authenticate. For example, when both profiles are available, `GITHUB_TOKEN` produces an existing-token option for `github` and a gateway-managed refresh option for `github-app`. The variable name does not identify the token's origin. The App option uses `--runtime-credentials` and requires [GitHub App refresh configuration](/how-it-works/providers/profiles#github-app-installation-tokens) before attaching the provider; storing an installation token as a static credential does not enable rotation.
 
 You can also set per-command environment variables with `sandbox exec`:
 
@@ -582,9 +584,28 @@ Pass an optional service name to create a named service URL:
 openshell service expose my-sandbox 8080 web
 ```
 
-OpenShell strips the incoming `Authorization` header by default. Opt a service
-into forwarding one valid bearer credential unchanged when the application
-performs its own authentication:
+For a native gRPC server or another service that needs HTTP/2 on loopback,
+enable the supervisor application listener and expose the service with
+`--backend-http-version 2`. [Supervisor application listener setup](/how-it-works/gateways/configuration#supervisor-application-listener)
+
+```shell
+openshell service expose demo 50051 agent --backend-http-version 2
+```
+
+Use the printed HTTPS URL with an HTTP/2 client. The sandbox server must accept
+cleartext HTTP/2 with prior knowledge on the declared loopback port.
+
+With `[openshell.gateway].enable_gateway_service_auth = true`, gateway-mediated
+requests require configured gateway authentication and workspace access whether
+the app listener is enabled or disabled. The setting defaults to `false`.
+When enabled, gateway credentials are
+consumed before forwarding. Use a browser session, mTLS identity, or separate
+`X-OpenShell-Authorization` gateway header when the application also needs an
+`Authorization` header. See [sandbox service authentication](/how-it-works/gateways/authentication#sandbox-service-requests).
+Direct app-listener authentication belongs to the ingress provider.
+
+OpenShell strips application `Authorization` headers by default. Opt a service
+into forwarding one valid application bearer credential unchanged:
 
 ```shell
 openshell service expose my-sandbox 4500 \
@@ -610,9 +631,7 @@ edge authentication cookies remain stripped.
 
 <Warning>
 Bearer passthrough delivers the caller's credential to the sandbox service.
-Enable it only when that service is trusted to receive the credential. Exposed
-services still use the gateway listener and its TLS configuration in this
-release.
+Enable it only when that service is trusted to receive the credential.
 </Warning>
 
 For example, Codex App Server can keep the raw capability outside the sandbox
@@ -897,9 +916,16 @@ gateway, and supervisor must use the matching OpenShell release. Older
 runtimes can return an empty fingerprint; an empty value cannot verify an
 SSH server's identity.
 
-The CLI and TUI continue to use their existing SSH connection settings.
-Exposing the fingerprint does not enable automatic host-key verification in
-those clients.
+The CLI, the TUI, and generated SSH config entries check the sandbox's host
+key against this fingerprint on every SSH connection they open. They read the
+fingerprint from the gateway for each connection, so a sandbox recreated under
+the same name is checked against its new key. When the SSH server presents a
+different key, they stop before authentication and report
+`SSH host key mismatch`.
+
+They cannot verify a sandbox that has no published fingerprint, and refuse to
+connect to it. If the gateway predates sandbox SSH identities, upgrade it.
+Otherwise stop and start the sandbox so the gateway assigns it a key.
 
 Generate an SSH config entry for a sandbox so tools like VS Code Remote-SSH can connect directly:
 
@@ -908,6 +934,34 @@ openshell sandbox ssh-config my-sandbox
 ```
 
 Append the output to `~/.ssh/config` or use `--editor` on `sandbox create`/`sandbox connect` for automatic setup.
+If the gateway URL contains credentials, a path, a query, or a fragment, register it under a gateway name and use that name when generating the SSH config.
+
+SSH config entries that an earlier release generated accept any host key, so
+connections through them are refused. Using `--editor` on
+`sandbox create` or `sandbox connect` replaces that sandbox's entry, and every
+other `openshell-<sandbox>.<workspace>` entry in the OpenShell-managed SSH
+include file (`~/.config/openshell/ssh_config`) that you did not edit.
+
+To repair an entry that is still refused:
+
+- For an entry you edited, use `--editor` on `sandbox connect` for that
+  sandbox, then add your options to the new entry.
+- For an entry named `openshell-<sandbox>`, with no workspace, delete it from
+  the include file, then use `--editor` on `sandbox connect` for that sandbox.
+  The new entry is named `openshell-<sandbox>.<workspace>`.
+- For an entry you pasted into `~/.ssh/config`, replace it with new
+  `openshell sandbox ssh-config` output.
+
+A replaced entry runs the `openshell` executable that replaced it. If you had
+changed that path, change it again. After a downgrade, replaced entries stop
+connecting, because earlier releases do not accept `--known-hosts`. Use
+`--editor` on `sandbox connect` with the downgraded CLI for each sandbox.
+
+To connect without verification, to a sandbox with no published fingerprint
+or through such an entry, set `OPENSHELL_SSH_REQUIRE_HOST_KEY` to `0`, `false`,
+`no`, `n`, or `off`. The connection then goes ahead and prints a warning. Set
+it in the environment of the program that runs `ssh`: the shell that runs
+`openshell`, or the editor.
 
 ## Transfer Files
 
@@ -935,7 +989,15 @@ unrelated entries.
 
 OpenShell preserves symlinks during upload. A symlink arrives in the sandbox as a symlink with the same target path instead of an expanded copy of the target file or directory. Dangling symlinks are also preserved.
 
-For a single file uploaded without Git filtering, an existing destination directory receives `<directory>/<source-basename>`, with or without a trailing `/`. A symlink to a destination directory is preserved, and the file is written inside its target. A missing nested destination without `/` at the end instead names the uploaded file. For example, `openshell sandbox upload my-sandbox ./config.json /sandbox/settings.json --no-git-ignore` writes `settings.json`; uploading to an existing `/sandbox/settings` directory writes `settings/config.json`. Successful unfiltered uploads print the resulting path. Git-filtered uploads still treat the destination as a directory.
+For a single file, an existing destination directory receives the file under
+its original name, with or without a trailing `/` on the destination. When
+the destination is a symlink to a directory, the upload writes the file inside
+the target directory and preserves the symlink. A missing nested destination
+without a trailing `/` gives the uploaded file its name. For example,
+`openshell sandbox upload my-sandbox ./config.json /sandbox/settings.json`
+writes `settings.json`. Uploading to an existing `/sandbox/settings` directory
+writes `settings/config.json`. These rules apply with Git filtering enabled
+as well. Successful single-file uploads print the resulting path.
 
 Download files from the sandbox to your host:
 
@@ -1180,6 +1242,8 @@ the supervisor completes startup without recreating the sandbox. Starting a
 stopped sandbox repeats configuration admission before launching its workload.
 
 Image preparation and initial supervisor startup have an absolute deadline of 1800 seconds by default, independently of the CLI wait timeout. `sandbox create --timeout <seconds>` sets how long the CLI waits without provisioning progress (300 seconds by default); it does not change the gateway deadline. Operators can set `image_preparation_timeout_seconds` in `[openshell.gateway]` to any value from 1 through 86400. Each new create or explicit start stores its deadline. Progress events, configuration edits, and gateway or driver restarts cannot extend it. Changing the gateway setting affects new attempts only.
+
+`sandbox create` retries when the gateway reports that the create lost the mutation lock, for 60 seconds by default. Set the budget with `--create-retry-timeout <seconds>` or `OPENSHELL_CREATE_RETRY_TIMEOUT` (both clamped to 24 hours), or pass `--no-create-retry` to fail on the first busy reply. Retry progress goes to stderr.
 
 The first authenticated configuration report from the current supervisor ends preparation and starts a separate admission repair window (300 seconds by default). A slow image download therefore does not consume time reserved for fixing policy. During admission, an effective policy, settings, provider, profile, or attachment change resets the window from its stored change time. The first failed configuration load for that change grants another full window. Repeated failures, duplicate reports, and reconnects do not extend it; reaching `Ready` clears it.
 

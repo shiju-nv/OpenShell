@@ -8,7 +8,6 @@
   gather_facts: false
   vars:
     helm_version: 4.2.0
-    k3s_version: 1.33.13+k3s2
   tasks:
     - name: Wait for SSH
       ansible.builtin.wait_for_connection:
@@ -21,12 +20,18 @@
         state: present
         update_cache: true
 
-    # get.k3s.io serves the latest script, so pin the one from the k3s_version
-    # release tag. Update the checksum whenever k3s_version changes.
-    - name: Download K3s installer
-      ansible.builtin.get_url:
-        url: "https://raw.githubusercontent.com/k3s-io/k3s/v{{ k3s_version | urlencode }}/install.sh"
-        checksum: sha256:9ca7930c31179d83bc13de20078fd8ad3e1ee00875b31f39a7e524ca4ef7d9de
+    # The host provides the K3s binary and the install script from the same
+    # release (`k3s_binary` and `k3s_installer`, pinned and checksummed in
+    # tests/tmachine/config.nix), so the script doesn't download anything.
+    - name: Copy K3s binary
+      ansible.builtin.copy:
+        src: "{{ k3s_binary }}"
+        dest: /usr/local/bin/k3s
+        mode: "0755"
+
+    - name: Copy K3s installer
+      ansible.builtin.copy:
+        src: "{{ k3s_installer }}"
         dest: /tmp/install-k3s.sh
         mode: "0755"
 
@@ -37,9 +42,9 @@
           - server
           - --disable=servicelb
           - --disable=traefik
-        creates: /usr/local/bin/k3s
+        creates: /etc/systemd/system/k3s.service
       environment:
-        INSTALL_K3S_VERSION: "v{{ k3s_version }}"
+        INSTALL_K3S_SKIP_DOWNLOAD: "true"
 
     - name: Wait for K3s
       ansible.builtin.command:

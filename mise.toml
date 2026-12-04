@@ -30,6 +30,8 @@ helm = { version = "4.2.0", version_prefix = "v" }
 helm-docs = "1.14.2"
 yq = "4.53.6"
 skaffold = { version = "2.20.0", os = ["linux", "macos"], version_prefix = "v" }
+# Creates the Kubernetes E2E cluster in CI (.github/actions/setup-e2e-kind).
+kind = { version = "0.31.0", os = ["linux", "macos"], version_prefix = "v" }
 # Keep k3d out of Linux CI images until upstream ships a release rebuilt with
 # patched Go/container dependencies. Linux Kubernetes E2E uses kind or an
 # externally provided cluster context.

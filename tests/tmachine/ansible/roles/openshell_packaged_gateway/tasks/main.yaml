@@ -40,8 +40,10 @@
 
 # Exercise the package-owned service's environment-file mechanism without
 # generating operator-owned gateway TOML. Preflight and startup must resolve
-# the same candidate runtime images.
+# the same candidate runtime images. A released source keeps the package's own
+# defaults, which pin the release's image tags.
 - name: Configure candidate runtime images for qualification
+  when: not (openshell_packaged_gateway_released_source | default(false) | bool)
   become: true
   ansible.builtin.copy:
     dest: "{{ openshell_gateway_home }}/.config/openshell/gateway.env"
@@ -53,19 +55,18 @@
       OPENSHELL_SANDBOX_RUNTIME_IMAGE=docker.io/openshell/sandbox:tmachine
       OPENSHELL_SUPERVISOR_IMAGE=docker.io/openshell/supervisor:tmachine
 
-# Override settings in the package's own configuration. The rpm seeds
-# ~/.config/openshell/gateway.toml from its default on first start, which comes
-# after this, so start from that default here and the package's seeding then
-# leaves the file alone. A package with no default, such as the deb, gets a
-# minimal file; its driver comes from gateway.env. An environment with no
-# overrides leaves the packaged configuration untouched.
+# Override settings in the package's own configuration with a drop-in config
+# in ~/.config/openshell/gateway.d, so the package's gateway.toml stays
+# untouched. The rpm seeds gateway.toml from its default on first start, which
+# comes after this. A package with no default, such as the deb, runs on the
+# drop-in config alone; its driver comes from gateway.env.
+# An environment with no overrides leaves the packaged configuration untouched.
 - name: Apply environment gateway overrides to the packaged gateway
   ansible.builtin.include_role:
     name: openshell_gateway
     tasks_from: merge-settings.yaml
   vars:
     openshell_gateway_merge_target: "{{ openshell_gateway_home }}/.config/openshell/gateway.toml"
-    openshell_gateway_merge_default: /usr/share/openshell-gateway/gateway.toml.default
     openshell_gateway_merge_user: "{{ openshell_gateway_user }}"
 
 - name: Start gateway user manager
@@ -94,6 +95,26 @@
     host: 127.0.0.1
     port: 17670
     timeout: 60
+
+# The runner's continuity disruptions run the executables staged here. How to
+# restart the gateway depends on who runs it, which this role knows.
+- name: Create disruptions directory
+  become: true
+  ansible.builtin.file:
+    path: /var/lib/openshell-qualification/disruptions
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Stage the gateway-restart disruption
+  become: true
+  ansible.builtin.template:
+    src: gateway-restart.sh.j2
+    dest: /var/lib/openshell-qualification/disruptions/gateway-restart
+    owner: root
+    group: root
+    mode: "0755"
 
 # The rootful Podman gateway uses root's image store and packaged user service.
 # Copy only client credentials so the test runner can register that gateway

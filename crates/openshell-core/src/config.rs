@@ -156,10 +156,10 @@ impl FromStr for PolicyValidationFailureMode {
 }
 
 /// Default OCI repository for the supervisor image (no tag).
-pub const DEFAULT_SUPERVISOR_IMAGE_REPO: &str = "ghcr.io/nvidia/openshell/supervisor";
+pub const DEFAULT_SUPERVISOR_IMAGE_REPO: &str = "quay.io/ai-openshell/supervisor";
 
 /// Default OCI repository for the sandbox runtime image (no tag).
-pub const DEFAULT_SANDBOX_RUNTIME_IMAGE_REPO: &str = "ghcr.io/nvidia/openshell/sandbox";
+pub const DEFAULT_SANDBOX_RUNTIME_IMAGE_REPO: &str = "quay.io/ai-openshell/sandbox";
 
 /// Process-level default for the trusted sandbox runtime image.
 pub const SANDBOX_RUNTIME_IMAGE_ENV: &str = "OPENSHELL_SANDBOX_RUNTIME_IMAGE";
@@ -394,6 +394,9 @@ pub struct Config {
     /// Disabled by default; not a license to run mixed-version writers.
     pub enable_sandbox_updates: bool,
 
+    /// Workspace secret activation and reveal settings.
+    pub workspace_secrets: WorkspaceSecretsConfig,
+
     /// Disabled-by-default gateway interceptor service configs.
     pub gateway_interceptors: Vec<GatewayInterceptorConfig>,
 
@@ -512,6 +515,15 @@ pub struct Config {
 /// Part of the programmatically-built [`Config`]; never deserialized directly.
 #[derive(Debug, Clone)]
 pub struct ServiceRoutingConfig {
+    /// Publish gateway URLs and forward application requests through the gateway.
+    pub enabled: bool,
+    /// Opt in to gateway authentication for proxied application requests.
+    /// Independent of the supervisor application listener.
+    pub enable_gateway_service_auth: bool,
+    /// Exact trusted HTTPS control-plane origins for browser service login.
+    /// Empty disables browser login without affecting bearer or mTLS access.
+    pub service_auth_login_origins: Vec<String>,
+
     /// Base domains accepted for `sandbox--service.<domain>` routes.
     /// The first domain is used when the gateway prints endpoint URLs.
     pub base_domains: Vec<String>,
@@ -568,6 +580,23 @@ impl ServiceRoutingConfig {
     /// deploying platform is responsible for, since a single gateway cannot
     /// observe its siblings.
     pub fn validate(&self, installation_name: &str) -> crate::error::Result<()> {
+        for value in &self.service_auth_login_origins {
+            let valid = url::Url::parse(value).is_ok_and(|origin| {
+                origin.scheme() == "https"
+                    && origin.host_str().is_some_and(|host| !host.contains('*'))
+                    && origin.username().is_empty()
+                    && origin.password().is_none()
+                    && origin.path() == "/"
+                    && origin.query().is_none()
+                    && origin.fragment().is_none()
+                    && origin.port() != Some(0)
+            });
+            if !valid {
+                return Err(crate::error::Error::Config {
+                    message: "service_auth_login_origins must contain HTTPS origins without credentials, paths, queries, or fragments".into(),
+                });
+            }
+        }
         if self.service_hostname_format == ServiceHostnameFormat::Hashed
             && !is_dns_label(installation_name)
         {
@@ -655,6 +684,18 @@ pub struct MetricsTlsConfig {
     pub require_client_auth: bool,
 }
 
+/// Workspace secret settings. Both default to off.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceSecretsConfig {
+    /// Operator activation for creating workspace secrets and referencing them
+    /// from provider refresh configuration. Enable only after every gateway
+    /// that can serve traffic supports workspace secrets.
+    pub enabled: bool,
+    /// Allow `RevealSecret` to return values to mTLS operators. Enable only
+    /// for a control-plane service that needs it.
+    pub reveal_enabled: bool,
+}
+
 /// OIDC (`OpenID` Connect) configuration for JWT-based authentication.
 ///
 /// When configured, the server validates `authorization: Bearer <JWT>`
@@ -725,6 +766,11 @@ pub struct GatewayAuditConfig {
     /// sets. Bytes values are never recorded.
     #[serde(default)]
     pub capture_setting_values: bool,
+    /// Record the command arguments of `ExecSandbox` and
+    /// `ExecSandboxInteractive` calls. Environment variables and standard
+    /// input are never recorded.
+    #[serde(default)]
+    pub capture_exec_command: bool,
 }
 
 /// mTLS user authentication for gateway users.
@@ -746,12 +792,35 @@ pub struct MtlsAuthConfig {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GatewayAuthConfig {
+    /// Operator-managed JSON discovery certificate grant file, reloaded on requests/watches.
+    #[serde(default)]
+    pub discovery_grants_file: Option<PathBuf>,
+    /// Concurrent discovery-watch admission limits, per gateway process.
+    #[serde(default)]
+    pub discovery: DiscoveryLimits,
     /// When true, unauthenticated user/CLI calls are accepted as a local
     /// developer principal. This is an unsafe local-development escape hatch
     /// for trusted, non-shared gateways. Sandbox supervisor calls still use
     /// gateway-minted sandbox JWTs.
     #[serde(default)]
     pub allow_unauthenticated_users: bool,
+}
+
+/// `[openshell.gateway.auth.discovery]` watch admission budgets.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct DiscoveryLimits {
+    pub max_watches: usize,
+    pub max_watches_per_principal: usize,
+}
+
+impl Default for DiscoveryLimits {
+    fn default() -> Self {
+        Self {
+            max_watches: 128,
+            max_watches_per_principal: 64,
+        }
+    }
 }
 
 /// One configured gateway interceptor service.
@@ -1139,6 +1208,105 @@ impl UpstreamProxyConfig {
     }
 }
 
+/// AAAA handling for the supervisor's mediated policy DNS.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "lowercase")]
+pub enum PolicyDnsIpv6Egress {
+    /// Answer AAAA only when the supervisor network namespace has an IPv6
+    /// default route and no IPv4 default route.
+    #[default]
+    Auto,
+    /// Always resolve AAAA through the trusted resolver.
+    Enabled,
+    /// Never resolve AAAA; answer with NOERROR/NODATA.
+    Disabled,
+}
+
+impl PolicyDnsIpv6Egress {
+    /// The value used in configuration and on the supervisor command line.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Enabled => "enabled",
+            Self::Disabled => "disabled",
+        }
+    }
+}
+
+impl fmt::Display for PolicyDnsIpv6Egress {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for PolicyDnsIpv6Egress {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "auto" => Ok(Self::Auto),
+            "enabled" => Ok(Self::Enabled),
+            "disabled" => Ok(Self::Disabled),
+            other => Err(format!(
+                "unknown policy_dns_ipv6_egress '{other}'; expected 'auto', 'enabled' or 'disabled'"
+            )),
+        }
+    }
+}
+
+/// Supervisor IPv6 egress settings shared by compute drivers.
+///
+/// Like [`UpstreamProxyConfig`], this type is `flatten`ed by driver tables.
+/// The values travel to the supervisor on argv, which sandbox environment
+/// cannot influence.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct SupervisorIpv6EgressConfig {
+    /// AAAA handling for mediated policy DNS. Unset means the supervisor
+    /// default, `auto`.
+    pub policy_dns_ipv6_egress: Option<PolicyDnsIpv6Egress>,
+    /// NAT64 prefixes (RFC 6052) used by the sandbox network, for example
+    /// `64:ff9b:1::/96` or a network-specific `/96`. Addresses inside them
+    /// are classified by their embedded IPv4 address for SSRF checks. The
+    /// well-known prefix `64:ff9b::/96` is always recognized; the supervisor
+    /// also discovers the network's prefix through `ipv4only.arpa` (RFC 7050).
+    pub nat64_prefixes: Vec<String>,
+}
+
+impl SupervisorIpv6EgressConfig {
+    /// Validate prefix syntax and RFC 6052 lengths.
+    pub fn validate(&self) -> Result<(), String> {
+        self.parsed_nat64_prefixes().map(|_| ())
+    }
+
+    /// Parse the configured NAT64 prefixes.
+    pub fn parsed_nat64_prefixes(&self) -> Result<Vec<crate::net::nat64::Nat64Prefix>, String> {
+        self.nat64_prefixes
+            .iter()
+            .map(|raw| {
+                raw.parse::<crate::net::nat64::Nat64Prefix>()
+                    .map_err(|error| format!("nat64_prefixes: {error}"))
+            })
+            .collect()
+    }
+
+    /// Supervisor arguments for these settings. Call [`Self::validate`]
+    /// first; invalid prefixes are passed through for the supervisor to
+    /// reject.
+    #[must_use]
+    pub fn supervisor_args(&self) -> Vec<String> {
+        let mut args = Vec::new();
+        if let Some(mode) = self.policy_dns_ipv6_egress {
+            args.extend(["--policy-dns-ipv6-egress".to_string(), mode.to_string()]);
+        }
+        for prefix in &self.nat64_prefixes {
+            args.extend(["--nat64-prefix".to_string(), prefix.trim().to_string()]);
+        }
+        args
+    }
+}
+
 /// Gateway-minted sandbox JWT configuration.
 ///
 /// Points the gateway at the Ed25519 signing key (produced by `certgen`)
@@ -1212,6 +1380,7 @@ impl Config {
             auth: GatewayAuthConfig::default(),
             enable_websocket_tunnel: false,
             enable_sandbox_updates: false,
+            workspace_secrets: WorkspaceSecretsConfig::default(),
             gateway_interceptors: Vec::new(),
             provider_profile_sources: vec![GatewayProviderProfileSourceConfig::User],
             mtls_auth: MtlsAuthConfig::default(),
@@ -1454,6 +1623,20 @@ impl Config {
             .then_some(self.name.as_str())
     }
 
+    /// Enable gateway-mediated application routing independently of app listeners.
+    #[must_use]
+    pub const fn with_service_routing(mut self, enabled: bool) -> Self {
+        self.service_routing.enabled = enabled;
+        self
+    }
+
+    /// Opt in to configured gateway authentication on application requests.
+    #[must_use]
+    pub const fn with_service_auth(mut self, enabled: bool) -> Self {
+        self.service_routing.enable_gateway_service_auth = enabled;
+        self
+    }
+
     /// Enable or disable plaintext HTTP routing for loopback sandbox service
     /// hostnames on TLS-enabled gateway listeners.
     #[must_use]
@@ -1473,6 +1656,9 @@ impl Config {
 impl Default for ServiceRoutingConfig {
     fn default() -> Self {
         Self {
+            enabled: true,
+            enable_gateway_service_auth: false,
+            service_auth_login_origins: Vec::new(),
             base_domains: default_service_routing_domains(),
             enable_loopback_service_http: default_enable_loopback_service_http(),
             service_hostname_format: ServiceHostnameFormat::default(),
@@ -1554,8 +1740,9 @@ mod tests {
         AppArmorProfile, Config, ConfigDeliveryMode, DEFAULT_SERVICE_ROUTING_DOMAIN,
         GatewayInterceptorBindingPolicy, GatewayInterceptorConfig, GatewayInterceptorFailurePolicy,
         GatewayJwtConfig, GatewayProviderProfileSourceConfig, ImagePullPolicy, MetricsTlsConfig,
-        PolicyValidationFailureMode, ServiceHostnameFormat, UpstreamProxyConfig,
-        default_sandbox_pids_limit, normalize_compute_driver_name,
+        PolicyDnsIpv6Egress, PolicyValidationFailureMode, ServiceHostnameFormat,
+        SupervisorIpv6EgressConfig, UpstreamProxyConfig, default_sandbox_pids_limit,
+        normalize_compute_driver_name,
     };
     use std::time::Duration;
     use std::{net::SocketAddr, path::PathBuf};
@@ -1797,6 +1984,45 @@ mod tests {
     }
 
     #[test]
+    fn supervisor_ipv6_egress_config_parses_and_builds_supervisor_args() {
+        let config: SupervisorIpv6EgressConfig = serde_json::from_str(
+            r#"{"policy_dns_ipv6_egress":"enabled","nat64_prefixes":["64:ff9b:1::/96","2001:db8:122:344::/64"]}"#,
+        )
+        .unwrap();
+        config.validate().unwrap();
+        assert_eq!(
+            config.supervisor_args(),
+            [
+                "--policy-dns-ipv6-egress",
+                "enabled",
+                "--nat64-prefix",
+                "64:ff9b:1::/96",
+                "--nat64-prefix",
+                "2001:db8:122:344::/64",
+            ]
+        );
+        assert!(
+            SupervisorIpv6EgressConfig::default()
+                .supervisor_args()
+                .is_empty()
+        );
+        for bad in ["10.0.0.0/8", "2001:db8::/80", "nonsense"] {
+            let config = SupervisorIpv6EgressConfig {
+                nat64_prefixes: vec![bad.to_string()],
+                ..Default::default()
+            };
+            assert!(config.validate().is_err(), "{bad}");
+        }
+        assert!(
+            serde_json::from_str::<SupervisorIpv6EgressConfig>(
+                r#"{"policy_dns_ipv6_egress":"yes"}"#
+            )
+            .is_err()
+        );
+        assert_eq!("disabled".parse(), Ok(PolicyDnsIpv6Egress::Disabled));
+    }
+
+    #[test]
     fn upstream_proxy_validation_enforces_cross_field_contract() {
         let auth_file = Some("/run/secrets/proxy-auth".into());
         let cases = [
@@ -2005,6 +2231,30 @@ mod tests {
     }
 
     #[test]
+    fn browser_service_login_requires_exact_https_origins() {
+        let mut config = super::ServiceRoutingConfig::default();
+        assert!(config.service_auth_login_origins.is_empty());
+        for invalid in [
+            "http://gateway.example.com",
+            "https://*.example.com",
+            "https://user:password@gateway.example.com",
+            "https://gateway.example.com/login",
+            "https://gateway.example.com?query=1",
+            "https://gateway.example.com#fragment",
+            "https://gateway.example.com:0",
+            "not-an-origin",
+        ] {
+            config.service_auth_login_origins = vec![invalid.into()];
+            assert!(config.validate("gateway").is_err());
+        }
+        config.service_auth_login_origins = vec![
+            "https://gateway.example.com".into(),
+            "https://127.0.0.1:8443".into(),
+        ];
+        config.validate("gateway").unwrap();
+    }
+
+    #[test]
     fn service_routing_allows_loopback_plaintext_http_by_default() {
         let cfg = Config::new(None);
         assert_eq!(
@@ -2012,6 +2262,12 @@ mod tests {
             vec![DEFAULT_SERVICE_ROUTING_DOMAIN.to_string()]
         );
         assert!(cfg.service_routing.enable_loopback_service_http);
+        assert!(!cfg.service_routing.enable_gateway_service_auth);
+        assert!(
+            cfg.with_service_auth(true)
+                .service_routing
+                .enable_gateway_service_auth
+        );
     }
 
     #[test]
@@ -2176,12 +2432,12 @@ mod tests {
     fn default_supervisor_image_is_version_pinned() {
         use super::{compiled_sandbox_runtime_image, compiled_supervisor_image};
         let image = compiled_supervisor_image();
-        assert!(image.starts_with("ghcr.io/nvidia/openshell/supervisor:"));
+        assert!(image.starts_with("quay.io/ai-openshell/supervisor:"));
         let tag = image.rsplit_once(':').unwrap().1;
         assert!(!tag.is_empty());
 
         let sandbox_image = compiled_sandbox_runtime_image();
-        assert!(sandbox_image.starts_with("ghcr.io/nvidia/openshell/sandbox:"));
+        assert!(sandbox_image.starts_with("quay.io/ai-openshell/sandbox:"));
         let sandbox_tag = sandbox_image.rsplit_once(':').unwrap().1;
         assert!(!sandbox_tag.is_empty());
     }

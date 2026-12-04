@@ -12,12 +12,14 @@
 //! CI runs them on Docker only. Through a Kubernetes port-forward, the
 //! reconnect can attach read-only while the old SSH session still owns input
 //! (#4445).
-//!
-//! Ported from `e2e/rust/tests/sandbox_lifecycle.rs`.
 
 use std::time::Duration;
 
 use testkit::Context;
+
+fn main() -> std::process::ExitCode {
+    testkit::main()
+}
 
 /// How long an attachment may take to show output or recover.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]

@@ -348,6 +348,9 @@ pub async fn handle_refresh_sandbox_token(
         ));
     } else {
         let mut config_request = Request::new(GetSandboxConfigRequest {
+            supported_capabilities: vec![
+                openshell_core::extension_protocol::POLICY_CEDAR_V1.to_string(),
+            ],
             name: sandbox_record
                 .metadata
                 .as_ref()
@@ -1441,6 +1444,7 @@ mod tests {
                 auth_epoch: openshell_core::jwt::CredentialEpoch::new(1).expect("auth epoch"),
                 gateway_token_id: uuid::Uuid::new_v4(),
                 refresh_replay: None,
+                prepared_runtime: None,
             },
         )
         .await;
