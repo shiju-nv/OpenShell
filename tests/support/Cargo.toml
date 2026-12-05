@@ -2,7 +2,9 @@
 # SPDX-License-Identifier: Apache-2.0
 
 # Support crates for test suites, one per concern, such as a service the
-# environment runs. Suites depend on them by path.
+# environment runs. Suites depend on them by path. Every directory here is a
+# member, so a new crate needs no entry.
 [workspace]
 resolver = "2"
-members = ["container-engine", "corporate-proxy", "host-server", "keycloak", "otlp", "podman", "sandbox-clients", "spiffe"]
+members = ["*"]
+exclude = ["target"]

@@ -9,6 +9,7 @@
 //! evaluated against OPA policy, and either forwarded or denied.
 
 pub(crate) mod correlation;
+pub(crate) mod credential_preparation;
 pub mod graphql;
 pub(crate) mod http;
 pub mod jsonrpc;

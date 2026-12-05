@@ -595,9 +595,17 @@ openshell service expose demo 50051 agent --backend-http-version 2
 Use the printed HTTPS URL with an HTTP/2 client. The sandbox server must accept
 cleartext HTTP/2 with prior knowledge on the declared loopback port.
 
-OpenShell strips the incoming `Authorization` header by default. Opt a service
-into forwarding one valid bearer credential unchanged when the application
-performs its own authentication:
+With `[openshell.gateway].enable_gateway_service_auth = true`, gateway-mediated
+requests require configured gateway authentication and workspace access whether
+the app listener is enabled or disabled. The setting defaults to `false`.
+When enabled, gateway credentials are
+consumed before forwarding. Use a browser session, mTLS identity, or separate
+`X-OpenShell-Authorization` gateway header when the application also needs an
+`Authorization` header. See [sandbox service authentication](/how-it-works/gateways/authentication#sandbox-service-requests).
+Direct app-listener authentication belongs to the ingress provider.
+
+OpenShell strips application `Authorization` headers by default. Opt a service
+into forwarding one valid application bearer credential unchanged:
 
 ```shell
 openshell service expose my-sandbox 4500 \
@@ -981,7 +989,15 @@ unrelated entries.
 
 OpenShell preserves symlinks during upload. A symlink arrives in the sandbox as a symlink with the same target path instead of an expanded copy of the target file or directory. Dangling symlinks are also preserved.
 
-For a single file uploaded without Git filtering, an existing destination directory receives `<directory>/<source-basename>`, with or without a trailing `/`. A symlink to a destination directory is preserved, and the file is written inside its target. A missing nested destination without `/` at the end instead names the uploaded file. For example, `openshell sandbox upload my-sandbox ./config.json /sandbox/settings.json --no-git-ignore` writes `settings.json`; uploading to an existing `/sandbox/settings` directory writes `settings/config.json`. Successful unfiltered uploads print the resulting path. Git-filtered uploads still treat the destination as a directory.
+For a single file, an existing destination directory receives the file under
+its original name, with or without a trailing `/` on the destination. When
+the destination is a symlink to a directory, the upload writes the file inside
+the target directory and preserves the symlink. A missing nested destination
+without a trailing `/` gives the uploaded file its name. For example,
+`openshell sandbox upload my-sandbox ./config.json /sandbox/settings.json`
+writes `settings.json`. Uploading to an existing `/sandbox/settings` directory
+writes `settings/config.json`. These rules apply with Git filtering enabled
+as well. Successful single-file uploads print the resulting path.
 
 Download files from the sandbox to your host:
 

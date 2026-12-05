@@ -1,0 +1,169 @@
+#!/usr/bin/env bash
+
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Replay one case: check out the PR head, build task.md, run the reviewer,
+# validate its findings, and grade them with the judge. Invoked by run-replay,
+# which exports the environment below.
+
+set -euo pipefail
+
+[[ "$#" -eq 1 ]] || {
+    echo "Usage: run-case CASE_ID (normally invoked by run-replay)" >&2
+    exit 2
+}
+
+: "${REPLAY_RUN_DIR:?}" "${REPLAY_CASES:?}" "${REPLAY_CACHE:?}" "${REPLAY_BIN:?}"
+: "${REPLAY_TIMEOUT_SECONDS:?}"
+
+CASE_ID="$1"
+[[ "$CASE_ID" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || exit 2
+REPLAY_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+CASE_DIR="$REPLAY_RUN_DIR/cases/$CASE_ID"
+write_result() {
+    local status="$1"
+    jq -n \
+        --slurpfile c case.json \
+        --arg status "$status" \
+        --argjson exit_code "${reviewer_exit:-null}" \
+        --argjson seconds "${reviewer_seconds:-null}" \
+        --argjson tokens "${reviewer_tokens:-null}" \
+        --slurpfile f <(cat findings.json 2>/dev/null || echo '{"findings":[]}') \
+        --slurpfile j <(cat judgment.json 2>/dev/null || echo 'null') '
+        $c[0] as $case | ($f[0].findings // []) as $findings | $j[0] as $judgment |
+        {
+            id: $case.id, kind: $case.kind, tags: $case.tags, status: $status,
+            reviewer_exit: $exit_code, reviewer_seconds: $seconds, reviewer_tokens: $tokens,
+            findings: ($findings | length),
+            blocking: ([$findings[] | select(.blocking)] | length),
+            expected: ($case.expected | length),
+            matches: (if $judgment == null then null else
+                [$judgment.expected[].match] | group_by(.) | map({(.[0]): length}) | add // {}
+            end),
+            extra_blocking: (if $judgment == null then null else
+                [$judgment.extra_blocking[].assessment] | group_by(.) | map({(.[0]): length}) | add // {}
+            end)
+        }' > result.json
+}
+
+log() { printf '[%s] %s\n' "$CASE_ID" "$*" >&2; }
+
+if [[ "${REPLAY_REJUDGE:-0}" == 1 ]]; then
+    # Grade an existing review again; keep the reviewer's recorded metrics.
+    cd "$CASE_DIR"
+    reviewer_exit="$(jq '.reviewer_exit' result.json)"
+    reviewer_seconds="$(jq '.reviewer_seconds' result.json)"
+    reviewer_tokens="$(jq '.reviewer_tokens' result.json)"
+    rm -f judgment.json
+    if [[ ! -s findings.json ]]; then
+        log "no validated findings to judge"
+        exit 0
+    fi
+else
+rm -rf "$CASE_DIR"
+mkdir -p "$CASE_DIR"
+cd "$CASE_DIR"
+
+jq -c --arg id "$CASE_ID" 'select(.id == $id)' "$REPLAY_CASES" > case.json
+[[ -s case.json ]] || {
+    echo "run-case: unknown case $CASE_ID" >&2
+    exit 2
+}
+base_sha="$(jq -er '.base_sha | select(test("^[0-9a-f]{40}$"))' case.json)"
+head_sha="$(jq -er '.head_sha | select(test("^[0-9a-f]{40}$"))' case.json)"
+
+# Upload an independent shallow checkout, never the host cache or answer key.
+mkdir reviewer
+export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
+git init -q --template= reviewer/repo
+git -C reviewer/repo -c protocol.file.allow=always -c uploadpack.allowAnySHA1InWant=true \
+    fetch -q --depth=1 --no-tags --no-write-fetch-head \
+    "file://$REPLAY_CACHE" "$base_sha:refs/heads/pr-base" "$head_sha:refs/heads/pr-head"
+git -C reviewer/repo checkout -q pr-head
+"$REPLAY_DIR/build-task" case.json reviewer/repo reviewer
+
+log "reviewing #$(jq -r .pr case.json)"
+start="$(date +%s)"
+reviewer_exit=0
+bash "$REPLAY_DIR/run-in-sandbox" reviewer "$REPLAY_REVIEWER_COMMAND" review-findings.raw.json \
+    > review-findings.raw.json 2> reviewer.stderr || reviewer_exit=$?
+reviewer_seconds=$(( $(date +%s) - start ))
+# Codex prints "tokens used" followed by the count; sum across sub-agents.
+reviewer_tokens="$(awk '
+    found { gsub(/[^0-9]/, ""); if ($0 != "") total += $0; found = 0 }
+    /^tokens used/ { found = 1 }
+    END { print total + 0 }
+' reviewer.stderr)"
+
+if [[ "$reviewer_exit" -ne 0 || ! -s review-findings.raw.json ]]; then
+    log "reviewer failed (exit $reviewer_exit)"
+    write_result reviewer_failed
+    exit 0
+fi
+if ! "$REPLAY_BIN/validate-review-findings" review-findings.raw.json reviewer/ledger.json > findings.json 2> validate.stderr; then
+    log "reviewer output failed validation"
+    rm -f findings.json
+    write_result invalid_output
+    exit 0
+fi
+fi
+
+jq -n --slurpfile c case.json --slurpfile f findings.json '{
+    expected: [$c[0].expected | to_entries[] | {index: .key} + .value],
+    findings: [$f[0].findings[] | {
+        id, severity, blocking, classification, invariant,
+        changed_location, head_behavior, observable_impact, requested_change, sibling_sites
+    }]
+}' > judge-input.json
+{
+    cat "$REPLAY_DIR/judge.md"
+    printf '\n## Input\n\n```json\n'
+    cat judge-input.json
+    printf '\n```\n'
+} > judge-prompt.md
+
+log "judging"
+judge_exit=0
+if [[ -n "$REPLAY_JUDGE_COMMAND" ]]; then
+    bash -c "$REPLAY_JUDGE_COMMAND" _ judge-prompt.md judgment.json "$REPLAY_DIR/judge-schema.json" \
+        > judge.stdout 2> judge.stderr || judge_exit=$?
+else
+    mkdir -p judge
+    cp judge-prompt.md "$REPLAY_DIR/judge-schema.json" judge/
+    CODEX_MODEL="${GATOR_REPLAY_JUDGE_MODEL:-${CODEX_MODEL:-}}" bash "$REPLAY_DIR/run-in-sandbox" judge \
+        'codex exec --skip-git-repo-check --ephemeral --sandbox danger-full-access -c "model=\"$CODEX_MODEL\"" --output-schema judge-schema.json -o judgment.json - < judge-prompt.md' \
+        judgment.json > judgment.json 2> judge.stderr || judge_exit=$?
+fi
+if [[ "$judge_exit" -ne 0 ]] || ! jq -es --slurpfile input judge-input.json '
+    def nonempty: type == "string" and test("\\S");
+    length == 1 and (.[0] as $j | $input[0] as $in |
+        ($j.expected | type == "array") and ($j.extra_blocking | type == "array") and
+        ([$j.expected[].index] | sort) == [$in.expected[].index] and
+        all($j.expected[];
+            . as $match |
+            (.rationale | nonempty) and
+            (.finding_ids | type == "array" and length == (unique | length)) and
+            all(.finding_ids[]; . as $id | any($in.findings[]; .id == $id)) and
+            (if .match == "none" then .finding_ids == []
+             elif .match == "partial" then (.finding_ids | length > 0)
+             elif (.match | IN("blocking", "nonblocking")) then
+                 any(.finding_ids[]; . as $id |
+                     any($in.findings[]; .id == $id and .blocking == ($match.match == "blocking"))) and
+                 ($match.match != "nonblocking" or
+                    all(.finding_ids[]; . as $id | any($in.findings[]; .id == $id and .blocking == false)))
+             else false end)) and
+        all($j.extra_blocking[]; (.assessment | IN("plausible", "dubious")) and (.rationale | nonempty)) and
+        ([$j.extra_blocking[].finding_id] | sort) ==
+            ([$in.findings[] | select(.blocking) | .id] -
+             [$j.expected[] | select(.match == "blocking") | .finding_ids[]] | sort)
+    )
+' judgment.json >/dev/null 2>&1; then
+    log "judge failed"
+    rm -f judgment.json
+    write_result judge_failed
+    exit 0
+fi
+
+write_result ok
+log "done: $(jq -c '{blocking, matches, extra_blocking}' result.json)"

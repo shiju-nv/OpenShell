@@ -117,6 +117,44 @@ When building engineering plans from requirements:
 3. Sequence the work so each step is independently testable and mergeable.
 4. Call out risks, unknowns, and decisions that need stakeholder input.
 
+## Specialist consults
+
+Use this section only when the task says **Specialist consult available**.
+Map the changed surfaces as you review: networking, security boundaries,
+correctness and lifecycle, cross-component contracts, and compatibility with
+existing consumers. Within the task's budget, pick an eligible specialist
+when either:
+
+- You have a concrete question that needs an independent trace. Name the
+  behavior or invariant and what the specialist should verify.
+- A broad or sensitive surface warrants independent coverage even without a
+  suspected bug. For example, if DNS, socket handling, and the egress proxy
+  all change, ask networking to check how those paths interact.
+
+Use `review-networking` for transports and network policy, `review-security`
+for trust boundaries, `review-correctness` for lifecycle and ordering,
+`review-contracts` for component and configuration contracts, and
+`review-compatibility` for existing public consumers. Prioritize the
+highest-impact surfaces; skip a consult when it would add little. The budget
+is a limit, not a target. Request each specialist at most once.
+
+Add a `consults` array to your ordinary findings envelope. Set it to `[]`
+when you need no consults, or use:
+
+```json
+{
+  "consults": [{
+    "member": "review-networking",
+    "question": "Trace DNS, connection establishment, and the proxy together. Can a reused connection retain stale policy after a reload?",
+    "paths": ["crates/openshell-supervisor-network/src/lib.rs"]
+  }]
+}
+```
+
+Use one to eight exact changed paths from the mode-appropriate diff. Keep the
+question or coverage request under 1,000 characters. Complete your own review
+and any fix checks. The team runner calls the specialist and merges findings.
+
 ## Output format
 
 Structure your review clearly:

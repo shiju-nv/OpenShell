@@ -1421,6 +1421,86 @@ and does not redistribute existing owners; check individual Pod memory as well
 as the average. See the published High Availability guide for configuration
 and enabling or disabling autoscaling on an existing release.
 
+Template-driven warm pooling is off unless `warm_pool.enabled=true`. It works in managed,
+shared and operator Kubernetes workspaces with TLS and JWT signing. No spares exist until a
+template requests both
+`--ready-within` and positive `--max-burst`. Inspect the template's startup tuning,
+its workload shape, and `warm_pool.enabled` before investigating missing capacity.
+The `openshell_warm_pool_*` gateway metrics report warm and cold creates, claim
+latency, spares by state, and suspended pools; `warm_pool.refill_per_pass`
+(default 4) paces refill.
+Check gateway logs for `warm template inventory unavailable`,
+`warm pool reconciliation deferred`, and `warm pool operation will be reconciled`.
+`warm pool discovery unavailable; considering cold creation` means a create could
+not read optional pool metadata. The gateway must still commit a cold launch
+decision or resume a concurrent warm claim. Permission and claim recovery errors
+remain fatal; inspect those errors when cold fallback does not succeed.
+Changes to pool limits, effective runtime configuration, or verification keys
+require increasing `warm_pool.revision`; gateway upgrades can change default
+runtime images. Rollbacks also need a higher revision. Compatible spares survive
+revision increases; incompatible unclaimed spares retire. Unused defaults and
+unrelated driver settings do not change compatibility. `warm provisioning
+suspended` indicates inconsistent configuration at the same revision: deploy a
+higher revision with consistent settings. Recorded expiry and retirement continue
+while preparation is suspended; stale revisions cannot overwrite the newer plan.
+Pending and deleting spares consume `warm_pool.max_size` per template. Missing supervisor capacity keeps
+runtime Pods gated. Warm pooling requires no additional workspace Secret reads.
+Recovery uses gateway assignment and credential storage; failures reading that
+storage leave recovery pending. Incomplete unclaimed preparations expire and are
+replaced with fresh physical identities.
+A running warm Pod is not proof of an authenticated parked connection.
+A terminating workspace drains its template pools. Dedicated warm supervisors reserve port 5501 for readiness.
+Delete a template to drain its unclaimed pool, or set `warm_pool.enabled=false`
+with a higher `warm_pool.revision` on all replicas to drain all pools even after a
+runtime configuration mismatch. First enablement also needs a revision increase
+from the disabled default. Disabled replicas still arbitrate launch ownership in
+gateway storage to recover claims reserved by another replica.
+Draining is recorded in the journal; re-enable with a higher `warm_pool.revision`.
+Retired route records remain for at least 24 hours and are collected once their
+physical sessions leave the pool journal. Journal read failures defer cleanup;
+`could not check warm-pool journals for retirement cleanup` identifies this case.
+Creates with `--template` claim only that template's ready spares; unmatched
+requests use cold creation. `warm runtime ready for
+claim` records the first authenticated readiness observation. A claimed sandbox
+keeps its `warm-` physical resource name. The Kubernetes Sandbox resource retains
+`openshell.ai/warm-pool` after claim and gains logical `openshell.ai/sandbox-id`
+and `openshell.ai/sandbox-name` labels. The pool label alone does not identify
+available capacity. Find the workload Pod by the resource's namespace and physical
+name, then use its unchanged `openshell.ai/boundary-pair` label to find the dedicated
+supervisor. The supervisor Pod's `openshell.ai/sandbox-id` changes from the physical
+session ID to the logical sandbox ID at claim. See
+[Identify Warm Pods](https://docs.nvidia.com/openshell/latest/how-it-works/sandboxes/templates#identify-warm-pods)
+for label meanings and lookup commands. `warm claim completion remains pending`
+indicates that recovery is retrying the recorded claim; inspect the reported API
+or supervisor error before deleting anything. A gateway reservation protects its
+runtime from pool draining even before the CR carries the logical Sandbox ID.
+Recovery discovers these reservations from gateway storage. Cancellation after
+launch termination, provisioning timeout, or physical runtime loss fences
+activation and cleans up the reserved runtime; it does not start a second runtime
+for the same launch. Dedicated warm pairs have a separate
+supervisor Pod: its startup probe records TLS authentication on port 5502 (5503 when the
+boundary uses 5502), while
+readiness on port 5501 requires an accepted gateway registration while the runtime
+is parked. Check the original Pod UID, container readiness, startup state and
+restart count, gateway TLS trust, and the
+pending `RegisterSupervisor` stream when a dedicated claim stalls. Claims arrive
+over that stream; they do not require a new Secret projection. Before assignment,
+the supervisor Pod logs `Waiting for warm supervisor claim` and
+`Warm supervisor registration interrupted; retrying`, including the status code
+and retry delay. These diagnostics stay in the Pod logs and optional log files;
+sandbox log forwarding begins after claim. A shared observer
+on each gateway replica checks pending assignment versions; `warm supervisor
+registration observation failed; retrying` indicates a gateway storage failure,
+with retries backing off to ten seconds. Each replica permits 4096 pending
+registrations; excess registrations retry, and a reconnect replaces the previous
+local stream for the same physical route. The bootstrap ServiceAccount token authenticates
+the original physical Pod, and the gateway rechecks the binding before delivery.
+Before claim, losing an authenticated runtime connection terminates the dedicated
+supervisor. A terminated or restarted supervisor makes its spare ineligible;
+the pool replaces it after the disconnected-spare retirement interval.
+The physical supervisor name remains unchanged until restart. See the published
+gateway configuration reference for supported modes and fields.
+
 With `supervisor_topology = "gateway"`, the gateway always coordinates the
 shared supervisor as a pool, and the `<release>-supervisor` Deployment runs
 `supervisor.replicas` members (default 1). The chart renders
@@ -1437,13 +1517,11 @@ member at its cap, or the pool at gateway replicas × members × instances
 reached"; the gateway log warns "every supervisor is at its sandbox limit" or
 "supervisor pool is at its sandbox limit" to say which. Raise the cap or add
 members. Supervisor container
-resources come from `supervisor.resources` (requests 250m and 768Mi, limits
-1 CPU and 1.5Gi by default for 128 sandboxes per supervisor). The gateway
-defaults to requests 500m and 512Mi, limits 2 CPUs and 2Gi. Check for
-`OOMKilled`, CPU throttling, or unschedulable requests; increase budgets for
-sandbox count, full gateway log tails, and failover. Empty maps retain chart
-defaults; set the corresponding `resources` or `resources.limits` to null to
-remove them. The 10,000-sandbox profile leaves gateway limits to the operator.
+resources come from `supervisor.resources` and gateway resources from
+`resources`; the chart sets neither by default (suggested requests: 250m and
+768Mi per supervisor for 128 sandboxes, 500m and 512Mi per gateway). Check for
+unschedulable requests, for `OOMKilled` or CPU throttling under operator-set
+limits, and for evictions under node memory pressure.
 The chart rolls one member
 at a time, sets no affinity by default (set `supervisor.affinity` to control
 supervisor scheduling; top-level `affinity` applies only to the gateway), gives
@@ -1800,11 +1878,13 @@ For a Debian, Ubuntu, or snap gateway that stops before certificate generation o
 daemon startup, validate the selected configuration without starting the service:
 
 ```shell
-openshell-gateway config preflight [--path PATH | -- GATEWAY_ARGS...]
+openshell-gateway config preflight [[--path PATH (alias --config)] [--config-dir DIR] | -- GATEWAY_ARGS...]
 ```
 
 Without a path, preflight validates a nonempty `OPENSHELL_GATEWAY_CONFIG` or an
-auto-discovered XDG config; no config succeeds. An explicit missing path, legacy
+auto-discovered XDG config; no config succeeds. It also merges the drop-in configs
+in `--config-dir`, or in a `gateway.d` directory beside the config, and prints the
+files it merged. An explicit missing path, legacy
 schema-v1 file, malformed TOML, symlink, or nonregular file fails before gateway
 startup. It also applies read-only effective-config checks for driver selection
 and configuration, sockets, rate limits, TLS, interceptors, and supervisor
@@ -1913,6 +1993,60 @@ Do not reconstruct it from sandbox names. Distinct gateway installations sharing
 an app domain need distinct gateway names; replicas of one installation share
 its name. Changing the mode or installation name requires fresh route
 installation before discovery can advertise the replacement.
+
+When `enable_gateway_service_auth` is true, gateway-mediated service HTTP requests and
+WebSocket upgrades require configured gateway authentication and workspace user
+access with the app listener disabled or enabled. OIDC scope enforcement requires `sandbox:write` (or `openshell:all`),
+as for TCP forwarding. Check HTTP 401 for missing/invalid/expired/revoked
+credentials and 403 for role/scope/membership/origin denial. Browser login starts
+at the control-plane `/auth/services?service_origin=...`. Configure exact trusted control-plane origins in
+`openshell.gateway.service_auth_login_origins`. An empty list disables browser
+login; include the public port and use the same list on every replica. The app host receives
+only a single-use code and a Secure/HttpOnly cookie. Check shared database and
+credential-driver availability across replicas. Browser sessions expire within
+ten minutes and reauthorize on every request. DELETE the same-origin app paths
+`/.openshell/service-auth/session` to log out or
+`/.openshell/service-auth/credential` to revoke the current application-access
+credential. `X-OpenShell-Authorization` separates gateway bearer auth from an
+application Authorization header. Gateway headers and reserved cookies are
+stripped; application cookies and explicit bearer passthrough remain available.
+Only explicit local-development unauthenticated access bypasses gateway auth.
+Direct listener authentication belongs to the ingress provider.
+
+### Gateway-mediated application authentication
+
+Gateway service auth is opt-in with `[openshell.gateway].enable_gateway_service_auth = true`,
+`--enable-gateway-service-auth true`, or `OPENSHELL_ENABLE_GATEWAY_SERVICE_AUTH=true`. Helm uses
+`gatewayConfig."openshell.gateway".enable_gateway_service_auth`.
+It defaults to false and is independent of `supervisor_app_listener.enabled`.
+When debugging unexpected application 401/403 responses or browser login, check
+this flag before inspecting the configured gateway authentication and workspace
+membership. Direct app-listener authentication remains the ingress provider's
+responsibility. Disabling service auth retains gateway application routing; it
+does not disable the gateway data path.
+Browser login origins are configured through gateway TOML or Helm `gatewayConfig`.
+An empty origin list logs that browser login is disabled. Authenticated WebSockets
+check shared session/revocation state every five seconds with a two-second deadline
+and close at credential/session expiry. Session cleanup runs in background without
+requiring another login.
+
+For discovery-only readers, verify the TLS client CA and an `OU=discovery`
+certificate whose lowercase DER SHA-256 fingerprint appears in the
+administrator-managed `openshell.gateway.auth.discovery_grants_file` JSON.
+Missing mappings, duplicate fingerprints, invalid scope combinations, and expired
+certificates fail closed. `OU=discovery` remains restricted even without a grants
+configuration and takes precedence over `OU=operator`. Configured grants files
+are validated at startup; reload failures produce rate-limited diagnostics.
+Verify the projected grant file on every replica;
+propagation precedes the gateway's one-second refresh and bounded collection
+rechecks. Do not replace a discovery identity with an operator certificate.
+Discovery requests explicitly select one workspace or all workspaces. A finite
+grant authorizes separate watches for each listed workspace; consumers combine
+their views. Check `openshell.gateway.auth.discovery.max_watches` (128) and
+`max_watches_per_principal` (64) against the subscription and consumer-replica
+counts on each gateway. All-workspaces has no 64-row ceiling, and platform
+consumers do not take per-tenant permits.
+Workspace users retain membership checks and cannot request platform scope.
 
 ## Azure PostgreSQL workload identity
 

@@ -175,6 +175,7 @@ pub struct RewriteResult {
     // selectively by callers that emit redacted logs.
     #[allow(dead_code)]
     pub redacted_target: Option<String>,
+    pub substitutions: CredentialSubstitutions,
 }
 
 /// Result of rewriting a request target for OPA evaluation.
@@ -184,6 +185,35 @@ pub struct RewriteTargetResult {
     pub resolved: String,
     /// The redacted target (`[CREDENTIAL]` in place of secrets) — for OPA + logs.
     pub redacted: String,
+    pub substitutions: CredentialSubstitutions,
+}
+
+/// Request locations where a rewrite substituted a credential value.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "Independent flags in a set of placements, not a state machine."
+)]
+pub struct CredentialSubstitutions {
+    pub path: bool,
+    pub query: bool,
+    pub header: bool,
+    /// A placeholder inside a `Basic` authorization token.
+    pub basic: bool,
+}
+
+impl CredentialSubstitutions {
+    #[must_use]
+    pub fn is_empty(self) -> bool {
+        self == Self::default()
+    }
+
+    pub fn merge(&mut self, other: Self) {
+        self.path |= other.path;
+        self.query |= other.query;
+        self.header |= other.header;
+        self.basic |= other.basic;
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -891,17 +921,31 @@ impl SecretResolver {
         name: &str,
         value: &str,
     ) -> Result<Option<String>, UnresolvedPlaceholderError> {
-        self.with_request_location(RequestCredentialLocation::Header(name.to_string()))
-            .rewrite_header_value(value)
+        Ok(self
+            .rewrite_header_value_for_name_reported(name, value)?
+            .map(|(rewritten, _)| rewritten))
     }
 
     pub fn rewrite_header_value(
         &self,
         value: &str,
     ) -> Result<Option<String>, UnresolvedPlaceholderError> {
+        Ok(self
+            .rewrite_header_value_reported(value)?
+            .map(|(rewritten, _)| rewritten))
+    }
+
+    fn rewrite_header_value_reported(
+        &self,
+        value: &str,
+    ) -> Result<Option<(String, CredentialSubstitutions)>, UnresolvedPlaceholderError> {
+        let header = CredentialSubstitutions {
+            header: true,
+            ..CredentialSubstitutions::default()
+        };
         // Direct placeholder match: `x-api-key: openshell:resolve:env:KEY`
         if let Some(secret) = self.resolve_placeholder(value.trim()) {
-            return Ok(Some(secret.to_string()));
+            return Ok(Some((secret.to_string(), header)));
         }
 
         let trimmed = value.trim();
@@ -911,7 +955,11 @@ impl SecretResolver {
         if let Some(encoded) = basic_auth_token(trimmed)
             && let Some(rewritten) = self.rewrite_basic_auth_token(encoded)?
         {
-            return Ok(Some(format!("Basic {rewritten}")));
+            let basic = CredentialSubstitutions {
+                basic: true,
+                ..CredentialSubstitutions::default()
+            };
+            return Ok(Some((format!("Basic {rewritten}"), basic)));
         }
 
         // Prefixed placeholder: `Bearer openshell:resolve:env:KEY`
@@ -924,7 +972,7 @@ impl SecretResolver {
         let prefix = &trimmed[..split_at];
         let candidate = trimmed[split_at..].trim();
         if let Some(secret) = self.resolve_placeholder(candidate) {
-            return Ok(Some(format!("{prefix} {secret}")));
+            return Ok(Some((format!("{prefix} {secret}"), header)));
         }
 
         if contains_reserved_credential_marker(candidate) {
@@ -932,6 +980,15 @@ impl SecretResolver {
         }
 
         Ok(None)
+    }
+
+    fn rewrite_header_value_for_name_reported(
+        &self,
+        name: &str,
+        value: &str,
+    ) -> Result<Option<(String, CredentialSubstitutions)>, UnresolvedPlaceholderError> {
+        self.with_request_location(RequestCredentialLocation::Header(name.to_string()))
+            .rewrite_header_value_reported(value)
     }
 
     pub fn rewrite_text_placeholders(
@@ -1389,15 +1446,13 @@ struct RewriteLineResult {
     line: String,
     /// Redacted target for logging (if any rewriting occurred).
     redacted_target: Option<String>,
+    substitutions: CredentialSubstitutions,
 }
 
 /// Rewrite credential placeholders in the request line's URL.
 ///
 /// Given a request line like `GET /bot{TOKEN}/path?key={APIKEY} HTTP/1.1`,
 /// resolves placeholders in both path segments and query parameter values.
-// `resolver` (the credential resolver) and `resolved` (the resolved string
-// output) are intentionally distinct nouns; renaming would obscure intent.
-#[allow(clippy::similar_names)]
 fn rewrite_request_line(
     line: &str,
     resolver: &SecretResolver,
@@ -1408,6 +1463,7 @@ fn rewrite_request_line(
         Ok(RewriteLineResult {
             line: line.to_string(),
             redacted_target: None,
+            substitutions: CredentialSubstitutions::default(),
         })
     };
     let Some(method) = parts.next() else {
@@ -1426,41 +1482,11 @@ fn rewrite_request_line(
         return unchanged();
     }
 
-    // Split URI into path and query
-    let (path, query) = match uri.split_once('?') {
-        Some((p, q)) => (p, Some(q)),
-        None => (uri, None),
-    };
-
-    // Rewrite path segments
-    let (resolved_path, redacted_path) = match rewrite_uri_path(path, resolver)? {
-        Some((resolved, redacted)) => (resolved, redacted),
-        None => (path.to_string(), path.to_string()),
-    };
-
-    // Rewrite query params
-    let (resolved_query, redacted_query) = match query {
-        Some(q) => match rewrite_uri_query_params(q, resolver)? {
-            Some((resolved, redacted)) => (Some(resolved), Some(redacted)),
-            None => (Some(q.to_string()), Some(q.to_string())),
-        },
-        None => (None, None),
-    };
-
-    // Reassemble
-    let resolved_uri = if let Some(q) = resolved_query.as_ref() {
-        format!("{resolved_path}?{q}")
-    } else {
-        resolved_path
-    };
-    let redacted_uri = match &redacted_query {
-        Some(q) => format!("{redacted_path}?{q}"),
-        None => redacted_path,
-    };
-
+    let target = rewrite_target_for_eval(uri, resolver)?;
     Ok(RewriteLineResult {
-        line: format!("{method} {resolved_uri} {version}"),
-        redacted_target: Some(redacted_uri),
+        line: format!("{method} {} {version}", target.resolved),
+        redacted_target: Some(target.redacted),
+        substitutions: target.substitutions,
     })
 }
 
@@ -1471,8 +1497,7 @@ fn rewrite_request_line(
 ///
 /// Returns `Some((resolved_path, redacted_path))` if any placeholders were found,
 /// `None` if no placeholders exist in the path.
-// `resolver` and `resolved` are intentionally distinct nouns; see comment at
-// `rewrite_request_line`.
+// `resolver` and `resolved` are intentionally distinct nouns.
 #[allow(clippy::similar_names)]
 fn rewrite_uri_path(
     path: &str,
@@ -1514,8 +1539,7 @@ fn rewrite_uri_path(
 ///
 /// Uses the placeholder grammar `openshell:resolve:env:[A-Za-z_][A-Za-z0-9_]*`
 /// to determine placeholder boundaries within concatenated text.
-// `resolver` and `resolved` are intentionally distinct nouns; see comment at
-// `rewrite_request_line`.
+// `resolver` and `resolved` are intentionally distinct nouns.
 #[allow(clippy::similar_names)]
 fn rewrite_path_segment(
     segment: &str,
@@ -1653,6 +1677,7 @@ pub fn rewrite_http_header_block(
         return Ok(RewriteResult {
             rewritten: raw.to_vec(),
             redacted_target: None,
+            substitutions: CredentialSubstitutions::default(),
         });
     };
 
@@ -1660,6 +1685,7 @@ pub fn rewrite_http_header_block(
         return Ok(RewriteResult {
             rewritten: raw.to_vec(),
             redacted_target: None,
+            substitutions: CredentialSubstitutions::default(),
         });
     };
 
@@ -1669,11 +1695,13 @@ pub fn rewrite_http_header_block(
         return Ok(RewriteResult {
             rewritten: raw.to_vec(),
             redacted_target: None,
+            substitutions: CredentialSubstitutions::default(),
         });
     };
 
     // Rewrite request line (path + query params)
     let rl_result = rewrite_request_line(request_line, resolver)?;
+    let mut substitutions = rl_result.substitutions;
 
     let mut output = Vec::with_capacity(raw.len());
     output.extend_from_slice(rl_result.line.as_bytes());
@@ -1684,7 +1712,9 @@ pub fn rewrite_http_header_block(
             break;
         }
 
-        output.extend_from_slice(rewrite_header_line_checked(line, resolver)?.as_bytes());
+        let (rewritten, line_substitutions) = rewrite_header_line_reported(line, resolver)?;
+        substitutions.merge(line_substitutions);
+        output.extend_from_slice(rewritten.as_bytes());
         output.extend_from_slice(b"\r\n");
     }
 
@@ -1701,6 +1731,7 @@ pub fn rewrite_http_header_block(
     Ok(RewriteResult {
         rewritten: output,
         redacted_target: rl_result.redacted_target,
+        substitutions,
     })
 }
 
@@ -1713,24 +1744,30 @@ pub fn rewrite_header_line_checked(
     line: &str,
     resolver: &SecretResolver,
 ) -> Result<String, UnresolvedPlaceholderError> {
+    rewrite_header_line_reported(line, resolver).map(|(line, _)| line)
+}
+
+pub fn rewrite_header_line_reported(
+    line: &str,
+    resolver: &SecretResolver,
+) -> Result<(String, CredentialSubstitutions), UnresolvedPlaceholderError> {
     let Some((name, value)) = line.split_once(':') else {
-        return Ok(line.to_string());
+        return Ok((line.to_string(), CredentialSubstitutions::default()));
     };
 
-    resolver
-        .rewrite_header_value_for_name(name, value.trim())?
-        .map_or_else(
-            || Ok(line.to_string()),
-            |rewritten| Ok(format!("{name}: {rewritten}")),
-        )
+    Ok(
+        match resolver.rewrite_header_value_for_name_reported(name, value.trim())? {
+            Some((rewritten, substitutions)) => (format!("{name}: {rewritten}"), substitutions),
+            None => (line.to_string(), CredentialSubstitutions::default()),
+        },
+    )
 }
 
 /// Resolve placeholders in a request target (path + query) for OPA evaluation.
 ///
 /// Returns the resolved target (real secrets, for upstream) and a redacted
 /// version (`[CREDENTIAL]` in place of secrets, for OPA input and logs).
-// `resolver` and `resolved` are intentionally distinct nouns; see comment at
-// `rewrite_request_line`.
+// `resolver` and `resolved` are intentionally distinct nouns.
 #[allow(clippy::similar_names)]
 pub fn rewrite_target_for_eval(
     target: &str,
@@ -1740,6 +1777,7 @@ pub fn rewrite_target_for_eval(
         return Ok(RewriteTargetResult {
             resolved: target.to_string(),
             redacted: target.to_string(),
+            substitutions: CredentialSubstitutions::default(),
         });
     }
 
@@ -1748,16 +1786,24 @@ pub fn rewrite_target_for_eval(
         None => (target, None),
     };
 
+    let mut substitutions = CredentialSubstitutions::default();
+
     // Rewrite path
     let (resolved_path, redacted_path) = match rewrite_uri_path(path, resolver)? {
-        Some((resolved, redacted)) => (resolved, redacted),
+        Some((resolved, redacted)) => {
+            substitutions.path = true;
+            (resolved, redacted)
+        }
         None => (path.to_string(), path.to_string()),
     };
 
     // Rewrite query
     let (resolved_query, redacted_query) = match query {
         Some(q) => match rewrite_uri_query_params(q, resolver)? {
-            Some((resolved, redacted)) => (Some(resolved), Some(redacted)),
+            Some((resolved, redacted)) => {
+                substitutions.query = true;
+                (Some(resolved), Some(redacted))
+            }
             None => (Some(q.to_string()), Some(q.to_string())),
         },
         None => (None, None),
@@ -1772,7 +1818,11 @@ pub fn rewrite_target_for_eval(
         None => redacted_path,
     };
 
-    Ok(RewriteTargetResult { resolved, redacted })
+    Ok(RewriteTargetResult {
+        resolved,
+        redacted,
+        substitutions,
+    })
 }
 
 /// Produce the policy/logging representation of a request target without
@@ -2746,6 +2796,104 @@ mod tests {
         assert!(rewritten.contains("Host: registry.example.com\r\n"));
         assert!(rewritten.contains("Accept: application/json\r\n"));
         assert!(!rewritten.contains("openshell:resolve:env:"));
+    }
+
+    // === Substitution reports ===
+
+    fn substitution_resolver() -> (HashMap<String, String>, SecretResolver) {
+        let (child_env, resolver) = SecretResolver::from_provider_env(
+            [
+                ("TOKEN".to_string(), "path-secret".to_string()),
+                ("KEY".to_string(), "query-secret".to_string()),
+                ("API_KEY".to_string(), "header-secret".to_string()),
+                ("PASS".to_string(), "basic-secret".to_string()),
+            ]
+            .into_iter()
+            .collect(),
+        );
+        let resolver = resolver.expect("resolver").with_placements(HashMap::from([
+            (
+                "TOKEN".into(),
+                CredentialPlacement::PathTemplate("/bot{credential}/x".into()),
+            ),
+            ("KEY".into(), CredentialPlacement::QueryParam("key".into())),
+            (
+                "API_KEY".into(),
+                CredentialPlacement::Header("X-Api-Key".into()),
+            ),
+        ]));
+        (child_env, resolver)
+    }
+
+    #[test]
+    fn header_block_reports_each_substituted_placement() {
+        let (env, resolver) = substitution_resolver();
+        let basic = base64::engine::general_purpose::STANDARD.encode(format!("u:{}", env["PASS"]));
+        let raw = format!(
+            "GET /bot{}/x?key={} HTTP/1.1\r\nX-Api-Key: {}\r\nAuthorization: Basic {basic}\r\n\r\n",
+            env["TOKEN"], env["KEY"], env["API_KEY"],
+        );
+
+        let result = rewrite_http_header_block(raw.as_bytes(), Some(&resolver)).unwrap();
+
+        assert_eq!(
+            result.substitutions,
+            CredentialSubstitutions {
+                path: true,
+                query: true,
+                header: true,
+                basic: true,
+            }
+        );
+    }
+
+    #[test]
+    fn header_block_without_placeholders_reports_nothing() {
+        let (_, resolver) = substitution_resolver();
+        let raw = b"GET /x?key=plain HTTP/1.1\r\nAuthorization: Bearer plain\r\n\r\n";
+
+        let result = rewrite_http_header_block(raw, Some(&resolver)).unwrap();
+
+        assert!(result.substitutions.is_empty());
+        let result = rewrite_http_header_block(raw, None).unwrap();
+        assert!(result.substitutions.is_empty());
+    }
+
+    #[test]
+    fn header_line_reports_basic_separately_from_plain_header() {
+        let (env, resolver) = substitution_resolver();
+        let basic = base64::engine::general_purpose::STANDARD.encode(format!("u:{}", env["PASS"]));
+
+        let (_, plain) = rewrite_header_line_reported(
+            &format!("X-Api-Key: Bearer {}", env["API_KEY"]),
+            &resolver,
+        )
+        .unwrap();
+        let (_, encoded) =
+            rewrite_header_line_reported(&format!("Authorization: Basic {basic}"), &resolver)
+                .unwrap();
+        let (_, untouched) = rewrite_header_line_reported("Accept: */*", &resolver).unwrap();
+
+        assert!(plain.header && !plain.basic);
+        assert!(encoded.basic && !encoded.header);
+        assert!(untouched.is_empty());
+    }
+
+    #[test]
+    fn target_rewrite_reports_path_and_query() {
+        let (env, resolver) = substitution_resolver();
+
+        let both = rewrite_target_for_eval(
+            &format!("/bot{}/x?key={}", env["TOKEN"], env["KEY"]),
+            &resolver,
+        )
+        .unwrap();
+        let query = rewrite_target_for_eval(&format!("/x?key={}", env["KEY"]), &resolver).unwrap();
+        let none = rewrite_target_for_eval("/x?key=plain", &resolver).unwrap();
+
+        assert!(both.substitutions.path && both.substitutions.query);
+        assert!(!query.substitutions.path && query.substitutions.query);
+        assert!(none.substitutions.is_empty());
     }
 
     // === Percent encoding tests (absorbed from PR #631) ===

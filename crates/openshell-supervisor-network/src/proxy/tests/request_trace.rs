@@ -18,6 +18,8 @@ enum Outcome {
     MalformedQueryPolicyDenied,
     AuditDenied,
     UnresolvedCredential,
+    UnboundCredential,
+    InjectedCredential,
     UpstreamClosed,
 }
 
@@ -338,15 +340,27 @@ async fn forward_case(ip: Ipv4Addr, outcome: Outcome, sampler: Option<Sampler>) 
         outcome,
         Outcome::PolicyDenied | Outcome::MalformedQueryPolicyDenied
     );
-    let credential_failure = matches!(outcome, Outcome::UnresolvedCredential);
-    let secret_resolver = credential_failure.then(|| {
-        let (_, resolver) = SecretResolver::from_provider_env(
-            [("OTHER_KEY".into(), "inert-test-value".into())]
+    let credential_failure = matches!(
+        outcome,
+        Outcome::UnresolvedCredential | Outcome::UnboundCredential
+    );
+    let credential_injected = matches!(outcome, Outcome::InjectedCredential);
+    let (credential_env, secret_resolver) = if matches!(
+        outcome,
+        Outcome::UnresolvedCredential | Outcome::InjectedCredential
+    ) {
+        let (env, resolver) = SecretResolver::from_provider_env(
+            [("API_KEY".into(), "injected-test-value".into())]
                 .into_iter()
                 .collect(),
         );
-        Arc::new(resolver.expect("test credential resolver"))
-    });
+        (
+            env,
+            Some(Arc::new(resolver.expect("test credential resolver"))),
+        )
+    } else {
+        (std::collections::HashMap::new(), None)
+    };
     let mode = if matches!(outcome, Outcome::AuditDenied) {
         "audit"
     } else {
@@ -403,9 +417,11 @@ network_policies:
     };
     let target = format!("http://{ip}:{port}{path}?{query}");
     let credential_header = if credential_failure {
-        "Authorization: Bearer openshell:resolve:env:MISSING\r\n"
+        "Authorization: Bearer openshell:resolve:env:MISSING\r\n".to_string()
+    } else if credential_injected {
+        format!("Authorization: Bearer {}\r\n", credential_env["API_KEY"])
     } else {
-        ""
+        String::new()
     };
     let request = format!(
         "GET {target} HTTP/1.1\r\nHost: {ip}:{port}\r\ntraceparent: 00-{WORKLOAD_TRACE_ID}-{WORKLOAD_SPAN_ID}-01\r\ntracestate: vendor=SENTINEL-VENDOR\r\nx-openshell-request-id: forged-receipt\r\n{credential_header}Connection: close\r\n\r\n"
@@ -463,6 +479,11 @@ network_policies:
                             .starts_with(&format!("GET {path}?token=SENTINEL-QUERY HTTP/1.1\r\n"))
                     );
                     assert!(!String::from_utf8_lossy(&bytes).contains("forged-receipt"));
+                    assert_eq!(
+                        String::from_utf8_lossy(&bytes)
+                            .contains("Authorization: Bearer injected-test-value\r\n"),
+                        credential_injected
+                    );
                     if !matches!(outcome, Outcome::UpstreamClosed) {
                         upstream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok").await.unwrap();
                     }
@@ -507,7 +528,11 @@ network_policies:
     let decision = match outcome {
         Outcome::PolicyDenied | Outcome::MalformedQueryPolicyDenied => "deny",
         Outcome::AuditDenied => "audit",
-        Outcome::Allowed | Outcome::UnresolvedCredential | Outcome::UpstreamClosed => "allow",
+        Outcome::Allowed
+        | Outcome::UnresolvedCredential
+        | Outcome::UnboundCredential
+        | Outcome::InjectedCredential
+        | Outcome::UpstreamClosed => "allow",
     };
     assert!(
         record["message"]
@@ -653,7 +678,9 @@ network_policies:
             matches!(root.status, opentelemetry::trace::Status::Error { .. }),
             matches!(
                 outcome,
-                Outcome::UpstreamClosed | Outcome::UnresolvedCredential
+                Outcome::UpstreamClosed
+                    | Outcome::UnresolvedCredential
+                    | Outcome::UnboundCredential
             ),
             "a policy refusal is an outcome, not an operational tracing failure"
         );
@@ -676,8 +703,34 @@ network_policies:
                 span_attribute(preparation, "openshell.request.failure_reason")
                     .unwrap()
                     .as_str(),
-                "credential_resolution_refused",
+                "credential_resolution_failed",
             );
+            assert_eq!(
+                span_attribute(preparation, "openshell.credential.preparation")
+                    .unwrap()
+                    .as_str(),
+                "failed",
+            );
+            assert!(span_attribute(preparation, "openshell.credential.mechanism").is_none());
+        }
+        if credential_injected {
+            let preparation = stages
+                .iter()
+                .find(|span| span.name == "openshell.credential.prepare")
+                .expect("credential preparation stage");
+            assert_eq!(preparation.status, opentelemetry::trace::Status::Ok);
+            for (name, value) in [
+                ("openshell.credential.preparation", "prepared"),
+                ("openshell.credential.mechanism", "static"),
+                ("openshell.credential.placement", "header"),
+            ] {
+                assert_eq!(
+                    span_attribute(preparation, name).unwrap().as_str(),
+                    value,
+                    "{name}"
+                );
+            }
+            assert!(!format!("{spans:?}").contains("injected-test-value"));
         }
         assert!(
             stages
@@ -699,6 +752,8 @@ async fn inspected_forward_traces_all_outcomes_without_sampling_or_export_depend
         Outcome::PolicyDenied,
         Outcome::AuditDenied,
         Outcome::UnresolvedCredential,
+        Outcome::UnboundCredential,
+        Outcome::InjectedCredential,
         Outcome::UpstreamClosed,
     ] {
         for sampler in [Some(Sampler::AlwaysOn), Some(Sampler::AlwaysOff), None] {

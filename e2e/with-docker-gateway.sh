@@ -119,8 +119,6 @@ DOCKER_NETWORK_NAME=""
 DOCKER_NETWORK_CONNECTED_CONTAINER=""
 DOCKER_NETWORK_MANAGED=0
 GPU_MODE="${OPENSHELL_E2E_DOCKER_GPU:-0}"
-OIDC_MODE="${OPENSHELL_E2E_OIDC_GATEWAY:-0}"
-OIDC_ISSUER="${OPENSHELL_E2E_OIDC_ISSUER:-}"
 ADDITIONAL_CA_MODE="${OPENSHELL_E2E_ADDITIONAL_CA:-0}"
 ADDITIONAL_CA_SERVER_PID=""
 ADDITIONAL_CA_SERVER_LOG="${WORKDIR}/additional-ca-server.log"
@@ -135,11 +133,6 @@ esac
 
 if [ "${IMAGE_UPDATES_MODE}" = "1" ] && [ -n "${OPENSHELL_GATEWAY_ENDPOINT:-}" ]; then
   echo "ERROR: Docker image-update qualification requires a new gateway owned by this wrapper." >&2
-  exit 2
-fi
-
-if [ "${OIDC_MODE}" = "1" ] && [ -z "${OIDC_ISSUER}" ]; then
-  echo "ERROR: OPENSHELL_E2E_OIDC_ISSUER is required when OPENSHELL_E2E_OIDC_GATEWAY=1" >&2
   exit 2
 fi
 
@@ -639,11 +632,9 @@ GATEWAY_CONFIG="${STATE_DIR}/gateway.toml"
   fi
   printf 'guest_tls_ca = %s\n'         "$(toml_string "${PKI_DIR}/ca.crt")"
   e2e_write_gateway_jwt_config "${JWT_DIR}" "openshell-e2e-docker-${HOST_PORT}"
-  if [ "${OIDC_MODE}" != "1" ]; then
-    e2e_write_gateway_mtls_auth_config
-    if [ -n "${OPENSHELL_OIDC_ISSUER:-}" ]; then
-      e2e_write_gateway_oidc_config "${OPENSHELL_OIDC_ISSUER}"
-    fi
+  e2e_write_gateway_mtls_auth_config
+  if [ -n "${OPENSHELL_OIDC_ISSUER:-}" ]; then
+    e2e_write_gateway_oidc_config "${OPENSHELL_OIDC_ISSUER}"
   fi
   if [ "${ADDITIONAL_CA_MODE}" = "1" ]; then
     printf '[openshell.supervisor.network]\n'
@@ -683,24 +674,8 @@ GATEWAY_ARGS=(
   # edge_tunnel_e2e exercises the opt-in WebSocket tunnel.
   --enable-websocket-tunnel true
   --db-url "sqlite:${STATE_DIR}/gateway.db?mode=rwc"
+  --tls-client-ca "${PKI_DIR}/ca.crt"
 )
-
-if [ "${OIDC_MODE}" = "1" ]; then
-  GATEWAY_ARGS+=(
-    --oidc-issuer "${OIDC_ISSUER}"
-    --oidc-audience openshell-cli
-    --oidc-scopes-claim scope
-  )
-  case "${OIDC_ISSUER}" in
-    http://127.*|http://\[::1\]*)
-      GATEWAY_ARGS+=(--oidc-dangerously-allow-insecure-http true)
-      ;;
-  esac
-else
-  GATEWAY_ARGS+=(
-    --tls-client-ca "${PKI_DIR}/ca.crt"
-  )
-fi
 
 e2e_write_gateway_args_file "${GATEWAY_ARGS_FILE}" "${GATEWAY_ARGS[@]}"
 e2e_export_gateway_restart_metadata \
@@ -715,22 +690,18 @@ printf '%s\n' "${GATEWAY_PID}" >"${GATEWAY_PID_FILE}"
 
 GATEWAY_NAME="openshell-e2e-docker-${HOST_PORT}"
 CLI_GATEWAY_ENDPOINT="https://127.0.0.1:${HOST_PORT}"
-if [ "${OIDC_MODE}" = "1" ]; then
-  export OPENSHELL_E2E_OIDC_GATEWAY_ENDPOINT="${CLI_GATEWAY_ENDPOINT}"
-else
-  e2e_register_mtls_gateway \
-    "${XDG_CONFIG_HOME}" \
-    "${GATEWAY_NAME}" \
-    "${CLI_GATEWAY_ENDPOINT}" \
-    "${HOST_PORT}" \
-    "${PKI_DIR}" \
-    "${OPENSHELL_OIDC_ISSUER:-}"
-fi
+e2e_register_mtls_gateway \
+  "${XDG_CONFIG_HOME}" \
+  "${GATEWAY_NAME}" \
+  "${CLI_GATEWAY_ENDPOINT}" \
+  "${HOST_PORT}" \
+  "${PKI_DIR}" \
+  "${OPENSHELL_OIDC_ISSUER:-}"
 
 export OPENSHELL_GATEWAY="${GATEWAY_NAME}"
 export OPENSHELL_PROVISION_TIMEOUT="${OPENSHELL_PROVISION_TIMEOUT:-180}"
 
-if [ "${OIDC_MODE}" = "1" ] || [ -n "${OPENSHELL_OIDC_ISSUER:-}" ]; then
+if [ -n "${OPENSHELL_OIDC_ISSUER:-}" ]; then
   export OPENSHELL_E2E_OIDC=1
   export OPENSHELL_E2E_OIDC_SCOPES=1
 fi
@@ -755,22 +726,7 @@ if [ "${elapsed}" -ge "${timeout}" ]; then
   exit 1
 fi
 
-# Seed the example profiles the provider tests rely on. The mTLS lanes already
-# have a registered gateway identity; the OIDC lanes deliberately skip
-# registration and have no token yet, so establish an administrator session
-# first rather than importing unauthenticated.
-if [ "${OIDC_MODE}" = "1" ]; then
-  e2e_register_oidc_admin_session \
-    "${XDG_CONFIG_HOME}" \
-    "${GATEWAY_NAME}" \
-    "${CLI_GATEWAY_ENDPOINT}" \
-    "${HOST_PORT}" \
-    "${OIDC_ISSUER}" \
-    "${OPENSHELL_E2E_OIDC_USERNAME:-admin@test}" \
-    "${OPENSHELL_E2E_OIDC_PASSWORD:-admin}" \
-    "${PKI_DIR}" \
-    "${CLI_BIN}" || exit 1
-fi
+# Seed the example profiles the provider tests rely on.
 e2e_import_example_provider_profiles "${CLI_BIN}" "${ROOT}" || exit 1
 
 echo "Running e2e command against ${CLI_GATEWAY_ENDPOINT}: $*"

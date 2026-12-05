@@ -15,11 +15,22 @@ Load this skill from `.agents/agents/gator/skills/gator-gate/SKILL.md`, or its [
 
 ## Prerequisites
 
-- The `gh` CLI must be able to call GitHub APIs (`gh api user --jq '.login'`)
+- The `gh` CLI must be able to call GitHub APIs (`gh api repos/ai-openshell/openshell --jq .full_name`)
 - You must be in the OpenShell repository root
 - GitHub write permissions are required to apply labels, comment, close issues/PRs, or approve workflow runs
 
-Do not use `gh auth status` as the authentication health check inside provider-backed sandboxes. Scoped provider tokens may be exposed as `openshell:resolve:env:*` placeholders and `gh auth status` probes endpoints outside the gator policy, causing false "token is invalid" reports even when allowed `gh api` and `gh pr` calls succeed. Use `gh api user --jq '.login'` and a repo-scoped probe instead.
+Do not use `gh auth status` as the authentication health check inside provider-backed sandboxes. Scoped provider tokens may be exposed as `openshell:resolve:env:*` placeholders and `gh auth status` probes endpoints outside the gator policy, causing false "token is invalid" reports even when allowed `gh api` and `gh pr` calls succeed. Use a repo-scoped probe instead, plus `gh api user --jq '.login'` when Gator runs as a user.
+
+### GitHub identity
+
+The sandbox prompt names Gator's GitHub identity:
+
+- `user`: Gator acts as the operator's GitHub account. `gh api user` returns
+  that login.
+- `app`: Gator acts as the `gator-review-bot` GitHub App installation and posts
+  as `gator-review-bot[bot]`. Installation tokens cannot call `gh api user`;
+  do not use it. The token covers only `ai-openshell/openshell`, so private
+  advisory forks need a `user` launch.
 
 Use REST-backed `gh api` for GitHub write actions inside gator sandboxes. Do not rely on `gh issue edit`, `gh pr edit`, or other high-level write commands when a REST path is available, because some of them use GraphQL mutations and gator policy allows GraphQL reads only. Do not fall back to `curl` for credentialed GitHub writes unless the active provider policy explicitly allows the `curl` binary for the same scoped endpoint. Preferred write shapes:
 
@@ -32,13 +43,13 @@ gh api --method DELETE repos/ai-openshell/openshell/issues/<number>/labels/gator
 
 If a required GitHub REST read or write fails with `EOF`, `Empty reply from server`, or a sandbox `NET:FAIL` after the current policy shows the endpoint was allowed, treat it as a transient transport or provider failure. Do not convert the PR or issue to `gator:blocked`, do not report it as a rate-limit/auth failure, and do not keep probing optional endpoints such as `/rate_limit`. In supervised watch mode, finish with `OPENSHELL_AGENT_RESULT {"status":"transient_failure","next_poll_seconds":120,"reason":"github_transport_eof","notes":"GitHub transport failed after policy allowed the request. The supervisor should retry without changing the PR state."}` so the supervisor retries soon.
 
-If the `principal-engineer-reviewer` sub-agent fails before producing usable review output, treat that as transient gator infrastructure failure, not as a PR blocker. This includes Codex auth or token-refresh failures, model transport failures, sub-agent command failures, empty reviewer output, malformed reviewer output, and sandbox policy denials that only affect the sub-agent harness. Do not post a marked gator comment or PR review, do not apply `gator:blocked`, and do not consume the one-disposition-per-head-SHA slot. In supervised watch mode, finish with `OPENSHELL_AGENT_RESULT {"status":"transient_failure","next_poll_seconds":120,"reason":"reviewer_subagent_failed","notes":"The reviewer did not produce usable feedback, so no PR state was changed. The supervisor should retry the review."}` so the supervisor retries after the operator or provider issue clears.
+If the reviewer (the `principal-engineer-reviewer` sub-agent or the review team) fails before producing usable review output, treat that as transient gator infrastructure failure, not as a PR blocker. This includes Codex auth or token-refresh failures, model transport failures, sub-agent command failures, empty reviewer output, malformed reviewer output, and sandbox policy denials that only affect the sub-agent harness. Do not post a marked gator comment or PR review, do not apply `gator:blocked`, and do not consume the one-disposition-per-head-SHA slot. In supervised watch mode, finish with `OPENSHELL_AGENT_RESULT {"status":"transient_failure","next_poll_seconds":120,"reason":"reviewer_subagent_failed","notes":"The reviewer did not produce usable feedback, so no PR state was changed. The supervisor should retry the review."}` so the supervisor retries after the operator or provider issue clears.
 
 ## Authority Rules
 
 - Do not push commits to a contributor's PR branch by default.
 - You may push changes only when explicitly instructed by a GitHub comment from a maintainer or by a direct operator prompt.
-- Do not approve workflow runs unless the operator explicitly authorized workflow approval and the current GitHub user has repository write, maintain, or admin permission. Workflow approval is not PR approval; never approve or merge a PR without separate operator authorization.
+- Do not approve workflow runs unless the operator explicitly authorized workflow approval and Gator has repository write, maintain, or admin permission (as `user`) or the installation's actions permission (as `app`). Approve PRs only as the App at Step 11. Never merge from the sandbox.
 - Code review is code-only. Do not run pre-commit, unit tests, or E2E locally as part of the initial PR review unless explicitly instructed.
 - Surface security-related findings introduced or newly exposed by an unmerged
   PR in that PR's normal review, using the same evidence, severity, and blocker
@@ -64,6 +75,8 @@ gh api orgs/ai-openshell/teams/maintainers/members --jq '.[].login'
 ```
 
 If a permission or team-membership query fails due to API access, fall back to CODEOWNERS and repository permission where possible. If authority cannot be verified, do not perform maintainer-only actions.
+
+With the `app` identity, `gh api user` fails because Gator has no user login. Use these checks only for other actors, such as commenters and PR authors. Gator's own access then comes from the app installation's permissions, which GitHub enforces.
 
 ## Comment Marker
 
@@ -93,7 +106,7 @@ Incorporate third-party feedback only when the PR author or a maintainer explici
 
 When you incorporate trusted author or maintainer feedback, acknowledge the person plainly and specifically. Name the actor, briefly paraphrase their point, and explain what you checked or how it changed the disposition. Keep the tone direct, helpful, and conversational rather than bureaucratic. Good examples: "Thanks @alice, I checked the clippy concern you raised and adjusted the remaining request accordingly" or "@bob's note about the failing E2E run is now resolved by the latest run." Do not thank, mention, or summarize ignored third-party commentary unless a trusted actor explicitly acknowledged it.
 
-The one-comment-per-head-SHA rule is stronger than the human response disposition rule. If the current head SHA already has a marked gator comment or PR review, do not post a same-SHA human response disposition unless a maintainer explicitly asks for a same-SHA public response.
+The one-disposition-per-head rule applies to the active GitHub identity. If that identity already posted a marked disposition for the current head, post a same-head response only when a maintainer explicitly requests it.
 
 When a trusted human response claims that requested changes were made, re-check the latest head and publicly disposition the response in a new marked comment only when no marked gator comment/review exists for that head SHA:
 
@@ -101,25 +114,29 @@ When a trusted human response claims that requested changes were made, re-check 
 - If the response does not resolve the feedback, explicitly acknowledge the response and list what remains unresolved.
 - If the response is ambiguous, ask the minimal clarifying question and keep the appropriate waiting state.
 
-The disposition must mention the relevant trusted human response by author or timestamp when useful, include the current head SHA for PRs, and explain the next expected action. Do not edit the canonical gator comment for this disposition; continue the thread with a new comment only when the current head SHA does not already have a marked gator disposition.
+The disposition must mention the relevant trusted human response by author or timestamp when useful, include the current head SHA for PRs, and explain the next expected action. Do not edit the canonical gator comment to respond to new activity.
 
-If the current head SHA already has a marked gator disposition and the same-SHA rule prevents a public response, still inspect the trusted response internally. The cycle summary and `OPENSHELL_AGENT_RESULT` reason should say that a trusted author or maintainer response was seen and whether it appears to require a new commit, maintainer override, or no action. Do not describe the response as third-party when the actor is the PR author or a verified maintainer.
+If the same-head rule prevents a public response, still inspect the trusted response internally. The cycle summary and `OPENSHELL_AGENT_RESULT` reason should say that a trusted author or maintainer response was seen and whether it appears to require a new commit, maintainer override, or no action. Do not describe the response as third-party when the actor is the PR author or a verified maintainer.
 
 ### Durable review dispositions
 
-Every prior Gator finding is a durable review disposition across later head
-SHAs. A new commit permits a delta review; it does not erase trusted feedback
-history or reopen the unchanged PR.
+Keep the same GitHub identity for the life of a watcher. Review history,
+findings, and the review budget belong to that identity across pushes and
+restarts. A new commit permits a delta review. If the active identity has
+never reviewed the PR, start with a full review even if the PR already has a
+`gator:*` label. Consider feedback from other identities under the ordinary
+PR feedback rules.
 
 Before every fresh reviewer run, collect Gator review summaries, general
 findings, issue-comment dispositions, inline review threads, replies, resolution
-state, resolver, stable finding IDs, and review-head context:
+state, viewer resolution permission, resolver, stable finding IDs, and
+review-head context:
 
 ```bash
 review-feedback-ledger ai-openshell openshell <pr-number> \
   > /tmp/gator-review-feedback-ledger.json
 jq -e '
-  .schema_version == 4 and
+  .schema_version == 5 and
   (.dispositions | type == "array") and
   (.threads | type == "array") and
   (.review_scope.mode |
@@ -130,6 +147,8 @@ jq -e '
 
 Treat the ledger as required reviewer input, not optional background:
 
+- Before invoking the reviewer, check for a same-head
+  `review_thread_resolution_required` result as described below.
 - Verify whether the PR author, resolver, or replying actor is trusted under the rules above.
 - Treat `review_scope.mode` and `previous_reviewed_sha` as authoritative. Use
   `initial` for a complete PR review, `follow_up` for an unresolved-feedback
@@ -151,12 +170,17 @@ Treat the ledger as required reviewer input, not optional background:
   findings.
 - Carry every still-open finding forward as an existing obligation. Do not post
   a new thread or semantically equivalent general finding for it.
+- The ledger includes inline threads whose first comment has the Gator marker
+  and was authored by the active GitHub identity. Leave other threads to their
+  reviewers.
 - A Gator thread resolved by a verified maintainer is addressed. If the resolver is only the PR author, inspect the trusted reply and latest diff to decide whether the finding was fixed; resolution alone does not grant a non-maintainer author waiver authority.
 - When a later commit demonstrably fixes an open inline Gator finding, resolve
   that Gator-owned GitHub review thread as part of the same reconciliation
-  cycle. Also resolve it after a verified maintainer explicitly waives the
-  finding. Do not resolve a thread merely because it is outdated, the author
-  says it is fixed, or a new review omits it.
+  cycle. A finding is fixed only when the reviewer's `fix_checks` verdict for
+  it is `fixed`; see `references/review-findings-schema.md`. Also resolve it
+  after a verified maintainer explicitly waives the finding. Do not resolve a
+  thread merely because it is outdated, the author says it is fixed, or a new
+  review omits it.
 - Preserve a verified maintainer's reply as the rationale. An explicit rejection such as "invalid", "intentional", "fine as implemented", or "won't fix" is a waiver, not an unanswered request.
 - An unresolved thread with an explicit verified-maintainer waiver is also waived. A non-maintainer author's disagreement remains context for review but does not override a maintainer-required change.
 - Preserve each `GATOR-<origin-sha-prefix>-<ordinal>` finding ID across later
@@ -175,9 +199,11 @@ Treat the ledger as required reviewer input, not optional background:
 
 After checking the new diff and trusted replies, partition every open ledger
 finding into still-open, fixed by the current head, or explicitly waived by a
-verified maintainer. Before posting the current-head disposition or advancing
-out of review, resolve each fixed or waived inline Gator thread by stable
-finding ID:
+verified maintainer. Treat a finding as fixed only when its `fix_checks`
+verdict is `fixed`; `not_fixed`, `regressed`, and `unclear` keep it open, and a
+`regressed` fix is also a new finding. Before posting the current-head
+disposition or advancing out of review, resolve each fixed or waived inline
+Gator thread by stable finding ID:
 
 ```bash
 resolve-gator-review-threads \
@@ -185,18 +211,35 @@ resolve-gator-review-threads \
   GATOR-<origin-sha-prefix>-<ordinal> [...]
 ```
 
-The resolver accepts only exact threads from the feedback ledger whose first
-comment carries the Gator marker. Never resolve a human-owned review thread, a
+The resolver accepts only exact threads from a feedback ledger that verifies
+the first comment's author. Never resolve an unrelated review thread, a
 still-open finding, or a thread whose disposition is ambiguous. General
 findings and issue comments have no review thread to resolve; retain their
 durable disposition in the ledger.
 
+In App mode, use the resolver even if the ledger reports
+`viewer_can_resolve: false`; GitHub's mutation response determines whether
+the installation can resolve the thread.
+
 Thread resolution is required housekeeping for an addressed inline finding,
 not a new review disposition, and does not consume the one-disposition-per-head
-SHA slot. If GitHub does not confirm every requested resolution, do not advance
-the Gator state or post the follow-up disposition. Return
+SHA slot. If the resolver exits 3, GitHub requires a permitted user to close
+a thread. Keep `gator:in-review` and do not post a follow-up disposition.
+Return `status: blocked` with `reason: review_thread_resolution_required`,
+`next_poll_seconds: 900`, and fields `pr_number`, `head_sha`, and
+`finding_ids` identifying the denied resolutions. In `notes`, link or name
+the threads a maintainer needs to resolve.
+
+On later cycles, check the most recent matching resolution block in
+`/sandbox/.openshell-agent/history.jsonl` before invoking the reviewer. If
+the PR head is unchanged and a listed thread is still open and cannot be
+resolved by the current identity, repeat the blocked result without rerunning
+the reviewer or retrying the mutation. Resume reconciliation once a permitted
+user resolves those threads, the permission changes, or the head changes.
+
+If GitHub does not confirm every requested resolution for any other reason,
+keep the current state and retry reconciliation later. Return
 `OPENSHELL_AGENT_RESULT {"status":"transient_failure","next_poll_seconds":120,"reason":"review_thread_resolution_failed","notes":"GitHub did not confirm every requested Gator thread resolution. Retry reconciliation before advancing the PR state."}`
-and retry the reconciliation later.
 
 ## Labels
 
@@ -258,7 +301,7 @@ For a PR-only input, derive linked issues from `closingIssuesReferences`, PR bod
 Before discovering work, define the invocation target selector and keep every later query within that selector.
 
 - Explicit issue or PR numbers: process only those items, even if a PR is closed or merged.
-- "My PRs" or similar operator-owned requests: resolve the current GitHub user with `gh api user --jq '.login'` and process only PRs authored by that login.
+- "My PRs" or similar operator-owned requests: resolve the current GitHub user with `gh api user --jq '.login'` and process only PRs authored by that login. With the `app` identity there is no operator login; ask the operator to name the author instead.
 - "All active PRs", "all gator-labeled PRs", or repo-wide requests: process across authors only when the operator explicitly asks for repo-wide scope. For write actions across authors, verify maintainer authority first.
 - No-number requests that mention untriaged issues: process only the issue set implied by the request, such as open issues with `state:triage-needed`.
 
@@ -319,8 +362,8 @@ gator:in-review
   -> gator:blocked           draft, DCO, merge conflict, or authority blocker
 
 gator:watch-pipeline
-  -> gator:approval-needed   required checks are green and maintainer approval is missing
-  -> gator:merge-ready       required checks are green and maintainer approval is present
+  -> gator:approval-needed   required CI is green and an approval requirement is unmet
+  -> gator:merge-ready       required CI and approval requirements are satisfied
   -> gator:in-review         new review feedback or code changes need attention
   -> gator:follow-up-needed  author action needed for failures
   -> gator:blocked           process blocker prevents test execution
@@ -669,11 +712,12 @@ Keep reviews proportional, scope-bound, and convergent:
 ### Convergence and scope-growth checkpoint
 
 After three finding-bearing rounds, the autonomous Warning budget is
-exhausted. Set `review_scope.mode` to `critical_only`, stop posting new
-Warnings, and inspect the latest author-only delta solely for a newly introduced
-Critical security, data-loss, or correctness defect. Review-budget exhaustion
-alone is not a process blocker and must not prevent required tests from
-starting.
+exhausted. Set `review_scope.mode` to `critical_only` and stop posting new
+Warnings. Still review the latest author-only delta for newly introduced
+Critical and Warning defects. The validator marks supported Warnings in this
+mode as `held`; post only blocking Criticals. Review-budget
+exhaustion alone is not a process blocker and must not prevent required tests
+from starting.
 
 After the critical-only review, separately determine whether a maintainer
 decision is actually required. Set `maintainer_decision_required` in the
@@ -683,8 +727,8 @@ internal cycle summary to true only when at least one of these applies:
 - Remediation introduced scope growth that crosses a linked issue or RFC
   non-goal, adds a new subsystem, or expands the public configuration or policy
   surface.
-- Gator has a specific proposed Warning that it may post only if a maintainer
-  explicitly authorizes another autonomous Warning-bearing round.
+- The critical-only review held a Warning, which Gator may post only if a
+  maintainer explicitly authorizes another autonomous Warning-bearing round.
 
 When a maintainer decision is required, summarize the relevant root causes,
 dispositions, and scope growth; request only the concrete choice that is still
@@ -693,11 +737,12 @@ needed; and move to `gator:blocked` with reason
 not apply to the PR.
 
 When all prior findings are resolved or waived, no qualifying scope growth
-exists, and no new Critical was found, set `maintainer_decision_required` to
-false and continue directly to the E2E/test-label decision. Move to
+exists, and there are no held Warnings or new Criticals, set
+`maintainer_decision_required` to false and continue to the E2E/test-label
+decision. Move to
 `gator:watch-pipeline` only after the required workflows are confirmed queued,
-running, or complete. Do not move to `gator:approval-needed` until every
-required check is green.
+running, or complete. Do not move to `gator:approval-needed` until required CI
+is green; evaluate the maintainer approval check at the handoff.
 
 A newly introduced Critical does not require a convergence decision. Post the
 Critical with its complete evidence contract and keep the PR in
@@ -733,12 +778,11 @@ Do not post them as author criticism.
 Before running the reviewer or posting any marked gator comment/review, build
 and validate the feedback ledger. If its review mode is `already_reviewed`, do
 not run the reviewer. If its mode is `critical_only`, follow the review-budget
-rules above. Also check whether gator has already posted for the
-current PR head SHA. Search existing issue comments and PR reviews for the gator
-marker and either `Head SHA: <sha>`, ``Head SHA: `<sha>` ``, or the current
-`headRefOid` anywhere in the body. Gator may post at most one marked public
-disposition for a given head SHA. A state-specific TTL nudge is separately
-rate-limited and is not a disposition. A process-only `## Blocked` report with
+rules above. Check the active identity's ledger for a marked issue comment or
+PR review with the current `headRefOid` before posting another disposition.
+Each identity may post at most one marked public disposition per head. A
+state-specific TTL nudge is separately rate-limited and is not a disposition.
+A process-only `## Blocked` report with
 `Review mode: initial; reviewer deferred for process blockers` and no findings
 does not consume the code-review slot. Preserve that report in the ledger, but
 once every process blocker clears, run the first code review on the same head
@@ -752,7 +796,7 @@ Gator payload version. Do not bypass guard exits 21 or 22. Return a transient
 `gator_write_guard_failed` result and investigate stale payload or GitHub
 transport state instead.
 
-If the current head SHA already has a marked gator code-review disposition:
+If the active identity already posted a marked code-review disposition for the current head:
 
 - Do not run the reviewer sub-agent again for that SHA.
 - Do not post another marked issue comment, `PR Review Status`, `Re-check After ... Update`, CI update, duplicate findings summary, or PR review for that SHA.
@@ -766,21 +810,30 @@ acceptance, and required workflow approval before proceeding. Mark process
 reports with the review-mode field only when no code review ran and no findings
 are being carried. Do not reinterpret an actual review as a process-only report.
 
-Apart from the deferred-process exception above, only run a fresh review or post another marked public disposition when the PR head SHA changes, a maintainer explicitly asks gator to re-review or publicly respond on the same SHA, the PR reaches terminal merged/closed cleanup, or the earlier gator attempt failed before posting any marked disposition. State-specific TTL nudges remain allowed on an unchanged SHA as described above. A prior marked comment that only says the reviewer sub-agent failed before producing review output is a legacy infrastructure-failure report, not a valid current-head review disposition; ignore it for same-SHA review suppression and run the reviewer again. A prior marked `## Blocked` comment whose only blocker was that the PR was draft is also not a valid code-review disposition after the PR becomes ready for review; ignore it for same-SHA review suppression and run the reviewer once.
+For the same identity, run a fresh review or post a new marked disposition when the PR head changes or a maintainer explicitly requests a re-review or public response. The deferred-process, terminal-cleanup, and TTL exceptions above still apply. Ignore legacy reports that only record a reviewer failure before usable output, or a draft blocker after the PR becomes ready for review.
 
 For PRs authored by `dependabot[bot]`, the primary gator responsibility is dependency-update validation, not normal feature review. Do a quick sanity check for suspicious changes outside expected dependency manifests or lockfiles, then ensure the full required test suite runs, including E2E, and watch for breakages caused by the update.
 
-Use the `principal-engineer-reviewer` sub-agent. Include:
+Use the reviewer the sandbox prompt selects: the `principal-engineer-reviewer`
+sub-agent for `single`, or the review team for `team`. The team runs the same
+generalist first. It may request scoped specialist consults within the
+operator's budget, to answer concrete questions or cover broad or sensitive
+changed surfaces. The runner combines the findings into one envelope.
+In both cases, include in `task.md`:
 
-- PR title, body, linked issues, labels, and files
+- PR title, body, linked issues, labels, files, and relevant PR feedback
 - The complete JSON from `/tmp/gator-review-feedback-ledger.json`
 - For `initial` mode, the full PR diff or enough chunked context to review every change
 - For `follow_up` mode, unresolved feedback plus the diff and affected-file
   context for `<previous_reviewed_sha>..HEAD`; include older code only when
   needed to understand that delta
+- For `follow_up` and `critical_only` modes, instruction to return a
+  `fix_checks` verdict for every unresolved Gator finding, treating each fix as
+  new code checked against the finding's invariant
 - For `critical_only` mode, the latest author-only delta and explicit
-  instruction to return only newly introduced Critical defects; the main Gator
-  process, not the reviewer, determines whether a maintainer decision is needed
+  instruction to return only newly introduced Critical and Warning defects; the
+  main Gator process, not the reviewer, determines whether a maintainer
+  decision is needed
 - An explicit instruction to carry open findings without duplicating them and
   to honor trusted resolved and waived findings across head SHAs
 - An explicit instruction to apply the pragmatic review calibration above
@@ -802,7 +855,13 @@ Use the `principal-engineer-reviewer` sub-agent. Include:
   `LEFT` for a deleted line), severity, finding ID, and concise comment body
 - Instruction not to rely on local test execution
 
-When running inside the `.agents/agents/gator` sandbox launcher, invoke the reviewer command specified in the sandbox prompt. Use `task.md` for the subagent input. Put the review feedback ledger, review mode, PR metadata, linked issue context, and mode-appropriate diff/file context in `task.md`. Require the reviewer to emit only the JSON envelope described in `references/review-findings-schema.md` to `review-findings.raw.json`, then run `validate-review-findings review-findings.raw.json > review-findings.json`. Only normalized entries with `blocking: true` may affect labels or public review comments. Missing evidence downgrades a proposed Critical or Warning to a non-blocking hypothesis; do not repair the reviewer output by guessing. The main gator process remains responsible for labels, comments, docs gates, and CI monitoring. Before posting, compare every proposed finding with all open, resolved, and waived ledger findings plus prior review summaries. Remove semantically equivalent findings unless the new diff reintroduces the defect or newly available evidence meets the Critical unchanged-code exception above. If the reviewer command exits nonzero or the saved reviewer output is absent, malformed, or fails envelope validation, stop the cycle with the `reviewer_subagent_failed` transient result described above without changing GitHub labels or posting a public disposition.
+When running inside the `.agents/agents/gator` sandbox launcher, invoke the reviewer command specified in the sandbox prompt. Use `task.md` for the subagent input. For the review team, save the mode-appropriate diff to `review.diff` (the full PR diff for `initial`, `<previous_reviewed_sha>..HEAD` otherwise); the runner uses it to scope any consult. Run `review-team --task task.md --ledger /tmp/gator-review-feedback-ledger.json --diff review.diff --out review-findings.raw.json`. Put the review feedback ledger, review mode, PR metadata, linked issue context, and mode-appropriate diff/file context in `task.md`. Require the reviewer to emit the JSON envelope described in `references/review-findings-schema.md` to `review-findings.raw.json`, then run:
+
+```bash
+validate-review-findings review-findings.raw.json /tmp/gator-review-feedback-ledger.json > review-findings.json
+```
+
+Only normalized entries with `blocking: true` may be posted as findings; handle held Warnings through the convergence checkpoint above. Missing evidence downgrades a proposed Critical or Warning to a non-blocking hypothesis; do not repair the reviewer output by guessing. The main gator process remains responsible for labels, comments, docs gates, and CI monitoring. Before posting, compare every proposed finding with all open, resolved, and waived ledger findings plus prior review summaries. Remove semantically equivalent findings unless the new diff reintroduces the defect or newly available evidence meets the Critical unchanged-code exception above. If the reviewer command or `review-team` exits nonzero or the saved reviewer output is absent, malformed, or fails envelope validation, stop the cycle with the `reviewer_subagent_failed` transient result described above without changing GitHub labels or posting a public disposition.
 
 Post findings using these rules:
 
@@ -852,6 +911,16 @@ Post findings using these rules:
   machine-readable blocked reason. Keep the canonical `Head SHA: <sha>` and
   `Gator payload: <version>` text intact inside the block so the write guard
   and feedback ledger can parse them.
+- In team mode, include the exact `- Specialist consults: <names or none>`
+  line in this block, including when the review has no findings. Generate it
+  from the runner's validated report, never from the requested consults:
+
+  ```bash
+  jq -er '.specialist_consults | if length == 0 then "none" else join(", ") end |
+    "- Specialist consults: \(.)"' review-findings.json
+  ```
+
+  Omit this line in single mode. The ledger reads it back on later rounds.
 - Do not hide an action a person must take. When blocked, approval-needed, or
   awaiting clarification, put one plain-language `Action required:` sentence
   in the visible summary. Keep the redundant state code and operational detail
@@ -911,8 +980,9 @@ unanswered. Ignore unacknowledged third-party comments and reviews. If the PR
 author has pushed commits and `review_scope.mode` is `follow_up`, review only
 the unresolved obligations plus `<previous_reviewed_sha>..HEAD`, carrying all
 other dispositions without duplicating them. Resolve the Gator-owned inline
-threads for obligations that the follow-up confirms are fixed or explicitly
-waived before posting the new-head disposition or advancing the label. If the
+threads for obligations whose `fix_checks` verdict is `fixed` or that a
+verified maintainer explicitly waived before posting the new-head disposition
+or advancing the label. If the
 author replied without pushing a new commit, do not re-review, repost findings,
 or post a same-SHA disposition; inspect the response internally and wait for a
 new commit or maintainer override. If CI changes state without a new commit, do
@@ -979,7 +1049,7 @@ When in `gator:watch-pipeline`, monitor PR checks and workflow runs.
 Use:
 
 ```bash
-gh pr checks <pr-number> --required
+gh pr checks <pr-number> --required --json name,bucket
 gh run list --branch <head-branch>
 ```
 
@@ -1001,9 +1071,12 @@ inform review findings, but their check status is not itself a blocker. If
 requiredness cannot be determined, report the lookup failure rather than treating
 every check as required.
 
-If required checks are pending, wait a reasonable interval and re-check.
+Evaluate `OpenShell / Maintainer Approval` separately at the approval handoff.
+It needs a review to pass, so a missing, pending, or failing result does not block
+test dispatch, CI monitoring, or submitting an App approval. All other
+required checks and selected suites must pass before moving to the handoff.
 
-If required checks fail:
+If required CI checks are pending, wait and re-check. If they fail:
 
 - Inspect failed logs with `gh run view <run-id> --log-failed`
 - Determine whether the failure is PR-caused, flaky, or infrastructure-related
@@ -1011,7 +1084,13 @@ If required checks fail:
 - If maintainer action is required, move to `gator:blocked`
 - If explicitly authorized to push fixes, make the minimal fix and continue watching
 
-When all required checks are green and no review feedback remains, inspect `reviewDecision` and trusted maintainer reviews. Move to `gator:merge-ready` if maintainer approval is present. Otherwise move to `gator:approval-needed`.
+Once CI is green and no review feedback remains, check the approval gate.
+Prefer the current-head `OpenShell / Maintainer Approval` result; if it is
+unavailable, recognize only verified human maintainer approval. A bot review
+or GitHub's aggregate `reviewDecision: APPROVED` alone is not proof that the
+maintainer gate passed. Move to `gator:merge-ready` only when any required
+approval checks and CODEOWNER reviews are satisfied; otherwise move to
+`gator:approval-needed`.
 
 ## Step 11: Approval Needed
 
@@ -1023,9 +1102,45 @@ When applying `gator:approval-needed`, post a concise handoff comment:
 - E2E labels and outcomes
 - Remaining action: maintainer approval
 
-Do not approve or merge unless explicitly instructed and authorized.
+As the App, replace the handoff comment with an approving review if the PR
+author is linked in `MAINTAINERS.md` on the repository's default branch. First
+confirm the PR is open and ready, has a current-head code-review disposition,
+has no unresolved feedback or requested changes, and has passed the checks
+in Step 10. The `gh` wrapper reads the base branch rules, verifies a clean
+App-authored disposition for the exact head and resolved feedback, and checks
+required CI. On an unchanged head, Gator can reuse the original review if
+every listed blocker and carried finding has a matching thread resolved by a
+maintainer listed in `MAINTAINERS.md`. If any clearance is unverifiable, App
+approval remains blocked.
+If the required `OpenShell / Maintainer Approval` rule is missing,
+report it in the result sentinel and wait for human approval. A missing check
+run is expected before a review triggers it.
 
-When resuming an item already in `gator:approval-needed`, first check whether maintainer approval is now present. If approval is present and required checks remain green with no unresolved review feedback, move to `gator:merge-ready`. Otherwise check whether maintainer approval has been waiting for more than 48 business hours since the latest of:
+For a patch-equivalent rebase, keep the prior review and post a marked
+`Re-check After` disposition for the new head after reconciling feedback.
+Use the exact reviewed head SHA for the approval:
+
+```bash
+jq -n --arg head "<reviewed-head-sha>" \
+  '{event:"APPROVE", commit_id:$head, body:"> **gator-agent**\n\n## Gator Approval\n\nGator review is complete and required CI has passed."}' \
+  > approval.json
+gh api --method POST repos/ai-openshell/openshell/pulls/<number>/reviews --input approval.json
+```
+
+The App approval is separate from the code-review disposition. If the App
+already submitted a decisive review for that commit, reuse its disposition;
+do not reapprove a dismissed review. A head change requires a new review.
+The required maintainer check decides whether an App approval counts.
+
+For other PRs and for the `user` identity, wait for human approval. If the
+current head already has a Gator review disposition, update the label and
+record the handoff in the result sentinel rather than posting another comment.
+
+When resuming an item already in `gator:approval-needed`, recheck the head,
+feedback, and CI. If eligible and approval has not been submitted, submit it
+as above. Wait for the approval gate and any required CODEOWNER reviews before
+moving to `gator:merge-ready`. If a human approval is still needed, check
+whether it has been waiting for more than 48 business hours since the latest of:
 
 - The first `gator:approval-needed` handoff comment
 - The most recent maintainer comment or review
@@ -1046,7 +1161,7 @@ When applying `gator:merge-ready`, post a concise handoff comment:
 - E2E labels and outcomes
 - Remaining action: maintainer merge or close decision
 
-Do not merge unless explicitly instructed and authorized.
+Never merge from the sandbox.
 
 When resuming an item already in `gator:merge-ready`, watch for merge, closure, new commits, failed checks, requested changes, or approval dismissal. If the PR merges or closes, perform closed/merged reconciliation. If checks fail or become pending, move to `gator:watch-pipeline`. If review feedback appears, approval is dismissed, or the author pushes new commits, move to `gator:in-review`.
 
@@ -1129,6 +1244,7 @@ Non-blocking suggestions:
 - Patch ID: `<stable patch id>`
 - Gator payload: `<payload version>`
 - Review mode: `<initial|follow_up|critical_only>`
+- Specialist consults: <comma-separated specialist IDs or none; omit in single mode>
 - Previous reviewed SHA: `<sha or none>`
 - Review budget exhausted: `<yes|no>`
 - Maintainer decision required: `<yes|no — concrete reason when yes>`

@@ -1919,7 +1919,7 @@ enum SandboxCommands {
 
         /// Destination path in the sandbox (defaults to its working directory).
         ///
-        /// For an unfiltered single-file upload, an existing directory or a
+        /// For a single-file upload, an existing directory or a
         /// trailing slash places the file inside that directory. A missing
         /// nested path without a trailing slash renames the file.
         dest: Option<String>,

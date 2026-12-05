@@ -1447,6 +1447,45 @@ WHERE object_type = $1 AND workspace = $2 AND name = $3
         Ok(row.map(row_to_object_record))
     }
 
+    pub(super) async fn object_stamps(
+        &self,
+        object_type: &str,
+        workspace: &str,
+        names: &[String],
+    ) -> PersistenceResult<std::collections::HashMap<String, super::ObjectStamp>> {
+        let mut stamps = std::collections::HashMap::new();
+        for batch in names.chunks(super::OBJECT_STAMPS_BATCH_SIZE) {
+            let mut query = QueryBuilder::<Postgres>::new(
+                "SELECT name, id, resource_version FROM objects WHERE object_type = ",
+            );
+            query
+                .push_bind(object_type)
+                .push(" AND workspace = ")
+                .push_bind(workspace);
+            query.push(" AND name IN (");
+            let mut separated = query.separated(", ");
+            for name in batch {
+                separated.push_bind(name);
+            }
+            separated.push_unseparated(")");
+            let rows = query
+                .build()
+                .fetch_all(&self.pool)
+                .await
+                .map_err(|e| map_db_error(&e))?;
+            for row in rows {
+                stamps.insert(
+                    row.get("name"),
+                    super::ObjectStamp {
+                        id: row.get("id"),
+                        resource_version: row.get::<i64, _>("resource_version").cast_unsigned(),
+                    },
+                );
+            }
+        }
+        Ok(stamps)
+    }
+
     pub async fn delete(&self, object_type: &str, id: &str) -> PersistenceResult<bool> {
         let result = sqlx::query("DELETE FROM objects WHERE object_type = $1 AND id = $2")
             .bind(object_type)
@@ -1639,6 +1678,29 @@ LIMIT $2 OFFSET $3
         } else {
             sqlx::query("SELECT object_type, id, name, workspace, payload, created_at_ms, updated_at_ms, labels, resource_version FROM objects WHERE object_type = $1 ORDER BY created_at_ms, name, workspace, id LIMIT $2").bind(object_type).bind(i64::from(limit)).fetch_all(&self.pool).await
         }.map_err(|e| map_db_error(&e))?;
+        Ok(rows.into_iter().map(row_to_object_record).collect())
+    }
+
+    pub(super) async fn expired_supervisor_retirements(
+        &self,
+        cutoff: i64,
+        after: Option<&(i64, String)>,
+        limit: u32,
+    ) -> PersistenceResult<Vec<ObjectRecord>> {
+        let (updated_at_ms, id) = after.map_or((i64::MIN, ""), |(at, id)| (*at, id.as_str()));
+        let rows = sqlx::query(
+            "SELECT object_type, id, name, workspace, payload, created_at_ms, updated_at_ms, labels, resource_version
+             FROM objects WHERE object_type = 'supervisor_instance_retired'
+               AND updated_at_ms <= $1 AND (updated_at_ms, id) > ($2, $3)
+             ORDER BY updated_at_ms, id LIMIT $4",
+        )
+        .bind(cutoff)
+        .bind(updated_at_ms)
+        .bind(id)
+        .bind(i64::from(limit))
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|error| map_db_error(&error))?;
         Ok(rows.into_iter().map(row_to_object_record).collect())
     }
 

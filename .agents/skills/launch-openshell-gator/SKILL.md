@@ -16,7 +16,7 @@ For gator's PR/issue validation policy, load `gator-gate` inside the launched sa
 - Keep normal gator launches supervised: use `--watch` and let the in-sandbox supervisor own sleeping and relaunching bounded cycles.
 - Do not add passive `sleep` loops in the operator session to watch gator. Check logs or status once, then report the current state or launch a proper watcher outside the model session only when explicitly asked.
 - Do not change the default gator model in `.agents/agents/gator/agent.yaml` for experiments. Use `CODEX_MODEL=...` and, if needed, a temporary `--from` Docker context or `--codex-bin` override.
-- Do not push to contributor branches, approve PRs or workflow runs, merge, or broaden gator scope unless the operator explicitly authorized that action.
+- App-mode PR launches use Gator's guarded PR approval workflow by default. Respect explicit review-only requests. Workflow approvals, workflow reruns or dispatches, pushes, merges, and scope changes require separate operator authorization.
 - Scope each launch prompt to the requested issue/PR set. Avoid repo-wide gator scans unless the operator asked for repo-wide processing.
 - Leave unrelated local files alone, including `.opencode/` artifacts and old gator logs unless the user asks for cleanup.
 
@@ -218,9 +218,9 @@ sandbox_name="gtr-pr-${pr_number}-watch"
   "Review and monitor PR #${pr_number} with linked issue #${issue_number} through the gator-gate workflow. Scope this invocation only to PR #${pr_number} and issue #${issue_number}."
 ```
 
-### Launch With Explicit Maintainer Authorization
+### Launch With Workflow Approval Authorization
 
-Only include authorization in the prompt when the operator explicitly gave it.
+Only include workflow approval authorization in the prompt when the operator explicitly gave it.
 
 ```bash
 gateway_name="<selected-gateway-name>"
@@ -234,7 +234,7 @@ sandbox_name="gtr-pr-${pr_number}-watch"
   --gateway "$gateway_name" \
   --name "$sandbox_name" \
   --watch \
-  "Review and monitor PR #${pr_number} in ai-openshell/openshell through the gator-gate workflow. Scope this invocation only to PR #${pr_number}. The operator explicitly authorizes applying relevant test labels and approving current-head GitHub Actions workflow runs through approve-gator-workflow. Do not approve PRs, merge, push, rerun workflows, or dispatch workflows."
+  "Review and monitor PR #${pr_number} in ai-openshell/openshell through the gator-gate workflow. Scope this invocation only to PR #${pr_number}. The operator explicitly authorizes applying relevant test labels and approving current-head GitHub Actions workflow runs through approve-gator-workflow."
 ```
 
 Native GitHub Actions approval replaces `/ok to test`; a test label selects the
@@ -243,9 +243,72 @@ refuses PRs changing `.github/`, which need manual inspection and approval.
 Do not reuse an old launch assignment's `/ok to test` authorization as permission
 to approve workflow runs. Request explicit workflow-approval authorization.
 
-When payload 16 is published, replace still-active older watchers after checking
+When a new payload is published, replace still-active older watchers after checking
 their current state. Baked skills cannot update in place. Keep private-advisory
 watchers scoped to their private repository and review-only authorization.
+
+### Run As The GitHub App
+
+Gator acts as the operator's GitHub account by default. To act as the
+`gator-review-bot` GitHub App instead, set `GATOR_GITHUB_APP_PRIVATE_KEY_FILE`
+to the app's PEM private key and add `--option github=app`. The gateway keeps
+the key and mints installation tokens; the sandbox never sees it. Do not copy
+the key into the repository, the prompt, or a sandbox.
+
+```bash
+GATOR_GITHUB_APP_PRIVATE_KEY_FILE=/secure/path/gator-review-bot.pem \
+./.agents/agents/gator/run.sh \
+  --gateway "$gateway_name" \
+  --name "$sandbox_name" \
+  --watch \
+  --option github=app \
+  "Review and monitor PR #${pr_number} through the gator-gate workflow. Scope this invocation only to PR #${pr_number}."
+```
+
+Selecting `--option github=app` enables guarded PR approval without extra
+instructions in the launch prompt. Gator submits a separate approving review
+on the current head of a maintainer-authored PR once review and CI are complete.
+The required `OpenShell / Maintainer Approval` check decides whether it counts, including
+whether every commit has verified maintainer provenance. When that check,
+required CI, and any CODEOWNER reviews are satisfied, the PR author can merge
+in GitHub. The default `user` identity never approves PRs.
+
+Keep one GitHub identity for the life of a watcher. If you change identities,
+the replacement uses its own review history. It considers the previous
+identity's findings as ordinary PR feedback.
+
+GitHub requires **Contents: Read and write** and **Pull requests: Read and write**
+for the App to resolve review threads. Approve the updated permissions on the
+installation before launching. Relaunch older watchers with the default
+`github-gator-app-v2` provider, or use a fresh `--github-provider NAME` if you
+use a custom name. Rotating an older provider keeps its original scopes.
+
+If App token minting fails, check that the installation grants every
+permission in `agent.yaml`. To replace the key, launch with the new key and a
+new `--github-provider NAME`.
+This keeps the old provider serving while the replacement mints its first
+token. After the new launch succeeds, use the new provider name on subsequent
+launches. `--reset-refresh` does not reset the App provider. App launches cover only
+`ai-openshell/openshell`; use the default identity for private advisory forks.
+
+### Review With The Team
+
+Gator reviews with the single `principal-engineer-reviewer` by default. Add
+`--option reviewer=team` to let the generalist request focused specialist
+consults for concrete questions or broad or sensitive changed surfaces.
+Use `--option specialist_budget=N` to cap consults per review (default `1`;
+`0` skips consults; `any` or `-1` allows every eligible specialist). Gator
+lists the specialists that ran in its review metadata. This cap counts
+consults, independently of the PR's Warning-round budget.
+
+```bash
+./.agents/agents/gator/run.sh \
+  --gateway "$gateway_name" \
+  --name "$sandbox_name" \
+  --watch \
+  --option reviewer=team \
+  "Review and monitor PR #${pr_number} through the gator-gate workflow. Scope this invocation only to PR #${pr_number}."
+```
 
 ## Model Or Image Experiments
 
@@ -346,6 +409,10 @@ history file to tell whether a failure is repeating or whether the supervisor
 has begun a fresh cycle. Runtime logs remain useful for full command output and
 transport diagnostics.
 
+For `review_thread_resolution_required`, GitHub will not let the current
+identity resolve a fixed or waived thread. A permitted user can resolve the
+thread in GitHub; Gator keeps watching without repeating the review on that head.
+
 ## Restarting A Gator
 
 Restart when the payload must change, the sandbox is wedged without a sentinel, the model/tooling version changed, or a transient failure repeats past the useful retry point.
@@ -412,7 +479,7 @@ Gator may recover by using supported `gh pr view` fields plus REST calls. If it 
 
 ### Same-SHA Duplicate Guard Blocks A Needed Comment
 
-The wrapper intentionally blocks duplicate same-head-SHA gator dispositions. A relaunch should not post again for the same SHA unless one of these applies:
+The wrapper blocks duplicate same-head dispositions from the active GitHub identity. A relaunch with the same identity should not post again for the same SHA unless one of these applies:
 
 - Maintainer explicitly requests a same-SHA public response.
 - The PR is merged or closed and needs terminal cleanup.
