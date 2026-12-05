@@ -71,9 +71,12 @@ for configuration details.
 `openshell gateway info` reports resource enforcement for the configured compute
 driver. CPU-rate and hard memory limits require aggregate kernel enforcement;
 scheduler requests describe placement admission, not dedicated physical capacity.
-Docker and Podman enforce container limits and reject reservations. Kubernetes
-supports container limits and scheduler requests. VM and MXC reject these
-portable requests until their drivers can enforce them.
+Kubernetes supports container limits and scheduler requests. MXC rejects these
+portable requests until its driver can enforce them. The Docker, Podman and VM
+drivers do not advertise the contract yet and keep their existing behavior:
+Docker and Podman apply container limits, and the VM driver accepts the values
+without changing VM allocation. For them, `openshell gateway info` shows limits
+as `unreported` (Docker and Podman) or `unsupported` (VM).
 
 Drivers advertising `openshell.compute.resource-contract` must describe the
 mechanism and scope of accepted limits and requests. Missing, unknown, or
@@ -93,8 +96,8 @@ The descriptor reports account-wide observation, the interval between completed
 samples, termination on excess, CPU-time resolution, and any companion
 per-process CPU limit. Collection adds latency; short-lived processes can escape
 observation and overshoot has no fixed bound. These budgets do not satisfy a
-hard CPU-rate or memory quota. First-party container and VM drivers currently
-reject sampled budgets; external drivers may provide them.
+hard CPU-rate or memory quota. The gateway rejects sampled budgets for every
+first-party driver today; external drivers may provide them.
 
 Raw API clients must check `HealthResponse.supports_sampled_resource_budget`
 before sending sampled budgets. The CLI and the Rust SDK's curated calls check
