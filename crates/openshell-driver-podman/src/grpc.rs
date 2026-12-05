@@ -100,11 +100,7 @@ impl ComputeDriver for ComputeDriverService {
                     .validate_sandbox_create(&sandbox)
                     .await
                     .map_err(Status::from)?;
-                Ok(Response::new(ValidateSandboxCreateResponse {
-                    ingress_admission: Some(
-                        openshell_core::proto::SandboxIngressAdmission::ALL_ISOLATED_LOOPBACK_PORTS,
-                    ),
-                }))
+                Ok(Response::new(ValidateSandboxCreateResponse::default()))
             })
             .await
     }

@@ -10177,6 +10177,11 @@ mod tests {
             .clear();
         assert_eq!(super::configuration_failure_message(&sandbox), None);
         assert!(super::sandbox_to_json(&sandbox)["ingress_admission"].is_null());
+        // A driver that reports no decision keeps the forwarding it had.
+        assert_eq!(
+            super::service_port_summary(None),
+            "unknown (legacy forwarding)"
+        );
         let mut admission = openshell_core::proto::SandboxIngressAdmission::default();
         assert_eq!(super::service_port_summary(Some(&admission)), "unavailable");
         admission.scope = openshell_core::proto::IngressScope::SharedHostLoopback as i32;

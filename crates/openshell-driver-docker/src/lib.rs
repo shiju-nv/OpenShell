@@ -1098,13 +1098,6 @@ impl DockerComputeDriver {
     }
 
     fn capabilities(&self) -> GetCapabilitiesResponse {
-        use openshell_core::extension_protocol::{
-            COMPUTE_INGRESS_ADMISSION, COMPUTE_UPDATE_SANDBOX_CONFIGURATION,
-        };
-        let mut capabilities = vec![COMPUTE_INGRESS_ADMISSION.to_string()];
-        if self.config.workspace_storage == workspace::Storage::Persistent {
-            capabilities.push(COMPUTE_UPDATE_SANDBOX_CONFIGURATION.to_string());
-        }
         GetCapabilitiesResponse {
             resource_admission_policy: openshell_core::resource_admission::DriverAdmissionConfig {
                 allow_driver_config: self.config.allow_driver_config,
@@ -1135,7 +1128,14 @@ impl DockerComputeDriver {
                 openshell_core::extension_protocol::ExtensionFamily::Compute,
                 "openshell/docker",
                 openshell_core::VERSION,
-                capabilities,
+                if self.config.workspace_storage == workspace::Storage::Persistent {
+                    vec![
+                        openshell_core::extension_protocol::COMPUTE_UPDATE_SANDBOX_CONFIGURATION
+                            .to_string(),
+                    ]
+                } else {
+                    Vec::new()
+                },
             )),
         }
     }
@@ -3514,11 +3514,7 @@ impl ComputeDriver for DockerComputeDriver {
                 CdiGpuDefaultSelector::peek_device_ids,
             )
             .await?;
-        Ok(Response::new(ValidateSandboxCreateResponse {
-            ingress_admission: Some(
-                openshell_core::proto::SandboxIngressAdmission::ALL_ISOLATED_LOOPBACK_PORTS,
-            ),
-        }))
+        Ok(Response::new(ValidateSandboxCreateResponse::default()))
     }
 
     async fn get_sandbox(

@@ -847,7 +847,9 @@ Press `c` in the Sandboxes panel to create a sandbox. In the optional Command fi
 
 `openshell sandbox create --forward <port>` checks the target before creating
 the sandbox. `openshell sandbox get` shows which ports the driver allows and
-whether they reach the sandbox or the compute host's loopback.
+whether they reach the sandbox or the compute host's loopback. For a driver
+that does not report its ports, it shows `unknown (legacy forwarding)` and
+forwarding works as before.
 
 Upgrade gateway replicas together. If an existing sandbox reports
 `Service ports: unavailable` after the upgrade, recreate it.
