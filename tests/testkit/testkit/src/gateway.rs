@@ -17,13 +17,15 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use openshell_sdk::{ClientConfig, ClientIdentity, Health, OpenShellClient, ServiceStatus};
+use openshell_sdk::{
+    AuthConfig, ClientConfig, ClientIdentity, Health, OpenShellClient, ServiceStatus,
+};
 
 use crate::error::{Error, Result, ResultExt};
 
-pub const ENDPOINT_ENV: &str = "OPENSHELL_GATEWAY_ENDPOINT";
-pub const GATEWAY_ENV: &str = "OPENSHELL_GATEWAY";
-pub const WORKSPACE_ENV: &str = "OPENSHELL_WORKSPACE";
+pub(crate) const ENDPOINT_ENV: &str = "OPENSHELL_GATEWAY_ENDPOINT";
+pub(crate) const GATEWAY_ENV: &str = "OPENSHELL_GATEWAY";
+pub(crate) const WORKSPACE_ENV: &str = "OPENSHELL_WORKSPACE";
 const DEFAULT_WORKSPACE: &str = "default";
 
 // Mirrors the SDK's endpoint settings for channels testkit builds itself.
@@ -85,7 +87,7 @@ impl Gateway {
         )
     }
 
-    fn from_endpoint(endpoint: String, workspace: String) -> Self {
+    pub(crate) fn from_endpoint(endpoint: String, workspace: String) -> Self {
         Self {
             name: None,
             endpoint,
@@ -119,6 +121,13 @@ impl Gateway {
             mtls_dir,
             endpoint_from_env,
         })
+    }
+
+    /// The directory holding the gateway's CA (`ca.crt`) and the client
+    /// certificate and key (`tls.crt`, `tls.key`) for mTLS, or `None` for a
+    /// gateway testkit reaches without a client certificate.
+    pub fn mtls_dir(&self) -> Option<&Path> {
+        self.mtls_dir.as_deref()
     }
 
     /// One line naming the gateway, for test logs.
@@ -155,6 +164,21 @@ impl Gateway {
         OpenShellClient::connect(config)
             .await
             .context(format!("connect to {}", self.endpoint))
+    }
+
+    /// Connect to the gateway as the user `token` names, a bearer token such
+    /// as an OIDC access token, or with no credentials for `None`. The
+    /// connection verifies the gateway with its CA and presents no client
+    /// certificate, so the gateway sees only the token.
+    pub async fn connect_with_token(&self, token: Option<&str>) -> Result<OpenShellClient> {
+        let mut config = ClientConfig::new(self.endpoint.clone());
+        if let Some(dir) = &self.mtls_dir {
+            config.ca_cert = Some(read(&dir.join("ca.crt"))?);
+        }
+        config.auth = token.map(AuthConfig::oidc);
+        OpenShellClient::connect(config)
+            .await
+            .context(format!("connect to {} with a token", self.endpoint))
     }
 
     /// Wait until the gateway accepts a connection and reports itself
@@ -231,9 +255,7 @@ fn env(name: &str) -> Option<String> {
 }
 
 fn read(path: &Path) -> Result<Vec<u8>> {
-    std::fs::read(path)
-        .map_err(Error::from_display)
-        .context(format!("read {}", path.display()))
+    std::fs::read(path).context(format!("read {}", path.display()))
 }
 
 #[cfg(test)]
@@ -242,6 +264,23 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::Gateway;
+
+    #[test]
+    fn unsupported_auth_modes_are_named() {
+        let error = Gateway::registered(
+            "edge".to_string(),
+            "https://gateway.example".to_string(),
+            Some("oidc"),
+            "/nonexistent".into(),
+            "default".to_string(),
+            false,
+        )
+        .expect_err("OIDC is not supported");
+        assert!(
+            error.to_string().contains("gateway edge uses oidc auth"),
+            "{error}"
+        );
+    }
 
     /// A peer that accepts connections and never answers must not hang the
     /// readiness wait: the timeout covers the connect and health calls too.

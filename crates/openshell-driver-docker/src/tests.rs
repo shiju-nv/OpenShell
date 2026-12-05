@@ -49,7 +49,7 @@ fn startup_error_log_tails_fit_grpc_header_budget() {
     assert!(format_log_tail("").is_empty());
 }
 
-fn test_launch_authentication() -> Vec<u8> {
+pub fn test_launch_authentication() -> Vec<u8> {
     serde_json::to_vec(&SandboxLaunchAuthentication {
         supervisor: SupervisorAuthBundle {
             session_id: openshell_core::SandboxSessionId::new(),
@@ -149,6 +149,21 @@ async fn restart_rotates_bootstrap_descriptor_and_provisioning_evidence_together
 
     let bootstrap: BoundaryConfig =
         serde_json::from_slice(&fs::read(directory.join(BOUNDARY_CONFIG_FILE)).unwrap()).unwrap();
+    // A restart keeps the original image identity even if the mutable
+    // template reference now names another image in the registry.
+    let sandbox = test_sandbox();
+    let image_env = docker_workload_image_environment(&sandbox, &directory)
+        .await
+        .unwrap();
+    assert!(image_env.contains(&format!(
+        "{}=image-test",
+        openshell_core::sandbox_env::CONTAINER_IMAGE_UID
+    )));
+    assert!(image_env.contains(&format!(
+        "{}={}",
+        openshell_core::sandbox_env::CONTAINER_IMAGE,
+        sandbox_image(&sandbox).unwrap()
+    )));
     let descriptor = read_docker_runtime_descriptor(&sandbox_id, &config)
         .await
         .unwrap()
@@ -192,7 +207,7 @@ async fn restart_rotates_bootstrap_descriptor_and_provisioning_evidence_together
     fs::remove_dir_all(directory).unwrap();
 }
 
-fn test_sandbox() -> DriverSandbox {
+pub fn test_sandbox() -> DriverSandbox {
     // Mirrors the gateway-supplied request: the public `Sandbox` API no
     // longer carries `namespace`, so the gateway elides the field and the
     // driver must source it from its own runtime config.
@@ -314,7 +329,7 @@ fn gpu_resources(count: Option<u32>) -> ResourceRequirements {
     }
 }
 
-fn runtime_config() -> DockerDriverRuntimeConfig {
+pub fn runtime_config() -> DockerDriverRuntimeConfig {
     DockerDriverRuntimeConfig {
         // Existing lifecycle fixtures exercise the explicitly opted-out contract.
         allow_driver_config: true,
@@ -346,8 +361,10 @@ fn runtime_config() -> DockerDriverRuntimeConfig {
         },
         sandbox_pids_limit: openshell_core::config::default_sandbox_pids_limit(),
         enable_bind_mounts: false,
+        workspace_storage: workspace::Storage::WritableLayer,
         upstream_proxy: UpstreamProxyConfig::default(),
         proxy_ca_bundle: None,
+        ipv6_egress: SupervisorIpv6EgressConfig::default(),
         provider_spiffe_workload_api_socket: None,
         app_armor_profile: Some(AppArmorProfile::Unconfined),
         network_trust: None,
@@ -516,7 +533,7 @@ fn sandbox_driver_config_cannot_override_proxy_ca_bundle() {
     assert!(error.message().contains("proxy_ca_bundle"), "{error}");
 }
 
-fn test_workload_identity() -> ResolvedWorkloadIdentity {
+pub fn test_workload_identity() -> ResolvedWorkloadIdentity {
     ResolvedWorkloadIdentity::new(
         1234,
         1235,
@@ -550,7 +567,7 @@ fn inspected_volume(driver: &str, options: HashMap<String, String>) -> bollard::
     }
 }
 
-fn test_driver_with_config(config: DockerDriverRuntimeConfig) -> DockerComputeDriver {
+pub fn test_driver_with_config(config: DockerDriverRuntimeConfig) -> DockerComputeDriver {
     let wsl_all_gpu_fallback_enabled = config.gpu.wsl_all_gpu_fallback_enabled;
     DockerComputeDriver {
         docker: Arc::new(
@@ -567,6 +584,7 @@ fn test_driver_with_config(config: DockerDriverRuntimeConfig) -> DockerComputeDr
         lifecycle_event_fences: DockerLifecycleEventFences::default(),
         control_processes: Arc::new(Mutex::new(HashMap::new())),
         runtime_failures: Arc::new(Mutex::new(HashMap::new())),
+        image_update_gates: Arc::new(image_update::Gates::default()),
     }
 }
 
@@ -1480,6 +1498,37 @@ fn repository_e2e_docker_configuration_uses_the_supported_schema() {
 
     assert_eq!(config.image_pull_policy, ImagePullPolicy::IfNotPresent);
     assert_eq!(config.sandbox_label, "openshell-e2e");
+}
+
+#[test]
+fn docker_config_passes_ipv6_egress_settings_to_the_supervisor() {
+    let config: DockerComputeConfig = toml::from_str(
+        r#"
+https_proxy = "http://proxy.example:3128"
+policy_dns_ipv6_egress = "enabled"
+nat64_prefixes = ["2001:db8:64::/96"]
+"#,
+    )
+    .expect("Docker driver config parses");
+    assert_eq!(
+        config.upstream_proxy.https_proxy.as_deref(),
+        Some("http://proxy.example:3128")
+    );
+    assert_eq!(
+        config.ipv6_egress.supervisor_args(),
+        [
+            "--policy-dns-ipv6-egress",
+            "enabled",
+            "--nat64-prefix",
+            "2001:db8:64::/96"
+        ]
+    );
+    let bind: SocketAddr = "127.0.0.1:8080".parse().unwrap();
+    config.validate_configuration(bind).unwrap();
+
+    let invalid: DockerComputeConfig =
+        toml::from_str(r#"nat64_prefixes = ["2001:db8::/80"]"#).unwrap();
+    assert!(invalid.validate_configuration(bind).is_err());
 }
 
 #[test]
@@ -2608,6 +2657,56 @@ fn managed_container_label_filters_include_gateway_namespace() {
 }
 
 #[test]
+fn persistent_workspace_config_defaults_off_and_round_trips() {
+    let default: DockerComputeConfig = toml::from_str("").unwrap();
+    assert!(!default.persist_workspace);
+    let enabled: DockerComputeConfig = toml::from_str("persist_workspace = true").unwrap();
+    assert!(enabled.persist_workspace);
+    let saved = toml::to_string(&enabled).unwrap();
+    assert!(
+        toml::from_str::<DockerComputeConfig>(&saved)
+            .unwrap()
+            .persist_workspace
+    );
+}
+
+#[test]
+fn persistent_workspace_create_mounts_only_the_owned_default_workspace() {
+    let sandbox = test_sandbox();
+    let mut config = runtime_config();
+    let old = build_container_create_body(&sandbox, &config).unwrap();
+    assert!(
+        old.host_config
+            .unwrap()
+            .mounts
+            .unwrap()
+            .iter()
+            .all(|mount| mount.target.as_deref() != Some("/sandbox"))
+    );
+    config.workspace_storage = workspace::Storage::Persistent;
+    let body = build_container_create_body(&sandbox, &config).unwrap();
+    let mounts = body.host_config.unwrap().mounts.unwrap();
+    let mounts = mounts
+        .iter()
+        .filter(|mount| mount.target.as_deref() == Some("/sandbox"))
+        .collect::<Vec<_>>();
+    assert_eq!(mounts.len(), 1);
+    assert_eq!(mounts[0].typ, Some(MountTypeEnum::VOLUME));
+    assert_eq!(mounts[0].read_only, Some(false));
+    assert_eq!(
+        mounts[0].volume_options.as_ref().unwrap().no_copy,
+        Some(true)
+    );
+    assert!(
+        mounts[0]
+            .source
+            .as_ref()
+            .unwrap()
+            .starts_with("openshell-workspace-")
+    );
+}
+
+#[test]
 fn build_container_create_body_replaces_inherited_cmd_with_sandbox_bootstrap() {
     let create_body = build_container_create_body(&test_sandbox(), &runtime_config()).unwrap();
 
@@ -3259,6 +3358,38 @@ fn driver_default_gpu_selection_consumes_distinct_devices_for_creates() {
     );
 }
 
+fn engine_version(name: &str, version: &str) -> SystemVersion {
+    SystemVersion {
+        components: Some(vec![bollard::models::SystemVersionComponents {
+            name: name.to_string(),
+            version: version.to_string(),
+            details: None,
+        }]),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn warns_on_docker_engine_older_than_minimum() {
+    let warning = unsupported_docker_engine_warning(&engine_version("Engine", "26.1.5+dfsg1"))
+        .expect("old engine warns");
+    assert!(warning.contains("26.1.5+dfsg1"), "{warning}");
+    assert!(warning.contains("28.0"), "{warning}");
+}
+
+#[test]
+fn no_warning_for_supported_unknown_or_other_engines() {
+    for version in [
+        engine_version("Engine", "28.0.0"),
+        engine_version("Engine", "29.9.3"),
+        engine_version("Engine", "garbage"),
+        engine_version("Other Engine", "5.8.2"),
+        SystemVersion::default(),
+    ] {
+        assert!(unsupported_docker_engine_warning(&version).is_none());
+    }
+}
+
 #[test]
 fn docker_info_reports_wsl2_from_kernel_version() {
     let info = SystemInfo {
@@ -3739,6 +3870,50 @@ fn build_container_create_body_limits_writable_runtime_storage_to_supervisor_ca(
 }
 
 #[test]
+fn legacy_workspace_template_labels_are_preserved() {
+    let mut sandbox = test_sandbox();
+    let labels = &mut sandbox
+        .spec
+        .as_mut()
+        .unwrap()
+        .template
+        .as_mut()
+        .unwrap()
+        .labels;
+    labels.insert(
+        "openshell.ai/workspace-storage".into(),
+        "caller-layout".into(),
+    );
+    labels.insert(
+        "openshell.ai/workspace-volume-identity".into(),
+        "caller-identity".into(),
+    );
+    labels.insert(
+        "openshell.ai/docker-workspace-storage".into(),
+        "caller-value".into(),
+    );
+    labels.insert(
+        "openshell.ai/docker-workspace-volume-identity".into(),
+        "not-json".into(),
+    );
+    let expected = labels.clone();
+    for storage in [
+        workspace::Storage::WritableLayer,
+        workspace::Storage::Persistent,
+    ] {
+        let mut config = runtime_config();
+        config.workspace_storage = storage;
+        let labels = build_container_create_body(&sandbox, &config)
+            .unwrap()
+            .labels
+            .unwrap();
+        for (key, value) in &expected {
+            assert_eq!(labels.get(key), Some(value));
+        }
+    }
+}
+
+#[test]
 fn build_container_create_body_uses_runtime_namespace_label() {
     // Regression test: the namespace label must come from the driver's
     // runtime config, not from `DriverSandbox.namespace`. The gateway
@@ -4121,10 +4296,10 @@ fn docker_guest_tls_paths_allows_plain_http_without_tls_flags() {
 }
 
 #[test]
-fn default_docker_supervisor_image_uses_nvidia_ghcr_repo() {
+fn default_docker_supervisor_image_uses_quay_repo() {
     let image = openshell_core::config::default_supervisor_image();
     assert!(
-        image.starts_with("ghcr.io/nvidia/openshell/supervisor:"),
+        image.starts_with("quay.io/ai-openshell/supervisor:"),
         "unexpected default image reference: {image}",
     );
 }
@@ -4157,19 +4332,19 @@ fn docker_supervisor_image_tag_sanitizes_build_metadata_for_docker() {
 #[test]
 fn docker_supervisor_image_refreshes_mutable_tags_only() {
     assert!(supervisor_image_should_refresh(
-        "ghcr.io/nvidia/openshell/supervisor:dev"
+        "quay.io/ai-openshell/supervisor:dev"
     ));
     assert!(supervisor_image_should_refresh(
-        "ghcr.io/nvidia/openshell/supervisor:latest"
+        "quay.io/ai-openshell/supervisor:latest"
     ));
     assert!(supervisor_image_should_refresh(
-        "ghcr.io/nvidia/openshell/supervisor"
+        "quay.io/ai-openshell/supervisor"
     ));
     assert!(!supervisor_image_should_refresh(
-        "ghcr.io/nvidia/openshell/supervisor:0.0.47-dev.13-g57b71c68f"
+        "quay.io/ai-openshell/supervisor:0.0.47-dev.13-g57b71c68f"
     ));
     assert!(!supervisor_image_should_refresh(
-        "ghcr.io/nvidia/openshell/supervisor@sha256:abc123"
+        "quay.io/ai-openshell/supervisor@sha256:abc123"
     ));
 }
 

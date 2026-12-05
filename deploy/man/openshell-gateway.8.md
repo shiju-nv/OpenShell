@@ -14,7 +14,7 @@ openshell-gateway - OpenShell gateway server daemon
 
 **openshell-gateway** \[*OPTIONS*\]
 
-**openshell-gateway** **config preflight** [**--path** *PATH* | **--** *GATEWAY_ARGS*...]
+**openshell-gateway** **config preflight** [[**--path** *PATH* (alias **--config**)] [**--config-dir** *DIR*] | **--** *GATEWAY_ARGS*...]
 
 # DESCRIPTION
 
@@ -26,13 +26,20 @@ connections.
 
 When installed via a Linux package, the gateway runs as a systemd user
 service. The packaged service starts from built-in defaults and reads
-the default gateway TOML path only when that file exists.
+the default gateway TOML path only when that file exists. It also merges
+the *\*.toml* drop-in configs in the *gateway.d* directory next to that file.
 
 The gateway exposes a single port with multiplexed gRPC and HTTP,
 secured by mutual TLS (mTLS) by default unless the TOML config disables
 TLS.
 
 # OPTIONS
+
+**--enable-gateway-service-auth** *BOOL*
+:   Opt in to configured gateway authentication for sandbox application HTTP
+    requests and WebSocket upgrades. Default: **false**. Independent of the
+    supervisor application listener. TLS-enabled loopback service URLs switch to HTTPS
+    when enabled. Environment: **OPENSHELL_ENABLE_GATEWAY_SERVICE_AUTH**.
 
 **--bind-address** *IP*
 :   IP address to bind all listeners to. Default: **127.0.0.1**.
@@ -51,6 +58,29 @@ TLS.
 :   Port for Prometheus metrics (/metrics). Set to 0 to disable.
     Default: **0**. Environment: **OPENSHELL_METRICS_PORT**.
 
+**--metrics-tls-cert** *PATH*
+:   Path to the TLS certificate served by the metrics listener. Pair with
+    **--metrics-tls-key** and enable a metrics port.
+    Environment: **OPENSHELL_METRICS_TLS_CERT**.
+
+**--metrics-tls-key** *PATH*
+:   Path to the TLS private key served by the metrics listener. Pair with
+    **--metrics-tls-cert** and enable a metrics port.
+    Environment: **OPENSHELL_METRICS_TLS_KEY**.
+
+**--metrics-tls-client-ca** *PATH*
+:   Path to the CA certificate used to verify metrics scraper client
+    certificates. Use a CA distinct from the gateway client CA.
+    Environment: **OPENSHELL_METRICS_TLS_CLIENT_CA**.
+
+**--metrics-require-client-auth**[=*BOOL*]
+:   Require metrics clients to present a certificate trusted by
+    **--metrics-tls-client-ca**. Defaults to **false**. When enabled, a
+    metrics client CA is required. Pass the flag alone for **true**, or a
+    value with an equals sign, as in
+    **--metrics-require-client-auth=false**.
+    Environment: **OPENSHELL_METRICS_REQUIRE_CLIENT_AUTH**.
+
 **--log-level** *LEVEL*
 :   Log level: trace, debug, info, warn, error. Default: **info**.
     Environment: **OPENSHELL_LOG_LEVEL**.
@@ -63,10 +93,12 @@ TLS.
 **--db-max-connections** *N*
 :   Connection ceiling for the database pool, shared by every
     database-backed request. Must be at least 1, and at least 2 with
-    Postgres, because the SSH identity lock keeps one connection while it
-    queries the pool. When unset, the gateway uses the backend default:
-    **10** for Postgres, **5** for on-disk SQLite. An in-memory SQLite
-    database is always one connection.
+    Postgres: an SSH identity or provider-refresh lock holder keeps one
+    data connection for its lock and queries the pool on another, and the
+    gateway caps those holders at half of `database_max_connections` per
+    replica. When unset, the gateway uses
+    the backend default: **10** for Postgres, **5** for on-disk SQLite. An
+    in-memory SQLite database is always one connection.
     TOML key: `database_max_connections`.
     Environment: **OPENSHELL_DB_MAX_CONNECTIONS**.
 
@@ -138,17 +170,28 @@ Compute driver settings such as sandbox image, callback endpoint, image
 pull policy, network name, VM state directory, and guest TLS material are
 configured in the TOML file passed with **--config**.
 
+**--config-dir** *DIR*
+:   Directory of **\*.toml** drop-in configs merged over the **--config**
+    file. Drop-in configs apply in lexical order and a later drop-in config wins. Each file must declare **version = 2**; a drop-in config may set only some keys of a table. Tables
+    merge key by key; scalars and arrays replace. Defaults to **gateway.d**
+    next to the config file when that directory exists. An empty value turns
+    drop-in configs off.
+    Environment: **OPENSHELL_GATEWAY_CONFIG_DIR**.
+
 # CONFIGURATION PREFLIGHT
 
 Validate a gateway configuration before starting the daemon:
 
-    openshell-gateway config preflight [--path PATH | -- GATEWAY_ARGS...]
+    openshell-gateway config preflight [[--path PATH (alias --config)] [--config-dir DIR] | -- GATEWAY_ARGS...]
 
 With no path, preflight validates a nonempty OPENSHELL_GATEWAY_CONFIG. If that
 variable is unset, it optionally validates an auto-discovered XDG config. The
 absence of either config still validates the effective daemon arguments. An explicit missing path, legacy schema-v1
 file, invalid TOML, symlink, or nonregular file fails with a nonzero status.
-Preflight merges file and environment values and applies read-only startup checks
+Preflight merges the selected file with the drop-in configs from **--config-dir**
+or the **gateway.d** directory beside it, prints the files it merged, and fails
+on the same errors as startup. It also merges environment values and applies
+read-only startup checks
 for selector and socket normalization, registered compute-driver configuration,
 rate limits, TLS and mTLS, interceptors, and middleware. When a selected file
 omits the selector, it validates configured tables for auto-detectable drivers
@@ -243,6 +286,11 @@ This creates a drop-in override that persists across package upgrades.
 
 *~/.config/openshell/gateway.toml*
 :   Optional gateway TOML configuration.
+
+*~/.config/openshell/gateway.d/*
+:   Optional drop-in configs (*\*.toml*, in file-name order) merged over
+    *gateway.toml*. A directory that is missing is ignored. One that exists but
+    cannot be read stops the gateway.
 
 *~/.local/state/openshell/tls/*
 :   Auto-generated TLS certificates and sandbox JWT signing keys.

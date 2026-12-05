@@ -872,6 +872,32 @@ if [ "$(find_rpm_asset "${tmpdir}/checksums" x86_64 openshell-prover)" != "opens
   exit 1
 fi
 
+cat >"${tmpdir}/checksums" <<'EOF'
+aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  openshell-0.1.5-1xx86_64xrpm
+bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb  openshell-0.1.5-1.x86_64.rpm
+cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc  openshell-gateway-0.1.5-1.x86_64.rpm
+EOF
+
+# gawk warns on bad regex escapes; mawk does not. Prefer gawk when present.
+rpm_path="$PATH"
+if gawk_bin="$(command -v gawk)"; then
+  mkdir "${tmpdir}/gawk-bin"
+  ln -s "$gawk_bin" "${tmpdir}/gawk-bin/awk"
+  rpm_path="${tmpdir}/gawk-bin:${PATH}"
+fi
+
+rpm_err="${tmpdir}/rpm_err"
+if [ "$(PATH="$rpm_path" find_rpm_asset "${tmpdir}/checksums" x86_64 openshell 2>"$rpm_err")" != "openshell-0.1.5-1.x86_64.rpm" ] ||
+  [ "$(PATH="$rpm_path" find_rpm_asset "${tmpdir}/checksums" x86_64 openshell-gateway 2>>"$rpm_err")" != "openshell-gateway-0.1.5-1.x86_64.rpm" ]; then
+  echo "FAIL: RPM fallback must match a literal dot" >&2
+  exit 1
+fi
+if [ -s "$rpm_err" ]; then
+  echo "FAIL: RPM package selection must not print to stderr" >&2
+  cat "$rpm_err" >&2
+  exit 1
+fi
+
 mock_gh_log="${tmpdir}/gh.log"
 PLATFORM=linux
 linux_package_method() {
@@ -1001,7 +1027,7 @@ if ! grep -Fq 'actions/artifacts?name=openshell-v0.1.0-pre.9-linux-amd64-deb' "$
   cat "$mock_gh_log" >&2
   exit 1
 fi
-if ! grep -Fq 'run download 123456 --repo NVIDIA/OpenShell --name openshell-v0.1.0-pre.9-linux-amd64-deb' "$mock_gh_log"; then
+if ! grep -Fq 'run download 123456 --repo ai-openshell/openshell --name openshell-v0.1.0-pre.9-linux-amd64-deb' "$mock_gh_log"; then
   echo "FAIL: prerelease download did not select the current platform artifact" >&2
   cat "$mock_gh_log" >&2
   exit 1
@@ -1014,7 +1040,7 @@ if [ "$(cat "$downloaded_checksum")" != "checksums" ]; then
   exit 1
 fi
 
-for asset in "$HOMEBREW_CLI_ASSET" "$HOMEBREW_GATEWAY_ASSET" "$HOMEBREW_DRIVER_VM_ASSET" "$HOMEBREW_PROVER_ASSET"; do
+for asset in "$HOMEBREW_CLI_ASSET" "$HOMEBREW_GATEWAY_ASSET" "$HOMEBREW_DRIVER_VM_ASSET" "$HOMEBREW_DRIVER_PODMAN_ASSET" "$HOMEBREW_DRIVER_DOCKER_ASSET" "$HOMEBREW_PROVER_ASSET"; do
   : >"${RELEASE_ASSET_DIR}/${asset}"
 done
 prerelease_formula="${tmpdir}/openshell.rb"
@@ -1022,10 +1048,12 @@ printf '%s\n' \
   "  url \"${GITHUB_URL}/releases/download/${RELEASE_TAG}/${HOMEBREW_CLI_ASSET}\"" \
   "    url \"${GITHUB_URL}/releases/download/${RELEASE_TAG}/${HOMEBREW_GATEWAY_ASSET}\"" \
   "    url \"${GITHUB_URL}/releases/download/${RELEASE_TAG}/${HOMEBREW_DRIVER_VM_ASSET}\"" \
+  "    url \"${GITHUB_URL}/releases/download/${RELEASE_TAG}/${HOMEBREW_DRIVER_PODMAN_ASSET}\"" \
+  "    url \"${GITHUB_URL}/releases/download/${RELEASE_TAG}/${HOMEBREW_DRIVER_DOCKER_ASSET}\"" \
   "    url \"${GITHUB_URL}/releases/download/${RELEASE_TAG}/${HOMEBREW_PROVER_ASSET}\"" \
   >"$prerelease_formula"
 patch_prerelease_homebrew_formula_urls "$prerelease_formula"
-for asset in "$HOMEBREW_CLI_ASSET" "$HOMEBREW_GATEWAY_ASSET" "$HOMEBREW_DRIVER_VM_ASSET" "$HOMEBREW_PROVER_ASSET"; do
+for asset in "$HOMEBREW_CLI_ASSET" "$HOMEBREW_GATEWAY_ASSET" "$HOMEBREW_DRIVER_VM_ASSET" "$HOMEBREW_DRIVER_PODMAN_ASSET" "$HOMEBREW_DRIVER_DOCKER_ASSET" "$HOMEBREW_PROVER_ASSET"; do
   if ! grep -Fq "file://${RELEASE_ASSET_DIR}/${asset}" "$prerelease_formula"; then
     echo "FAIL: prerelease formula did not use local asset ${asset}" >&2
     exit 1

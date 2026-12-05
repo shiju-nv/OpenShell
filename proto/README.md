@@ -54,7 +54,8 @@ identifies the service being exposed.
 - Accept `WorkspaceSelector.all_workspaces` only on collection-list RPCs that
   explicitly document and authorize cross-workspace access. The supported
   public collections are sandboxes, sandbox templates, providers, and
-  services.
+  services. Service-route snapshot/watch discovery also accepts this selector
+  with explicit platform discovery authorization.
 - Requests whose primary resource is a workspace use `name`, not
   `workspace_scope`.
 - Document every request that permits an omitted selector. Current exceptions
@@ -72,6 +73,9 @@ identifies the service being exposed.
   wire identity and may therefore differ from declaration order.
 - Document authorization-sensitive selector variants and omission semantics on
   the containing request.
+- Give an RPC that changes gateway state a `*:write` scope and an `audit`
+  activity (`create`, `update`, `delete`, or `other`) in its authorization
+  option. The gateway refuses to start without one.
 
 ## Schema evolution
 
@@ -86,6 +90,18 @@ identifies the service being exposed.
   Run `mise run pre-commit`, the affected SDK checks, and relevant server tests
   before submitting the change.
 
+## Compute-driver application endpoints
+
+`compute_driver.proto` is the internal gateway/driver contract. Ordinary
+`GetSandbox` observation does not resolve application routing endpoints.
+The optional `ComputeDriverAppEndpoints.ResolveSupervisorAppEndpoint` service
+returns the current trusted supervisor listener
+and its runtime/ownership binding for advertisement validation. Drivers without
+support return `UNIMPLEMENTED`; a successful response with no endpoint means no
+safe endpoint is currently available. Neither result authorizes publication.
+The gateway owns installation validation and the public discovery API.
+The baseline `ComputeDriver` service and generated server trait stay unchanged.
+
 ## Supervisor host protocol
 
 [`supervisor_host.proto`](supervisor_host.proto) is the private stream between
@@ -96,7 +112,12 @@ served on the gateway listener but authorized only for the gateway-minted
 supervisor token (`auth_mode: "supervisor"`). It is not imported by
 `openshell.proto`, so SDK generation and
 gRPC reflection exclude it; the server's schema inventory test classifies it
-explicitly. `SandboxInstanceAssignment.launch_material` carries the existing
+explicitly. `RegisterSupervisor` on the same private service is the deferred dedicated warm
+supervisor exchange. It accepts only a driver-authenticated physical supervisor
+(`auth_mode: "supervisor_registration"`), keeps the response stream pending until
+a claim commits, and returns its canonical launch material once. This bootstrap
+identity is separate from both sandbox credentials and shared-host tokens.
+`SandboxInstanceAssignment.launch_material` carries the existing
 JSON sandbox instance registration of `openshell-supervisor-control` and is
 marked secret.
 

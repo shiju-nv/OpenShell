@@ -52,8 +52,8 @@ where
         {
             return writeln!(
                 writer,
-                "{} OCSF {}",
-                chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ"),
+                "{:.3} OCSF {}",
+                jiff::Timestamp::now(),
                 ocsf.format_shorthand()
             );
         }
@@ -109,6 +109,7 @@ pub fn install(
         .with(
             tracing_subscriber::fmt::layer()
                 .event_format(GatewayEventFormat)
+                .with_ansi(openshell_core::color::stdout_ansi())
                 .with_filter(filter_from(filter_directives)),
         )
         .with(
@@ -263,6 +264,7 @@ mod tests {
             sandbox_id: "portable-audit".into(),
             sandbox_name: "portable-audit".into(),
             container_image: String::new(),
+            container_image_uid: None,
             hostname: "gateway-host".into(),
             product_version: openshell_core::VERSION.into(),
             proxy_ip: "127.0.0.1".parse().unwrap(),
@@ -318,6 +320,7 @@ mod tests {
             sandbox_id: "sandbox-filter-test".into(),
             sandbox_name: "filter-test".into(),
             container_image: String::new(),
+            container_image_uid: None,
             hostname: "gateway-host".into(),
             product_version: openshell_core::VERSION.into(),
             proxy_ip: "127.0.0.1".parse().unwrap(),
@@ -386,6 +389,10 @@ mod gateway_format_tests {
         reader.rewind().unwrap();
         let mut output = String::new();
         reader.read_to_string(&mut output).unwrap();
+        let timestamp = output.split_once(" OCSF ").unwrap().0;
+        timestamp.parse::<jiff::Timestamp>().unwrap();
+        assert_eq!(timestamp.len(), 24);
+        assert!(timestamp.ends_with('Z'));
         assert!(output.contains(&expected), "missing OCSF details: {output}");
         assert!(!output.contains("ocsf_event"));
         assert!(output.contains("ordinary diagnostic"));

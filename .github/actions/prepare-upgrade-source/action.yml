@@ -1,0 +1,115 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+name: Prepare upgrade source
+description: >-
+  Download a published release's package and runtime images under
+  artifacts/upgrade, the baseline of the upgrade disruption. Run it in the job
+  that uses them, so a failure to download affects only that job.
+
+inputs:
+  tag:
+    description: Release tag to use as the baseline, such as v0.1.9
+    required: true
+  package:
+    description: Package type of the baseline, deb or rpm
+    required: false
+    default: deb
+  github-token:
+    description: Token that reads the release and pulls pre-move images from GHCR
+    required: true
+
+runs:
+  using: composite
+  steps:
+    # The package doesn't embed the images; its gateway pins the release tag.
+    # They go in as tarballs so the guest needs no registry access.
+    - name: Download the released package
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.github-token }}
+        SOURCE_TAG: ${{ inputs.tag }}
+        PACKAGE: ${{ inputs.package }}
+      run: |
+        set -euo pipefail
+        if [ -z "${SOURCE_TAG}" ]; then
+          echo "::error::no release tag to use as the upgrade baseline"
+          exit 1
+        fi
+        # The baseline is the latest release when the run starts, so record it:
+        # a pass or failure means nothing without knowing what it upgraded from.
+        echo "::notice::Upgrade baseline: ${SOURCE_TAG} (${PACKAGE:-deb} package)"
+        echo "Upgrade baseline: \`${SOURCE_TAG}\` (${PACKAGE:-deb} package)" >> "$GITHUB_STEP_SUMMARY"
+        if [ "${PACKAGE}" = "rpm" ]; then
+          shopt -s nullglob
+          source_dir=artifacts/upgrade/rpm/source
+          download_dir="${source_dir}/download"
+          gh release download "$SOURCE_TAG" --repo "$GITHUB_REPOSITORY" \
+            --pattern 'openshell-[0-9]*.x86_64.rpm' \
+            --pattern 'openshell-gateway-[0-9]*.x86_64.rpm' \
+            --pattern openshell-checksums-sha256.txt \
+            --dir "$download_dir"
+          cli_rpms=("$download_dir"/openshell-[0-9]*.x86_64.rpm)
+          gateway_rpms=("$download_dir"/openshell-gateway-[0-9]*.x86_64.rpm)
+          if [[ ${#cli_rpms[@]} -ne 1 || ${#gateway_rpms[@]} -ne 1 ]]; then
+            echo "::error::release ${SOURCE_TAG} must contain exactly one CLI and one gateway x86_64 RPM"
+            exit 1
+          fi
+          # Both packages are listed in the release's one checksum file.
+          (
+            cd "$download_dir"
+            grep -F " $(basename "${cli_rpms[0]}")" openshell-checksums-sha256.txt | sha256sum --check --status
+            grep -F " $(basename "${gateway_rpms[0]}")" openshell-checksums-sha256.txt | sha256sum --check --status
+          )
+          mv "${cli_rpms[0]}" "${source_dir}/openshell.rpm"
+          mv "${gateway_rpms[0]}" "${source_dir}/openshell-gateway.rpm"
+          rm -rf "$download_dir"
+          exit 0
+        fi
+        if [ "${PACKAGE}" != "deb" ]; then
+          echo "::error::unsupported upgrade source package type: ${PACKAGE}"
+          exit 1
+        fi
+        source_dir=artifacts/upgrade/deb/source
+        download_dir="${source_dir}/download"
+        gh release download "$SOURCE_TAG" --repo "$GITHUB_REPOSITORY" \
+          --pattern 'openshell_*_amd64.deb' \
+          --pattern openshell-checksums-sha256.txt \
+          --dir "$download_dir"
+        deb_path=$(find "$download_dir" -maxdepth 1 -type f -name 'openshell_*_amd64.deb' -print -quit)
+        if [[ -z "$deb_path" || ! -f "${download_dir}/openshell-checksums-sha256.txt" ]]; then
+          echo "::error::release ${SOURCE_TAG} did not contain the expected Debian package and checksums"
+          exit 1
+        fi
+        (
+          cd "$download_dir"
+          grep -F " $(basename "$deb_path")" openshell-checksums-sha256.txt | sha256sum --check --status
+        )
+        mv "$deb_path" "${source_dir}/openshell.deb"
+        rm -rf "$download_dir"
+
+    - name: Export the released runtime images
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.github-token }}
+        SOURCE_TAG: ${{ inputs.tag }}
+      run: |
+        set -euo pipefail
+        echo "${GH_TOKEN}" | docker login ghcr.io -u "${GITHUB_ACTOR}" --password-stdin
+        image_tag="${SOURCE_TAG#v}"
+        mkdir -p artifacts/upgrade/source-images
+        # Releases from before the move to Quay are published only to GHCR, and
+        # each release's gateway asks for its images where they were published.
+        image_ref() {
+          local quay="quay.io/ai-openshell/$1:${image_tag}"
+          if docker manifest inspect "$quay" >/dev/null 2>&1; then
+            echo "$quay"
+          else
+            echo "ghcr.io/nvidia/openshell/$1:${image_tag}"
+          fi
+        }
+        for image in sandbox supervisor; do
+          ref=$(image_ref "$image")
+          docker pull "$ref"
+          docker save --output "artifacts/upgrade/source-images/openshell-${image}-tmachine.tar" "$ref"
+        done

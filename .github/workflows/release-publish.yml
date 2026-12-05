@@ -27,22 +27,10 @@ on:
         description: Release version without the v prefix
         required: true
         type: string
-      python-version:
-        description: Python package version
-        required: true
-        type: string
-      npm-version:
-        description: TypeScript package version
-        required: true
-        type: string
     secrets:
+      BUF_TOKEN:
+        required: false
       SNAPCRAFT_STORE_CREDENTIALS:
-        required: false
-      FERN_TOKEN:
-        required: false
-      GITLAB_CI_TRIGGER_TOKEN:
-        required: false
-      GITLAB_CI_TRIGGER_URL:
         required: false
 
 permissions:
@@ -59,15 +47,13 @@ defaults:
 jobs:
   assemble:
     name: Assemble Release Assets
-    runs-on: linux-amd64-cpu8
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
       contents: write
       id-token: write
       attestations: write
       artifact-metadata: write
-    outputs:
-      wheel_filenames: ${{ steps.wheel_filenames.outputs.wheel_filenames }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -109,6 +95,20 @@ jobs:
           path: release/
           merge-multiple: true
 
+      - name: Download Podman driver artifacts
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          pattern: driver-podman-*
+          path: release/
+          merge-multiple: true
+
+      - name: Download Docker driver artifacts
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          pattern: driver-docker-*
+          path: release/
+          merge-multiple: true
+
       - name: Download prover binary artifacts
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
@@ -120,12 +120,6 @@ jobs:
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
           name: prover-checksums
-          path: release/
-
-      - name: Download wheel artifact
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
-        with:
-          name: python-wheel
           path: release/
 
       - name: Download Debian package artifacts
@@ -149,19 +143,6 @@ jobs:
           path: release/
           merge-multiple: true
 
-      - name: Capture wheel filenames
-        id: wheel_filenames
-        run: |
-          set -euo pipefail
-          shopt -s nullglob
-          wheels=(release/*.whl)
-          if [ "${#wheels[@]}" -ne 1 ]; then
-            echo "expected exactly one Python wheel, found ${#wheels[@]}" >&2
-            exit 1
-          fi
-          wheel_filename=$(basename "${wheels[0]}")
-          echo "wheel_filenames=${wheel_filename}" >> "$GITHUB_OUTPUT"
-
       - name: Generate checksums
         run: |
           set -euo pipefail
@@ -173,9 +154,14 @@ jobs:
             openshell-driver-vm-x86_64-unknown-linux-gnu.tar.gz \
             openshell-driver-vm-aarch64-unknown-linux-gnu.tar.gz \
             openshell-driver-vm-aarch64-apple-darwin.tar.gz \
+            openshell-driver-podman-x86_64-unknown-linux-gnu.tar.gz \
+            openshell-driver-docker-x86_64-unknown-linux-gnu.tar.gz \
+            openshell-driver-podman-aarch64-unknown-linux-gnu.tar.gz \
+            openshell-driver-docker-aarch64-unknown-linux-gnu.tar.gz \
+            openshell-driver-podman-aarch64-apple-darwin.tar.gz \
+            openshell-driver-docker-aarch64-apple-darwin.tar.gz \
             openshell_*.deb \
-            openshell-*.rpm \
-            *.whl > openshell-checksums-sha256.txt
+            openshell-*.rpm > openshell-checksums-sha256.txt
           cat openshell-checksums-sha256.txt
           sha256sum -- \
             openshell-gateway-x86_64-unknown-linux-gnu.tar.gz \
@@ -208,7 +194,6 @@ jobs:
             release/*.tar.gz
             release/*.deb
             release/*.rpm
-            release/*.whl
 
       - name: Upload assembled release assets
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
@@ -219,17 +204,23 @@ jobs:
           if-no-files-found: error
 
   tag-ghcr-release:
-    name: Publish GHCR Images
+    name: Publish Quay Images
     needs: assemble
-    runs-on: linux-amd64-cpu8
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
+    # Only jobs in this environment can trade their OIDC token for the Quay robot.
+    environment: release
+    # GitHub-hosted runners also ship podman, which the engine helper
+    # prefers; verify-image-sbom.sh needs Docker's buildx imagetools.
+    env:
+      CONTAINER_ENGINE: docker
     permissions:
       actions: read
       contents: read
-      packages: write
+      id-token: write
+      packages: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        if: ${{ !inputs.is-prerelease }}
         with:
           persist-credentials: false
           ref: ${{ inputs.source-sha }}
@@ -245,8 +236,15 @@ jobs:
           path: artifacts/
           merge-multiple: true
 
-      - name: Log in to GHCR
+      - name: Log in to the CI registry
+        if: ${{ inputs.is-prerelease }}
         run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${GITHUB_ACTOR}" --password-stdin
+
+      - name: Log in to Quay
+        uses: ai-openshell/workflows/quay-login@96e33d5551ba4e706203648eb90710c48466e543 # main
+        with:
+          robot: ai-openshell+openshell_release
+          clients: docker
 
       - name: Publish stable image archives
         if: ${{ !inputs.is-prerelease }}
@@ -255,7 +253,7 @@ jobs:
         run: |
           set -euo pipefail
           for component in gateway sandbox supervisor; do
-            image="ghcr.io/nvidia/openshell/${component}:${VERSION}"
+            image="quay.io/ai-openshell/${component}:${VERSION}"
             # Never replace a published stable image; a rerun keeps the original.
             # Only a missing manifest means unpublished; any other lookup error
             # fails rather than risk overwriting.
@@ -299,21 +297,28 @@ jobs:
           VERSION: ${{ inputs.semver }}
         run: |
           set -euo pipefail
-          REGISTRY="ghcr.io/nvidia/openshell"
+          REGISTRY="quay.io/ai-openshell"
+          # Prereleases promote the SHA-tagged build from the CI registry;
+          # stable images were already published to Quay above.
+          SOURCE_REGISTRY="${REGISTRY}"
+          if [[ "${IS_PRERELEASE}" == "true" ]]; then
+            SOURCE_REGISTRY="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/openshell"
+          fi
           for component in gateway sandbox supervisor; do
             if [[ "${IS_PRERELEASE}" == "true" ]]; then
-              echo "Tagging ${REGISTRY}/${component}:${SOURCE_TAG} as ${VERSION}..."
+              echo "Promoting ${SOURCE_REGISTRY}/${component}:${SOURCE_TAG} as ${REGISTRY}/${component}:${VERSION}..."
               docker buildx imagetools create \
                 --prefer-index=false \
                 -t "${REGISTRY}/${component}:${VERSION}" \
-                "${REGISTRY}/${component}:${SOURCE_TAG}"
+                "${SOURCE_REGISTRY}/${component}:${SOURCE_TAG}"
+              tasks/scripts/verify-image-sbom.sh "${REGISTRY}/${component}:${VERSION}" --require-cargo
             fi
             if [[ "${MAKE_LATEST}" == "true" ]]; then
-              echo "Tagging ${REGISTRY}/${component}:${SOURCE_TAG} as latest..."
+              echo "Tagging ${SOURCE_REGISTRY}/${component}:${SOURCE_TAG} as latest..."
               docker buildx imagetools create \
                 --prefer-index=false \
                 -t "${REGISTRY}/${component}:latest" \
-                "${REGISTRY}/${component}:${SOURCE_TAG}"
+                "${SOURCE_REGISTRY}/${component}:${SOURCE_TAG}"
             fi
           done
 
@@ -322,8 +327,11 @@ jobs:
     needs: tag-ghcr-release
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    # Only jobs in this environment can trade their OIDC token for the Quay robot.
+    environment: release
     permissions:
-      packages: write
+      contents: read
+      id-token: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -348,12 +356,10 @@ jobs:
   release:
     name: Publish Release Assets
     needs: [assemble, release-helm]
-    runs-on: linux-amd64-cpu8
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
       contents: write
-    outputs:
-      wheel_filenames: ${{ needs.assemble.outputs.wheel_filenames }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         if: ${{ !inputs.is-prerelease && inputs.make-latest }}
@@ -436,10 +442,15 @@ jobs:
             release/openshell-driver-vm-x86_64-unknown-linux-gnu.tar.gz
             release/openshell-driver-vm-aarch64-unknown-linux-gnu.tar.gz
             release/openshell-driver-vm-aarch64-apple-darwin.tar.gz
+            release/openshell-driver-podman-x86_64-unknown-linux-gnu.tar.gz
+            release/openshell-driver-docker-x86_64-unknown-linux-gnu.tar.gz
+            release/openshell-driver-podman-aarch64-unknown-linux-gnu.tar.gz
+            release/openshell-driver-docker-aarch64-unknown-linux-gnu.tar.gz
+            release/openshell-driver-podman-aarch64-apple-darwin.tar.gz
+            release/openshell-driver-docker-aarch64-apple-darwin.tar.gz
             release/openshell-prover-x86_64-unknown-linux-musl.tar.gz
             release/openshell-prover-aarch64-unknown-linux-musl.tar.gz
             release/openshell-prover-aarch64-apple-darwin.tar.gz
-            release/*.whl
             release/openshell.rb
             release/openshell-checksums-sha256.txt
             release/openshell-gateway-checksums-sha256.txt
@@ -500,6 +511,8 @@ jobs:
             release/openshell-aarch64-apple-darwin.tar.gz
             release/openshell-gateway-aarch64-apple-darwin.tar.gz
             release/openshell-driver-vm-aarch64-apple-darwin.tar.gz
+            release/openshell-driver-podman-aarch64-apple-darwin.tar.gz
+            release/openshell-driver-docker-aarch64-apple-darwin.tar.gz
             release/openshell-prover-aarch64-apple-darwin.tar.gz
             release/openshell.rb
             release/openshell-checksums-sha256.txt
@@ -508,10 +521,37 @@ jobs:
           retention-days: 90
           if-no-files-found: error
 
+  publish-protos:
+    name: Publish Protobuf Schemas
+    needs: release
+    if: ${{ !inputs.is-prerelease }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ inputs.source-sha }}
+
+      - uses: ./.github/actions/setup-nix
+
+      - name: Push release schemas to Buf
+        env:
+          BUF_TOKEN: ${{ secrets.BUF_TOKEN }}
+          SOURCE_CONTROL_URL: ${{ github.server_url }}/${{ github.repository }}/commit/${{ inputs.source-sha }}
+        run: |
+          nix develop -c \
+            buf push proto --label "${RELEASE_TAG}" \
+            --source-control-url "${SOURCE_CONTROL_URL}"
+
   publish-snap:
     name: Publish Snap
     needs: release
-    if: ${{ !inputs.is-prerelease && inputs.make-latest }}
+    # TODO: Move stable snap publishing to the upcoming packages repository under
+    # ai-openshell. Keep disabled here until that migration.
+    if: ${{ !inputs.is-prerelease && inputs.make-latest && false }}
     permissions:
       actions: read
       contents: read
@@ -526,7 +566,9 @@ jobs:
   publish-prerelease-snap:
     name: Publish Prerelease Snap
     needs: release
-    if: inputs.is-prerelease
+    # TODO: Move prerelease snap publishing to the upcoming packages repository
+    # under ai-openshell. Keep disabled here until that migration.
+    if: ${{ inputs.is-prerelease && false }}
     permissions:
       actions: read
       contents: read
@@ -537,63 +579,6 @@ jobs:
       github-environment: latest/beta
     secrets:
       SNAPCRAFT_STORE_CREDENTIALS: ${{ secrets.SNAPCRAFT_STORE_CREDENTIALS }}
-
-  publish-sdk-typescript:
-    name: Publish TypeScript SDK
-    needs: release
-    if: ${{ !inputs.is-prerelease }}
-    permissions:
-      contents: read
-      packages: write
-    uses: ./.github/workflows/sdk-typescript-publish.yml
-    with:
-      release-tag: ${{ inputs.release-tag }}
-      source-ref: ${{ inputs.source-sha }}
-      npm-version: ${{ inputs.npm-version }}
-      make-latest: ${{ inputs.make-latest }}
-
-  tag-sdk-go:
-    name: Tag Go SDK
-    needs: release
-    if: ${{ !inputs.is-prerelease }}
-    permissions:
-      contents: write
-    uses: ./.github/workflows/sdk-go-tag.yml
-    with:
-      version: ${{ inputs.semver }}
-      source-sha: ${{ inputs.source-sha }}
-
-  trigger-wheel-publish:
-    name: Trigger Wheel Publish
-    needs: release
-    if: ${{ !inputs.is-prerelease }}
-    uses: ./.github/workflows/wheel-publish.yml
-    with:
-      release-tag: ${{ inputs.release-tag }}
-      source-sha: ${{ inputs.source-sha }}
-      python-version: ${{ inputs.python-version }}
-      wheel-filenames: ${{ needs.release.outputs.wheel_filenames }}
-    secrets:
-      GITLAB_CI_TRIGGER_TOKEN: ${{ secrets.GITLAB_CI_TRIGGER_TOKEN }}
-      GITLAB_CI_TRIGGER_URL: ${{ secrets.GITLAB_CI_TRIGGER_URL }}
-
-  publish-fern-docs:
-    name: Sync and Publish Fern Docs
-    needs: [release, publish-sdk-typescript, trigger-wheel-publish]
-    if: ${{ !inputs.is-prerelease }}
-    permissions:
-      contents: write
-    uses: ./.github/workflows/sync-docs.yml
-    with:
-      operation: sync
-      channel: stable
-      source_ref: ${{ inputs.source-sha }}
-      release_version: ${{ inputs.semver }}
-      version_slug: v${{ inputs.semver }}
-      display_name: Latest (v${{ inputs.semver }})
-      publish: true
-    secrets:
-      FERN_TOKEN: ${{ secrets.FERN_TOKEN }}
 
   # GitHub treats skipped jobs as passing, so a publisher that never ran would
   # leave the run green. Fail when any publisher expected for this release kind
@@ -607,10 +592,6 @@ jobs:
       - release
       - publish-snap
       - publish-prerelease-snap
-      - publish-sdk-typescript
-      - tag-sdk-go
-      - trigger-wheel-publish
-      - publish-fern-docs
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 2
@@ -618,19 +599,9 @@ jobs:
       - name: Require every expected publisher to succeed
         env:
           NEEDS: ${{ toJSON(needs) }}
-          IS_PRERELEASE: ${{ inputs.is-prerelease }}
-          MAKE_LATEST: ${{ inputs.make-latest }}
         run: |
           set -euo pipefail
           expected=(assemble tag-ghcr-release release-helm release)
-          if [[ "${IS_PRERELEASE}" == "true" ]]; then
-            expected+=(publish-prerelease-snap)
-          else
-            expected+=(publish-sdk-typescript tag-sdk-go trigger-wheel-publish publish-fern-docs)
-            if [[ "${MAKE_LATEST}" == "true" ]]; then
-              expected+=(publish-snap)
-            fi
-          fi
           failed=0
           for job in "${expected[@]}"; do
             result=$(jq -r --arg job "${job}" '.[$job].result' <<<"${NEEDS}")

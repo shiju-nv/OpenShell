@@ -33,7 +33,9 @@ fn payload(record: &[u8]) -> serde_json::Value {
     assert!(line.ends_with('\n'));
     assert!(!line.contains('\x1b'));
     let (timestamp, json) = line.trim_end().split_once(" OCSF-JSON ").unwrap();
-    chrono::DateTime::parse_from_rfc3339(timestamp).unwrap();
+    timestamp.parse::<jiff::Timestamp>().unwrap();
+    assert_eq!(timestamp.len(), 24);
+    assert!(timestamp.ends_with('Z'));
     serde_json::from_str(json).unwrap()
 }
 
@@ -42,6 +44,7 @@ fn context() -> EventContext {
         sandbox_id: "sb-console".to_string(),
         sandbox_name: "console-test".to_string(),
         container_image: "test-image".to_string(),
+        container_image_uid: None,
         hostname: "test-host".to_string(),
         product_version: "test".to_string(),
         proxy_ip: std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),

@@ -6,15 +6,16 @@
 use crate::native_api::{BoundaryExec, BoundaryProcess, BoundaryTerminal, ExecSession};
 
 use std::collections::HashMap;
-#[cfg(target_os = "linux")]
-use std::io::Write as _;
+use std::io::{Read as _, Write as _};
 #[cfg(target_os = "linux")]
 use std::net::Shutdown;
 use std::os::fd::{AsRawFd, OwnedFd};
 #[cfg(target_os = "linux")]
 use std::os::unix::net::UnixStream as StdUnixStream;
+use std::pin::Pin;
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
+use std::task::{Context, Poll, ready};
 
 use async_trait::async_trait;
 use nix::pty::{Winsize, openpty};
@@ -25,6 +26,8 @@ use openshell_core::provider_credentials::ProviderCredentialState;
 use openshell_isolation_interface::contract::{
     BackendError, BoundaryExitStatus, BoundaryInput, BoundaryOutput, BoundarySignal, ExecSpec,
 };
+use tokio::io::unix::AsyncFd;
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 /// The sandbox executor. Every spawn reuses the same admitted policy and
 /// execution-environment controls while taking a fresh provider credential
@@ -100,6 +103,18 @@ impl LocalBoundaryExec {
                 BackendError::Process(format!("clone runtime helper output: {error}"))
             })?,
         ];
+        // Cloned before the worker spawns so a failure fails the exec without
+        // leaving a detached worker task behind. The waiter releases these
+        // copies once the worker finishes; the copies the process retains for
+        // `signal` would otherwise keep the output socket open after a normal
+        // exit, and the supervisor-side reader would never observe end-of-file.
+        let release_sockets = cancel_sockets
+            .iter()
+            .map(std::os::unix::net::UnixStream::try_clone)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| {
+                BackendError::Process(format!("clone runtime helper sockets: {error}"))
+            })?;
         let stdin = async_socket(stdin_client)?.into_split().1;
         let stdout = async_socket(stdout_client)?.into_split().0;
         let stderr = async_socket(stderr_client)?.into_split().0;
@@ -114,7 +129,7 @@ impl LocalBoundaryExec {
                     message
                 })
         });
-        let process = RuntimeHelperProcess::new(worker, cancel_sockets);
+        let process = RuntimeHelperProcess::new(worker, cancel_sockets, release_sockets);
         Ok(ExecSession {
             process,
             stdin: Some(Box::new(stdin)),
@@ -226,6 +241,7 @@ impl LocalBoundaryExec {
     fn spawn_piped(&self, spec: &ExecSpec) -> Result<SpawnedExec, BackendError> {
         self.runtime.ensure_active()?;
         let mut command = self.command(spec)?;
+        let program = command.get_program().to_string_lossy().into_owned();
         command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -236,28 +252,77 @@ impl LocalBoundaryExec {
         #[cfg(target_os = "linux")]
         let child_hardening = crate::linux::child_seccomp::prepare(std::process::id())
             .map_err(|error| BackendError::Process(error.to_string()))?;
+        #[cfg(target_os = "linux")]
+        let landlock_report = crate::sandbox::linux::LandlockReportPipe::new()
+            .map_err(|error| BackendError::Process(error.to_string()))?;
+        #[cfg(target_os = "linux")]
+        let landlock_report_fd = landlock_report.child_fd();
         crate::pty::install_dedicated_process_group(&mut command);
         crate::pty::install_pre_exec_no_pty(
             &mut command,
             self.policy.clone(),
             effective_workdir.map(str::to_string),
             #[cfg(target_os = "linux")]
-            prepared,
-            #[cfg(target_os = "linux")]
-            child_hardening,
+            crate::sandbox::linux::ChildSandboxInstall::new(
+                prepared,
+                child_hardening,
+                landlock_report_fd,
+            ),
         )
         .map_err(|error| BackendError::Process(error.to_string()))?;
         #[cfg(target_os = "linux")]
         let mut child_registry = crate::managed_children::lock();
         #[cfg(target_os = "linux")]
-        let mut child =
-            crate::process::spawn_std_command_with_workload_launcher(&self.launcher, command)
-                .map_err(|error| BackendError::Process(error.to_string()))?;
+        let mut child = landlock_report
+            .spawn_and_drain(|| {
+                crate::process::spawn_std_command_with_workload_launcher(&self.launcher, command)
+            })
+            .map_err(|error| BackendError::Process(error.to_string()))?;
         #[cfg(not(target_os = "linux"))]
         let mut child = command
             .spawn()
             .map_err(|error| BackendError::Process(error.to_string()))?;
         let pid = child.id();
+        // Adopt the pipes before any registration so a failed adoption cleans
+        // up the spawned child exactly like a failed spawn does.
+        let (stdin, stdout, stderr) = {
+            let adopted = (|| {
+                let stdin = child
+                    .stdin
+                    .take()
+                    .map(|file| -> Result<BoundaryInput, BackendError> {
+                        Ok(Box::new(ExecFd::new(file)?))
+                    })
+                    .transpose()?;
+                let stdout = child
+                    .stdout
+                    .take()
+                    .map(|file| -> Result<BoundaryOutput, BackendError> {
+                        Ok(Box::new(ExecFd::new(file)?))
+                    })
+                    .transpose()?
+                    .ok_or_else(|| BackendError::Process("exec stdout pipe missing".to_string()))?;
+                let stderr = child
+                    .stderr
+                    .take()
+                    .map(|file| -> Result<BoundaryOutput, BackendError> {
+                        Ok(Box::new(ExecFd::new(file)?))
+                    })
+                    .transpose()?;
+                Ok::<_, BackendError>((stdin, stdout, stderr))
+            })();
+            match adopted {
+                Ok(pipes) => pipes,
+                Err(error) => {
+                    let _ = killpg(
+                        Pid::from_raw(i32::try_from(pid).unwrap_or(i32::MAX)),
+                        Signal::SIGKILL,
+                    );
+                    let _ = child.wait();
+                    return Err(error);
+                }
+            }
+        };
         let process_terminal = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let signal_lock = Arc::new(std::sync::Mutex::new(()));
         if let Err(error) =
@@ -275,25 +340,10 @@ impl LocalBoundaryExec {
         let managed_child = child_registry.register(pid);
         #[cfg(target_os = "linux")]
         drop(child_registry);
-        let stdin = child.stdin.take().map(|file| -> BoundaryInput {
-            let fd: OwnedFd = file.into();
-            Box::new(tokio::fs::File::from_std(std::fs::File::from(fd)))
-        });
-        let stdout = child
-            .stdout
-            .take()
-            .map(|file| -> BoundaryOutput {
-                let fd: OwnedFd = file.into();
-                Box::new(tokio::fs::File::from_std(std::fs::File::from(fd)))
-            })
-            .ok_or_else(|| BackendError::Process("exec stdout pipe missing".to_string()))?;
-        let stderr = child.stderr.take().map(|file| -> BoundaryOutput {
-            let fd: OwnedFd = file.into();
-            Box::new(tokio::fs::File::from_std(std::fs::File::from(fd)))
-        });
         let process = Arc::new(LocalExecProcess::new(
             child,
             pid,
+            &program,
             self.runtime.clone(),
             process_terminal,
             signal_lock,
@@ -326,12 +376,16 @@ impl LocalBoundaryExec {
         let master = std::fs::File::from(pty.master);
         let slave = std::fs::File::from(pty.slave);
         let slave_fd = slave.as_raw_fd();
+        // Adopted before the child spawns so a failed adoption leaves no
+        // process to clean up.
         let input = master
             .try_clone()
-            .map_err(|error| BackendError::Process(error.to_string()))?;
+            .map_err(|error| BackendError::Process(error.to_string()))
+            .and_then(ExecFd::new)?;
         let output = master
             .try_clone()
-            .map_err(|error| BackendError::Process(error.to_string()))?;
+            .map_err(|error| BackendError::Process(error.to_string()))
+            .and_then(ExecFd::new)?;
         let stdin = slave
             .try_clone()
             .map_err(|error| BackendError::Process(error.to_string()))?;
@@ -339,6 +393,7 @@ impl LocalBoundaryExec {
             .try_clone()
             .map_err(|error| BackendError::Process(error.to_string()))?;
         let mut command = self.command(spec)?;
+        let program = command.get_program().to_string_lossy().into_owned();
         command.stdin(stdin).stdout(stdout).stderr(slave);
         let effective_workdir = spec.workdir.as_deref().or(self.base_workdir.as_deref());
         #[cfg(target_os = "linux")]
@@ -346,23 +401,32 @@ impl LocalBoundaryExec {
         #[cfg(target_os = "linux")]
         let child_hardening = crate::linux::child_seccomp::prepare(std::process::id())
             .map_err(|error| BackendError::Process(error.to_string()))?;
+        #[cfg(target_os = "linux")]
+        let landlock_report = crate::sandbox::linux::LandlockReportPipe::new()
+            .map_err(|error| BackendError::Process(error.to_string()))?;
+        #[cfg(target_os = "linux")]
+        let landlock_report_fd = landlock_report.child_fd();
         crate::pty::install_pre_exec(
             &mut command,
             self.policy.clone(),
             effective_workdir.map(str::to_string),
             slave_fd,
             #[cfg(target_os = "linux")]
-            prepared,
-            #[cfg(target_os = "linux")]
-            child_hardening,
+            crate::sandbox::linux::ChildSandboxInstall::new(
+                prepared,
+                child_hardening,
+                landlock_report_fd,
+            ),
         )
         .map_err(|error| BackendError::Process(error.to_string()))?;
         #[cfg(target_os = "linux")]
         let mut child_registry = crate::managed_children::lock();
         #[cfg(target_os = "linux")]
-        let mut child =
-            crate::process::spawn_std_command_with_workload_launcher(&self.launcher, command)
-                .map_err(|error| BackendError::Process(error.to_string()))?;
+        let mut child = landlock_report
+            .spawn_and_drain(|| {
+                crate::process::spawn_std_command_with_workload_launcher(&self.launcher, command)
+            })
+            .map_err(|error| BackendError::Process(error.to_string()))?;
         #[cfg(not(target_os = "linux"))]
         let mut child = command
             .spawn()
@@ -389,6 +453,7 @@ impl LocalBoundaryExec {
         let process = Arc::new(LocalExecProcess::new(
             child,
             pid,
+            &program,
             self.runtime.clone(),
             process_terminal,
             signal_lock,
@@ -398,8 +463,8 @@ impl LocalBoundaryExec {
         Ok(SpawnedExec {
             session: Some(ExecSession {
                 process: process.clone(),
-                stdin: Some(Box::new(tokio::fs::File::from_std(input))),
-                stdout: Box::new(tokio::fs::File::from_std(output)),
+                stdin: Some(Box::new(input)),
+                stdout: Box::new(output),
                 stderr: None,
                 terminal: Some(terminal),
             }),
@@ -472,6 +537,86 @@ fn async_socket(socket: StdUnixStream) -> Result<tokio::net::UnixStream, Backend
         .map_err(|error| BackendError::Process(format!("adopt runtime helper pipe: {error}")))
 }
 
+/// A readiness-based adapter over an exec pipe end or PTY master.
+///
+/// `tokio::fs::File` parks one blocking-pool thread per idle read, and that
+/// pool is shared with the gRPC exchange, exec spawn/reap, and
+/// `AcceptNetwork`; enough idle execs exhaust it and block new control
+/// connections. This adapter registers the descriptor with the runtime's
+/// reactor instead and only reads or writes when the descriptor is ready.
+/// Close-on-drop remains the EOF mechanism, so the adapter exclusively owns
+/// its descriptor.
+struct ExecFd {
+    fd: AsyncFd<std::fs::File>,
+}
+
+impl ExecFd {
+    fn new(file: impl Into<OwnedFd>) -> Result<Self, BackendError> {
+        let file = std::fs::File::from(file.into());
+        crate::main_session::set_nonblocking(&file).map_err(|error| {
+            BackendError::Process(format!("set exec stream nonblocking: {error}"))
+        })?;
+        // SAFETY: `file` owns a valid, open descriptor, is moved into the
+        // AsyncFd, and solely controls its lifetime until drop.
+        #[allow(unsafe_code)]
+        let fd = unsafe { AsyncFd::register(file) }
+            .map_err(|error| BackendError::Process(format!("register exec stream: {error:?}")))?;
+        Ok(Self { fd })
+    }
+}
+
+impl AsyncRead for ExecFd {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        loop {
+            let mut guard = ready!(self.fd.poll_read_ready_mut(cx))?;
+            match guard.try_io(|inner| inner.get_ref().read(buf.initialize_unfilled())) {
+                Ok(Ok(read)) => {
+                    buf.advance(read);
+                    return Poll::Ready(Ok(()));
+                }
+                Ok(Err(error)) => return Poll::Ready(Err(error)),
+                // The guard already cleared readiness; poll for the next
+                // edge-triggered notification.
+                Err(_would_block) => {}
+            }
+        }
+    }
+}
+
+impl AsyncWrite for ExecFd {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        loop {
+            let mut guard = ready!(self.fd.poll_write_ready_mut(cx))?;
+            match guard.try_io(|inner| inner.get_ref().write(buf)) {
+                // Return the partial write count; write_all above this layer
+                // drives the remaining bytes through future polls.
+                Ok(result) => return Poll::Ready(result),
+                Err(_would_block) => {}
+            }
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        // A raw pipe or PTY descriptor has no userspace buffer to flush.
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        // Drop closes the descriptor, which is the pipe EOF mechanism; a
+        // PTY master cannot be shut down selectively. Matches the
+        // `tokio::fs::File` semantics the consumers were written against.
+        Poll::Ready(Ok(()))
+    }
+}
+
 #[cfg(target_os = "linux")]
 struct RuntimeHelperProcess {
     result: Arc<std::sync::Mutex<Option<BoundaryExitStatus>>>,
@@ -485,6 +630,7 @@ impl RuntimeHelperProcess {
     fn new(
         worker: tokio::task::JoinHandle<Result<(), String>>,
         cancel_sockets: Vec<StdUnixStream>,
+        release_sockets: Vec<StdUnixStream>,
     ) -> Arc<Self> {
         let result = Arc::new(std::sync::Mutex::new(None));
         let exited = Arc::new(tokio::sync::Notify::new());
@@ -500,6 +646,12 @@ impl RuntimeHelperProcess {
                 Err(error) if error.is_cancelled() => BoundaryExitStatus::Signaled(9),
                 Ok(Err(_)) | Err(_) => BoundaryExitStatus::Exited(1),
             };
+            // Shutdown, not drop: the struct's own copies still reference the
+            // same sockets, so only an explicit shutdown delivers end-of-file
+            // (and a write error on the input side) to the supervisor.
+            for socket in &release_sockets {
+                let _ = socket.shutdown(Shutdown::Both);
+            }
             if let Ok(mut slot) = result.lock() {
                 *slot = Some(status);
             }
@@ -572,6 +724,7 @@ impl LocalExecProcess {
     fn new(
         child: Child,
         pid: u32,
+        program: &str,
         runtime: Arc<crate::boundary_io::BoundaryRuntimeState>,
         terminal: Arc<std::sync::atomic::AtomicBool>,
         signal_lock: Arc<std::sync::Mutex<()>>,
@@ -586,6 +739,7 @@ impl LocalExecProcess {
         let registration_terminal = terminal.clone();
         #[cfg(target_os = "linux")]
         let signal_lock_for_wait = signal_lock.clone();
+        let launched = crate::process_events::record_launch(pid, program);
         tokio::spawn(async move {
             let waited = tokio::task::spawn_blocking(move || {
                 let mut child = child;
@@ -630,6 +784,13 @@ impl LocalExecProcess {
                 }
                 BoundaryExitStatus::Exited(status.code().unwrap_or(1))
             });
+            match (&launched, &waited) {
+                (Some(launched), Ok(status)) => launched.record_exit((*status).into()),
+                (Some(_), Err(error)) => {
+                    tracing::warn!(pid, %error, "exec exit status unavailable; no exit event recorded");
+                }
+                (None, _) => {}
+            }
             runtime_for_wait.unregister_process_group(pid, &registration_terminal);
             if let Ok(mut slot) = result_for_wait.lock() {
                 *slot = Some(waited);
@@ -979,6 +1140,81 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn sftp_helper_output_reaches_eof_after_normal_exit() {
+        let root = tempfile::tempdir().unwrap();
+        let mut executor = executor();
+        executor.base_workdir = Some(root.path().to_string_lossy().into_owned());
+        let mut session = executor
+            .exec(ExecSpec {
+                program: String::new(),
+                args: Vec::new(),
+                shell: None,
+                runtime_helper: Some(openshell_isolation_interface::contract::RuntimeHelper::Sftp),
+                env: Vec::new(),
+                workdir: None,
+                pty: false,
+            })
+            .await
+            .expect("start SFTP helper");
+        let process = session.process.clone();
+        let stdout = session.stdout;
+        let stdin = session.stdin.take().expect("SFTP input stream");
+        // Mirror the supervisor: a forwarding pump owns the helper's output
+        // and keeps reading it even after the client is gone. The session
+        // drain waits for this end-of-file before publishing the exit
+        // status, so a stalled stream turns a successful transfer into exit
+        // code 74.
+        let (pump_end, client_end) = tokio::io::duplex(64 * 1024);
+        let forwarder = tokio::spawn(async move {
+            let mut stdout = stdout;
+            let mut sink = pump_end;
+            let mut buf = [0u8; 4096];
+            let mut forwarded = 0u64;
+            loop {
+                let read = stdout.read(&mut buf).await.expect("read helper output");
+                if read == 0 {
+                    return forwarded;
+                }
+                forwarded += read as u64;
+                // The client can be gone already; only end-of-file on the
+                // helper's output decides when the drain finishes.
+                let _ = sink.write_all(&buf[..read]).await;
+            }
+        });
+        let stream = tokio::io::join(client_end, stdin);
+        let client = russh_sftp::client::SftpSession::new(stream)
+            .await
+            .expect("start SFTP client");
+        let mut file = client.create("eof.txt").await.expect("create file");
+        file.write_all(b"eof check").await.expect("write file");
+        drop(file);
+        drop(client);
+        assert_eq!(
+            tokio::time::timeout(std::time::Duration::from_secs(2), process.wait())
+                .await
+                .expect("SFTP helper exits")
+                .expect("SFTP helper status"),
+            BoundaryExitStatus::Exited(0)
+        );
+        // End-of-file must arrive with the exit, not eventually: the drain
+        // publishes the status as soon as the output closes, so a deferred
+        // release would stall it. The grace only covers task scheduling.
+        let forwarded_bytes =
+            tokio::time::timeout(std::time::Duration::from_millis(250), forwarder)
+                .await
+                .expect("SFTP helper output reaches end-of-file")
+                .expect("forwarding task joins");
+        assert!(
+            forwarded_bytes > 0,
+            "SFTP handshake and responses flow through the pump"
+        );
+        assert_eq!(
+            std::fs::read(root.path().join("eof.txt")).unwrap(),
+            b"eof check"
+        );
+    }
+
+    #[tokio::test]
     async fn cancelling_sftp_helper_closes_protocol_stream() {
         let root = tempfile::tempdir().unwrap();
         let mut executor = executor();
@@ -1148,6 +1384,91 @@ mod tests {
         assert_eq!(runtime.registered_process_group_count(), 0);
     }
 
+    /// A failed spawn must return promptly with the Landlock report drain
+    /// already run. Every spawn surface drains through
+    /// `LandlockReportPipe::spawn_and_drain`, which drops the parent's write
+    /// end and drains on both spawn outcomes before the error is mapped, so
+    /// the error path cannot stall on a never-EOF pipe (a drain that never
+    /// drops the parent's write end blocks forever). Forcing a real
+    /// `restrict_self` degradation through this public
+    /// spawn API is not possible — the blocking seccomp filter used in the
+    /// landlock tests can only be installed in a forked child — so this pins
+    /// the closest observable contract: both spawn surfaces return the spawn
+    /// error instead of hanging. Each exec runs on a dedicated thread waited
+    /// with a channel timeout, so a stalled drain fails the test cleanly
+    /// instead of deadlocking the test runtime's shutdown.
+    #[test]
+    fn failed_exec_drains_the_landlock_report_pipe_before_returning() {
+        for pty in [false, true] {
+            let mut executor = executor();
+            // Best-effort Landlock over a real path, so the forked child
+            // prepares and enforces a ruleset before the exec failure.
+            let root = tempfile::tempdir().unwrap();
+            executor.policy.filesystem.read_only = vec![root.path().to_path_buf()];
+            executor.policy.landlock.compatibility =
+                openshell_core::policy::LandlockCompatibility::BestEffort;
+            let spec = ExecSpec {
+                program: "/definitely/missing/openshell-exec".to_string(),
+                args: vec![],
+                shell: None,
+                runtime_helper: None,
+                env: vec![],
+                workdir: None,
+                pty,
+            };
+            let (result_tx, result_rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("build exec runtime");
+                let _ = result_tx.send(runtime.block_on(executor.exec(spec)));
+            });
+            let result = result_rx
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .expect("exec must return instead of stalling on the Landlock report pipe");
+            assert!(
+                matches!(result, Err(BackendError::Process(_))),
+                "the missing entrypoint must surface as the spawn error"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn exec_records_its_launch_and_exit() {
+        use openshell_sandbox_backend::boundary_protocol::{ExitStatusWire, ProcessEventKindWire};
+
+        let session = executor()
+            .exec(ExecSpec {
+                program: "/bin/sh".to_string(),
+                args: vec!["-c".to_string(), "exit 43".to_string()],
+                shell: None,
+                runtime_helper: None,
+                env: vec![],
+                workdir: None,
+                pty: false,
+            })
+            .await
+            .expect("spawn exec");
+        session.process.wait().await.unwrap();
+
+        let (events, _) =
+            crate::process_events::log().read(Some(0), usize::MAX, std::time::Duration::ZERO);
+        let exit = events
+            .iter()
+            .find(|event| event.kind == ProcessEventKindWire::Exited(ExitStatusWire::Exited(43)))
+            .expect("exit recorded");
+        let launch = events
+            .iter()
+            .find(|event| {
+                event.kind == ProcessEventKindWire::Launched && event.process == exit.process
+            })
+            .expect("launch recorded");
+        assert!(launch.sequence < exit.sequence);
+        assert_eq!(exit.process.parent_pid, std::process::id());
+        assert!(launch.executable.ends_with("sh"), "{}", launch.executable);
+    }
+
     #[tokio::test]
     async fn pty_exec_exposes_resize_and_stable_wait() {
         let session = executor()
@@ -1176,6 +1497,266 @@ mod tests {
         assert_eq!(
             session.process.wait().await.unwrap(),
             BoundaryExitStatus::Exited(7)
+        );
+    }
+
+    #[tokio::test]
+    async fn pty_exec_reads_master_output() {
+        let session = executor()
+            .exec(ExecSpec {
+                program: "/bin/sh".to_string(),
+                args: vec!["-c".to_string(), "printf ready".to_string()],
+                shell: None,
+                runtime_helper: None,
+                env: vec![],
+                workdir: None,
+                pty: true,
+            })
+            .await
+            .expect("spawn pty exec");
+        let mut stdout = session.stdout;
+        let mut output = Vec::new();
+        let mut buffer = [0u8; 4096];
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                match stdout.read(&mut buffer).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(read) => {
+                        output.extend_from_slice(&buffer[..read]);
+                        if output.windows(5).any(|window| window == b"ready") {
+                            break;
+                        }
+                    }
+                }
+            }
+        })
+        .await
+        .expect("read pty master output");
+        assert!(
+            output.windows(5).any(|window| window == b"ready"),
+            "pty master output was {output:?}"
+        );
+        assert_eq!(
+            session.process.wait().await.unwrap(),
+            BoundaryExitStatus::Exited(0)
+        );
+    }
+
+    #[tokio::test]
+    async fn piped_exec_accepts_large_stdin_writes() {
+        let mut session = executor()
+            .exec(ExecSpec {
+                program: "/bin/sh".to_string(),
+                args: vec!["-c".to_string(), "cat > /dev/null".to_string()],
+                shell: None,
+                runtime_helper: None,
+                env: vec![],
+                workdir: None,
+                pty: false,
+            })
+            .await
+            .expect("spawn exec");
+        let mut stdin = session.stdin.take().expect("stdin");
+        // Far beyond the pipe buffer, so the write must survive partial
+        // writes and readiness-driven retries through the adapter.
+        let payload = vec![b'x'; 2 * 1024 * 1024];
+        tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            stdin.write_all(&payload),
+        )
+        .await
+        .expect("large stdin write completes")
+        .expect("write stdin");
+        drop(stdin);
+        assert_eq!(
+            tokio::time::timeout(std::time::Duration::from_secs(10), session.process.wait())
+                .await
+                .expect("exec exits after consuming the payload")
+                .expect("wait exec"),
+            BoundaryExitStatus::Exited(0)
+        );
+    }
+
+    #[tokio::test]
+    async fn pty_exec_accepts_large_master_writes() {
+        let mut session = executor()
+            .exec(ExecSpec {
+                program: "/bin/sh".to_string(),
+                args: vec!["-c".to_string(), "head -c 262144 > /dev/null".to_string()],
+                shell: None,
+                runtime_helper: None,
+                env: vec![],
+                workdir: None,
+                pty: true,
+            })
+            .await
+            .expect("spawn pty exec");
+        let mut stdin = session.stdin.take().expect("pty stdin");
+        // Short canonical-mode lines so the line discipline delivers input
+        // as it echoes it, and a concurrent reader drains the echo path so
+        // the discipline never fills and stalls the write side.
+        let mut line = vec![b'0'; 63];
+        line.push(b'\n');
+        let payload = line.repeat(4096);
+        let mut stdout = session.stdout;
+        let drained = tokio::spawn(async move {
+            let mut received = Vec::new();
+            let mut buffer = [0u8; 4096];
+            loop {
+                match stdout.read(&mut buffer).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(read) => received.extend_from_slice(&buffer[..read]),
+                }
+            }
+            received
+        });
+        tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            stdin.write_all(&payload),
+        )
+        .await
+        .expect("large pty master write completes")
+        .expect("write pty stdin");
+        drop(stdin);
+        // head -c exits only after consuming exactly the payload length, so a
+        // clean exit proves every byte crossed the shared master description.
+        assert_eq!(
+            tokio::time::timeout(std::time::Duration::from_secs(10), session.process.wait())
+                .await
+                .expect("pty exec exits after consuming the payload")
+                .expect("wait pty exec"),
+            BoundaryExitStatus::Exited(0)
+        );
+        let received = tokio::time::timeout(std::time::Duration::from_secs(10), drained)
+            .await
+            .expect("echo drain finishes")
+            .expect("drain task");
+        // Echo is best-effort under backpressure: when the reader lags, the
+        // line discipline drops echo bytes rather than stalling input, and
+        // the queue still pending at slave close is discarded, so the echoed
+        // stream cannot be compared byte-for-byte with the payload. The
+        // drain exists to keep the echo path flowing; head's clean exit
+        // after exactly the payload length is the byte-accounting proof of
+        // the write path.
+        assert!(
+            received.contains(&b'0'),
+            "echo path returned {} bytes without payload data",
+            received.len()
+        );
+    }
+
+    /// A pipe end or PTY master that cannot be adopted must surface the
+    /// failure as a process error. An `O_PATH` descriptor rejects `F_SETFL`
+    /// with `EBADF`, the one deterministic way to fail the nonblocking step
+    /// of `ExecFd::new` on an otherwise valid descriptor.
+    #[test]
+    fn exec_fd_adoption_reports_a_nonblocking_failure() {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        let descriptor = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_PATH)
+            .open("/dev/null")
+            .expect("open O_PATH descriptor");
+        match ExecFd::new(descriptor) {
+            Err(BackendError::Process(message)) => assert!(
+                message.contains("set exec stream nonblocking"),
+                "adoption error: {message}"
+            ),
+            Err(other) => panic!("adoption must fail as a process error: {other:?}"),
+            Ok(_) => panic!("adopting an O_PATH descriptor must fail"),
+        }
+    }
+
+    /// A descriptor the runtime reactor cannot register must surface the
+    /// registration half of adoption the same way: epoll refuses a regular
+    /// file with `EPERM` after the nonblocking switch succeeds.
+    #[tokio::test]
+    async fn exec_fd_adoption_reports_a_registration_failure() {
+        let file = tempfile::tempfile().expect("open regular file");
+        match ExecFd::new(file) {
+            Err(BackendError::Process(message)) => assert!(
+                message.contains("register exec stream"),
+                "adoption error: {message}"
+            ),
+            Err(other) => panic!("adoption must fail as a process error: {other:?}"),
+            Ok(_) => panic!("adopting a regular file must fail"),
+        }
+    }
+
+    /// A PTY adoption failure must surface before the child spawns, so there
+    /// is no process to clean up. Reserving exactly the descriptors openpty
+    /// needs makes the master clone fail with `EMFILE` at the adoption step,
+    /// before `Command::spawn` runs: the error returns, nothing executes the
+    /// workload command, and no process group is registered. The rlimit is
+    /// process-wide, so the scenario runs in an isolated copy of the test
+    /// binary, like the subreaper teardown test.
+    #[test]
+    fn pty_adoption_failure_leaves_no_spawned_process() {
+        use nix::sys::resource::{Resource, getrlimit, setrlimit};
+
+        const CHILD_MARKER: &str = "OPENSHELL_PTY_ADOPTION_CHILD";
+        if std::env::var_os(CHILD_MARKER).is_none() {
+            let status = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "boundary_exec::tests::pty_adoption_failure_leaves_no_spawned_process",
+                    "--nocapture",
+                ])
+                .env(CHILD_MARKER, "1")
+                .status()
+                .expect("run isolated pty adoption test");
+            assert!(status.success(), "isolated pty adoption test failed");
+            return;
+        }
+
+        let executor = executor();
+        let runtime = executor.runtime.clone();
+        // Enter a runtime so an unexpectedly successful adoption fails the
+        // assertions below instead of panicking in `AsyncFd::register`.
+        let process_runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("test runtime");
+        let _entered = process_runtime.enter();
+        let scratch = tempfile::tempdir().expect("scratch directory");
+        let pid_file = scratch.path().join("pid");
+        let spec = ExecSpec {
+            program: "/bin/sh".to_string(),
+            args: vec![
+                "-c".to_string(),
+                format!("echo $$ > {}; sleep 300", pid_file.display()),
+            ],
+            shell: None,
+            runtime_helper: None,
+            env: vec![],
+            workdir: None,
+            pty: true,
+        };
+
+        // Reserve exactly the two descriptors openpty needs; the master
+        // clone that follows must then fail. The read_dir iterator's own
+        // descriptor closes when the count ends, leaving those two slots.
+        let open = std::fs::read_dir("/proc/self/fd")
+            .expect("count open descriptors")
+            .count();
+        let (soft, hard) = getrlimit(Resource::RLIMIT_NOFILE).expect("read descriptor limit");
+        let exhausted = u64::try_from(open + 1).expect("descriptor count fits");
+        setrlimit(Resource::RLIMIT_NOFILE, exhausted, hard).expect("reserve descriptor slots");
+        let result = executor.spawn_pty(&spec);
+        setrlimit(Resource::RLIMIT_NOFILE, soft, hard).expect("restore descriptor limit");
+
+        assert!(
+            matches!(result, Err(BackendError::Process(_))),
+            "a failed adoption must surface as a process error"
+        );
+        assert_eq!(runtime.registered_process_group_count(), 0);
+        runtime.ensure_active().expect("boundary remains active");
+        // The adoption runs before the child spawns: nothing may have
+        // executed the workload command.
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        assert!(
+            !pid_file.exists(),
+            "no child may run when adoption fails before spawn"
         );
     }
 }

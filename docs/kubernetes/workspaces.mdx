@@ -1,7 +1,7 @@
 ---
 # SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-title: "Workspace on Kubernetes"
+title: "Workspaces on Kubernetes"
 sidebar-title: "Workspaces"
 description: "Configure how OpenShell workspaces map to Kubernetes namespaces, including managed per-workspace namespaces."
 keywords: "Kubernetes, Workspaces, Namespaces, Managed Mode, Helm, RBAC"
@@ -19,7 +19,7 @@ see [Workspaces](/how-it-works/workspaces) to create workspaces and assign membe
 | `managed` | Each workspace uses `openshell-{gateway_id}-{workspace}`. | The OpenShell Kubernetes driver. |
 | `operator` | Each workspace maps to a pre-provisioned namespace on an operator allowlist. | The platform operator. |
 
-[RFC 0011](https://github.com/NVIDIA/OpenShell/tree/main/rfc/0011-multi-player-design#kubernetes-compute-driver-workspace-mapping)
+[RFC 0011](https://github.com/ai-openshell/openshell/tree/main/rfc/0011-multi-player-design#kubernetes-compute-driver-workspace-mapping)
 explains the workspace-to-namespace design. The table above reflects the current
 driver modes and default.
 
@@ -43,7 +43,7 @@ Install or upgrade the gateway with those values:
 
 ```shell
 helm upgrade --install openshell \
-  oci://ghcr.io/nvidia/openshell/helm-chart \
+  oci://quay.io/ai-openshell/charts/openshell \
   --version <version> \
   --namespace openshell \
   -f my-values.yaml

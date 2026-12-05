@@ -8,9 +8,6 @@ inputs:
   cluster-name:
     description: kind cluster name
     required: true
-  image-tag:
-    description: OpenShell image tag to load
-    required: true
   images:
     description: Space-separated OpenShell image components to load
     required: false
@@ -18,7 +15,7 @@ inputs:
   registry:
     description: Container registry and namespace
     required: false
-    default: ghcr.io/nvidia/openshell
+    default: ghcr.io/ai-openshell/openshell
   registry-username:
     description: Registry username
     required: true
@@ -65,19 +62,28 @@ runs:
         YAML
         echo "path=$config" >> "$GITHUB_OUTPUT"
 
+    # kind comes from mise (pinned in mise.lock) rather than a fresh download.
     - name: Create kind cluster
-      uses: helm/kind-action@ef37e7f390d99f746eb8b610417061a60e82a6cc # v1.14.0
-      with:
-        cluster_name: ${{ inputs.cluster-name }}
+      shell: bash
+      env:
+        CLUSTER_NAME: ${{ inputs.cluster-name }}
         # Nodes cannot become Ready until the following CNI installation.
-        wait: ${{ inputs.enforce-network-policy == 'true' && '0s' || '120s' }}
-        config: ${{ steps.kind-config.outputs.path }}
+        WAIT: ${{ inputs.enforce-network-policy == 'true' && '0s' || '120s' }}
+        CONFIG: ${{ steps.kind-config.outputs.path }}
+      run: |
+        set -euo pipefail
+        args=(create cluster --name "$CLUSTER_NAME" --wait "$WAIT")
+        if [[ -n "$CONFIG" ]]; then
+          args+=(--config "$CONFIG")
+        fi
+        kind "${args[@]}"
 
     - name: Install policy-enforcing CNI
       if: inputs.enforce-network-policy == 'true'
       shell: bash
       env:
         CLUSTER_NAME: ${{ inputs.cluster-name }}
+        CALICO_VERSION: v3.30.3
       run: |
         set -euo pipefail
         collect_cni_diagnostics() {
@@ -98,9 +104,18 @@ runs:
           exit "$failure_status"
         }
         trap collect_cni_diagnostics ERR
-        curl -fsSL https://raw.githubusercontent.com/projectcalico/calico/v3.30.3/manifests/calico.yaml \
+        curl -fsSL "https://raw.githubusercontent.com/projectcalico/calico/$CALICO_VERSION/manifests/calico.yaml" \
           -o "$RUNNER_TEMP/calico.yaml"
         sed 's@192.168.0.0/16@10.244.0.0/16@g' "$RUNNER_TEMP/calico.yaml" > "$RUNNER_TEMP/calico-kind.yaml"
+        # The kind node's containerd pulls Docker Hub anonymously and is rate
+        # limited. GitHub-hosted runners' Docker daemon is not.
+        for component in cni node kube-controllers; do
+          image="docker.io/calico/$component:$CALICO_VERSION"
+          archive="$RUNNER_TEMP/calico-$component-linux-amd64.tar"
+          docker pull --platform linux/amd64 "$image"
+          docker image save --platform linux/amd64 --output "$archive" "$image"
+          kind load image-archive "$archive" --name "$CLUSTER_NAME"
+        done
         kubectl --context "kind-$CLUSTER_NAME" apply -f "$RUNNER_TEMP/calico-kind.yaml"
         kubectl --context "kind-$CLUSTER_NAME" -n kube-system rollout status daemonset/calico-node --timeout=300s
         kubectl --context "kind-$CLUSTER_NAME" -n kube-system rollout status deployment/calico-kube-controllers --timeout=300s
@@ -115,26 +130,13 @@ runs:
         kind get kubeconfig --name "$CLUSTER_NAME" > "$GITHUB_WORKSPACE/kubeconfig"
         chmod 600 "$GITHUB_WORKSPACE/kubeconfig"
 
-    - name: Load OpenShell images into kind
-      shell: bash
-      env:
-        CLUSTER_NAME: ${{ inputs.cluster-name }}
-        IMAGE_COMPONENTS: ${{ inputs.images }}
-        IMAGE_TAG: ${{ inputs.image-tag }}
-        REGISTRY: ${{ inputs.registry }}
-      run: |
-        set -euo pipefail
-        for component in $IMAGE_COMPONENTS; do
-          case "$component" in
-            gateway | sandbox | supervisor) ;;
-            *) echo "ERROR: unsupported OpenShell image component: $component" >&2; exit 1 ;;
-          esac
-          image="${REGISTRY}/${component}:${IMAGE_TAG}"
-          archive="${RUNNER_TEMP:-/tmp}/openshell-${component}-linux-amd64.tar"
-          docker pull --platform linux/amd64 "$image"
-          docker image save --platform linux/amd64 --output "$archive" "$image"
-          kind load image-archive "$archive" --name "$CLUSTER_NAME"
-        done
+    # The external-driver lane also inspects these images in the host daemon.
+    - name: Load OpenShell images into Docker and kind
+      uses: ./.github/actions/load-e2e-images
+      with:
+        images: ${{ inputs.images }}
+        kind-cluster: ${{ inputs.cluster-name }}
+        platform-arch: amd64
 
     - name: Preload default sandbox image into kind
       shell: bash

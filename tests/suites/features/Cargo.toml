@@ -3,4 +3,5 @@
 
 [workspace]
 resolver = "2"
-members = ["keycloak-provider-refresh", "kubernetes-updates", "oci-image", "provider-refresh/keycloak"]
+members = ["*"]
+exclude = ["target"]

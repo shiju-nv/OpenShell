@@ -14,12 +14,14 @@
 //! external endpoint; it does not switch on driver names.
 
 mod auth;
+mod bus_sweeper;
 pub mod certgen;
 pub mod cli;
 mod compute;
 mod config_delivery;
 pub mod config_file;
 mod config_update_operation;
+mod credential_store;
 mod credentials;
 mod defaults;
 mod gateway_listener;
@@ -41,15 +43,19 @@ mod provider_profile_sources;
 mod provider_refresh;
 mod readiness;
 mod reflection;
+mod refresh_commit;
+mod refresh_store;
 mod sandbox_index;
 mod sandbox_watch;
 mod service_routing;
+mod spiffe_broker;
 mod ssh_identity;
 mod ssh_sessions;
 mod storage_proto;
 mod supervisor_owner;
 mod supervisor_pool;
 pub mod supervisor_session;
+mod supervisor_spread;
 mod telemetry;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
@@ -61,12 +67,21 @@ mod tracing_setup;
 mod watch_cursor;
 mod ws_tunnel;
 
+use axum::Router;
+use hyper_util::{
+    rt::{TokioExecutor, TokioIo},
+    server::conn::auto::Builder,
+    service::TowerToHyperService,
+};
 use openshell_core::net::set_tcp_nodelay_best_effort;
 use openshell_core::telemetry::TelemetryComputeDriver;
+use openshell_core::token_grant_failure::TokenGrantFailure;
 use openshell_core::{Config, Error, NetworkSupervisorTrustBundle, ObjectLabels, Result};
 use openshell_extension_core::{
     BearerTokenSlot, ExtensionAudience, ExtensionCallerKind, ExtensionKind, MAX_EXTENSION_TOKEN_TTL,
 };
+use openshell_ocsf::{ConfigStateChangeBuilder, SeverityId, StateId, StatusId};
+use openshell_spiffe::SandboxIdentityProvider;
 use openshell_supervisor_middleware::MiddlewareRegistry;
 use std::collections::{BTreeMap, HashMap};
 use std::io::ErrorKind;
@@ -76,9 +91,9 @@ use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 use std::sync::{
     Arc, Mutex, OnceLock,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
 };
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 use tracing::{debug, error, info, warn};
@@ -303,6 +318,8 @@ use tracing_bus::TracingLogBus;
 pub(crate) struct ServerStartupConfig {
     pub config: Config,
     pub config_file: Option<config_file::ConfigFile>,
+    /// Files merged into `config_file`, base first, then drop-in configs.
+    pub config_sources: Vec<PathBuf>,
     pub guest_tls: Option<compute::driver_config::GuestTlsPaths>,
     pub network_trust: Option<NetworkSupervisorTrustBundle>,
     pub compute_driver: ComputeDriverSelection,
@@ -312,6 +329,9 @@ pub(crate) struct ServerStartupConfig {
 /// Server state shared across handlers.
 #[derive(Debug)]
 pub struct ServerState {
+    pub(crate) discovery: grpc::service_discovery::DiscoveryState,
+    /// Process-local bound on active discovery streams.
+    pub(crate) discovery_watches: Arc<tokio::sync::Semaphore>,
     /// Server configuration.
     pub config: Config,
 
@@ -323,6 +343,9 @@ pub struct ServerState {
 
     /// Credential-driver selection and resolution runtime.
     pub credentials: credentials::CredentialRuntime,
+
+    /// Shared embedded refresh runtime (separate from storage-only consumers).
+    pub(crate) refresh: openshell_credential_issuer::refresh::RefreshRuntime,
 
     /// In-memory sandbox correlation index.
     pub sandbox_index: SandboxIndex,
@@ -341,6 +364,9 @@ pub struct ServerState {
 
     /// Active SSH tunnel connection counts per sandbox id.
     pub ssh_connections_by_sandbox: Mutex<HashMap<String, u32>>,
+
+    /// Active service forward connection counts per sandbox id.
+    pub service_connections_by_sandbox: Mutex<HashMap<String, u32>>,
 
     /// Registry of active supervisor sessions and pending relay channels.
     ///
@@ -381,6 +407,9 @@ pub struct ServerState {
     /// alongside `gateway_ring` so a redirect can name a dialable address.
     pub gateway_peers: Arc<std::sync::RwLock<HashMap<String, String>>>,
 
+    /// Which gateway replica serves each shared supervisor, for placing them.
+    pub supervisor_spread: Arc<supervisor_spread::SupervisorSpread>,
+
     /// Validated built-in and operator-registered supervisor middleware.
     pub middleware_registry: Arc<MiddlewareRegistry>,
 
@@ -396,6 +425,7 @@ pub struct ServerState {
     /// Optional selected-driver authenticator for the `IssueSandboxToken`
     /// bootstrap path.
     pub compute_driver_authenticator: Option<Arc<auth::compute_driver::ComputeDriverAuthenticator>>,
+    dedicated_warm_pool: Option<Arc<supervisor_pool::SupervisorPool>>,
 
     /// Optional K8s `ServiceAccount` authenticator for gateway peer RPCs.
     pub peer_authenticator: Option<Arc<auth::peer::PeerServiceAccountAuthenticator>>,
@@ -406,6 +436,7 @@ pub struct ServerState {
 
     /// Gateway-wide gRPC request rate limiter shared by every multiplex path.
     pub(crate) grpc_rate_limiter: Option<multiplex::GrpcRateLimiter>,
+    pub(crate) provider_token_rate_limiter: Option<multiplex::GrpcRateLimiter>,
 
     /// Immutable public reflection index and its per-query rate limiter.
     pub(crate) reflection_service: reflection::GatewayReflectionServer,
@@ -422,6 +453,11 @@ pub struct ServerState {
     /// on demand when the user source is configured.
     pub(crate) provider_profile_sources: provider_profile_sources::ProviderProfileSources,
 
+    /// Source of sandbox JWT-SVIDs for brokered provider tokens, built once
+    /// from the SPIRE broker settings. `None` when disabled.
+    pub(crate) sandbox_identity:
+        Option<Arc<dyn SandboxIdentityProvider<Error = TokenGrantFailure>>>,
+
     /// OIDC admin role name for workspace-level authorization.
     /// Empty when OIDC is not configured — `authorize_workspace()` treats
     /// every authenticated user as Platform Admin in that case.
@@ -435,12 +471,148 @@ fn is_benign_tls_handshake_failure(error: &std::io::Error) -> bool {
     )
 }
 
+const METRICS_TLS_HANDSHAKE_WARNING_INTERVAL: Duration = Duration::from_mins(1);
+
+#[derive(Default)]
+struct MetricsTlsHandshakeLogState {
+    last_warning: Option<Instant>,
+    suppressed: u64,
+}
+
+struct MetricsTlsHandshakeLogLimiter {
+    interval: Duration,
+    state: Mutex<MetricsTlsHandshakeLogState>,
+    rejected: AtomicU64,
+}
+
+impl MetricsTlsHandshakeLogLimiter {
+    fn new(interval: Duration) -> Self {
+        Self {
+            interval,
+            state: Mutex::new(MetricsTlsHandshakeLogState::default()),
+            rejected: AtomicU64::new(0),
+        }
+    }
+
+    fn record(&self, now: Instant) -> Option<u64> {
+        self.rejected.fetch_add(1, Ordering::Relaxed);
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state
+            .last_warning
+            .is_none_or(|last_warning| now.duration_since(last_warning) >= self.interval)
+        {
+            state.last_warning = Some(now);
+            return Some(std::mem::take(&mut state.suppressed));
+        }
+        state.suppressed += 1;
+        None
+    }
+}
+
+/// Separate limiters for handshake rejections and timeouts so a burst of one
+/// kind cannot absorb the other's warnings, and each periodic WARN reports
+/// counts for a single event type.
+#[derive(Clone)]
+struct MetricsTlsHandshakeLogLimiters {
+    rejections: Arc<MetricsTlsHandshakeLogLimiter>,
+    timeouts: Arc<MetricsTlsHandshakeLogLimiter>,
+}
+
+impl MetricsTlsHandshakeLogLimiters {
+    fn new(interval: Duration) -> Self {
+        Self {
+            rejections: Arc::new(MetricsTlsHandshakeLogLimiter::new(interval)),
+            timeouts: Arc::new(MetricsTlsHandshakeLogLimiter::new(interval)),
+        }
+    }
+}
+
+fn log_metrics_tls_handshake_rejection(
+    limiter: &MetricsTlsHandshakeLogLimiter,
+    error: &std::io::Error,
+    client: SocketAddr,
+) {
+    debug!(
+        event = "metrics_tls_handshake_rejected",
+        error = %error,
+        client = %client,
+        "Rejected metrics TLS handshake"
+    );
+    if let Some(suppressed) = limiter.record(Instant::now()) {
+        warn!(
+            event = "metrics_tls_handshake_rejected",
+            suppressed,
+            total = limiter.rejected.load(Ordering::Relaxed),
+            "Rejected metrics TLS handshakes; verify that clients use HTTPS and, when client authentication is enabled, certificates trusted by the metrics client CA"
+        );
+    }
+}
+
+fn log_metrics_tls_handshake_timeout(limiter: &MetricsTlsHandshakeLogLimiter, client: SocketAddr) {
+    debug!(
+        event = "metrics_tls_handshake_timed_out",
+        client = %client,
+        "Metrics TLS handshake timed out"
+    );
+    if let Some(suppressed) = limiter.record(Instant::now()) {
+        warn!(
+            event = "metrics_tls_handshake_timed_out",
+            suppressed,
+            total = limiter.rejected.load(Ordering::Relaxed),
+            "Metrics TLS handshakes timed out"
+        );
+    }
+}
+
+fn metrics_tls_acceptor_or_disable(
+    metrics_tls: &openshell_core::MetricsTlsConfig,
+) -> Option<TlsAcceptor> {
+    match TlsAcceptor::from_files(
+        &metrics_tls.cert_path,
+        &metrics_tls.key_path,
+        metrics_tls.client_ca_path.as_deref(),
+        metrics_tls.require_client_auth,
+        None,
+        None,
+        Vec::new(),
+    ) {
+        Ok(acceptor) => Some(acceptor),
+        Err(error) => {
+            error!(
+                event = "metrics_tls_listener_disabled",
+                listener = "metrics",
+                error = %error,
+                "Metrics TLS listener disabled because its certificate material could not be loaded"
+            );
+            let event = ConfigStateChangeBuilder::new(&gateway_ocsf::context("", ""))
+                .severity(SeverityId::Medium)
+                .status(StatusId::Failure)
+                .state(StateId::Disabled, "initialization_failed")
+                .message(format!(
+                    "metrics TLS listener disabled because certificate material could not be loaded: {error}"
+                ))
+                .build();
+            openshell_ocsf::ocsf_emit!(event);
+            None
+        }
+    }
+}
+
 fn is_benign_connection_close(error: &(dyn std::error::Error + 'static)) -> bool {
     openshell_core::transport_errors::is_expected_transport_close_error(error)
 }
 
 impl ServerState {
     /// Create new server state.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `config` holds credential-driver or SPIRE broker
+    /// settings that startup validation would reject. Gateway startup uses
+    /// [`Self::new_with_credentials`], which reports those as errors.
     #[must_use]
     #[allow(clippy::too_many_arguments)]
     pub fn new(
@@ -467,10 +639,18 @@ impl ServerState {
             oidc_cache,
             credentials,
         )
+        .expect("server config should be validated before ServerState::new")
     }
 
     /// Create new server state with an already-initialized credential runtime.
-    #[must_use]
+    ///
+    /// Parses the SPIRE broker settings into the state that serves every
+    /// provider access-token request.
+    ///
+    /// # Errors
+    ///
+    /// Returns a configuration error when the SPIRE broker settings are
+    /// invalid.
     #[allow(clippy::too_many_arguments)]
     pub fn new_with_credentials(
         config: Config,
@@ -482,7 +662,14 @@ impl ServerState {
         supervisor_sessions: Arc<supervisor_session::SupervisorSessionRegistry>,
         oidc_cache: Option<Arc<auth::oidc::JwksCache>>,
         credentials: credentials::CredentialRuntime,
-    ) -> Self {
+    ) -> Result<Self> {
+        let discovery = grpc::service_discovery::DiscoveryState::new(&config.auth.discovery)
+            .map_err(Error::config)?;
+        let discovery_watches = Arc::new(tokio::sync::Semaphore::new(
+            config.auth.discovery.max_watches,
+        ));
+        let sandbox_identity =
+            spiffe_broker::sandbox_identity_provider(&config).map_err(Error::config)?;
         let replica_id = compute::lease::replica_id();
         let compute = compute.with_sandbox_updates(config.enable_sandbox_updates);
         compute.configure_ssh_identities(credentials.clone());
@@ -492,6 +679,7 @@ impl ServerState {
         compute.configure_service_route_index(Arc::clone(&service_route_index));
         let peer_endpoint = derive_peer_endpoint(&config);
         let grpc_rate_limiter = multiplex::GrpcRateLimiter::from_config(&config);
+        let provider_token_rate_limiter = multiplex::GrpcRateLimiter::from_config(&config);
         let reflection_service = reflection::build_gateway_reflection_service(&config)
             .expect("compiled public gateway descriptors must be valid");
         let admin_role = config
@@ -500,17 +688,20 @@ impl ServerState {
             .map_or_else(String::new, |oidc| oidc.admin_role.clone());
         let config_delivery =
             config_delivery::ConfigDelivery::for_db_connections(store.max_connections());
-        Self {
+        let refresh = provider_refresh::runtime(&store, Some(&credentials), Some(&compute));
+        Ok(Self {
             config,
             store,
             compute,
             credentials,
+            refresh,
             sandbox_index,
             sandbox_watch_bus,
             tracing_log_bus,
             telemetry: telemetry::TelemetryState::new(),
             ssh_connections_by_token: Mutex::new(HashMap::new()),
             ssh_connections_by_sandbox: Mutex::new(HashMap::new()),
+            service_connections_by_sandbox: Mutex::new(HashMap::new()),
             supervisor_sessions,
             gateway_shutting_down: AtomicBool::new(false),
             config_delivery,
@@ -521,21 +712,27 @@ impl ServerState {
             service_route_index,
             gateway_ring: Arc::new(std::sync::RwLock::new(gateway_ring::GatewayRing::default())),
             gateway_peers: Arc::new(std::sync::RwLock::new(HashMap::new())),
+            supervisor_spread: Arc::default(),
+            discovery,
+            discovery_watches,
             extension_mint_limiter: auth::extension_mint_limit::ExtensionMintLimiter::default(),
             middleware_registry: Arc::new(MiddlewareRegistry::default()),
             oidc_cache,
             extension_jwt_issuer: None,
             sandbox_session_jwt_authority: None,
             compute_driver_authenticator: None,
+            dedicated_warm_pool: None,
             peer_authenticator: None,
             logons: auth::audit::Logons::default(),
             grpc_rate_limiter,
+            provider_token_rate_limiter,
             reflection_service,
             gateway_interceptors: None,
             provider_profile_sources:
                 provider_profile_sources::ProviderProfileSources::with_default_sources(),
+            sandbox_identity,
             admin_role,
-        }
+        })
     }
 }
 
@@ -543,7 +740,7 @@ fn derive_peer_endpoint(config: &Config) -> Option<String> {
     if let Ok(endpoint) = std::env::var("OPENSHELL_PEER_ENDPOINT")
         && !endpoint.trim().is_empty()
     {
-        return Some(endpoint.trim().to_string());
+        return Some(bracket_ipv6_host(endpoint.trim()));
     }
 
     let pod_name = std::env::var("OPENSHELL_POD_NAME").ok()?;
@@ -565,6 +762,22 @@ fn derive_peer_endpoint(config: &Config) -> Option<String> {
         namespace = namespace.trim(),
         port = config.bind_address.port()
     ))
+}
+
+/// The chart renders `$(OPENSHELL_POD_IP)` into the endpoint without brackets.
+fn bracket_ipv6_host(endpoint: &str) -> String {
+    let Some((scheme, rest)) = endpoint.split_once("://") else {
+        return endpoint.to_string();
+    };
+    let (authority, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
+    match authority.rsplit_once(':') {
+        Some((host, port))
+            if host.parse::<std::net::Ipv6Addr>().is_ok() && port.parse::<u16>().is_ok() =>
+        {
+            format!("{scheme}://[{host}]:{port}{path}")
+        }
+        _ => endpoint.to_string(),
+    }
 }
 
 /// Reject a plaintext peer endpoint on a gateway that serves TLS.
@@ -599,10 +812,12 @@ pub(crate) async fn run_server(
     startup: ServerStartupConfig,
     tracing_log_bus: TracingLogBus,
     compute_drivers: ComputeDriverRegistry,
+    metrics_recorder: Option<gateway_metrics::OtlpRecorder>,
 ) -> Result<()> {
     let ServerStartupConfig {
         config,
         config_file,
+        config_sources: _,
         guest_tls,
         network_trust,
         compute_driver,
@@ -682,14 +897,21 @@ pub(crate) async fn run_server(
         .map_err(|error| Error::config(format!("middleware registration failed: {error}")))?,
     );
 
-    let store = Arc::new(
-        Store::connect_with_pool_sizes(
-            database_url,
-            config.database_max_connections,
-            config.database_lock_max_connections,
-        )
-        .await?,
-    );
+    let shutdown = shutdown_signal();
+    tokio::pin!(shutdown);
+    let mut health_listener = HealthListener::new(config.health_bind_address);
+    let Some(store) = connect_store(
+        &config,
+        database_url,
+        &mut health_listener,
+        shutdown.as_mut(),
+    )
+    .await?
+    else {
+        info!("Shutdown signal received while waiting for the database; stopping gateway");
+        return Ok(());
+    };
+    let store = Arc::new(store);
     let credentials = credentials::CredentialRuntime::from_config_file_with_store(
         &config,
         config_file.as_ref(),
@@ -804,7 +1026,7 @@ pub(crate) async fn run_server(
         supervisor_sessions,
         oidc_cache,
         credentials,
-    );
+    )?;
     state.middleware_registry = middleware_registry;
     state.gateway_interceptors = gateway_interceptors;
     state.provider_profile_sources = provider_profile_sources;
@@ -843,15 +1065,41 @@ pub(crate) async fn run_server(
             "shared supervisor assignment stream enabled; minting supervisor tokens"
         );
         info!("shared supervisor pool enabled; reconciling pool membership and ownership");
+        // Sandbox sessions dial this endpoint with their tokens.
+        if let Some(peer_endpoint) = state.peer_endpoint.as_deref() {
+            validate_peer_endpoint_scheme(&state.config, peer_endpoint)?;
+        }
+        controller.set_peer_endpoint(state.peer_endpoint.clone().unwrap_or_default());
         supervisor_pool::SupervisorPool::new(
             state.store.clone(),
             controller.clone(),
             authority.clone(),
             state.credentials.clone(),
             state.replica_id.clone(),
+            state.supervisor_spread.clone(),
         )
         .start(shutdown_rx.clone());
         spawn_supervisor_token_refresh(authority, ttl, controller.clone(), shutdown_rx.clone());
+    }
+
+    if let Some(supervision) = state.compute.dedicated_warm_supervision() {
+        if config.tls.is_none() {
+            return Err(Error::config(
+                "dedicated warm pools require gateway TLS for supervisor registration",
+            ));
+        }
+        let authority = state.sandbox_session_jwt_authority.clone().ok_or_else(|| {
+            Error::config("dedicated warm pools require gateway JWT signing material")
+        })?;
+        let pool = supervisor_pool::SupervisorPool::new_dedicated(
+            state.store.clone(),
+            supervision.controller().clone(),
+            authority,
+            state.credentials.clone(),
+            state.replica_id.clone(),
+        );
+        pool.start(shutdown_rx.clone());
+        state.dedicated_warm_pool = Some(pool);
     }
 
     if state.sandbox_session_jwt_authority.is_some()
@@ -956,17 +1204,14 @@ pub(crate) async fn run_server(
     // Install the recorder before the endpoint-status startup reconciliation so
     // the lock waits and timeouts recorded there are exported. Its listener
     // binds with the others.
-    let metrics_endpoint = config
-        .metrics_bind_address
-        .map(|metrics_bind_address| {
-            gateway_metrics::install_global_recorder(
-                supervisor_session::RELAY_CAPACITY,
-                store.mutation_lock_connections(),
-            )
-            .map(|prometheus_handle| (metrics_bind_address, prometheus_handle))
-        })
-        .transpose()
-        .map_err(|e| Error::config(format!("failed to install metrics recorder: {e}")))?;
+    let prometheus_handle = gateway_metrics::install_global_recorder(
+        config.metrics_bind_address.is_some(),
+        metrics_recorder,
+        supervisor_session::RELAY_CAPACITY,
+        store.mutation_lock_connections(),
+    )
+    .map_err(|e| Error::config(format!("failed to install metrics recorder: {e}")))?;
+    let metrics_endpoint = config.metrics_bind_address.zip(prometheus_handle);
 
     grpc::policy::backfill_legacy_policy_history(&state)
         .await
@@ -1003,45 +1248,52 @@ pub(crate) async fn run_server(
     // Create the multiplexed service
     let service = MultiplexService::new(state.clone());
 
-    // Bind the unauthenticated health endpoint on a separate port when configured.
-    if let Some(health_bind_address) = config.health_bind_address {
-        let health_listener = TcpListener::bind(health_bind_address).await.map_err(|e| {
-            Error::transport(format!(
-                "failed to bind health port {health_bind_address}: {e}"
-            ))
-        })?;
-        info!(address = %health_bind_address, "Health server listening");
-        // `health_router` returns immediately; the listener serves
-        // `Initializing → 503` until the background monitor publishes the
-        // first real probe outcome, so the endpoint is always responsive.
-        let router = health_router(store.clone());
-        tokio::spawn(async move {
-            if let Err(e) = axum::serve(health_listener, router.into_make_service()).await {
-                error!("Health server error: {e}");
-            }
-        });
-    } else {
-        info!("Health server disabled");
-    }
+    health_listener.serve(store.clone()).await?;
 
     // Bind the Prometheus metrics endpoint on a dedicated port when configured.
     if let Some((metrics_bind_address, prometheus_handle)) = metrics_endpoint {
-        let metrics_listener = TcpListener::bind(metrics_bind_address).await.map_err(|e| {
-            Error::transport(format!(
-                "failed to bind metrics port {metrics_bind_address}: {e}",
-            ))
-        })?;
-        info!(address = %metrics_bind_address, "Metrics server listening");
-        tokio::spawn(async move {
-            if let Err(e) = axum::serve(
-                metrics_listener,
-                metrics_router(prometheus_handle).into_make_service(),
-            )
-            .await
-            {
-                error!("Metrics server error: {e}");
+        if let Some(metrics_tls) = &config.metrics_tls {
+            if let Some(metrics_tls_acceptor) = metrics_tls_acceptor_or_disable(metrics_tls) {
+                let metrics_listener =
+                    TcpListener::bind(metrics_bind_address).await.map_err(|e| {
+                        Error::transport(format!(
+                            "failed to bind metrics port {metrics_bind_address}: {e}",
+                        ))
+                    })?;
+                metrics_tls_acceptor
+                    .spawn_reload_worker_for_listener(shutdown_rx.clone(), "metrics");
+
+                info!(address = %metrics_bind_address, "Metrics TLS server listening");
+                tokio::spawn(serve_tls_metrics_listener(
+                    metrics_listener,
+                    metrics_router(prometheus_handle),
+                    metrics_tls_acceptor,
+                    shutdown_rx.clone(),
+                ));
+            } else {
+                warn!(
+                    listener = "metrics",
+                    "Metrics listener remains unavailable until valid TLS certificate material is provided"
+                );
             }
-        });
+        } else {
+            let metrics_listener = TcpListener::bind(metrics_bind_address).await.map_err(|e| {
+                Error::transport(format!(
+                    "failed to bind metrics port {metrics_bind_address}: {e}",
+                ))
+            })?;
+            info!(address = %metrics_bind_address, "Metrics server listening");
+            tokio::spawn(async move {
+                if let Err(e) = axum::serve(
+                    metrics_listener,
+                    metrics_router(prometheus_handle).into_make_service(),
+                )
+                .await
+                {
+                    error!("Metrics server error: {e}");
+                }
+            });
+        }
     } else {
         info!("Metrics server disabled");
     }
@@ -1114,13 +1366,18 @@ pub(crate) async fn run_server(
     }
 
     startup_tx.send_replace(true);
-    // The poller exists to observe writes made by other replicas. Single-
-    // replica backends have none, so it would only add load.
+    // The poller and sweeper exist to observe writes made by other replicas.
+    // Single-replica backends have none, so they would only add load.
     if !store.is_single_replica() {
         sandbox_watch::spawn_store_poller(
             store.clone(),
             state.sandbox_watch_bus.clone(),
             sandbox_watch::DEFAULT_STORE_POLL_INTERVAL,
+            shutdown_rx.clone(),
+        );
+        bus_sweeper::spawn(
+            store.clone(),
+            state.tracing_log_bus.clone(),
             shutdown_rx.clone(),
         );
     }
@@ -1131,10 +1388,13 @@ pub(crate) async fn run_server(
     );
     ssh_sessions::spawn_session_reaper(store.clone(), Duration::from_hours(1));
     supervisor_session::spawn_relay_reaper(state.clone(), Duration::from_secs(30));
+    grpc::service_advertisement::spawn_cleanup(state.clone(), shutdown_rx.clone());
+    auth::service_session::spawn_cleanup(state.clone(), shutdown_rx.clone());
+    grpc::mutation_replay::spawn_expiry_sweeper(state.clone(), shutdown_rx.clone());
     provider_profile_sources::spawn_refresh(state.clone());
     provider_refresh::spawn_refresh_worker(state.clone(), Duration::from_mins(1));
 
-    shutdown_signal().await;
+    shutdown.await;
     info!("Shutdown signal received; stopping gateway");
     state.gateway_shutting_down.store(true, Ordering::Release);
     state.supervisor_sessions.close_admission();
@@ -1168,6 +1428,75 @@ pub(crate) async fn run_server(
     session_cleanup.map_err(Error::execution)?;
 
     Ok(())
+}
+
+/// Serve the metrics endpoint through a dedicated TLS listener.
+///
+/// This listener exists only when `metrics_tls` is configured. The default
+/// metrics listener remains plaintext for backwards compatibility.
+async fn serve_tls_metrics_listener(
+    listener: TcpListener,
+    router: Router,
+    tls_acceptor: TlsAcceptor,
+    mut shutdown: watch::Receiver<bool>,
+) {
+    let handshake_log_limiters =
+        MetricsTlsHandshakeLogLimiters::new(METRICS_TLS_HANDSHAKE_WARNING_INTERVAL);
+    loop {
+        let accepted = tokio::select! {
+            changed = shutdown.changed() => {
+                if changed.is_err() || *shutdown.borrow() {
+                    break;
+                }
+                continue;
+            }
+            accepted = listener.accept() => accepted,
+        };
+
+        let (stream, addr) = match accepted {
+            Ok(connection) => connection,
+            Err(error) => {
+                error!(error = %error, "Failed to accept metrics connection");
+                continue;
+            }
+        };
+        set_tcp_nodelay_best_effort(&stream);
+
+        let acceptor = tls_acceptor.clone();
+        let service = TowerToHyperService::new(router.clone());
+        let handshake_log_limiters = handshake_log_limiters.clone();
+        tokio::spawn(async move {
+            match tokio::time::timeout(Duration::from_secs(10), acceptor.acceptor().accept(stream))
+                .await
+            {
+                Ok(Ok(tls_stream)) => {
+                    if let Err(error) = Builder::new(TokioExecutor::new())
+                        .serve_connection_with_upgrades(TokioIo::new(tls_stream), service)
+                        .await
+                    {
+                        if is_benign_connection_close(error.as_ref()) {
+                            debug!(error = %error, client = %addr, "Metrics connection closed");
+                        } else {
+                            error!(error = %error, client = %addr, "Metrics connection error");
+                        }
+                    }
+                }
+                Ok(Err(error)) if is_benign_tls_handshake_failure(&error) => {
+                    debug!(error = %error, client = %addr, "Metrics TLS handshake closed early");
+                }
+                Ok(Err(error)) => {
+                    log_metrics_tls_handshake_rejection(
+                        &handshake_log_limiters.rejections,
+                        &error,
+                        addr,
+                    );
+                }
+                Err(_) => {
+                    log_metrics_tls_handshake_timeout(&handshake_log_limiters.timeouts, addr);
+                }
+            }
+        });
+    }
 }
 
 async fn serve_gateway_listener(
@@ -1310,6 +1639,8 @@ fn spawn_gateway_connection(
                     match acceptor.acceptor().accept(stream).await {
                         Ok(tls_stream) => {
                             let peer_identity = multiplex::extract_peer_identity(&tls_stream);
+                            let certificate_expires_at_ms =
+                                multiplex::extract_peer_certificate_expiry(&tls_stream);
                             let certificate_sha256 =
                                 match multiplex::extract_peer_certificate_sha256(&tls_stream) {
                                     Ok(fingerprint) => fingerprint,
@@ -1319,10 +1650,11 @@ fn spawn_gateway_connection(
                                     }
                                 };
                             if let Err(e) = service
-                                .serve_with_verified_certificate(
+                                .serve_with_certificate_expiry(
                                     tls_stream,
                                     peer_identity,
                                     certificate_sha256,
+                                    certificate_expires_at_ms,
                                     ConnectionSource::Peer(addr),
                                 )
                                 .await
@@ -1361,6 +1693,113 @@ fn spawn_gateway_connection(
     }
 }
 
+/// First delay between attempts to reach an unreachable database at startup.
+const DATABASE_CONNECT_RETRY_INITIAL_DELAY: Duration = Duration::from_secs(1);
+
+/// Longest delay between attempts to reach an unreachable database at startup.
+const DATABASE_CONNECT_RETRY_MAX_DELAY: Duration = Duration::from_secs(2);
+
+/// Connect to the database, retrying while it is unreachable.
+///
+/// The first failed attempt binds the health endpoint and starts listening
+/// for `shutdown`; a gateway running as PID 1 ignores SIGTERM until then.
+/// Returns `None` if `shutdown` completes first.
+async fn connect_store(
+    config: &Config,
+    database_url: &str,
+    health_listener: &mut HealthListener,
+    mut shutdown: std::pin::Pin<&mut impl Future<Output = ()>>,
+) -> Result<Option<Store>> {
+    let mut delay = DATABASE_CONNECT_RETRY_INITIAL_DELAY;
+    let mut waiting = false;
+    loop {
+        let attempt = Store::try_connect_with_database_auth(
+            database_url,
+            config.database_max_connections,
+            config.database_lock_max_connections,
+            config.database_auth,
+        );
+        let result = if waiting {
+            tokio::select! {
+                () = &mut shutdown => return Ok(None),
+                result = attempt => result?,
+            }
+        } else {
+            attempt.await?
+        };
+        let error = match result {
+            Ok(store) => return Ok(Some(store)),
+            Err(error @ persistence::PersistenceError::Unavailable(_)) => error,
+            Err(error) => return Err(Error::execution(error.to_string())),
+        };
+        if !waiting {
+            health_listener.bind().await?;
+            waiting = true;
+        }
+        warn!(
+            error = %error,
+            retry_in_ms = u64::try_from(delay.as_millis()).unwrap_or(u64::MAX),
+            "database unreachable; retrying"
+        );
+        tokio::select! {
+            () = &mut shutdown => return Ok(None),
+            () = tokio::time::sleep(delay) => {}
+        }
+        delay = (delay * 2).min(DATABASE_CONNECT_RETRY_MAX_DELAY);
+    }
+}
+
+/// The unauthenticated health endpoint, served on its own port when
+/// configured.
+struct HealthListener {
+    address: Option<SocketAddr>,
+    state: Option<watch::Sender<readiness::HealthState>>,
+}
+
+impl HealthListener {
+    const fn new(address: Option<SocketAddr>) -> Self {
+        Self {
+            address,
+            state: None,
+        }
+    }
+
+    /// Start serving probes, with `/readyz` reporting `Initializing` until
+    /// [`Self::serve`] publishes the database's health.
+    async fn bind(&mut self) -> Result<()> {
+        let Some(address) = self.address else {
+            return Ok(());
+        };
+        if self.state.is_some() {
+            return Ok(());
+        }
+        let listener = TcpListener::bind(address)
+            .await
+            .map_err(|e| Error::transport(format!("failed to bind health port {address}: {e}")))?;
+        info!(address = %address, "Health server listening");
+        let (sender, receiver) = watch::channel(readiness::HealthState::Initializing);
+        let router = http::health_router_from_receiver(receiver);
+        tokio::spawn(async move {
+            if let Err(e) = axum::serve(listener, router.into_make_service()).await {
+                error!("Health server error: {e}");
+            }
+        });
+        self.state = Some(sender);
+        Ok(())
+    }
+
+    /// Bind if not yet serving and publish `store`'s health from now on.
+    async fn serve(mut self, store: Arc<Store>) -> Result<()> {
+        self.bind().await?;
+        if let Some(sender) = self.state {
+            readiness::DatabaseHealthMonitor::spawn_into(store, sender);
+        } else {
+            info!("Health server disabled");
+        }
+        Ok(())
+    }
+}
+
 async fn shutdown_signal() {
     #[cfg(unix)]
     {
@@ -1395,7 +1834,8 @@ async fn terminate_signal() {
 }
 
 pub use compute::{
-    AcquiredRemoteDriverEndpoint, DriverWatchStream, ManagedDriverProcess, SharedComputeDriver,
+    AcquiredRemoteDriverEndpoint, DriverProcessState, DriverWatchStream, GracefulStop,
+    ManagedDriverProcess, SharedComputeDriver, SharedComputeDriverAppEndpoints,
     SharedComputeDriverConfigurationUpdates,
 };
 
@@ -1491,12 +1931,65 @@ pub trait ComputeDriverFactory: Send + Sync {
     }
 }
 
+/// A driver process that detection started and found available.
+///
+/// The same process serves once it is built, so detection never starts a
+/// driver it then has to stop. Dropping it without building stops it.
+pub struct DetectedDriver(Box<dyn std::any::Any + Send>);
+
+impl DetectedDriver {
+    /// Hand a started driver to the build step that will configure it.
+    pub fn new<T: Send + 'static>(driver: T) -> Self {
+        Self(Box::new(driver))
+    }
+}
+
+/// What a table-aware detection probe found.
+pub enum DriverDetection {
+    /// The driver can serve with this table. It may carry the running driver
+    /// process, which the factory's build step takes with
+    /// [`ComputeDriverBuildContext::take_detected_driver`].
+    Available(Option<DetectedDriver>),
+    /// The driver's backend is not reachable with this table.
+    Unavailable(String),
+    /// The driver rejected this table.
+    InvalidConfig(String),
+    /// Starting the driver failed for another reason, such as a crash or a
+    /// timeout. Unlike an unreachable backend, this stops startup instead of
+    /// falling through to another driver.
+    Failed(String),
+}
+
+/// What a table-aware detection probe receives.
+pub struct DriverDetectionContext<'a> {
+    /// The driver's merged `[openshell.drivers.<name>]` table.
+    pub table: &'a toml::map::Map<String, toml::Value>,
+    /// `driver_dir` from `[openshell.gateway]`.
+    pub driver_dir: Option<&'a Path>,
+    pub gateway_log_level: &'a str,
+}
+
+/// A table-aware detection probe.
+pub type DriverDetectFn = fn(&DriverDetectionContext<'_>) -> DriverDetection;
+
+/// The driver a registration's detection started, shared by its clones.
+type DetectedSlot = Arc<Mutex<Option<DetectedDriver>>>;
+
+#[derive(Clone, Copy)]
+enum DetectionProbe {
+    /// A cheap probe of the environment.
+    Environment(fn() -> bool),
+    /// A probe that needs the operator's table and may start the driver.
+    Table(DriverDetectFn),
+}
+
 /// One named compiled-driver registration.
 #[derive(Clone)]
 pub struct ComputeDriverRegistration {
     name: String,
     detection_priority: u16,
-    detect: Option<fn() -> bool>,
+    detect: Option<DetectionProbe>,
+    detected: DetectedSlot,
     factory: Arc<dyn ComputeDriverFactory>,
     telemetry_category: TelemetryComputeDriver,
     in_process_tracing: Option<openshell_otel::ComputeDriverTracing>,
@@ -1526,23 +2019,20 @@ impl ComputeDriverRegistration {
         Ok(Self {
             name,
             detection_priority,
-            detect,
+            detect: detect.map(DetectionProbe::Environment),
+            detected: DetectedSlot::default(),
             factory: Arc::new(factory),
             telemetry_category: TelemetryComputeDriver::custom(),
             in_process_tracing: None,
         })
     }
 
-    /// Compatibility no-op retained for source compatibility with schema-v1
-    /// factory registrations. Schema v2 never inherits gateway keys into a
-    /// driver table; move every driver setting under
-    /// `[openshell.drivers.<name>]`.
-    #[deprecated(
-        since = "0.0.0",
-        note = "schema v2 does not inherit gateway keys into driver configuration"
-    )]
+    /// Detect this driver with its own table instead of an environment
+    /// probe. The probe's result decides whether the driver is auto-selected;
+    /// an invalid table is logged and the next candidate is tried.
     #[must_use]
-    pub fn with_inherited_config_keys(self, _keys: &'static [&'static str]) -> Self {
+    pub fn with_table_detection(mut self, probe: DriverDetectFn) -> Self {
+        self.detect = Some(DetectionProbe::Table(probe));
         self
     }
 
@@ -1551,13 +2041,6 @@ impl ComputeDriverRegistration {
     #[must_use]
     pub fn with_telemetry_category(mut self, category: TelemetryComputeDriver) -> Self {
         self.telemetry_category = category;
-        self
-    }
-
-    /// Compatibility no-op retained for existing factory registrations.
-    /// Gateway mTLS user authentication is independent of compute drivers.
-    #[must_use]
-    pub fn with_local_singleplayer(self) -> Self {
         self
     }
 
@@ -1586,9 +2069,23 @@ pub struct ComputeDriverRegistry {
     drivers: BTreeMap<String, ComputeDriverRegistration>,
 }
 
+/// A candidate that auto-detection passed over.
+#[derive(Clone, Debug)]
+pub(crate) struct SkippedDriver {
+    pub(crate) name: String,
+    pub(crate) reason: String,
+    /// The candidate's table is invalid, which an operator probably wants to
+    /// hear about.
+    pub(crate) invalid_config: bool,
+}
+
 #[derive(Clone, Debug)]
 struct ComputeDriverDetection {
     available: Vec<String>,
+    /// Why each candidate that was probed and not selected was passed over.
+    skipped: Vec<SkippedDriver>,
+    /// A candidate whose start failed outright, as `(driver, reason)`.
+    failure: Option<(String, String)>,
 }
 
 impl ComputeDriverDetection {
@@ -1604,6 +2101,15 @@ pub(crate) enum ComputeDriverSelection {
 }
 
 impl ComputeDriverSelection {
+    /// The candidates auto-detection passed over before it chose a driver. A
+    /// configured driver passes over none.
+    pub(crate) fn skipped(&self) -> &[SkippedDriver] {
+        match self {
+            Self::Configured { .. } => &[],
+            Self::AutoDetected(detection) => &detection.skipped,
+        }
+    }
+
     pub(crate) fn name(&self) -> &str {
         match self {
             Self::Configured { name } => name,
@@ -1668,7 +2174,11 @@ impl ComputeDriverRegistry {
             .and_then(ComputeDriverRegistration::in_process_tracing)
     }
 
-    fn detect(&self) -> ComputeDriverDetection {
+    fn detect(
+        &self,
+        file: Option<&config_file::ConfigFile>,
+        gateway_log_level: &str,
+    ) -> ComputeDriverDetection {
         let mut candidates = self
             .drivers
             .values()
@@ -1679,23 +2189,147 @@ impl ComputeDriverRegistry {
                 .cmp(&right.detection_priority)
                 .then_with(|| left.name.cmp(&right.name))
         });
-        let available = candidates
-            .into_iter()
-            .filter(|registration| registration.detect.is_some_and(|detect| detect()))
-            .map(|registration| registration.name.clone())
-            .collect();
-        ComputeDriverDetection { available }
+        let mut available = Vec::new();
+        let mut skipped = Vec::new();
+        let mut failure = None;
+        for registration in candidates {
+            match registration.detect {
+                Some(DetectionProbe::Environment(detect)) => {
+                    if detect() {
+                        available.push(registration.name.clone());
+                    } else {
+                        skipped.push(SkippedDriver {
+                            name: registration.name.clone(),
+                            reason: "not detected".to_string(),
+                            invalid_config: false,
+                        });
+                    }
+                }
+                Some(DetectionProbe::Table(probe)) => {
+                    // A probe may start the driver, so run it only while no
+                    // earlier candidate has been found.
+                    if !available.is_empty() {
+                        continue;
+                    }
+                    // Normalize legacy keys in a copy for this candidate alone, so
+                    // the driver sees the same table it would after selection
+                    // and no other candidate's trust configuration changes.
+                    let mut candidate = file.cloned();
+                    if let Some(candidate) = candidate.as_mut()
+                        && let Err(error) = config_file::normalize_legacy_podman_ca_bundle(
+                            candidate,
+                            &registration.name,
+                        )
+                    {
+                        skipped.push(SkippedDriver {
+                            name: registration.name.clone(),
+                            reason: error.to_string(),
+                            invalid_config: true,
+                        });
+                        continue;
+                    }
+                    let file = candidate.as_ref();
+                    let table = file
+                        .map(|file| {
+                            config_file::driver_table(
+                                &registration.name,
+                                &file.openshell.gateway,
+                                file.openshell.drivers.get(&registration.name),
+                            )
+                        })
+                        .and_then(|value| match value {
+                            toml::Value::Table(table) => Some(table),
+                            _ => None,
+                        })
+                        .unwrap_or_default();
+                    let context = DriverDetectionContext {
+                        table: &table,
+                        driver_dir: file
+                            .and_then(|file| file.openshell.gateway.driver_dir.as_deref()),
+                        gateway_log_level,
+                    };
+                    match probe(&context) {
+                        DriverDetection::Available(driver) => {
+                            // Replacing an earlier detection stops that driver.
+                            *registration
+                                .detected
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner) = driver;
+                            available.push(registration.name.clone());
+                        }
+                        DriverDetection::Unavailable(reason) => {
+                            skipped.push(SkippedDriver {
+                                name: registration.name.clone(),
+                                reason,
+                                invalid_config: false,
+                            });
+                        }
+                        DriverDetection::Failed(reason) => {
+                            failure = Some((registration.name.clone(), reason));
+                            break;
+                        }
+                        DriverDetection::InvalidConfig(reason) => {
+                            skipped.push(SkippedDriver {
+                                name: registration.name.clone(),
+                                reason,
+                                invalid_config: true,
+                            });
+                        }
+                    }
+                }
+                None => {}
+            }
+        }
+        ComputeDriverDetection {
+            available,
+            skipped,
+            failure,
+        }
     }
 
     pub(crate) fn select(&self, configured_driver: Option<&str>) -> Result<ComputeDriverSelection> {
+        self.select_with_file(configured_driver, None, "info")
+    }
+
+    /// Select the configured driver, or auto-detect one using the tables in
+    /// `file`.
+    pub(crate) fn select_with_file(
+        &self,
+        configured_driver: Option<&str>,
+        file: Option<&config_file::ConfigFile>,
+        gateway_log_level: &str,
+    ) -> Result<ComputeDriverSelection> {
         match configured_driver {
             None => {
-                let detection = self.detect();
+                let detection = self.detect(file, gateway_log_level);
+                if let Some((name, reason)) = &detection.failure {
+                    return Err(Error::execution(format!(
+                        "compute driver '{name}' failed while auto-detection started it: {reason}"
+                    )));
+                }
                 if detection.selected().is_none() {
-                    return Err(Error::config(
+                    let reasons = detection
+                        .skipped
+                        .iter()
+                        .map(|skipped| {
+                            let invalid = if skipped.invalid_config {
+                                "invalid configuration: "
+                            } else {
+                                ""
+                            };
+                            format!("{}: {invalid}{}", skipped.name, skipped.reason)
+                        })
+                        .collect::<Vec<_>>()
+                        .join("; ");
+                    let detail = if reasons.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" ({reasons})")
+                    };
+                    return Err(Error::config(format!(
                         "no compute driver configured and auto-detection found no suitable installed \
-                        driver; set --compute-driver <name> or OPENSHELL_COMPUTE_DRIVER=<name>",
-                    ));
+                        driver{detail}; set --compute-driver <name> or OPENSHELL_COMPUTE_DRIVER=<name>"
+                    )));
                 }
                 Ok(ComputeDriverSelection::AutoDetected(detection))
             }
@@ -1761,6 +2395,21 @@ impl ComputeDriverConfigContext<'_> {
         self.driver_startup.gateway_tls_enabled
     }
 
+    /// `driver_dir` from `[openshell.gateway]`: where launched compute-driver
+    /// binaries are searched for first.
+    #[must_use]
+    pub fn driver_dir(&self) -> Option<&Path> {
+        self.driver_startup
+            .file
+            .and_then(|file| file.openshell.gateway.driver_dir.as_deref())
+    }
+
+    /// The selected driver's merged TOML table, undecoded. A launched driver
+    /// parses and validates it itself.
+    pub fn driver_table(&self) -> Result<toml::map::Map<String, toml::Value>> {
+        compute::driver_config::driver_table_from_context(self.driver_startup, self.driver_name)
+    }
+
     /// Deserialize the selected driver's merged TOML table.
     pub fn driver_config<T>(&self) -> Result<T>
     where
@@ -1774,12 +2423,70 @@ pub struct ComputeDriverBuildContext<'a> {
     config: ComputeDriverConfigContext<'a>,
     shutdown_rx: watch::Receiver<bool>,
     shared_supervision: &'a OnceLock<openshell_supervisor_control::SharedSupervision>,
+    dedicated_warm_supervision: &'a OnceLock<openshell_supervisor_control::SharedSupervision>,
+    app_endpoint_resolver: &'a OnceLock<SharedComputeDriverAppEndpoints>,
     /// Recovery deadline from `[openshell.gateway.supervisor_pool]`, when
     /// configured.
     supervisor_recovery_timeout_secs: Option<u32>,
+    /// Pool size limits from `[openshell.gateway.supervisor_pool]`, defaults
+    /// filled in.
+    supervisor_pool_limits: openshell_supervisor_control::PoolLimits,
+    /// The driver this driver's detection started, if it did.
+    detected: DetectedSlot,
+    /// The gateway's budget for preparing images
+    /// (`image_preparation_timeout_seconds`).
+    image_preparation_timeout: Duration,
+    gateway_launch_signing_enabled: bool,
 }
 
 impl ComputeDriverBuildContext<'_> {
+    /// The gateway's budget for preparing images, which includes the images
+    /// a driver pulls while it is constructed.
+    #[must_use]
+    pub fn image_preparation_timeout(&self) -> Duration {
+        self.image_preparation_timeout
+    }
+
+    /// Take the driver process that auto-detection started and kept running
+    /// for this driver, if its type is `T`. Detection happens once, so a
+    /// second call returns `None`.
+    pub fn take_detected_driver<T: 'static>(&self) -> Option<T> {
+        let mut slot = self
+            .detected
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let detected = slot.take()?;
+        match detected.0.downcast::<T>() {
+            Ok(driver) => Some(*driver),
+            Err(other) => {
+                *slot = Some(DetectedDriver(other));
+                None
+            }
+        }
+    }
+
+    /// Register an optional in-process application endpoint resolver during build.
+    /// Existing factories need not provide this extension.
+    pub fn register_app_endpoints(&self, resolver: SharedComputeDriverAppEndpoints) -> Result<()> {
+        self.app_endpoint_resolver
+            .set(resolver)
+            .map_err(|_| Error::config("application endpoint resolver already registered"))
+    }
+
+    /// Whether this gateway can mint authenticated runtime launch material.
+    #[must_use]
+    pub fn gateway_launch_signing_enabled(&self) -> bool {
+        self.gateway_launch_signing_enabled
+    }
+
+    /// Gateway-owned preparation and claims for dedicated warm capacity.
+    /// This does not enable the shared supervisor stream or mint host tokens.
+    pub fn dedicated_warm_supervision(&self) -> openshell_supervisor_control::SharedSupervision {
+        self.dedicated_warm_supervision
+            .get_or_init(openshell_supervisor_control::SharedSupervision::new)
+            .clone()
+    }
+
     /// The gateway's coordination of the shared supervisor pool, for an
     /// in-process driver whose configuration places new generations on it.
     /// The gateway owns the desired set and ownership durably, serves each
@@ -1794,6 +2501,7 @@ impl ComputeDriverBuildContext<'_> {
                 if let Some(recovery_timeout_secs) = self.supervisor_recovery_timeout_secs {
                     supervision.set_recovery_timeout_secs(recovery_timeout_secs);
                 }
+                supervision.set_pool_limits(self.supervisor_pool_limits);
                 supervision
             })
             .clone()
@@ -1931,9 +2639,16 @@ async fn build_compute_runtime(
     let supervisor_pool = driver_startup
         .file
         .and_then(|file| file.openshell.gateway.supervisor_pool);
+    let supervisor_pool_limits = supervisor_pool
+        .map(|pool| pool.limits())
+        .transpose()
+        .map_err(|error| Error::config(format!("openshell.gateway.supervisor_pool: {error}")))?
+        .unwrap_or_default();
     let runtime = match driver {
         ConfiguredComputeDriver::Registered(registration) => {
             let shared_supervision = OnceLock::new();
+            let dedicated_warm_supervision = OnceLock::new();
+            let app_endpoint_resolver = OnceLock::new();
             let build_context = ComputeDriverBuildContext {
                 config: ComputeDriverConfigContext {
                     driver_name: &registration.name,
@@ -1944,8 +2659,16 @@ async fn build_compute_runtime(
                 },
                 shutdown_rx,
                 shared_supervision: &shared_supervision,
+                dedicated_warm_supervision: &dedicated_warm_supervision,
+                app_endpoint_resolver: &app_endpoint_resolver,
+                gateway_launch_signing_enabled: config.gateway_jwt.is_some(),
                 supervisor_recovery_timeout_secs: supervisor_pool
                     .and_then(|pool| pool.recovery_timeout_secs),
+                supervisor_pool_limits,
+                detected: registration.detected.clone(),
+                image_preparation_timeout: Duration::from_secs(u64::from(
+                    config.image_preparation_timeout_seconds,
+                )),
             };
             let (instance, image_updates) = registration
                 .factory
@@ -1972,8 +2695,10 @@ async fn build_compute_runtime(
                 .map_err(|error| {
                     Error::execution(format!("failed to create compute runtime: {error}"))
                 })?
+                .with_dedicated_warm_supervision(dedicated_warm_supervision.into_inner())
                 .with_supervisor_host(supervisor_host)
-                .with_image_update_driver(image_updates),
+                .with_image_update_driver(image_updates)
+                .with_app_endpoint_resolver(app_endpoint_resolver.into_inner()),
                 ComputeDriverInstance::ManagedRemote(_) if supervisor_host.is_some() => {
                     return Err(Error::config(
                         "only an in-process compute driver can use the gateway's shared supervision",
@@ -2025,6 +2750,10 @@ async fn build_compute_runtime(
         .and_then(|runtime| runtime.with_admission_policy(admission))
         .and_then(|runtime| {
             runtime.with_image_preparation_timeout(config.image_preparation_timeout_seconds)
+        })
+        .and_then(|runtime| {
+            runtime
+                .with_provisioning_repair_window_seconds(config.provisioning_repair_window_seconds)
         })
         .map_err(Error::config)?;
     Ok(runtime.with_telemetry_compute_driver(telemetry_compute_driver))
@@ -2255,26 +2984,35 @@ mod compute_factory_compatibility;
 mod tests {
     use super::{
         BoundGatewayListener, ConfiguredComputeDriver, ConnectionProtocol, ExtensionKind,
-        MultiplexService, ServerState, TlsAcceptor, allow_plaintext_service_http,
-        bind_gateway_listener, classify_initial_bytes, configured_compute_driver,
-        extension_token_ttl, is_benign_tls_handshake_failure, mint_gateway_extension_credential,
-        serve_gateway_listener, validate_peer_endpoint_scheme,
+        MetricsTlsHandshakeLogLimiter, MetricsTlsHandshakeLogLimiters, MultiplexService,
+        ServerState, TlsAcceptor, allow_plaintext_service_http, bind_gateway_listener,
+        bracket_ipv6_host, classify_initial_bytes, configured_compute_driver, extension_token_ttl,
+        is_benign_tls_handshake_failure, log_metrics_tls_handshake_rejection,
+        log_metrics_tls_handshake_timeout, metrics_tls_acceptor_or_disable,
+        mint_gateway_extension_credential, serve_gateway_listener, serve_tls_metrics_listener,
+        validate_peer_endpoint_scheme,
     };
+    use axum::{Router, routing::get};
     use openshell_core::{
-        Config, NetworkSupervisorTrustBundle,
+        Config, MetricsTlsConfig, NetworkSupervisorTrustBundle,
         proto::{HealthRequest, open_shell_client::OpenShellClient},
     };
+    use rcgen::{CertificateParams, KeyUsagePurpose};
+    use rustls_pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
+    use std::fs;
     use std::io::{Error, ErrorKind};
     use std::net::SocketAddr;
+    use std::path::{Path, PathBuf};
     use std::sync::{
         Arc, LazyLock, Mutex,
         atomic::{AtomicBool, Ordering},
     };
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
     use tempfile::{TempDir, tempdir};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::{TcpListener, TcpStream};
+    use tokio::net::TcpListener;
     use tokio::sync::watch;
+    use tokio_rustls::TlsConnector;
 
     use crate::tls_test_utils::generate_test_certs_with_ca;
     use axum::body::Body;
@@ -2291,6 +3029,94 @@ mod tests {
             external_key_path: None,
             external_server_names: Vec::new(),
         }))
+    }
+
+    fn test_tls_connector(ca_path: &Path, client_auth: Option<(&Path, &Path)>) -> TlsConnector {
+        let mut roots = rustls::RootCertStore::empty();
+        let certificates =
+            CertificateDer::pem_file_iter(ca_path).expect("failed to open test CA certificate");
+        for certificate in certificates {
+            roots
+                .add(certificate.expect("failed to parse test CA certificate"))
+                .expect("failed to add test CA certificate");
+        }
+
+        let config = if let Some((cert_path, key_path)) = client_auth {
+            let cert_chain = CertificateDer::pem_file_iter(cert_path)
+                .expect("failed to open test client certificate")
+                .collect::<Result<Vec<_>, _>>()
+                .expect("failed to parse test client certificate");
+            let private_key =
+                PrivateKeyDer::from_pem_file(key_path).expect("failed to parse test client key");
+
+            Arc::new(
+                rustls::ClientConfig::builder()
+                    .with_root_certificates(roots)
+                    .with_client_auth_cert(cert_chain, private_key)
+                    .expect("failed to configure test client certificate"),
+            )
+        } else {
+            Arc::new(
+                rustls::ClientConfig::builder()
+                    .with_root_certificates(roots)
+                    .with_no_client_auth(),
+            )
+        };
+
+        TlsConnector::from(config)
+    }
+
+    fn write_test_client_certificate(
+        directory: &Path,
+        name: &str,
+        ca_cert: &openshell_crypto::pki::Certificate,
+        ca_key: &openshell_crypto::pki::KeyPair,
+    ) -> (PathBuf, PathBuf) {
+        let client_key =
+            openshell_crypto::pki::generate_keypair().expect("failed to generate test client key");
+        let mut client_params =
+            CertificateParams::new(Vec::<String>::new()).expect("failed to create client params");
+        client_params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, name);
+        client_params.key_usages = vec![
+            KeyUsagePurpose::DigitalSignature,
+            KeyUsagePurpose::KeyEncipherment,
+        ];
+        let client_cert =
+            openshell_crypto::pki::signed_by(client_params, &client_key, ca_cert, ca_key)
+                .expect("failed to sign test client certificate");
+
+        let cert_path = directory.join(format!("{name}-cert.pem"));
+        let key_path = directory.join(format!("{name}-key.pem"));
+        fs::write(&cert_path, client_cert.pem()).expect("failed to write test client certificate");
+        fs::write(
+            &key_path,
+            client_key
+                .serialize_pem()
+                .expect("failed to encode test client key"),
+        )
+        .expect("failed to write test client key");
+        (cert_path, key_path)
+    }
+
+    #[test]
+    fn peer_endpoint_brackets_only_unbracketed_ipv6_hosts() {
+        for (input, expected) in [
+            (
+                "http://fd00:10:244::16:8080",
+                "http://[fd00:10:244::16]:8080",
+            ),
+            ("https://[fd00::5]:8080", "https://[fd00::5]:8080"),
+            ("https://10.0.0.1:8080", "https://10.0.0.1:8080"),
+            (
+                "https://gw-1.peers.ns.svc:8080",
+                "https://gw-1.peers.ns.svc:8080",
+            ),
+        ] {
+            assert_eq!(bracket_ipv6_host(input), expected);
+            assert!(expected.parse::<http::Uri>().is_ok());
+        }
     }
 
     #[test]
@@ -2507,12 +3333,14 @@ mod tests {
     fn shared_supervision_is_always_a_pool_tuned_by_its_table() {
         let endpoint_overrides = std::collections::BTreeMap::new();
         let (_shutdown, shutdown_rx) = watch::channel(false);
-        for (configured, offered) in [
+        let tuned = openshell_supervisor_control::PoolLimits::new(64, 8).unwrap();
+        for (configured, offered, limits) in [
             (
                 None,
                 openshell_supervisor_control::POOL_RECOVERY_TIMEOUT_SECS,
+                openshell_supervisor_control::PoolLimits::default(),
             ),
-            (Some(75), 75),
+            (Some(75), 75, tuned),
         ] {
             let shared = std::sync::OnceLock::new();
             let context = super::ComputeDriverBuildContext {
@@ -2533,15 +3361,24 @@ mod tests {
                 },
                 shutdown_rx: shutdown_rx.clone(),
                 shared_supervision: &shared,
+                detected: crate::DetectedSlot::default(),
+                image_preparation_timeout: Duration::from_mins(30),
+                dedicated_warm_supervision: &std::sync::OnceLock::new(),
+                app_endpoint_resolver: &std::sync::OnceLock::new(),
                 supervisor_recovery_timeout_secs: configured,
+                supervisor_pool_limits: limits,
+                gateway_launch_signing_enabled: false,
             };
+            assert!(!context.gateway_launch_signing_enabled());
             // The driver asks for shared supervision as before; it is the
-            // pool, with the configured recovery deadline or the default.
+            // pool, with the configured recovery deadline and limits or the
+            // defaults.
             let supervision = context.shared_supervision();
             assert_eq!(
                 supervision.controller().pool_recovery_timeout_secs(),
                 offered
             );
+            assert_eq!(supervision.controller().pool_limits(), limits);
             assert_eq!(
                 context
                     .shared_supervision()
@@ -2618,13 +3455,15 @@ mod tests {
                 .expect("failed to create test store"),
         );
         let compute = crate::compute::new_test_runtime(store.clone()).await;
+        let mut config = Config::new(None)
+            .with_database_url("sqlite::memory:?cache=shared")
+            .with_bind_address(bind_addr)
+            .with_server_sans(["*.dev.openshell.localhost"])
+            .with_loopback_service_http(enable_loopback_service_http)
+            .with_credential_drivers(["test-static"]);
+        config.auth.allow_unauthenticated_users = true;
         Arc::new(ServerState::new(
-            Config::new(None)
-                .with_database_url("sqlite::memory:?cache=shared")
-                .with_bind_address(bind_addr)
-                .with_server_sans(["*.dev.openshell.localhost"])
-                .with_loopback_service_http(enable_loopback_service_http)
-                .with_credential_drivers(["test-static"]),
+            config,
             store,
             compute,
             crate::sandbox_index::SandboxIndex::new(),
@@ -2688,11 +3527,22 @@ mod tests {
 
     async fn start_plaintext_gateway_listener()
     -> (SocketAddr, watch::Sender<bool>, tokio::task::JoinHandle<()>) {
+        start_plaintext_gateway_listener_with_service_routing(true).await
+    }
+
+    async fn start_plaintext_gateway_listener_with_service_routing(
+        enabled: bool,
+    ) -> (SocketAddr, watch::Sender<bool>, tokio::task::JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
             .expect("failed to bind test listener");
         let listen_addr = listener.local_addr().expect("failed to read local addr");
-        let state = test_state(listen_addr, false).await;
+        let mut state = test_state(listen_addr, false).await;
+        Arc::get_mut(&mut state)
+            .unwrap()
+            .config
+            .service_routing
+            .enabled = enabled;
         let service = MultiplexService::new(state);
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let handle = tokio::spawn(serve_gateway_listener(
@@ -2706,6 +3556,21 @@ mod tests {
             shutdown_rx,
         ));
         (listen_addr, shutdown_tx, handle)
+    }
+
+    #[tokio::test]
+    async fn gateway_routing_opt_out_keeps_control_plane_available() {
+        let (addr, shutdown, handle) =
+            start_plaintext_gateway_listener_with_service_routing(false).await;
+        let mut client = OpenShellClient::connect(format!("http://{addr}"))
+            .await
+            .unwrap();
+        client.health(HealthRequest {}).await.unwrap();
+        let response = send_plain_http(addr, format!(
+            "GET /app HTTP/1.1\r\nHost: default--demo--web.openshell.localhost:{}\r\nConnection: close\r\n\r\n", addr.port()
+        )).await;
+        assert!(response.starts_with("HTTP/1.1 404"));
+        stop_listener(shutdown, handle).await;
     }
 
     #[tokio::test]
@@ -2742,7 +3607,11 @@ mod tests {
                 .iter()
                 .map(|service| service.name.as_str())
                 .collect::<Vec<_>>(),
-            ["openshell.v1.OpenShell", "openshell.v1.SandboxUpdates"]
+            [
+                "openshell.v1.OpenShell",
+                "openshell.v1.SandboxUpdates",
+                "openshell.v1.ServiceDiscovery"
+            ]
         );
 
         stop_listener(shutdown, handle).await;
@@ -2752,7 +3621,7 @@ mod tests {
         let connect_addr: SocketAddr = format!("127.0.0.1:{}", addr.port())
             .parse()
             .expect("failed to build loopback connect addr");
-        let mut stream = TcpStream::connect(connect_addr)
+        let mut stream = openshell_core::net::connect_tcp_nodelay_best_effort(connect_addr)
             .await
             .expect("failed to connect to test listener");
         stream
@@ -2791,6 +3660,379 @@ mod tests {
     async fn stop_listener(shutdown: watch::Sender<bool>, handle: tokio::task::JoinHandle<()>) {
         let _ = shutdown.send(true);
         let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+    }
+
+    #[derive(Clone)]
+    struct TraceBuffer(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for TraceBuffer {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0
+                .lock()
+                .expect("trace buffer lock")
+                .extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn metrics_tls_handshake_rejection_logs_actionable_context() {
+        use tracing_subscriber::{Layer as _, layer::SubscriberExt as _};
+
+        let buffer = Arc::new(Mutex::new(Vec::new()));
+        let writer = TraceBuffer(buffer.clone());
+        let subscriber = tracing_subscriber::registry().with(
+            tracing_subscriber::fmt::layer()
+                .with_writer(move || writer.clone())
+                .with_ansi(false)
+                .with_filter(tracing_subscriber::filter::LevelFilter::DEBUG),
+        );
+        let _traced = crate::otel_tracing::test_exporter::install_scoped(subscriber);
+        let limiter = MetricsTlsHandshakeLogLimiter::new(Duration::from_mins(1));
+
+        log_metrics_tls_handshake_rejection(
+            &limiter,
+            &Error::new(ErrorKind::InvalidData, "untrusted client certificate"),
+            "192.0.2.10:443".parse().expect("valid test client address"),
+        );
+
+        let output = String::from_utf8(buffer.lock().expect("trace buffer lock").clone())
+            .expect("tracing output is UTF-8");
+        assert!(output.contains("WARN"), "log output: {output}");
+        assert!(
+            output.contains("metrics_tls_handshake_rejected"),
+            "log output: {output}"
+        );
+        assert!(
+            output.contains("untrusted client certificate"),
+            "log output: {output}"
+        );
+        assert!(output.contains("192.0.2.10:443"), "log output: {output}");
+        assert!(
+            output.contains("Rejected metrics TLS handshake"),
+            "log output: {output}"
+        );
+    }
+
+    #[test]
+    fn metrics_tls_handshake_warnings_are_rate_limited() {
+        let limiter = MetricsTlsHandshakeLogLimiter::new(Duration::from_mins(1));
+        let start = Instant::now();
+
+        assert_eq!(limiter.record(start), Some(0));
+        assert_eq!(limiter.record(start + Duration::from_secs(1)), None);
+        assert_eq!(limiter.record(start + Duration::from_secs(2)), None);
+        assert_eq!(
+            limiter.record(start + Duration::from_mins(1)),
+            Some(2),
+            "the next warning reports the rejected handshakes suppressed during the interval"
+        );
+    }
+
+    #[test]
+    fn metrics_tls_handshake_timeout_warns_independently_of_rejections() {
+        use tracing_subscriber::{Layer as _, layer::SubscriberExt as _};
+
+        let buffer = Arc::new(Mutex::new(Vec::new()));
+        let writer = TraceBuffer(buffer.clone());
+        let subscriber = tracing_subscriber::registry().with(
+            tracing_subscriber::fmt::layer()
+                .with_writer(move || writer.clone())
+                .with_ansi(false)
+                .with_filter(tracing_subscriber::filter::LevelFilter::DEBUG),
+        );
+        let _traced = crate::otel_tracing::test_exporter::install_scoped(subscriber);
+        let limiters = MetricsTlsHandshakeLogLimiters::new(Duration::from_mins(1));
+        let client = "192.0.2.10:443".parse().expect("valid test client address");
+
+        // A rejected handshake warns once and suppresses further rejections
+        // for the interval; a timeout during that window must still warn with
+        // its own message and counts instead of being absorbed by the
+        // rejection limiter.
+        log_metrics_tls_handshake_rejection(
+            &limiters.rejections,
+            &Error::new(ErrorKind::InvalidData, "untrusted client certificate"),
+            client,
+        );
+        log_metrics_tls_handshake_timeout(&limiters.timeouts, client);
+
+        let output = String::from_utf8(buffer.lock().expect("trace buffer lock").clone())
+            .expect("tracing output is UTF-8");
+        assert!(
+            output.contains("metrics_tls_handshake_rejected"),
+            "log output: {output}"
+        );
+        assert!(
+            output.contains("Metrics TLS handshakes timed out"),
+            "the timeout still warns after a rejected handshake: {output}"
+        );
+        assert!(
+            output.matches("WARN").count() >= 2,
+            "both the rejection and the timeout warn: {output}"
+        );
+    }
+
+    #[test]
+    fn invalid_metrics_tls_material_disables_only_the_metrics_listener() {
+        use tracing_subscriber::layer::SubscriberExt as _;
+
+        let buffer = Arc::new(Mutex::new(Vec::new()));
+        let writer = TraceBuffer(buffer.clone());
+        let subscriber = tracing_subscriber::registry().with(
+            tracing_subscriber::fmt::layer()
+                .with_writer(move || writer.clone())
+                .with_ansi(false),
+        );
+        let _traced = crate::otel_tracing::test_exporter::install_scoped(subscriber);
+        let tls = MetricsTlsConfig {
+            cert_path: PathBuf::from("/tmp/openshell-missing-metrics-cert.pem"),
+            key_path: PathBuf::from("/tmp/openshell-missing-metrics-key.pem"),
+            client_ca_path: None,
+            require_client_auth: false,
+        };
+
+        assert!(
+            metrics_tls_acceptor_or_disable(&tls).is_none(),
+            "invalid metrics TLS files must not produce a plaintext listener or abort startup"
+        );
+
+        let output = String::from_utf8(buffer.lock().expect("trace buffer lock").clone())
+            .expect("tracing output is UTF-8");
+        assert!(
+            output.contains("metrics_tls_listener_disabled"),
+            "log output: {output}"
+        );
+        assert!(
+            output.contains("listener=\"metrics\""),
+            "log output: {output}"
+        );
+    }
+
+    #[tokio::test]
+    async fn tls_metrics_listener_serves_https_and_rejects_plaintext() {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("failed to bind metrics listener");
+        let address = listener
+            .local_addr()
+            .expect("failed to read metrics listener address");
+        let (tls_dir, tls_acceptor) = test_tls_acceptor();
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let listener_task = tokio::spawn(serve_tls_metrics_listener(
+            listener,
+            Router::new().route("/metrics", get(|| async { "metrics" })),
+            tls_acceptor,
+            shutdown_rx,
+        ));
+
+        let connector = test_tls_connector(&tls_dir.path().join("ca.pem"), None);
+        let stream = openshell_core::net::connect_tcp_nodelay_best_effort(address)
+            .await
+            .expect("failed to connect to metrics listener");
+        let mut tls_stream = connector
+            .connect(
+                rustls::pki_types::ServerName::try_from("localhost")
+                    .expect("invalid test server name")
+                    .to_owned(),
+                stream,
+            )
+            .await
+            .expect("metrics TLS handshake failed");
+        tls_stream
+            .write_all(b"GET /metrics HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .await
+            .expect("failed to request metrics over TLS");
+        let mut response = Vec::new();
+        tls_stream
+            .read_to_end(&mut response)
+            .await
+            .expect("failed to read metrics TLS response");
+        assert!(
+            String::from_utf8_lossy(&response).starts_with("HTTP/1.1 200"),
+            "expected a successful HTTPS metrics response"
+        );
+
+        let mut plaintext = openshell_core::net::connect_tcp_nodelay_best_effort(address)
+            .await
+            .expect("failed to connect for plaintext request");
+        plaintext
+            .write_all(b"GET /metrics HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .await
+            .expect("failed to write plaintext metrics request");
+        let mut plaintext_response = Vec::new();
+        let plaintext_result = tokio::time::timeout(
+            Duration::from_secs(2),
+            plaintext.read_to_end(&mut plaintext_response),
+        )
+        .await
+        .expect("timed out waiting for plaintext metrics connection to close");
+        if let Err(error) = plaintext_result {
+            assert_eq!(error.kind(), ErrorKind::ConnectionReset);
+        }
+        assert!(
+            !String::from_utf8_lossy(&plaintext_response).starts_with("HTTP/"),
+            "TLS metrics listener must not serve plaintext HTTP"
+        );
+
+        stop_listener(shutdown_tx, listener_task).await;
+    }
+
+    #[tokio::test]
+    async fn metrics_mtls_trusts_only_the_metrics_client_ca() {
+        let directory = tempdir().expect("failed to create test directory");
+        let (_server_ca_cert, _server_ca_key) = generate_test_certs_with_ca(directory.path());
+
+        let metrics_ca_directory = directory.path().join("metrics-client-ca");
+        fs::create_dir(&metrics_ca_directory).expect("failed to create metrics CA directory");
+        let (metrics_ca_cert, metrics_ca_key) = generate_test_certs_with_ca(&metrics_ca_directory);
+
+        let gateway_ca_directory = directory.path().join("gateway-client-ca");
+        fs::create_dir(&gateway_ca_directory).expect("failed to create gateway CA directory");
+        let (gateway_ca_cert, gateway_ca_key) = generate_test_certs_with_ca(&gateway_ca_directory);
+
+        let (metrics_client_cert, metrics_client_key) = write_test_client_certificate(
+            directory.path(),
+            "metrics-client",
+            &metrics_ca_cert,
+            &metrics_ca_key,
+        );
+        let (gateway_client_cert, gateway_client_key) = write_test_client_certificate(
+            directory.path(),
+            "gateway-client",
+            &gateway_ca_cert,
+            &gateway_ca_key,
+        );
+        let metrics_tls_acceptor = TlsAcceptor::from_files(
+            &directory.path().join("server-cert.pem"),
+            &directory.path().join("server-key.pem"),
+            Some(&metrics_ca_directory.join("ca.pem")),
+            true,
+            None,
+            None,
+            Vec::new(),
+        )
+        .expect("failed to configure metrics mTLS acceptor");
+
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("failed to bind metrics listener");
+        let address = listener
+            .local_addr()
+            .expect("failed to read metrics listener address");
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let listener_task = tokio::spawn(serve_tls_metrics_listener(
+            listener,
+            Router::new().route("/metrics", get(|| async { "metrics" })),
+            metrics_tls_acceptor,
+            shutdown_rx,
+        ));
+
+        let metrics_connector = test_tls_connector(
+            &directory.path().join("ca.pem"),
+            Some((&metrics_client_cert, &metrics_client_key)),
+        );
+        let stream = openshell_core::net::connect_tcp_nodelay_best_effort(address)
+            .await
+            .expect("failed to connect with metrics client certificate");
+        let mut metrics_client = metrics_connector
+            .connect(
+                rustls::pki_types::ServerName::try_from("localhost")
+                    .expect("invalid test server name")
+                    .to_owned(),
+                stream,
+            )
+            .await
+            .expect("metrics client TLS handshake failed");
+        metrics_client
+            .write_all(b"GET /metrics HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .await
+            .expect("failed to request metrics with metrics client certificate");
+        let mut authorized_response = Vec::new();
+        metrics_client
+            .read_to_end(&mut authorized_response)
+            .await
+            .expect("failed to read authorized metrics response");
+        assert!(
+            String::from_utf8_lossy(&authorized_response).starts_with("HTTP/1.1 200"),
+            "metrics client certificate should be authorized"
+        );
+
+        let gateway_connector = test_tls_connector(
+            &directory.path().join("ca.pem"),
+            Some((&gateway_client_cert, &gateway_client_key)),
+        );
+        let stream = openshell_core::net::connect_tcp_nodelay_best_effort(address)
+            .await
+            .expect("failed to connect with gateway client certificate");
+        let rejected_response = match gateway_connector
+            .connect(
+                rustls::pki_types::ServerName::try_from("localhost")
+                    .expect("invalid test server name")
+                    .to_owned(),
+                stream,
+            )
+            .await
+        {
+            Ok(mut gateway_client) => {
+                let _ = gateway_client
+                    .write_all(
+                        b"GET /metrics HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+                    )
+                    .await;
+                let mut response = Vec::new();
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(2),
+                    gateway_client.read_to_end(&mut response),
+                )
+                .await;
+                response
+            }
+            Err(_) => Vec::new(),
+        };
+        assert!(
+            !String::from_utf8_lossy(&rejected_response).starts_with("HTTP/"),
+            "gateway client certificate must not authorize metrics scraping"
+        );
+
+        let anonymous_connector = test_tls_connector(&directory.path().join("ca.pem"), None);
+        let stream = openshell_core::net::connect_tcp_nodelay_best_effort(address)
+            .await
+            .expect("failed to connect without a client certificate");
+        let anonymous_response = match anonymous_connector
+            .connect(
+                rustls::pki_types::ServerName::try_from("localhost")
+                    .expect("invalid test server name")
+                    .to_owned(),
+                stream,
+            )
+            .await
+        {
+            Ok(mut anonymous_client) => {
+                let _ = anonymous_client
+                    .write_all(
+                        b"GET /metrics HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+                    )
+                    .await;
+                let mut response = Vec::new();
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(2),
+                    anonymous_client.read_to_end(&mut response),
+                )
+                .await;
+                response
+            }
+            Err(_) => Vec::new(),
+        };
+        assert!(
+            !String::from_utf8_lossy(&anonymous_response).starts_with("HTTP/"),
+            "metrics mTLS must reject clients without a certificate"
+        );
+
+        stop_listener(shutdown_tx, listener_task).await;
     }
 
     #[test]
@@ -2929,6 +4171,297 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn service_auth_uses_real_tls_client_identity_with_listener_disabled_or_enabled() {
+        use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, pem::PemObject};
+        let dir = tempdir().unwrap();
+        let (ca, ca_key) = generate_test_certs_with_ca(dir.path());
+        let mut params = CertificateParams::new(Vec::<String>::new()).unwrap();
+        params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, "application-user");
+        params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ClientAuth];
+        let client_key = openshell_crypto::pki::generate_keypair().unwrap();
+        let client = openshell_crypto::pki::signed_by(params, &client_key, &ca, &ca_key).unwrap();
+        let client_cert = CertificateDer::from(client.der().to_vec());
+        let key_pem = client_key.serialize_pem().unwrap();
+        let client_key = PrivateKeyDer::from_pem_slice(key_pem.as_bytes()).unwrap();
+        for (enabled, enable_gateway_service_auth) in
+            [(false, false), (false, true), (true, false), (true, true)]
+        {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let mut state = test_state(addr, false).await;
+            let inner = Arc::get_mut(&mut state).unwrap();
+            inner.config.auth.allow_unauthenticated_users = false;
+            inner.config.service_routing.enable_gateway_service_auth = enable_gateway_service_auth;
+            inner.config.mtls_auth.enabled = true;
+            inner.config.supervisor_app_listener.enabled = enabled;
+            inner.config.tls = Some(openshell_core::TlsConfig {
+                cert_path: dir.path().join("server-cert.pem"),
+                key_path: dir.path().join("server-key.pem"),
+                client_ca_path: Some(dir.path().join("ca.pem")),
+                require_client_auth: false,
+                external_cert_path: None,
+                external_key_path: None,
+                external_server_names: vec![],
+            });
+            let acceptor = TlsAcceptor::from_files(
+                &dir.path().join("server-cert.pem"),
+                &dir.path().join("server-key.pem"),
+                Some(&dir.path().join("ca.pem")),
+                false,
+                None,
+                None,
+                vec![],
+            )
+            .unwrap();
+            let (shutdown, rx) = watch::channel(false);
+            let handle = tokio::spawn(serve_gateway_listener(
+                BoundGatewayListener {
+                    listener,
+                    address: addr,
+                },
+                MultiplexService::new(state),
+                Some(acceptor),
+                false,
+                rx,
+            ));
+            for authenticated in [false, true] {
+                let mut roots = rustls::RootCertStore::empty();
+                roots.add(CertificateDer::from(ca.der().to_vec())).unwrap();
+                let builder = openshell_crypto::tls::client_builder().with_root_certificates(roots);
+                let config = if authenticated {
+                    builder
+                        .with_client_auth_cert(vec![client_cert.clone()], client_key.clone_key())
+                        .unwrap()
+                } else {
+                    builder.with_no_client_auth()
+                };
+                let stream = openshell_core::net::connect_tcp_nodelay_best_effort(addr)
+                    .await
+                    .unwrap();
+                let mut stream = TlsConnector::from(Arc::new(config))
+                    .connect(ServerName::try_from("localhost").unwrap(), stream)
+                    .await
+                    .unwrap();
+                stream
+                    .write_all(
+                        service_request(addr, &[("X-Forwarded-Client-Cert", "forged")]).as_bytes(),
+                    )
+                    .await
+                    .unwrap();
+                let mut response = vec![];
+                tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut response))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let response = String::from_utf8_lossy(&response);
+                assert!(
+                    response.starts_with(if authenticated || !enable_gateway_service_auth {
+                        "HTTP/1.1 404"
+                    } else {
+                        "HTTP/1.1 401"
+                    }),
+                    "listener={enabled}, auth={enable_gateway_service_auth}, authenticated={authenticated}: {response}"
+                );
+            }
+            stop_listener(shutdown, handle).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn discovery_certificates_never_gain_user_or_operator_authority_without_grants() {
+        for (restricted, mixed_operator) in
+            [(false, false), (true, false), (false, true), (true, true)]
+        {
+            use rustls::pki_types::CertificateDer;
+            let dir = tempdir().unwrap();
+            let (ca, ca_key) = generate_test_certs_with_ca(dir.path());
+            let mut params = CertificateParams::new(Vec::<String>::new()).unwrap();
+            params
+                .distinguished_name
+                .push(rcgen::DnType::CommonName, "discovery-proxy");
+            params
+                .distinguished_name
+                .push(rcgen::DnType::OrganizationalUnitName, "discovery");
+            if mixed_operator {
+                params
+                    .distinguished_name
+                    // A second OU with the same OID; using the named enum again
+                    // would replace the discovery OU in rcgen's map.
+                    .push(rcgen::DnType::CustomDnType(vec![2, 5, 4, 11]), "operator");
+            }
+            params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ClientAuth];
+            let client_key = openshell_crypto::pki::generate_keypair().unwrap();
+            let client =
+                openshell_crypto::pki::signed_by(params, &client_key, &ca, &ca_key).unwrap();
+            let client_cert = CertificateDer::from(client.der().to_vec());
+            let key_pem = client_key.serialize_pem().unwrap();
+            let client_pem_key = key_pem.clone();
+            let fingerprint = hex::encode(openshell_crypto::sha256(client_cert.as_ref()).unwrap());
+            fs::write(dir.path().join("grants.json"),serde_json::to_vec(&serde_json::json!({"readers":[{"certificate_sha256":fingerprint,"all_workspaces":true}]})).unwrap()).unwrap();
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let mut state = test_state(addr, false).await;
+            let inner = Arc::get_mut(&mut state).unwrap();
+            inner.config.auth.allow_unauthenticated_users = false;
+            inner.config.mtls_auth.enabled = true;
+            inner.config.mtls_auth.operator_enabled = mixed_operator;
+            inner.admin_role.clear();
+            inner.config.auth.discovery_grants_file =
+                restricted.then(|| dir.path().join("grants.json"));
+            inner.config.supervisor_app_listener.enabled = true;
+            inner.config.tls = Some(openshell_core::TlsConfig {
+                cert_path: dir.path().join("server-cert.pem"),
+                key_path: dir.path().join("server-key.pem"),
+                client_ca_path: Some(dir.path().join("ca.pem")),
+                require_client_auth: false,
+                external_cert_path: None,
+                external_key_path: None,
+                external_server_names: vec![],
+            });
+            let acceptor = TlsAcceptor::from_files(
+                &dir.path().join("server-cert.pem"),
+                &dir.path().join("server-key.pem"),
+                Some(&dir.path().join("ca.pem")),
+                false,
+                None,
+                None,
+                vec![],
+            )
+            .unwrap();
+            let (shutdown, rx) = watch::channel(false);
+            let handle = tokio::spawn(serve_gateway_listener(
+                BoundGatewayListener {
+                    listener,
+                    address: addr,
+                },
+                MultiplexService::new(state),
+                Some(acceptor),
+                false,
+                rx,
+            ));
+
+            let tls = tonic::transport::ClientTlsConfig::new()
+                .domain_name("localhost")
+                .ca_certificate(tonic::transport::Certificate::from_pem(ca.pem()))
+                .identity(tonic::transport::Identity::from_pem(
+                    client.pem(),
+                    client_pem_key,
+                ));
+            let channel = tonic::transport::Endpoint::from_shared(format!(
+                "https://localhost:{}",
+                addr.port()
+            ))
+            .unwrap()
+            .tls_config(tls)
+            .unwrap()
+            .connect()
+            .await
+            .unwrap();
+            let mut discovery =
+                openshell_core::proto::service_discovery_client::ServiceDiscoveryClient::new(
+                    channel.clone(),
+                );
+            let mut client = OpenShellClient::new(channel);
+            let request = || openshell_core::proto::GetServiceRouteSnapshotRequest {
+                workspace_scope: Some(openshell_core::proto::all_workspaces_selector()),
+            };
+            assert_eq!(
+                client
+                    .get_provider_credentials(
+                        openshell_core::proto::GetProviderCredentialsRequest {
+                            workspace_scope: Some(openshell_core::proto::workspace_selector(
+                                "default"
+                            )),
+                            name: "provider".into(),
+                            credential_keys: vec!["api_key".into()],
+                            ..Default::default()
+                        }
+                    )
+                    .await
+                    .unwrap_err()
+                    .code(),
+                tonic::Code::PermissionDenied,
+                "restricted={restricted}, mixed_operator={mixed_operator}"
+            );
+            if !restricted {
+                assert_eq!(
+                    client
+                        .get_current_user(openshell_core::proto::GetCurrentUserRequest {})
+                        .await
+                        .unwrap_err()
+                        .code(),
+                    tonic::Code::PermissionDenied
+                );
+                assert_eq!(
+                    discovery
+                        .get_service_route_snapshot(request())
+                        .await
+                        .unwrap_err()
+                        .code(),
+                    tonic::Code::PermissionDenied
+                );
+                stop_listener(shutdown, handle).await;
+                continue;
+            }
+            let mut conflicting = tonic::Request::new(request());
+            conflicting.metadata_mut().insert(
+                "authorization",
+                "Bearer must-not-upgrade-authority".parse().unwrap(),
+            );
+            assert_eq!(
+                discovery
+                    .get_service_route_snapshot(conflicting)
+                    .await
+                    .unwrap_err()
+                    .code(),
+                tonic::Code::PermissionDenied
+            );
+            assert!(
+                discovery
+                    .get_service_route_snapshot(request())
+                    .await
+                    .is_ok()
+            );
+            assert_eq!(
+                client
+                    .get_current_user(openshell_core::proto::GetCurrentUserRequest {})
+                    .await
+                    .unwrap_err()
+                    .code(),
+                tonic::Code::PermissionDenied
+            );
+            let mut watch = discovery
+                .watch_service_routes(openshell_core::proto::WatchServiceRoutesRequest {
+                    workspace_scope: request().workspace_scope,
+                })
+                .await
+                .unwrap()
+                .into_inner();
+            assert!(watch.message().await.unwrap().is_some());
+            fs::write(dir.path().join("grants.json"), r#"{"readers":[]}"#).unwrap();
+            assert_eq!(
+                tokio::time::timeout(Duration::from_secs(3), watch.message())
+                    .await
+                    .unwrap()
+                    .unwrap_err()
+                    .code(),
+                tonic::Code::PermissionDenied
+            );
+            assert_eq!(
+                discovery
+                    .get_service_route_snapshot(request())
+                    .await
+                    .unwrap_err()
+                    .code(),
+                tonic::Code::PermissionDenied
+            );
+            stop_listener(shutdown, handle).await;
+        }
+    }
+
+    #[tokio::test]
     async fn plaintext_service_http_does_not_expose_grpc_gateway() {
         let (addr, shutdown, handle, _tls_dir) =
             start_tls_gateway_listener("127.0.0.1:0", true).await;
@@ -2994,6 +4527,139 @@ mod tests {
         assert_eq!(registration.name, "detected");
     }
 
+    mod table_detection {
+        use super::*;
+        use crate::{DriverDetectFn, DriverDetection, DriverDetectionContext};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        static LATER_PROBES: AtomicUsize = AtomicUsize::new(0);
+
+        fn invalid(_: &DriverDetectionContext<'_>) -> DriverDetection {
+            DriverDetection::InvalidConfig("unknown key".to_string())
+        }
+
+        fn unavailable(_: &DriverDetectionContext<'_>) -> DriverDetection {
+            DriverDetection::Unavailable("no socket".to_string())
+        }
+
+        fn available(_: &DriverDetectionContext<'_>) -> DriverDetection {
+            DriverDetection::Available(None)
+        }
+
+        fn failed(_: &DriverDetectionContext<'_>) -> DriverDetection {
+            DriverDetection::Failed("crashed".to_string())
+        }
+
+        fn rejects_the_legacy_ca_alias(context: &DriverDetectionContext<'_>) -> DriverDetection {
+            if context.table.contains_key("additional_ca_bundle") {
+                DriverDetection::InvalidConfig("unknown key additional_ca_bundle".to_string())
+            } else {
+                DriverDetection::Available(None)
+            }
+        }
+
+        fn counted(_: &DriverDetectionContext<'_>) -> DriverDetection {
+            LATER_PROBES.fetch_add(1, Ordering::SeqCst);
+            DriverDetection::Available(None)
+        }
+
+        fn registry(
+            candidates: &[(&str, u16, DriverDetectFn)],
+        ) -> super::super::ComputeDriverRegistry {
+            let mut registry = super::super::ComputeDriverRegistry::new();
+            for (name, priority, probe) in candidates {
+                registry
+                    .install(
+                        super::super::ComputeDriverRegistration::new(
+                            *name,
+                            *priority,
+                            None,
+                            TestComputeDriverFactory,
+                        )
+                        .unwrap()
+                        .with_table_detection(*probe),
+                    )
+                    .unwrap();
+            }
+            registry
+        }
+
+        #[test]
+        fn an_invalid_table_or_unavailable_backend_falls_through_to_the_next_candidate() {
+            let registry = registry(&[
+                ("broken", 100, invalid),
+                ("absent", 150, unavailable),
+                ("working", 200, available),
+            ]);
+            let selection = registry.select(None).unwrap();
+            assert_eq!(selection.name(), "working");
+
+            // What was passed over stays available for logging once tracing
+            // is installed.
+            let skipped = selection.skipped();
+            assert_eq!(skipped.len(), 2);
+            assert!(skipped[0].name == "broken" && skipped[0].invalid_config);
+            assert!(skipped[1].name == "absent" && !skipped[1].invalid_config);
+        }
+
+        #[test]
+        fn candidates_after_the_first_available_one_are_not_started() {
+            LATER_PROBES.store(0, Ordering::SeqCst);
+            let registry = registry(&[("first", 100, available), ("later", 200, counted)]);
+            assert_eq!(registry.select(None).unwrap().name(), "first");
+            assert_eq!(LATER_PROBES.load(Ordering::SeqCst), 0);
+        }
+
+        #[test]
+        fn the_error_lists_every_candidates_reason() {
+            let registry = registry(&[("broken", 100, invalid), ("absent", 200, unavailable)]);
+            let error = registry.select(None).unwrap_err().to_string();
+            assert!(
+                error.contains("broken: invalid configuration: unknown key"),
+                "{error}"
+            );
+            assert!(error.contains("absent: no socket"), "{error}");
+        }
+
+        #[test]
+        fn a_crash_stops_startup_instead_of_falling_through() {
+            let registry = registry(&[("crashy", 100, failed), ("working", 200, available)]);
+            let error = registry.select(None).unwrap_err().to_string();
+            assert!(
+                error.contains("crashy") && error.contains("crashed"),
+                "{error}"
+            );
+        }
+
+        #[test]
+        fn a_legacy_key_is_normalized_in_a_copy_before_the_driver_sees_the_table() {
+            let file: crate::config_file::ConfigFile = toml::from_str(
+                "[openshell]\nversion = 2\n[openshell.drivers.podman]\nadditional_ca_bundle = \"/etc/ca.pem\"\n",
+            )
+            .unwrap();
+            let registry = registry(&[("podman", 100, rejects_the_legacy_ca_alias)]);
+
+            let selection = registry
+                .select_with_file(None, Some(&file), "info")
+                .expect("the alias is moved out of the table the driver receives");
+
+            assert_eq!(selection.name(), "podman");
+            // The caller's configuration is untouched.
+            assert!(
+                file.openshell.drivers["podman"]
+                    .as_table()
+                    .unwrap()
+                    .contains_key("additional_ca_bundle")
+            );
+        }
+
+        #[test]
+        fn a_named_driver_is_never_probed() {
+            let registry = registry(&[("broken", 100, invalid)]);
+            assert_eq!(registry.select(Some("broken")).unwrap().name(), "broken");
+        }
+    }
+
     #[test]
     fn registry_detection_reports_available_drivers_in_priority_order() {
         DETECTION_PROBE_ORDER.lock().unwrap().clear();
@@ -3032,7 +4698,7 @@ mod tests {
             )
             .unwrap();
 
-        let detection = registry.detect();
+        let detection = registry.detect(None, "info");
         assert_eq!(detection.selected(), Some("second"));
         assert_eq!(
             detection
@@ -3267,6 +4933,159 @@ mod tests {
             !start_attempted.load(Ordering::SeqCst),
             "persisted sandbox start must not run before the gateway listener is bound"
         );
+    }
+
+    /// A loopback address where nothing listens until a test binds it.
+    async fn reserved_loopback_address() -> SocketAddr {
+        TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("reserve a loopback port")
+            .local_addr()
+            .expect("loopback address")
+    }
+
+    /// Status code of `GET path`, or `None` when nothing answers.
+    async fn http_status(address: SocketAddr, path: &str) -> Option<u16> {
+        let mut stream = openshell_core::net::connect_tcp_nodelay_best_effort(address)
+            .await
+            .ok()?;
+        stream
+            .write_all(
+                format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+                    .as_bytes(),
+            )
+            .await
+            .ok()?;
+        let mut response = String::new();
+        stream.read_to_string(&mut response).await.ok()?;
+        response.split_whitespace().nth(1)?.parse().ok()
+    }
+
+    async fn wait_for_http_status(address: SocketAddr, path: &str, expected: u16) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        while http_status(address, path).await != Some(expected) {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "{path} never returned {expected}"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn connect_store_serves_probes_while_the_database_is_unreachable() {
+        let (_listener, url) =
+            crate::persistence::PostgresStore::unresponsive_url_for_tests().await;
+        let health_address = reserved_loopback_address().await;
+        let mut health = super::HealthListener::new(Some(health_address));
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let shutdown = async {
+            let _ = stopped.await;
+        };
+        tokio::pin!(shutdown);
+        let config = Config::new(None);
+
+        let probe = async {
+            wait_for_http_status(health_address, "/healthz", 200).await;
+            assert_eq!(http_status(health_address, "/readyz").await, Some(503));
+            stop.send(()).expect("connect_store is still waiting");
+        };
+        let (result, ()) = tokio::join!(
+            super::connect_store(&config, &url, &mut health, shutdown.as_mut()),
+            probe
+        );
+
+        assert!(
+            result.expect("shutdown is not an error").is_none(),
+            "shutdown ends the wait without a store"
+        );
+    }
+
+    #[tokio::test]
+    async fn connect_store_returns_a_configuration_error_without_retrying() {
+        let health_address = reserved_loopback_address().await;
+        let mut health = super::HealthListener::new(Some(health_address));
+        let shutdown = std::future::pending::<()>();
+        tokio::pin!(shutdown);
+
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            super::connect_store(
+                &Config::new(None),
+                "postgres://openshell@127.0.0.1:1/openshell?sslmode=invalid",
+                &mut health,
+                shutdown.as_mut(),
+            ),
+        )
+        .await
+        .expect("a configuration error is not retried");
+
+        assert!(result.is_err());
+        assert_eq!(http_status(health_address, "/healthz").await, None);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a disposable PostgreSQL database in OPENSHELL_TEST_POSTGRES_URL; run mise run test:rust:postgres"]
+    async fn postgres_connect_store_retries_until_the_database_answers() {
+        let schema = crate::persistence::test_postgres::TestSchema::create("startup").await;
+        let upstream = url::Url::parse(schema.url()).expect("parse the PostgreSQL URL");
+        let upstream_addresses: Vec<SocketAddr> = tokio::net::lookup_host((
+            upstream.host_str().expect("TCP PostgreSQL host"),
+            upstream.port().unwrap_or(5432),
+        ))
+        .await
+        .expect("resolve PostgreSQL")
+        .collect();
+        let late_address = reserved_loopback_address().await;
+        let mut url = upstream.clone();
+        url.set_host(Some("127.0.0.1")).expect("set host");
+        url.set_port(Some(late_address.port())).expect("set port");
+        let health_address = reserved_loopback_address().await;
+        let mut health = super::HealthListener::new(Some(health_address));
+        let shutdown = std::future::pending::<()>();
+        tokio::pin!(shutdown);
+        let config = Config::new(None);
+
+        // PostgreSQL becomes reachable only after the gateway reports that it
+        // is waiting.
+        let late_database = async {
+            wait_for_http_status(health_address, "/healthz", 200).await;
+            assert_eq!(http_status(health_address, "/readyz").await, Some(503));
+            let listener = TcpListener::bind(late_address)
+                .await
+                .expect("bind the late PostgreSQL address");
+            loop {
+                let (mut client, _) = listener.accept().await.expect("accept");
+                openshell_core::net::set_tcp_nodelay_best_effort(&client);
+                let mut upstream = openshell_core::net::connect_tcp_nodelay_best_effort(
+                    upstream_addresses.as_slice(),
+                )
+                .await
+                .expect("connect to PostgreSQL");
+                tokio::spawn(async move {
+                    let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+                });
+            }
+        };
+        let store = tokio::select! {
+            result = tokio::time::timeout(
+                Duration::from_mins(1),
+                super::connect_store(&config, url.as_str(), &mut health, shutdown.as_mut()),
+            ) => result
+                .expect("connect_store finishes once PostgreSQL answers")
+                .expect("connect")
+                .expect("no shutdown"),
+            () = late_database => unreachable!("the forwarder runs until the store connects"),
+        };
+        store.ping().await.expect("ping the connected store");
+
+        health
+            .serve(Arc::new(store))
+            .await
+            .expect("keep serving the bound health listener");
+        wait_for_http_status(health_address, "/readyz", 200).await;
+
+        schema.drop_schema().await;
     }
 }
 

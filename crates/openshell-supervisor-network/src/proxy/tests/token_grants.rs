@@ -28,7 +28,7 @@ network_policies:
 
 fn forward_inspection_fixture() -> (
     crate::l7::L7EndpointConfig,
-    crate::opa::TunnelPolicyEngine,
+    crate::policy_engine::TunnelPolicyEngine,
     crate::l7::relay::L7EvalContext,
     crate::l7::token_grant_injection::test_support::TokenGrantTestFixture,
 ) {
@@ -71,6 +71,7 @@ async fn forward_inspection_selects_only_the_owner_admitting_the_request() {
         let prepared = inject_token_grant_for_forward_request(
             method,
             "/v1/projects",
+            "/v1/projects",
             raw,
             &mut ctx,
             Some(ForwardL7Reevaluation {
@@ -79,6 +80,7 @@ async fn forward_inspection_selects_only_the_owner_admitting_the_request() {
                 request_info: &info,
             }),
             "5c4b3a29-1807-4f6e-8d5c-4b3a29180716",
+            None,
             None,
         )
         .await
@@ -121,6 +123,7 @@ async fn forward_inspection_retains_installation_through_guarded_write() {
     let prepared = inject_token_grant_for_forward_request(
         "POST",
         "/v1/projects",
+        "/v1/projects",
         raw,
         &mut ctx,
         Some(ForwardL7Reevaluation {
@@ -129,6 +132,7 @@ async fn forward_inspection_retains_installation_through_guarded_write() {
             request_info: &info,
         }),
         "5c4b3a29-1807-4f6e-8d5c-4b3a29180716",
+        None,
         None,
     )
     .await
@@ -178,6 +182,7 @@ async fn forward_inspection_retains_installation_through_guarded_write() {
             response_middleware: None,
             endpoint_observer: None,
         },
+        None,
     );
     let result = tokio::time::timeout(std::time::Duration::from_secs(5), relay)
         .await

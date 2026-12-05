@@ -84,13 +84,13 @@ github_actions_host_docker_tmpdir() {
   # exist on the host, but the gateway also validates those same paths inside
   # the job container before handing them to Docker. This must be a real mount
   # rather than a symlink because the Docker driver canonicalizes file paths.
-  if [ -d /home/runner/_work/_temp ]; then
-    printf '%s\n' /home/runner/_work/_temp
+  if [ -d /home/runner/work/_temp ]; then
+    printf '%s\n' /home/runner/work/_temp
     return 0
   fi
 
-  echo "ERROR: GitHub Actions Docker e2e requires /home/runner/_work mounted inside the job container." >&2
-  echo "       Mount /home/runner/_work:/home/runner/_work so Docker bind paths resolve on both sides." >&2
+  echo "ERROR: GitHub Actions Docker e2e requires /home/runner/work mounted inside the job container." >&2
+  echo "       Mount /home/runner/work:/home/runner/work so Docker bind paths resolve on both sides." >&2
   return 2
 }
 
@@ -114,26 +114,25 @@ GATEWAY_PID=""
 GATEWAY_LOG="${WORKDIR}/gateway.log"
 GATEWAY_PID_FILE="${WORKDIR}/gateway.pid"
 GATEWAY_ARGS_FILE="${WORKDIR}/gateway.args"
-DRIVER_BIN=""
-DRIVER_PID=""
-DRIVER_LOG="${WORKDIR}/docker-driver.log"
-DRIVER_SOCKET="${WORKDIR}/compute-driver.sock"
-DRIVER_CONFIG="${WORKDIR}/docker-driver.toml"
 E2E_NAMESPACE=""
 DOCKER_NETWORK_NAME=""
 DOCKER_NETWORK_CONNECTED_CONTAINER=""
 DOCKER_NETWORK_MANAGED=0
 GPU_MODE="${OPENSHELL_E2E_DOCKER_GPU:-0}"
-OIDC_MODE="${OPENSHELL_E2E_OIDC_GATEWAY:-0}"
-OIDC_ISSUER="${OPENSHELL_E2E_OIDC_ISSUER:-}"
 ADDITIONAL_CA_MODE="${OPENSHELL_E2E_ADDITIONAL_CA:-0}"
 ADDITIONAL_CA_SERVER_PID=""
 ADDITIONAL_CA_SERVER_LOG="${WORKDIR}/additional-ca-server.log"
 ADDITIONAL_CA_DIR="${WORKDIR}/additional-ca"
 ADDITIONAL_CA_PORT=""
+IMAGE_UPDATES_MODE="${OPENSHELL_E2E_DOCKER_IMAGE_UPDATES:-0}"
+SUPERVISOR_NETWORK_MODE="${OPENSHELL_E2E_DOCKER_SUPERVISOR_NETWORK_MODE:-}"
+case "${SUPERVISOR_NETWORK_MODE}" in
+  ""|host|bridge|auto) ;;
+  *) echo "ERROR: invalid Docker supervisor network mode for e2e." >&2; exit 2 ;;
+esac
 
-if [ "${OIDC_MODE}" = "1" ] && [ -z "${OIDC_ISSUER}" ]; then
-  echo "ERROR: OPENSHELL_E2E_OIDC_ISSUER is required when OPENSHELL_E2E_OIDC_GATEWAY=1" >&2
+if [ "${IMAGE_UPDATES_MODE}" = "1" ] && [ -n "${OPENSHELL_GATEWAY_ENDPOINT:-}" ]; then
+  echo "ERROR: Docker image-update qualification requires a new gateway owned by this wrapper." >&2
   exit 2
 fi
 
@@ -149,7 +148,6 @@ cleanup() {
   local exit_code=$?
 
   e2e_stop_gateway "${GATEWAY_PID}" "${GATEWAY_PID_FILE}"
-  e2e_stop_process "${DRIVER_PID}" "external Docker compute driver"
   e2e_stop_process "${ADDITIONAL_CA_SERVER_PID}" "additional CA HTTPS fixture"
 
   if [ "${exit_code}" -ne 0 ] \
@@ -199,11 +197,6 @@ cleanup() {
   fi
 
   e2e_print_gateway_log_on_failure "${exit_code}" "${GATEWAY_LOG}"
-  if [ "${exit_code}" -ne 0 ] && [ -f "${DRIVER_LOG}" ]; then
-    echo "=== external Docker compute driver log ==="
-    cat "${DRIVER_LOG}" || true
-    echo "=== end external Docker compute driver log ==="
-  fi
   if [ "${exit_code}" -ne 0 ] && [ -f "${ADDITIONAL_CA_SERVER_LOG}" ]; then
     echo "=== additional CA HTTPS fixture log ==="
     cat "${ADDITIONAL_CA_SERVER_LOG}" || true
@@ -359,7 +352,7 @@ resolve_docker_supervisor_image() {
       exit 2
     fi
 
-    local registry="${OPENSHELL_REGISTRY:-ghcr.io/nvidia/openshell}"
+    local registry="${OPENSHELL_REGISTRY:-ghcr.io/ai-openshell/openshell}"
     printf '%s/supervisor:%s\n' "${registry%/}" "${IMAGE_TAG}"
     return 0
   fi
@@ -388,7 +381,7 @@ resolve_docker_sandbox_runtime_image() {
       exit 2
     fi
 
-    local registry="${OPENSHELL_REGISTRY:-ghcr.io/nvidia/openshell}"
+    local registry="${OPENSHELL_REGISTRY:-ghcr.io/ai-openshell/openshell}"
     printf '%s/sandbox:%s\n' "${registry%/}" "${IMAGE_TAG}"
     return 0
   fi
@@ -534,11 +527,11 @@ ensure_sandbox_image_available() {
 }
 
 e2e_build_gateway_binaries "${ROOT}" TARGET_DIR GATEWAY_BIN CLI_BIN
+# The gateway launches the Docker driver as a subprocess. Build it, or use the
+# prebuilt one, and point the gateway at its directory.
+e2e_build_external_driver \
+  "${ROOT}" openshell-driver-docker openshell-driver-docker DRIVER_BIN
 export OPENSHELL_BIN="${CLI_BIN}"
-if [ "${OPENSHELL_E2E_EXTERNAL_COMPUTE_DRIVER:-0}" = "1" ]; then
-  e2e_build_external_driver \
-    "${ROOT}" openshell-driver-docker openshell-driver-docker DRIVER_BIN
-fi
 
 SUPERVISOR_IMAGE="$(resolve_docker_supervisor_image)"
 export OPENSHELL_SUPERVISOR_IMAGE="${SUPERVISOR_IMAGE}"
@@ -565,10 +558,6 @@ start_additional_ca_fixture() {
     ADDITIONAL_CA_SERVER_PID ADDITIONAL_CA_PORT
 }
 if [ "${ADDITIONAL_CA_MODE}" = "1" ]; then
-  if [ "${OPENSHELL_E2E_EXTERNAL_COMPUTE_DRIVER:-0}" = "1" ]; then
-    echo "ERROR: additional CA e2e requires the in-process Docker driver." >&2
-    exit 2
-  fi
   start_additional_ca_fixture
 fi
 
@@ -637,73 +626,42 @@ GATEWAY_CONFIG="${STATE_DIR}/gateway.toml"
 {
   printf '[openshell]\nversion = 2\n\n'
   printf '[openshell.gateway]\nlog_level = "info"\n'
+  printf 'driver_dir = %s\n' "$(toml_string "$(dirname "${DRIVER_BIN}")")"
+  if [ "${IMAGE_UPDATES_MODE}" = "1" ]; then
+    printf 'enable_sandbox_updates = true\n'
+  fi
   printf 'guest_tls_ca = %s\n'         "$(toml_string "${PKI_DIR}/ca.crt")"
   e2e_write_gateway_jwt_config "${JWT_DIR}" "openshell-e2e-docker-${HOST_PORT}"
-  if [ "${OIDC_MODE}" != "1" ]; then
-    e2e_write_gateway_mtls_auth_config
-    if [ -n "${OPENSHELL_OIDC_ISSUER:-}" ]; then
-      e2e_write_gateway_oidc_config "${OPENSHELL_OIDC_ISSUER}"
-    fi
+  e2e_write_gateway_mtls_auth_config
+  if [ -n "${OPENSHELL_OIDC_ISSUER:-}" ]; then
+    e2e_write_gateway_oidc_config "${OPENSHELL_OIDC_ISSUER}"
   fi
   if [ "${ADDITIONAL_CA_MODE}" = "1" ]; then
     printf '[openshell.supervisor.network]\n'
     printf 'additional_ca_bundle = %s\n\n' \
       "$(toml_string "${ADDITIONAL_CA_DIR}/ca.crt")"
   fi
-  # Opt-in OTLP export so the otlp_relay e2e can bind a collector stub on
-  # the referenced port. Supervisors connect lazily, so the gateway may
-  # start before the stub exists.
-  if [ -n "${OPENSHELL_E2E_OTLP_ENDPOINT:-}" ]; then
-    printf '[openshell.gateway.otlp]\n'
-    printf 'endpoint = %s\n\n' "$(toml_string "${OPENSHELL_E2E_OTLP_ENDPOINT}")"
-    # The agent trace relay is opt-in; OPENSHELL_E2E_OTLP_AGENT=0 runs the
-    # relay's inert case with trace export still on.
-    if [ "${OPENSHELL_E2E_OTLP_AGENT:-1}" != "0" ]; then
-      printf '[openshell.gateway.otlp.agent]\nenabled = true\n\n'
-    fi
-  fi
   printf '[openshell.drivers.docker]\n'
-  if [ "${OPENSHELL_E2E_EXTERNAL_COMPUTE_DRIVER:-0}" = "1" ]; then
-    printf 'socket_path = %s\n' "$(toml_string "${DRIVER_SOCKET}")"
-  else
-    printf 'allow_driver_config = true\n'
-    printf 'sandbox_label = %s\n'        "$(toml_string "${E2E_NAMESPACE}")"
-    # Container jobs need their bridge address; host runs exercise discovery.
-    if [ -n "${GATEWAY_HOST_ALIAS_IP}" ]; then
-      printf 'grpc_endpoint = %s\n' "$(toml_string "${GATEWAY_ENDPOINT}")"
-    fi
-    printf 'default_image = %s\n'        "$(toml_string "${SANDBOX_IMAGE}")"
-    printf 'image_pull_policy = %s\n'    "$(toml_string "${SANDBOX_IMAGE_PULL_POLICY}")"
-    printf 'enable_bind_mounts = true\n'
-    printf 'sandbox_runtime_image = %s\n' "$(toml_string "${SANDBOX_RUNTIME_IMAGE}")"
-    printf 'supervisor_image = %s\n'     "$(toml_string "${SUPERVISOR_IMAGE}")"
-    printf '\n[openshell.drivers.docker.resource_admission]\n'
-    printf 'enabled = false\n'
+  if [ -n "${SUPERVISOR_NETWORK_MODE}" ]; then
+    printf 'supervisor_network_mode = %s\n' "$(toml_string "${SUPERVISOR_NETWORK_MODE}")"
   fi
+  if [ "${IMAGE_UPDATES_MODE}" = "1" ]; then
+    printf 'persist_workspace = true\n'
+  fi
+  printf 'allow_driver_config = true\n'
+  printf 'sandbox_label = %s\n'        "$(toml_string "${E2E_NAMESPACE}")"
+  # Container jobs need their bridge address; host runs exercise discovery.
+  if [ -n "${GATEWAY_HOST_ALIAS_IP}" ]; then
+    printf 'grpc_endpoint = %s\n' "$(toml_string "${GATEWAY_ENDPOINT}")"
+  fi
+  printf 'default_image = %s\n'        "$(toml_string "${SANDBOX_IMAGE}")"
+  printf 'image_pull_policy = %s\n'    "$(toml_string "${SANDBOX_IMAGE_PULL_POLICY}")"
+  printf 'enable_bind_mounts = true\n'
+  printf 'sandbox_runtime_image = %s\n' "$(toml_string "${SANDBOX_RUNTIME_IMAGE}")"
+  printf 'supervisor_image = %s\n'     "$(toml_string "${SUPERVISOR_IMAGE}")"
+  printf '\n[openshell.drivers.docker.resource_admission]\n'
+  printf 'enabled = false\n'
 } > "${GATEWAY_CONFIG}"
-
-if [ "${OPENSHELL_E2E_EXTERNAL_COMPUTE_DRIVER:-0}" = "1" ]; then
-  {
-    printf 'sandbox_label = %s\n'        "$(toml_string "${E2E_NAMESPACE}")"
-    if [ -n "${GATEWAY_HOST_ALIAS_IP}" ]; then
-      printf 'grpc_endpoint = %s\n' "$(toml_string "${GATEWAY_ENDPOINT}")"
-    fi
-    printf 'default_image = %s\n'        "$(toml_string "${SANDBOX_IMAGE}")"
-    printf 'image_pull_policy = %s\n'    "$(toml_string "${SANDBOX_IMAGE_PULL_POLICY}")"
-    printf 'guest_tls_ca = %s\n'         "$(toml_string "${PKI_DIR}/ca.crt")"
-    printf 'enable_bind_mounts = true\n'
-    printf 'sandbox_runtime_image = %s\n' "$(toml_string "${SANDBOX_RUNTIME_IMAGE}")"
-    printf 'supervisor_image = %s\n'     "$(toml_string "${SUPERVISOR_IMAGE}")"
-  } >"${DRIVER_CONFIG}"
-  "${DRIVER_BIN}" \
-    --bind-socket "${DRIVER_SOCKET}" \
-    --config "${DRIVER_CONFIG}" \
-    --gateway-bind "${GATEWAY_BIND_IP}:${HOST_PORT}" \
-    >"${DRIVER_LOG}" 2>&1 &
-  DRIVER_PID=$!
-  e2e_wait_for_socket \
-    "${DRIVER_SOCKET}" "${DRIVER_PID}" "external Docker compute driver"
-fi
 
 GATEWAY_ARGS=(
   --config "${GATEWAY_CONFIG}"
@@ -716,24 +674,8 @@ GATEWAY_ARGS=(
   # edge_tunnel_e2e exercises the opt-in WebSocket tunnel.
   --enable-websocket-tunnel true
   --db-url "sqlite:${STATE_DIR}/gateway.db?mode=rwc"
+  --tls-client-ca "${PKI_DIR}/ca.crt"
 )
-
-if [ "${OIDC_MODE}" = "1" ]; then
-  GATEWAY_ARGS+=(
-    --oidc-issuer "${OIDC_ISSUER}"
-    --oidc-audience openshell-cli
-    --oidc-scopes-claim scope
-  )
-  case "${OIDC_ISSUER}" in
-    http://127.*|http://\[::1\]*)
-      GATEWAY_ARGS+=(--oidc-dangerously-allow-insecure-http true)
-      ;;
-  esac
-else
-  GATEWAY_ARGS+=(
-    --tls-client-ca "${PKI_DIR}/ca.crt"
-  )
-fi
 
 e2e_write_gateway_args_file "${GATEWAY_ARGS_FILE}" "${GATEWAY_ARGS[@]}"
 e2e_export_gateway_restart_metadata \
@@ -748,22 +690,18 @@ printf '%s\n' "${GATEWAY_PID}" >"${GATEWAY_PID_FILE}"
 
 GATEWAY_NAME="openshell-e2e-docker-${HOST_PORT}"
 CLI_GATEWAY_ENDPOINT="https://127.0.0.1:${HOST_PORT}"
-if [ "${OIDC_MODE}" = "1" ]; then
-  export OPENSHELL_E2E_OIDC_GATEWAY_ENDPOINT="${CLI_GATEWAY_ENDPOINT}"
-else
-  e2e_register_mtls_gateway \
-    "${XDG_CONFIG_HOME}" \
-    "${GATEWAY_NAME}" \
-    "${CLI_GATEWAY_ENDPOINT}" \
-    "${HOST_PORT}" \
-    "${PKI_DIR}" \
-    "${OPENSHELL_OIDC_ISSUER:-}"
-fi
+e2e_register_mtls_gateway \
+  "${XDG_CONFIG_HOME}" \
+  "${GATEWAY_NAME}" \
+  "${CLI_GATEWAY_ENDPOINT}" \
+  "${HOST_PORT}" \
+  "${PKI_DIR}" \
+  "${OPENSHELL_OIDC_ISSUER:-}"
 
 export OPENSHELL_GATEWAY="${GATEWAY_NAME}"
 export OPENSHELL_PROVISION_TIMEOUT="${OPENSHELL_PROVISION_TIMEOUT:-180}"
 
-if [ "${OIDC_MODE}" = "1" ] || [ -n "${OPENSHELL_OIDC_ISSUER:-}" ]; then
+if [ -n "${OPENSHELL_OIDC_ISSUER:-}" ]; then
   export OPENSHELL_E2E_OIDC=1
   export OPENSHELL_E2E_OIDC_SCOPES=1
 fi
@@ -788,22 +726,7 @@ if [ "${elapsed}" -ge "${timeout}" ]; then
   exit 1
 fi
 
-# Seed the example profiles the provider tests rely on. The mTLS lanes already
-# have a registered gateway identity; the OIDC lanes deliberately skip
-# registration and have no token yet, so establish an administrator session
-# first rather than importing unauthenticated.
-if [ "${OIDC_MODE}" = "1" ]; then
-  e2e_register_oidc_admin_session \
-    "${XDG_CONFIG_HOME}" \
-    "${GATEWAY_NAME}" \
-    "${CLI_GATEWAY_ENDPOINT}" \
-    "${HOST_PORT}" \
-    "${OIDC_ISSUER}" \
-    "${OPENSHELL_E2E_OIDC_USERNAME:-admin@test}" \
-    "${OPENSHELL_E2E_OIDC_PASSWORD:-admin}" \
-    "${PKI_DIR}" \
-    "${CLI_BIN}" || exit 1
-fi
+# Seed the example profiles the provider tests rely on.
 e2e_import_example_provider_profiles "${CLI_BIN}" "${ROOT}" || exit 1
 
 echo "Running e2e command against ${CLI_GATEWAY_ENDPOINT}: $*"

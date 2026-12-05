@@ -10,29 +10,29 @@ use helpers::{Environment, build_ca, build_client_cert, build_server_cert};
 use openshell_bootstrap::load_last_sandbox;
 use openshell_cli::run;
 use openshell_cli::tls::TlsOptions;
-use openshell_core::proto::open_shell_server::{OpenShell, OpenShellServer};
 use openshell_core::proto::{
     AttachSandboxProviderRequest, AttachSandboxProviderResponse, CreateProviderRequest,
     CreateSandboxRequest, CreateSandboxTemplateRequest, CreateSshSessionRequest,
     CreateSshSessionResponse, DeleteProviderRequest, DeleteProviderResponse, DeleteSandboxRequest,
     DeleteSandboxResponse, DeleteSandboxTemplateRequest, DetachSandboxProviderRequest,
-    DetachSandboxProviderResponse, ExchangeProviderSubjectTokenRequest,
-    ExchangeProviderSubjectTokenResponse, ExecSandboxEvent, ExecSandboxInput, ExecSandboxRequest,
-    GatewayMessage, GetGatewayConfigRequest, GetGatewayConfigResponse, GetProviderRequest,
-    GetSandboxConfigRequest, GetSandboxConfigResponse, GetSandboxProviderEnvironmentRequest,
+    DetachSandboxProviderResponse, ExecSandboxEvent, ExecSandboxRequest, GetGatewayConfigRequest,
+    GetGatewayConfigResponse, GetProviderRequest, GetSandboxConfigRequest,
+    GetSandboxConfigResponse, GetSandboxProviderEnvironmentRequest,
     GetSandboxProviderEnvironmentResponse, GetSandboxRequest, GetSandboxTemplateRequest,
     GpuResourceRequirements, HealthRequest, HealthResponse, ListProvidersRequest,
     ListProvidersResponse, ListSandboxProvidersRequest, ListSandboxProvidersResponse,
     ListSandboxTemplatesRequest, ListSandboxTemplatesResponse, ListSandboxesRequest,
-    ListSandboxesResponse, PlatformEvent, Provider, ProviderResponse, ReportEndpointStatusRequest,
-    ReportEndpointStatusResponse, RevokeSshSessionRequest, RevokeSshSessionResponse, Sandbox,
-    SandboxCondition, SandboxLogLine, SandboxPhase, SandboxResponse, SandboxStatus,
-    SandboxStreamEvent, SandboxTemplateResponse, SandboxWorkloadTemplate, ServiceStatus,
-    SettingValue, SupervisorMessage, TcpForwardFrame, TcpForwardInit, TcpRelayTarget,
+    ListSandboxesResponse, PlatformEvent, Provider, ProviderResponse, RevokeSshSessionRequest,
+    RevokeSshSessionResponse, Sandbox, SandboxCondition, SandboxLogLine, SandboxPhase,
+    SandboxResponse, SandboxStatus, SandboxStreamEvent, SandboxTemplateResponse,
+    SandboxWorkloadTemplate, ServiceAuthorizationMode, ServiceBackendHttpVersion, ServiceEndpoint,
+    ServiceStatus, SettingValue, TcpForwardFrame, TcpForwardInit, TcpRelayTarget,
     UpdateProviderRequest, WatchSandboxRequest, sandbox_stream_event, tcp_forward_frame,
     tcp_forward_init,
 };
-use std::collections::HashMap;
+use openshell_core::rpc_error::StatusExt as _;
+use openshell_server::test_support::grpc::open_shell_server::{OpenShell, OpenShellServer};
+use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::sync::Arc;
@@ -58,14 +58,42 @@ fn selected_workspace(
     }
 }
 
+const PUBLISHED_HOST_KEY: &str = "SHA256:ZkAslGjFiUHdGf/WUL8rQvkib4PTvQatUV0OUQSncCA";
+
 #[derive(Clone, Default)]
 struct SandboxState {
     /// Make `ListProviderProfiles` fail while every other RPC keeps working,
     /// so a catalog lookup failure can be told apart from an empty catalog.
     fail_list_provider_profiles: Arc<AtomicBool>,
+    reject_cedar_policy: Arc<AtomicBool>,
+    health_requests: Arc<AtomicUsize>,
     deleted_names: Arc<Mutex<Vec<Vec<String>>>>,
     create_requests: Arc<Mutex<Vec<CreateSandboxRequest>>>,
+    policy_update_requests: Arc<AtomicUsize>,
+    /// The policy `GetSandboxConfig` returns.
+    sandbox_config_policy: Arc<Mutex<Option<openshell_core::proto::SandboxPolicy>>>,
+    /// Scripted `create_sandbox` failures, oldest first. Empty means success.
+    create_failures: Arc<Mutex<VecDeque<Status>>>,
+    /// Delay applied by `create_sandbox` before it answers, to spend a retry
+    /// budget the way a slow gateway would.
+    create_delay: Arc<Mutex<Option<Duration>>>,
+    /// Directory the mock gateway hands out as a rootfs tar upload target.
+    rootfs_staging_dir: Arc<Mutex<Option<std::path::PathBuf>>>,
+    /// Every `BeginRootfsTarStaging` request, in call order.
+    staging_requests: Arc<Mutex<Vec<openshell_core::proto::BeginRootfsTarStagingRequest>>>,
+    /// Scripted `get_sandbox` failures, oldest first.
+    get_sandbox_failures: Arc<Mutex<VecDeque<Status>>>,
+    /// Delay applied by `get_sandbox` before it answers, so a test can hold a
+    /// holder poll past the client's retry budget.
+    get_sandbox_delay: Arc<Mutex<Option<Duration>>>,
+    /// Scripted `get_sandbox` phases, oldest first; `Ready` when empty.
+    get_sandbox_phases: Arc<Mutex<VecDeque<SandboxPhase>>>,
+    /// Ordered `get_sandbox` outcomes that interleave phases with missing
+    /// sandboxes. Checked before `get_sandbox_failures` and
+    /// `get_sandbox_phases`.
+    get_sandbox_script: Arc<Mutex<VecDeque<GetSandboxOutcome>>>,
     expose_service_requests: Arc<Mutex<Vec<openshell_core::proto::ExposeServiceRequest>>>,
+    expose_service_supports_http2: Arc<AtomicBool>,
     fail_delete_sandbox_message: Arc<Mutex<Option<String>>>,
     stop_response: Arc<Mutex<Option<Sandbox>>>,
     vm_error_after_started: Arc<AtomicBool>,
@@ -79,7 +107,10 @@ struct SandboxState {
     provisional_container_exit_sent: Arc<Notify>,
     ssh_session_failures_remaining: Arc<AtomicUsize>,
     ssh_session_requests: Arc<AtomicUsize>,
+    ssh_requests_with_cached_bearer: Arc<AtomicUsize>,
+    replace_after_first_ssh_revoke: Arc<AtomicBool>,
     ssh_session_revocations: Arc<AtomicUsize>,
+    revoked_ssh_tokens: Arc<Mutex<Vec<String>>>,
     /// Reject token-less `ForwardTcp` inits the way a gateway that predates
     /// principal-authorized TCP forwards does.
     forward_requires_session_token: Arc<AtomicBool>,
@@ -95,73 +126,73 @@ struct SandboxState {
     template_delete_requests: Arc<Mutex<Vec<DeleteSandboxTemplateRequest>>>,
 }
 
+impl SandboxState {
+    fn ssh_sandbox_id(&self, name: &str) -> String {
+        if self.replace_after_first_ssh_revoke.load(Ordering::SeqCst)
+            && self.ssh_session_revocations.load(Ordering::SeqCst) > 0
+        {
+            return format!("replacement-{name}");
+        }
+        format!("id-{name}")
+    }
+}
+
 #[derive(Clone, Default)]
 struct TestOpenShell {
     state: SandboxState,
 }
 
+/// One scripted `get_sandbox` observation.
+#[derive(Clone, Copy)]
+enum GetSandboxOutcome {
+    Phase(SandboxPhase),
+    Missing,
+    /// A holder with a specific id, to script a name that changes hands.
+    Holder {
+        id: &'static str,
+        phase: SandboxPhase,
+    },
+    /// A holder response without object metadata, as an unusual gateway would
+    /// omit it.
+    NoMetadata(SandboxPhase),
+}
+
 #[tonic::async_trait]
 impl OpenShell for TestOpenShell {
-    async fn peer_notify_config_update(
+    // The rejected-suspend test checks that this error preserves active forwards.
+    async fn suspend_sandbox(
         &self,
-        _request: tonic::Request<openshell_core::proto::PeerNotifyConfigUpdateRequest>,
-    ) -> Result<Response<openshell_core::proto::PeerNotifyConfigUpdateResponse>, Status> {
-        Err(Status::unimplemented("not used by this test server"))
-    }
-
-    async fn peer_report_provider_readiness(
-        &self,
-        _request: tonic::Request<openshell_core::proto::ReportProviderReadinessRequest>,
-    ) -> Result<Response<openshell_core::proto::ReportProviderReadinessResponse>, Status> {
-        Err(Status::unimplemented("not used by this test server"))
-    }
-
-    async fn peer_report_endpoint_status(
-        &self,
-        _request: tonic::Request<ReportEndpointStatusRequest>,
-    ) -> Result<Response<ReportEndpointStatusResponse>, Status> {
-        Err(Status::unimplemented("not used by this test server"))
-    }
-
-    async fn peer_get_sandbox_provider_status(
-        &self,
-        _request: tonic::Request<openshell_core::proto::GetSandboxProviderStatusRequest>,
-    ) -> Result<Response<openshell_core::proto::GetSandboxProviderStatusResponse>, Status> {
-        Err(Status::unimplemented("not used by this test server"))
+        _request: tonic::Request<openshell_core::proto::SuspendSandboxRequest>,
+    ) -> Result<Response<SandboxResponse>, Status> {
+        Err(Status::unimplemented("unused"))
     }
 
     async fn begin_rootfs_tar_staging(
         &self,
-        _request: tonic::Request<openshell_core::proto::BeginRootfsTarStagingRequest>,
+        request: tonic::Request<openshell_core::proto::BeginRootfsTarStagingRequest>,
     ) -> Result<Response<openshell_core::proto::BeginRootfsTarStagingResponse>, Status> {
-        Err(Status::unimplemented("not used by this test server"))
-    }
-
-    async fn report_main_process_exit(
-        &self,
-        _request: tonic::Request<openshell_core::proto::ReportMainProcessExitRequest>,
-    ) -> Result<Response<openshell_core::proto::ReportMainProcessExitResponse>, Status> {
-        Err(Status::unimplemented("not used by this test server"))
-    }
-
-    async fn finalize_main_process_exit(
-        &self,
-        _request: tonic::Request<openshell_core::proto::FinalizeMainProcessExitRequest>,
-    ) -> Result<Response<openshell_core::proto::FinalizeMainProcessExitResponse>, Status> {
-        Err(Status::unimplemented("not used by this test server"))
-    }
-
-    async fn get_current_user(
-        &self,
-        _request: tonic::Request<openshell_core::proto::GetCurrentUserRequest>,
-    ) -> Result<Response<openshell_core::proto::GetCurrentUserResponse>, Status> {
-        Err(Status::unimplemented("not used by this test server"))
+        let request = request.into_inner();
+        let Some(dir) = self.state.rootfs_staging_dir.lock().await.clone() else {
+            return Err(Status::unimplemented("not used by this test server"));
+        };
+        let mut requests = self.state.staging_requests.lock().await;
+        let token = format!("staging-token-{}", requests.len());
+        requests.push(request);
+        Ok(Response::new(
+            openshell_core::proto::BeginRootfsTarStagingResponse {
+                staging_token: token.clone(),
+                upload_path: dir.join(format!("{token}.tar")).display().to_string(),
+                max_bytes: 1 << 20,
+                expiration_time: None,
+            },
+        ))
     }
 
     async fn health(
         &self,
         _request: tonic::Request<HealthRequest>,
     ) -> Result<Response<HealthResponse>, Status> {
+        self.state.health_requests.fetch_add(1, Ordering::SeqCst);
         Ok(Response::new(HealthResponse {
             status: ServiceStatus::Healthy.into(),
             version: "test".to_string(),
@@ -172,9 +203,8 @@ impl OpenShell for TestOpenShell {
         &self,
         _request: tonic::Request<openshell_core::proto::GetGatewayInfoRequest>,
     ) -> Result<Response<openshell_core::proto::GetGatewayInfoResponse>, Status> {
-        Err(Status::unimplemented("unused"))
+        Err(Status::permission_denied("platform administrator required"))
     }
-
     async fn create_sandbox(
         &self,
         request: tonic::Request<CreateSandboxRequest>,
@@ -191,7 +221,25 @@ impl OpenShell for TestOpenShell {
                 )
             })
             .collect();
+        let cedar = request
+            .spec
+            .as_ref()
+            .and_then(|spec| spec.policy.as_ref())
+            .is_some_and(openshell_core::proto::SandboxPolicy::is_cedar);
         self.state.create_requests.lock().await.push(request);
+        if cedar && self.state.reject_cedar_policy.load(Ordering::SeqCst) {
+            return Err(Status::failed_precondition(
+                "this gateway was built without Cedar policy support",
+            ));
+        }
+        let delay = *self.state.create_delay.lock().await;
+        if let Some(delay) = delay {
+            tokio::time::sleep(delay).await;
+        }
+        let failure = self.state.create_failures.lock().await.pop_front();
+        if let Some(status) = failure {
+            return Err(status);
+        }
         let sandbox_name = if name.is_empty() {
             "test-sandbox".to_string()
         } else {
@@ -223,6 +271,8 @@ impl OpenShell for TestOpenShell {
             },
         );
         Ok(Response::new(SandboxResponse {
+            application_service_urls: HashMap::new(),
+            gateway_service_urls: HashMap::new(),
             sandbox: Some(sandbox),
             service_urls,
         }))
@@ -245,36 +295,44 @@ impl OpenShell for TestOpenShell {
         }))
     }
 
-    async fn start_sandbox(
-        &self,
-        _request: tonic::Request<openshell_core::proto::StartSandboxRequest>,
-    ) -> Result<Response<SandboxResponse>, Status> {
-        Err(Status::unimplemented("unused"))
-    }
-
-    async fn suspend_sandbox(
-        &self,
-        _request: tonic::Request<openshell_core::proto::SuspendSandboxRequest>,
-    ) -> Result<Response<SandboxResponse>, Status> {
-        Err(Status::unimplemented("unused"))
-    }
-
-    async fn resume_sandbox(
-        &self,
-        _request: tonic::Request<openshell_core::proto::ResumeSandboxRequest>,
-    ) -> Result<Response<SandboxResponse>, Status> {
-        Err(Status::unimplemented("unused"))
-    }
-
     async fn get_sandbox(
         &self,
         request: tonic::Request<GetSandboxRequest>,
     ) -> Result<Response<SandboxResponse>, Status> {
         let request = request.into_inner();
         let name = request.name;
+        let delay = *self.state.get_sandbox_delay.lock().await;
+        if let Some(delay) = delay {
+            tokio::time::sleep(delay).await;
+        }
+        let scripted_outcome = self.state.get_sandbox_script.lock().await.pop_front();
+        let (phase, id): (SandboxPhase, Option<String>) = match scripted_outcome {
+            Some(GetSandboxOutcome::Missing) => {
+                return Err(Status::not_found("sandbox not found"));
+            }
+            Some(GetSandboxOutcome::Phase(phase)) => {
+                (phase, Some(self.state.ssh_sandbox_id(&name)))
+            }
+            Some(GetSandboxOutcome::Holder { id, phase }) => (phase, Some(id.to_string())),
+            Some(GetSandboxOutcome::NoMetadata(phase)) => (phase, None),
+            None => {
+                let failure = self.state.get_sandbox_failures.lock().await.pop_front();
+                if let Some(status) = failure {
+                    return Err(status);
+                }
+                let phase = self
+                    .state
+                    .get_sandbox_phases
+                    .lock()
+                    .await
+                    .pop_front()
+                    .unwrap_or(SandboxPhase::Ready);
+                (phase, Some(self.state.ssh_sandbox_id(&name)))
+            }
+        };
         let mut sandbox = Sandbox {
-            metadata: Some(openshell_core::proto::datamodel::v1::ObjectMeta {
-                id: format!("id-{name}"),
+            metadata: id.map(|id| openshell_core::proto::datamodel::v1::ObjectMeta {
+                id,
                 name,
                 created_time: None,
                 labels: HashMap::new(),
@@ -283,10 +341,13 @@ impl OpenShell for TestOpenShell {
                 workspace: String::new(),
                 deletion_time: None,
             }),
+            host_key_fingerprint: PUBLISHED_HOST_KEY.to_string(),
             ..Sandbox::default()
         };
-        sandbox.set_phase(SandboxPhase::Ready as i32);
+        sandbox.set_phase(phase as i32);
         Ok(Response::new(SandboxResponse {
+            application_service_urls: HashMap::new(),
+            gateway_service_urls: HashMap::new(),
             sandbox: Some(sandbox),
             service_urls: HashMap::new(),
         }))
@@ -440,7 +501,10 @@ impl OpenShell for TestOpenShell {
         &self,
         _request: tonic::Request<GetSandboxConfigRequest>,
     ) -> Result<Response<GetSandboxConfigResponse>, Status> {
-        Ok(Response::new(GetSandboxConfigResponse::default()))
+        Ok(Response::new(GetSandboxConfigResponse {
+            policy: self.state.sandbox_config_policy.lock().await.clone(),
+            ..Default::default()
+        }))
     }
 
     async fn get_gateway_config(
@@ -456,24 +520,6 @@ impl OpenShell for TestOpenShell {
         }))
     }
 
-    async fn get_sandbox_provider_status(
-        &self,
-        _request: tonic::Request<openshell_core::proto::GetSandboxProviderStatusRequest>,
-    ) -> Result<Response<openshell_core::proto::GetSandboxProviderStatusResponse>, Status> {
-        Err(Status::unimplemented(
-            "provider readiness is not exercised by this mock",
-        ))
-    }
-
-    async fn report_provider_readiness(
-        &self,
-        _request: tonic::Request<openshell_core::proto::ReportProviderReadinessRequest>,
-    ) -> Result<Response<openshell_core::proto::ReportProviderReadinessResponse>, Status> {
-        Err(Status::unimplemented(
-            "provider installation reports are not exercised by this mock",
-        ))
-    }
-
     async fn get_sandbox_provider_environment(
         &self,
         _request: tonic::Request<GetSandboxProviderEnvironmentRequest>,
@@ -487,6 +533,16 @@ impl OpenShell for TestOpenShell {
         &self,
         request: tonic::Request<CreateSshSessionRequest>,
     ) -> Result<Response<CreateSshSessionResponse>, Status> {
+        if request
+            .metadata()
+            .get("authorization")
+            .and_then(|v| v.to_str().ok())
+            == Some("Bearer cached-access-token")
+        {
+            self.state
+                .ssh_requests_with_cached_bearer
+                .fetch_add(1, Ordering::SeqCst);
+        }
         self.state
             .ssh_session_requests
             .fetch_add(1, Ordering::SeqCst);
@@ -501,10 +557,10 @@ impl OpenShell for TestOpenShell {
             return Err(Status::failed_precondition("sandbox is not ready"));
         }
         let request = request.into_inner();
-        let sandbox_id = format!("id-{}", request.sandbox);
+        let sandbox_id = self.state.ssh_sandbox_id(&request.sandbox);
         Ok(Response::new(CreateSshSessionResponse {
+            token: format!("token-{sandbox_id}"),
             sandbox_id,
-            token: "test-token".to_string(),
             gateway_scheme: "https".to_string(),
             gateway_host: "localhost".to_string(),
             gateway_port: 443,
@@ -516,15 +572,26 @@ impl OpenShell for TestOpenShell {
         &self,
         request: tonic::Request<openshell_core::proto::ExposeServiceRequest>,
     ) -> Result<Response<openshell_core::proto::ServiceEndpointResponse>, Status> {
+        let request = request.into_inner();
+        let mut endpoint = ServiceEndpoint::default();
+        if self
+            .state
+            .expose_service_supports_http2
+            .load(Ordering::SeqCst)
+        {
+            endpoint.backend_http_version = request.backend_http_version;
+        }
         self.state
             .expose_service_requests
             .lock()
             .await
-            .push(request.into_inner());
+            .push(request);
         Ok(Response::new(
             openshell_core::proto::ServiceEndpointResponse {
+                application_url: String::new(),
+                gateway_url: String::new(),
                 url: "https://default--sandbox.openshell.localhost:17670/".to_string(),
-                ..Default::default()
+                endpoint: Some(endpoint),
             },
         ))
     }
@@ -535,41 +602,27 @@ impl OpenShell for TestOpenShell {
     ) -> Result<Response<openshell_core::proto::ServiceEndpointResponse>, Status> {
         Ok(Response::new(
             openshell_core::proto::ServiceEndpointResponse {
+                application_url: String::new(),
+                gateway_url: String::new(),
                 url: "https://default--sandbox.openshell.localhost:17670/".to_string(),
                 ..Default::default()
             },
         ))
     }
 
-    async fn list_services(
-        &self,
-        _: tonic::Request<openshell_core::proto::ListServicesRequest>,
-    ) -> Result<Response<openshell_core::proto::ListServicesResponse>, Status> {
-        Err(Status::unimplemented("unused"))
-    }
-
-    async fn delete_service(
-        &self,
-        _: tonic::Request<openshell_core::proto::DeleteServiceRequest>,
-    ) -> Result<Response<openshell_core::proto::DeleteServiceResponse>, Status> {
-        Err(Status::unimplemented("unused"))
-    }
-
     async fn revoke_ssh_session(
         &self,
-        _request: tonic::Request<RevokeSshSessionRequest>,
+        request: tonic::Request<RevokeSshSessionRequest>,
     ) -> Result<Response<RevokeSshSessionResponse>, Status> {
+        self.state
+            .revoked_ssh_tokens
+            .lock()
+            .await
+            .push(request.into_inner().token);
         self.state
             .ssh_session_revocations
             .fetch_add(1, Ordering::SeqCst);
         Ok(Response::new(RevokeSshSessionResponse::default()))
-    }
-
-    async fn exchange_provider_subject_token(
-        &self,
-        _request: tonic::Request<ExchangeProviderSubjectTokenRequest>,
-    ) -> Result<Response<ExchangeProviderSubjectTokenResponse>, Status> {
-        Err(Status::unimplemented("unused"))
     }
 
     async fn create_provider(
@@ -577,13 +630,6 @@ impl OpenShell for TestOpenShell {
         _request: tonic::Request<CreateProviderRequest>,
     ) -> Result<Response<ProviderResponse>, Status> {
         Ok(Response::new(ProviderResponse::default()))
-    }
-
-    async fn get_provider_credentials(
-        &self,
-        _request: tonic::Request<openshell_core::proto::GetProviderCredentialsRequest>,
-    ) -> Result<Response<openshell_core::proto::GetProviderCredentialsResponse>, Status> {
-        Err(Status::unimplemented("not used by this mock"))
     }
 
     async fn get_provider(
@@ -643,66 +689,11 @@ impl OpenShell for TestOpenShell {
         ))
     }
 
-    async fn import_provider_profiles(
-        &self,
-        _request: tonic::Request<openshell_core::proto::ImportProviderProfilesRequest>,
-    ) -> Result<Response<openshell_core::proto::ImportProviderProfilesResponse>, Status> {
-        Err(Status::unimplemented("not implemented in test"))
-    }
-
-    async fn update_provider_profiles(
-        &self,
-        _request: tonic::Request<openshell_core::proto::UpdateProviderProfilesRequest>,
-    ) -> Result<Response<openshell_core::proto::UpdateProviderProfilesResponse>, Status> {
-        Err(Status::unimplemented("not implemented in test"))
-    }
-
-    async fn lint_provider_profiles(
-        &self,
-        _request: tonic::Request<openshell_core::proto::LintProviderProfilesRequest>,
-    ) -> Result<Response<openshell_core::proto::LintProviderProfilesResponse>, Status> {
-        Err(Status::unimplemented("not implemented in test"))
-    }
-
-    async fn delete_provider_profile(
-        &self,
-        _request: tonic::Request<openshell_core::proto::DeleteProviderProfileRequest>,
-    ) -> Result<Response<openshell_core::proto::DeleteProviderProfileResponse>, Status> {
-        Err(Status::unimplemented("not implemented in test"))
-    }
-
     async fn update_provider(
         &self,
         _request: tonic::Request<UpdateProviderRequest>,
     ) -> Result<Response<ProviderResponse>, Status> {
         Ok(Response::new(ProviderResponse::default()))
-    }
-    async fn get_provider_refresh_status(
-        &self,
-        _: tonic::Request<openshell_core::proto::GetProviderRefreshStatusRequest>,
-    ) -> Result<Response<openshell_core::proto::GetProviderRefreshStatusResponse>, Status> {
-        Err(Status::unimplemented("unused"))
-    }
-
-    async fn configure_provider_refresh(
-        &self,
-        _: tonic::Request<openshell_core::proto::ConfigureProviderRefreshRequest>,
-    ) -> Result<Response<openshell_core::proto::ConfigureProviderRefreshResponse>, Status> {
-        Err(Status::unimplemented("unused"))
-    }
-
-    async fn rotate_provider_credential(
-        &self,
-        _: tonic::Request<openshell_core::proto::RotateProviderCredentialRequest>,
-    ) -> Result<Response<openshell_core::proto::RotateProviderCredentialResponse>, Status> {
-        Err(Status::unimplemented("unused"))
-    }
-
-    async fn delete_provider_refresh(
-        &self,
-        _: tonic::Request<openshell_core::proto::DeleteProviderRefreshRequest>,
-    ) -> Result<Response<openshell_core::proto::DeleteProviderRefreshResponse>, Status> {
-        Err(Status::unimplemented("unused"))
     }
 
     async fn delete_provider(
@@ -714,17 +705,10 @@ impl OpenShell for TestOpenShell {
         }))
     }
 
-    type WatchSandboxStream =
-        tokio_stream::wrappers::ReceiverStream<Result<SandboxStreamEvent, Status>>;
-    type ExecSandboxStream =
-        tokio_stream::wrappers::ReceiverStream<Result<ExecSandboxEvent, Status>>;
-    type ConnectSupervisorStream =
-        tokio_stream::wrappers::ReceiverStream<Result<GatewayMessage, Status>>;
-
     async fn watch_sandbox(
         &self,
         request: tonic::Request<WatchSandboxRequest>,
-    ) -> Result<Response<Self::WatchSandboxStream>, Status> {
+    ) -> Result<Response<tonic::codegen::BoxStream<SandboxStreamEvent>>, Status> {
         let request = request.into_inner();
         let sandbox_id = format!("id-{}", request.sandbox);
         let (tx, rx) = mpsc::channel(4);
@@ -956,199 +940,47 @@ impl OpenShell for TestOpenShell {
                 .await;
         });
 
-        Ok(Response::new(tokio_stream::wrappers::ReceiverStream::new(
-            rx,
+        Ok(Response::new(Box::pin(
+            tokio_stream::wrappers::ReceiverStream::new(rx),
         )))
     }
 
     async fn exec_sandbox(
         &self,
         _request: tonic::Request<ExecSandboxRequest>,
-    ) -> Result<Response<Self::ExecSandboxStream>, Status> {
+    ) -> Result<Response<tonic::codegen::BoxStream<ExecSandboxEvent>>, Status> {
         let (_tx, rx) = mpsc::channel(1);
-        Ok(Response::new(tokio_stream::wrappers::ReceiverStream::new(
-            rx,
+        Ok(Response::new(Box::pin(
+            tokio_stream::wrappers::ReceiverStream::new(rx),
         )))
-    }
-
-    type ExecSandboxInteractiveStream =
-        tokio_stream::wrappers::ReceiverStream<Result<ExecSandboxEvent, Status>>;
-    async fn exec_sandbox_interactive(
-        &self,
-        _request: tonic::Request<tonic::Streaming<ExecSandboxInput>>,
-    ) -> Result<Response<Self::ExecSandboxInteractiveStream>, Status> {
-        Err(Status::unimplemented("not implemented in test"))
     }
 
     async fn update_config(
         &self,
-        _request: tonic::Request<openshell_core::proto::UpdateConfigRequest>,
+        request: tonic::Request<openshell_core::proto::UpdateConfigRequest>,
     ) -> Result<Response<openshell_core::proto::UpdateConfigResponse>, Status> {
+        self.state
+            .policy_update_requests
+            .fetch_add(1, Ordering::SeqCst);
+        if self.state.reject_cedar_policy.load(Ordering::SeqCst)
+            && request
+                .into_inner()
+                .policy
+                .as_ref()
+                .is_some_and(openshell_core::proto::SandboxPolicy::is_cedar)
+        {
+            return Err(Status::failed_precondition(
+                "this gateway was built without Cedar policy support",
+            ));
+        }
         Err(Status::unimplemented("not implemented in test"))
     }
-
-    async fn get_sandbox_policy_status(
-        &self,
-        _request: tonic::Request<openshell_core::proto::GetSandboxPolicyStatusRequest>,
-    ) -> Result<Response<openshell_core::proto::GetSandboxPolicyStatusResponse>, Status> {
-        Err(Status::unimplemented("not implemented in test"))
-    }
-
-    async fn list_sandbox_policies(
-        &self,
-        _request: tonic::Request<openshell_core::proto::ListSandboxPoliciesRequest>,
-    ) -> Result<Response<openshell_core::proto::ListSandboxPoliciesResponse>, Status> {
-        Err(Status::unimplemented("not implemented in test"))
-    }
-
-    async fn report_sandbox_configuration(
-        &self,
-        _request: tonic::Request<openshell_core::proto::ReportSandboxConfigurationRequest>,
-    ) -> Result<Response<openshell_core::proto::ReportSandboxConfigurationResponse>, Status> {
-        Err(Status::unimplemented("not implemented in test"))
-    }
-
-    async fn report_policy_status(
-        &self,
-        _request: tonic::Request<openshell_core::proto::ReportPolicyStatusRequest>,
-    ) -> Result<Response<openshell_core::proto::ReportPolicyStatusResponse>, Status> {
-        Err(Status::unimplemented("not implemented in test"))
-    }
-
-    async fn report_endpoint_status(
-        &self,
-        _request: tonic::Request<ReportEndpointStatusRequest>,
-    ) -> Result<Response<ReportEndpointStatusResponse>, Status> {
-        Err(Status::unimplemented("not implemented in test"))
-    }
-
-    async fn get_sandbox_logs(
-        &self,
-        _request: tonic::Request<openshell_core::proto::GetSandboxLogsRequest>,
-    ) -> Result<Response<openshell_core::proto::GetSandboxLogsResponse>, Status> {
-        Err(Status::unimplemented("not implemented in test"))
-    }
-
-    async fn push_sandbox_logs(
-        &self,
-        _request: tonic::Request<tonic::Streaming<openshell_core::proto::PushSandboxLogsRequest>>,
-    ) -> Result<Response<openshell_core::proto::PushSandboxLogsResponse>, Status> {
-        Err(Status::unimplemented("not implemented in test"))
-    }
-
-    async fn submit_policy_analysis(
-        &self,
-        _request: tonic::Request<openshell_core::proto::SubmitPolicyAnalysisRequest>,
-    ) -> Result<Response<openshell_core::proto::SubmitPolicyAnalysisResponse>, Status> {
-        Err(Status::unimplemented("not implemented in test"))
-    }
-
-    async fn get_draft_policy(
-        &self,
-        _request: tonic::Request<openshell_core::proto::GetDraftPolicyRequest>,
-    ) -> Result<Response<openshell_core::proto::GetDraftPolicyResponse>, Status> {
-        Err(Status::unimplemented("not implemented in test"))
-    }
-
-    async fn approve_draft_chunk(
-        &self,
-        _request: tonic::Request<openshell_core::proto::ApproveDraftChunkRequest>,
-    ) -> Result<Response<openshell_core::proto::ApproveDraftChunkResponse>, Status> {
-        Err(Status::unimplemented("not implemented in test"))
-    }
-
-    async fn reject_draft_chunk(
-        &self,
-        _request: tonic::Request<openshell_core::proto::RejectDraftChunkRequest>,
-    ) -> Result<Response<openshell_core::proto::RejectDraftChunkResponse>, Status> {
-        Err(Status::unimplemented("not implemented in test"))
-    }
-
-    async fn approve_all_draft_chunks(
-        &self,
-        _request: tonic::Request<openshell_core::proto::ApproveAllDraftChunksRequest>,
-    ) -> Result<Response<openshell_core::proto::ApproveAllDraftChunksResponse>, Status> {
-        Err(Status::unimplemented("not implemented in test"))
-    }
-
-    async fn edit_draft_chunk(
-        &self,
-        _request: tonic::Request<openshell_core::proto::EditDraftChunkRequest>,
-    ) -> Result<Response<openshell_core::proto::EditDraftChunkResponse>, Status> {
-        Err(Status::unimplemented("not implemented in test"))
-    }
-
-    async fn undo_draft_chunk(
-        &self,
-        _request: tonic::Request<openshell_core::proto::UndoDraftChunkRequest>,
-    ) -> Result<Response<openshell_core::proto::UndoDraftChunkResponse>, Status> {
-        Err(Status::unimplemented("not implemented in test"))
-    }
-
-    async fn clear_draft_chunks(
-        &self,
-        _request: tonic::Request<openshell_core::proto::ClearDraftChunksRequest>,
-    ) -> Result<Response<openshell_core::proto::ClearDraftChunksResponse>, Status> {
-        Err(Status::unimplemented("not implemented in test"))
-    }
-
-    async fn get_draft_history(
-        &self,
-        _request: tonic::Request<openshell_core::proto::GetDraftHistoryRequest>,
-    ) -> Result<Response<openshell_core::proto::GetDraftHistoryResponse>, Status> {
-        Err(Status::unimplemented("not implemented in test"))
-    }
-
-    async fn issue_sandbox_token(
-        &self,
-        _request: tonic::Request<openshell_core::proto::IssueSandboxTokenRequest>,
-    ) -> Result<Response<openshell_core::proto::IssueSandboxTokenResponse>, Status> {
-        Err(Status::unimplemented("not implemented in test"))
-    }
-
-    async fn refresh_sandbox_token(
-        &self,
-        _request: tonic::Request<openshell_core::proto::RefreshSandboxTokenRequest>,
-    ) -> Result<Response<openshell_core::proto::RefreshSandboxTokenResponse>, Status> {
-        Err(Status::unimplemented("not implemented in test"))
-    }
-
-    async fn connect_supervisor(
-        &self,
-        _request: tonic::Request<tonic::Streaming<SupervisorMessage>>,
-    ) -> Result<Response<Self::ConnectSupervisorStream>, Status> {
-        Err(Status::unimplemented("not implemented in test"))
-    }
-
-    type RelayStreamStream =
-        tokio_stream::wrappers::ReceiverStream<Result<openshell_core::proto::RelayFrame, Status>>;
-
-    async fn relay_stream(
-        &self,
-        _request: tonic::Request<tonic::Streaming<openshell_core::proto::RelayFrame>>,
-    ) -> Result<Response<Self::RelayStreamStream>, Status> {
-        Err(Status::unimplemented("not implemented in test"))
-    }
-
-    type PeerRelayStream = tokio_stream::wrappers::ReceiverStream<
-        Result<openshell_core::proto::PeerRelayFrame, Status>,
-    >;
-
-    async fn peer_relay(
-        &self,
-        _request: tonic::Request<tonic::Streaming<openshell_core::proto::PeerRelayFrame>>,
-    ) -> Result<Response<Self::PeerRelayStream>, Status> {
-        Err(Status::unimplemented("not implemented in test"))
-    }
-
-    type ForwardTcpStream = tokio_stream::wrappers::ReceiverStream<Result<TcpForwardFrame, Status>>;
-
     /// Echo relay: validates the init frame like the gateway does, then sends
     /// every `Data` frame straight back.
     async fn forward_tcp(
         &self,
         request: tonic::Request<tonic::Streaming<TcpForwardFrame>>,
-    ) -> Result<Response<Self::ForwardTcpStream>, Status> {
+    ) -> Result<Response<tonic::codegen::BoxStream<TcpForwardFrame>>, Status> {
         let mut inbound = request.into_inner();
         let Some(TcpForwardFrame {
             payload: Some(tcp_forward_frame::Payload::Init(init)),
@@ -1174,7 +1006,9 @@ impl OpenShell for TestOpenShell {
                     "authorization_token is required for ForwardTcp",
                 ));
             }
-        } else if init.authorization_token != "test-token" {
+        } else if init.authorization_token
+            != format!("token-{}", self.state.ssh_sandbox_id(&init.sandbox))
+        {
             return Err(Status::unauthenticated("SSH session token not found"));
         }
 
@@ -1192,58 +1026,9 @@ impl OpenShell for TestOpenShell {
                 }
             }
         });
-        Ok(Response::new(tokio_stream::wrappers::ReceiverStream::new(
-            rx,
+        Ok(Response::new(Box::pin(
+            tokio_stream::wrappers::ReceiverStream::new(rx),
         )))
-    }
-
-    async fn create_workspace(
-        &self,
-        _request: tonic::Request<openshell_core::proto::CreateWorkspaceRequest>,
-    ) -> Result<Response<openshell_core::proto::CreateWorkspaceResponse>, Status> {
-        Err(Status::unimplemented("not implemented in test"))
-    }
-
-    async fn get_workspace(
-        &self,
-        _request: tonic::Request<openshell_core::proto::GetWorkspaceRequest>,
-    ) -> Result<Response<openshell_core::proto::GetWorkspaceResponse>, Status> {
-        Err(Status::unimplemented("not implemented in test"))
-    }
-
-    async fn list_workspaces(
-        &self,
-        _request: tonic::Request<openshell_core::proto::ListWorkspacesRequest>,
-    ) -> Result<Response<openshell_core::proto::ListWorkspacesResponse>, Status> {
-        Err(Status::unimplemented("not implemented in test"))
-    }
-
-    async fn delete_workspace(
-        &self,
-        _request: tonic::Request<openshell_core::proto::DeleteWorkspaceRequest>,
-    ) -> Result<Response<openshell_core::proto::DeleteWorkspaceResponse>, Status> {
-        Err(Status::unimplemented("not implemented in test"))
-    }
-
-    async fn add_workspace_member(
-        &self,
-        _request: tonic::Request<openshell_core::proto::AddWorkspaceMemberRequest>,
-    ) -> Result<Response<openshell_core::proto::AddWorkspaceMemberResponse>, Status> {
-        Err(Status::unimplemented("not implemented in test"))
-    }
-
-    async fn remove_workspace_member(
-        &self,
-        _request: tonic::Request<openshell_core::proto::RemoveWorkspaceMemberRequest>,
-    ) -> Result<Response<openshell_core::proto::RemoveWorkspaceMemberResponse>, Status> {
-        Err(Status::unimplemented("not implemented in test"))
-    }
-
-    async fn list_workspace_members(
-        &self,
-        _request: tonic::Request<openshell_core::proto::ListWorkspaceMembersRequest>,
-    ) -> Result<Response<openshell_core::proto::ListWorkspaceMembersResponse>, Status> {
-        Err(Status::unimplemented("not implemented in test"))
     }
 }
 
@@ -1317,6 +1102,22 @@ fn install_executable_script(
 
 fn install_fake_ssh(dir: &TempDir) -> std::path::PathBuf {
     install_executable_script(dir, "ssh", "#!/bin/sh\nexit 0\n")
+}
+
+/// A fake `ssh` that answers the workspace probe and records its arguments,
+/// one per line, in the returned file. Also installs a fake `code`.
+fn install_recording_ssh(dir: &TempDir) -> std::path::PathBuf {
+    let arguments = dir.path().join("ssh-arguments");
+    install_executable_script(
+        dir,
+        "ssh",
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\nprintf '/sandbox\\n'\n",
+            arguments.display()
+        ),
+    );
+    install_executable_script(dir, "code", "#!/bin/sh\nexit 0\n");
+    arguments
 }
 
 fn install_fake_pgrep_no_match(dir: &TempDir) -> std::path::PathBuf {
@@ -1508,8 +1309,8 @@ fi
 
 helper='@HELPER_PATH@'
 echo "$$" > '@PID_PATH@'
-printf '%s\n' "ssh -N -o ProxyCommand=/tmp/openshell ssh-proxy --gateway https://127.0.0.1:9443 --sandbox $sandbox_name --workspace $workspace --token test-token --gateway-name test-gateway -o ExitOnForwardFailure=yes -o SetEnv=OPENSHELL_FORWARD_SANDBOX_ID=$immutable_id -L $forward sandbox" > '@COMMAND_PATH@'
-exec env OPENSHELL_FAKE_FORWARD_MODE=listen "$helper" -N -o "ProxyCommand=/tmp/openshell ssh-proxy --gateway https://127.0.0.1:9443 --sandbox $sandbox_name --workspace $workspace --token test-token --gateway-name test-gateway" -o ExitOnForwardFailure=yes -o "SetEnv=OPENSHELL_FORWARD_SANDBOX_ID=$immutable_id" -L "$forward" sandbox
+printf '%s\n' "ssh -N -o ProxyCommand=/tmp/openshell ssh-proxy --sandbox $sandbox_name --workspace $workspace --handoff test-handle -o ExitOnForwardFailure=yes -o SetEnv=OPENSHELL_FORWARD_SANDBOX_ID=$immutable_id -L $forward sandbox" > '@COMMAND_PATH@'
+exec env OPENSHELL_FAKE_FORWARD_MODE=listen "$helper" -N -o "ProxyCommand=/tmp/openshell ssh-proxy --sandbox $sandbox_name --workspace $workspace --handoff test-handle" -o ExitOnForwardFailure=yes -o "SetEnv=OPENSHELL_FORWARD_SANDBOX_ID=$immutable_id" -L "$forward" sandbox
 "#
         .replace("@PID_PATH@", &pid_path.display().to_string())
         .replace("@COMMAND_PATH@", &command_path.display().to_string())
@@ -1582,7 +1383,7 @@ fi
 
 helper='@HELPER_PATH@'
 echo "$$" > '@PID_PATH@'
-exec env OPENSHELL_FAKE_FORWARD_MODE=sleep "$helper" -N -o "ProxyCommand=/tmp/openshell ssh-proxy --gateway https://127.0.0.1:9443 --sandbox $sandbox_id --token test-token --gateway-name test-gateway" -o ExitOnForwardFailure=yes -L "$forward" sandbox >'@LOG_PATH@' 2>&1
+exec env OPENSHELL_FAKE_FORWARD_MODE=sleep "$helper" -N -o "ProxyCommand=/tmp/openshell ssh-proxy --sandbox $sandbox_id --handoff test-handle" -o ExitOnForwardFailure=yes -L "$forward" sandbox >'@LOG_PATH@' 2>&1
 "#
         .replace("@LOG_PATH@", &log_path.display().to_string())
         .replace("@PID_PATH@", &pid_path.display().to_string())
@@ -3167,7 +2968,7 @@ async fn sandbox_create_keeps_sandbox_with_forwarding() {
             install_fake_forwarding_ssh(&fake_ssh_dir);
             let (endpoint, tls) = (server.endpoint.as_str(), &tls);
             let (forward_port, result) = Box::pin(with_free_forward_port(|spec| async move {
-                run::sandbox_create(
+                Box::pin(run::sandbox_create(
                     endpoint,
                     "openshell",
                     run::SandboxCreateConfig {
@@ -3179,7 +2980,7 @@ async fn sandbox_create_keeps_sandbox_with_forwarding() {
                     },
                     "default",
                     tls,
-                )
+                ))
                 .await
             }))
             .await;
@@ -3216,8 +3017,7 @@ async fn sandbox_create_exposes_service_after_ready_and_keeps_sandbox() {
                     name: Some("sandbox"),
                     keep: false,
                     expose: Some(4500),
-                    expose_authorization_mode:
-                        openshell_core::proto::ServiceAuthorizationMode::BearerPassthrough,
+                    expose_authorization_mode: ServiceAuthorizationMode::BearerPassthrough,
                     detach: true,
                     ..test_config()
                 },
@@ -3235,7 +3035,7 @@ async fn sandbox_create_exposes_service_after_ready_and_keeps_sandbox() {
             assert_eq!(create_requests[0].service_exposures[0].target_port, 4500);
             assert_eq!(
                 create_requests[0].service_exposures[0].authorization_mode(),
-                openshell_core::proto::ServiceAuthorizationMode::BearerPassthrough
+                ServiceAuthorizationMode::BearerPassthrough
             );
             assert!(expose_service_requests(&server).await.is_empty());
         })
@@ -3252,7 +3052,8 @@ async fn service_expose_forwards_bearer_passthrough_mode() {
         "sandbox",
         "codex",
         4500,
-        openshell_core::proto::ServiceAuthorizationMode::BearerPassthrough,
+        ServiceAuthorizationMode::BearerPassthrough,
+        ServiceBackendHttpVersion::Http1,
         "default",
         &tls,
     )
@@ -3263,8 +3064,294 @@ async fn service_expose_forwards_bearer_passthrough_mode() {
     assert_eq!(requests.len(), 1);
     assert_eq!(
         requests[0].authorization_mode(),
-        openshell_core::proto::ServiceAuthorizationMode::BearerPassthrough
+        ServiceAuthorizationMode::BearerPassthrough
     );
+}
+
+#[tokio::test]
+async fn service_expose_requires_gateway_confirmation_for_http2() {
+    let server = run_server().await;
+    let tls = test_tls(&server);
+    let expose = || {
+        run::service_expose(
+            &server.endpoint,
+            "sandbox",
+            "agent",
+            50051,
+            ServiceAuthorizationMode::Strip,
+            ServiceBackendHttpVersion::Http2,
+            "default",
+            &tls,
+        )
+    };
+
+    let error = expose().await.unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("did not confirm the HTTP/2 backend")
+    );
+
+    server
+        .openshell
+        .state
+        .expose_service_supports_http2
+        .store(true, Ordering::SeqCst);
+    expose().await.expect("gateway confirmed HTTP/2");
+
+    let requests = expose_service_requests(&server).await;
+    assert_eq!(requests.len(), 2);
+    assert_eq!(
+        requests[0].backend_http_version(),
+        ServiceBackendHttpVersion::Http2
+    );
+}
+
+#[tokio::test]
+async fn create_upload_keeps_the_id_from_the_create_response() {
+    let server = run_server().await;
+    let state = &server.openshell.state;
+    // The name already points at a replacement when the first upload starts.
+    state.ssh_session_revocations.store(1, Ordering::SeqCst);
+    state
+        .replace_after_first_ssh_revoke
+        .store(true, Ordering::SeqCst);
+    let source = helpers::tempdir().unwrap();
+    let file = source.path().join("payload");
+    fs::write(&file, b"for the original sandbox").unwrap();
+    let output = run_cli_sandbox_create(
+        &server,
+        "upload-target",
+        &[
+            "--detach",
+            "--no-git-ignore",
+            "--upload",
+            file.to_str().unwrap(),
+        ],
+    )
+    .await;
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("sandbox was replaced"));
+    assert_eq!(state.ssh_session_requests.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn copy_retry_refuses_and_revokes_a_same_name_replacement() {
+    let bin = helpers::tempdir().unwrap();
+    let xdg = helpers::tempdir().unwrap();
+    test_env(&bin, &xdg)
+        .run_async(async {
+            install_executable_script(&bin, "ssh", "#!/bin/sh\nexit 255\n");
+            let file = xdg.path().join("payload");
+            fs::write(&file, b"original data").unwrap();
+            for upload in [true, false] {
+                let server = run_server().await;
+                let state = &server.openshell.state;
+                state
+                    .replace_after_first_ssh_revoke
+                    .store(true, Ordering::SeqCst);
+                let tls = test_tls(&server);
+                let result = if upload {
+                    run::sandbox_sync_up(
+                        &server.endpoint,
+                        "copy",
+                        &file,
+                        Some("/target/"),
+                        &tls,
+                        "default",
+                    )
+                    .await
+                    .map(|_| ())
+                } else {
+                    run::sandbox_sync_down(
+                        &server.endpoint,
+                        "copy",
+                        "payload",
+                        file.to_str().unwrap(),
+                        &tls,
+                        "default",
+                    )
+                    .await
+                };
+                let err = result.unwrap_err();
+                assert!(
+                    err.chain()
+                        .any(|cause| cause.to_string().contains("sandbox was replaced")),
+                    "{err:?}"
+                );
+                assert_eq!(state.ssh_session_requests.load(Ordering::SeqCst), 2);
+                assert_eq!(
+                    *state.revoked_ssh_tokens.lock().await,
+                    ["token-id-copy", "token-replacement-copy"]
+                );
+                assert_eq!(fs::read(&file).unwrap(), b"original data");
+            }
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn ssh_profile_credentials_follow_the_selected_endpoint() {
+    let server = run_server().await;
+    let xdg = helpers::tempdir().unwrap();
+    prepare_cli_xdg(&server, &xdg, "openshell");
+    write_oidc_test_credentials(&server, &xdg, "https://unused.invalid", 4_102_444_800);
+    let cli = || {
+        let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_openshell"));
+        command
+            .env_remove("OPENSHELL_GATEWAY")
+            .env_remove("OPENSHELL_GATEWAY_ENDPOINT")
+            .env("XDG_CONFIG_HOME", xdg.path())
+            // The saved profiles below name no known-hosts file.
+            .env("OPENSHELL_SSH_REQUIRE_HOST_KEY", "0")
+            .env("OPENSHELL_TELEMETRY_ENABLED", "false");
+        command
+    };
+    let state = &server.openshell.state;
+    state
+        .ssh_session_failures_remaining
+        .store(3, Ordering::SeqCst);
+    for args in [
+        vec!["ssh-proxy", "--gateway-name", "openshell", "--name", "demo"],
+        vec!["ssh-proxy", "--gateway", "openshell", "--name", "demo"],
+        vec![
+            "--gateway",
+            "openshell",
+            "ssh-proxy",
+            "--server",
+            &server.endpoint,
+            "--name",
+            "demo",
+        ],
+    ] {
+        let output = cli()
+            .args(args)
+            .env("OPENSHELL_GATEWAY_ENDPOINT", "http://127.0.0.1:1")
+            .output()
+            .await
+            .unwrap();
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("sandbox is not ready"));
+    }
+    assert_eq!(
+        state.ssh_requests_with_cached_bearer.load(Ordering::SeqCst),
+        3
+    );
+
+    // --server selects B's mTLS identity even if the shell exports profile A.
+    let other = run_server().await;
+    prepare_cli_xdg(&other, &xdg, "other");
+    fs::write(
+        xdg.path().join("openshell/gateways/other/metadata.json"),
+        serde_json::to_vec(&openshell_bootstrap::GatewayMetadata {
+            name: "other".into(),
+            gateway_endpoint: other.endpoint.clone(),
+            ..openshell_bootstrap::GatewayMetadata::default()
+        })
+        .unwrap(),
+    )
+    .unwrap();
+    let other_state = &other.openshell.state;
+    other_state
+        .ssh_session_failures_remaining
+        .store(3, Ordering::SeqCst);
+    let status = cli()
+        .args(["-g", "openshell", "status", "--output", "json"])
+        .env("OPENSHELL_GATEWAY_ENDPOINT", &other.endpoint)
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        status.status.success(),
+        "{}",
+        String::from_utf8_lossy(&status.stderr)
+    );
+    let status: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
+    assert_eq!(status["server"], other.endpoint);
+    assert_eq!(status["gateway"], "other");
+    assert_eq!(status["status"], "connected");
+
+    let connect = cli()
+        .args(["-g", "openshell", "sandbox", "connect", "demo"])
+        .env("OPENSHELL_GATEWAY_ENDPOINT", &other.endpoint)
+        .output()
+        .await
+        .unwrap();
+    assert!(String::from_utf8_lossy(&connect.stderr).contains("sandbox is not ready"));
+    for flag in ["--server", "--gateway-endpoint"] {
+        let output = cli()
+            .args(["ssh-proxy", flag, &other.endpoint, "--name", "demo"])
+            .env("OPENSHELL_GATEWAY", "openshell")
+            .output()
+            .await
+            .unwrap();
+        assert!(String::from_utf8_lossy(&output.stderr).contains("sandbox is not ready"));
+    }
+    assert_eq!(other_state.ssh_session_requests.load(Ordering::SeqCst), 3);
+    assert_eq!(
+        other_state
+            .ssh_requests_with_cached_bearer
+            .load(Ordering::SeqCst),
+        0
+    );
+}
+
+#[tokio::test]
+async fn selected_ssh_profile_wins_over_an_active_profile_on_the_same_host() {
+    let server = run_server().await;
+    let xdg = helpers::tempdir().unwrap();
+    prepare_cli_xdg(&server, &xdg, "openshell");
+    write_oidc_test_credentials(&server, &xdg, "https://unused.invalid", 4_102_444_800);
+    let endpoint = server.endpoint.replace("localhost", "LOCALHOST");
+    let profiles = xdg.path().join("openshell");
+    prepare_cli_xdg(&server, &xdg, "other");
+    fs::write(profiles.join("active_gateway"), "other").unwrap();
+    fs::write(
+        profiles.join("gateways/other/metadata.json"),
+        serde_json::to_vec(&openshell_bootstrap::GatewayMetadata {
+            name: "other".into(),
+            gateway_endpoint: endpoint.clone(),
+            ..Default::default()
+        })
+        .unwrap(),
+    )
+    .unwrap();
+    let state = &server.openshell.state;
+    state
+        .ssh_session_failures_remaining
+        .store(3, Ordering::SeqCst);
+    for (request, args) in [
+        &["-g", "openshell", "sandbox", "connect", "demo"][..],
+        &["ssh-proxy", "--server", &endpoint, "--name", "demo"],
+        &[
+            "ssh-proxy",
+            "--gateway-endpoint",
+            &endpoint,
+            "--name",
+            "demo",
+        ],
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_openshell"))
+            .args(args)
+            .env("OPENSHELL_GATEWAY", "openshell")
+            .env("OPENSHELL_GATEWAY_ENDPOINT", &endpoint)
+            .env("XDG_CONFIG_HOME", xdg.path())
+            // The saved profiles above name no known-hosts file.
+            .env("OPENSHELL_SSH_REQUIRE_HOST_KEY", "0")
+            .env("OPENSHELL_TELEMETRY_ENABLED", "false")
+            .output()
+            .await
+            .unwrap();
+        assert!(String::from_utf8_lossy(&output.stderr).contains("sandbox is not ready"));
+        assert_eq!(
+            state.ssh_requests_with_cached_bearer.load(Ordering::SeqCst),
+            request + 1,
+            "{args:?}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -3286,6 +3373,24 @@ async fn sandbox_forward_background_tracks_owned_child_when_pid_discovery_fails(
             result.expect(
                 "background forward should track the owned SSH child without PID discovery",
             );
+            // The fake openssh opened the listener without collecting its grant.
+            // A successful background handoff must still revoke before the CLI exits.
+            assert_eq!(
+                server
+                    .openshell
+                    .state
+                    .ssh_session_requests
+                    .load(Ordering::SeqCst),
+                1
+            );
+            assert_eq!(
+                server
+                    .openshell
+                    .state
+                    .ssh_session_revocations
+                    .load(Ordering::SeqCst),
+                1
+            );
             let record =
                 openshell_core::forward::read_forward_pid("default", "owned-forward", forward_port)
                     .expect("owned background forward should write a PID file");
@@ -3299,6 +3404,38 @@ async fn sandbox_forward_background_tracks_owned_child_when_pid_discovery_fails(
                 wait_for_process_exit(record.pid, Duration::from_secs(2)).await,
                 "tracked fake forward process should exit after stop"
             );
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn editor_connect_makes_ssh_trust_only_the_pin_of_the_sandbox() {
+    let server = run_server().await;
+    let fake_ssh_dir = helpers::tempdir().unwrap();
+    let xdg_dir = helpers::tempdir().unwrap();
+
+    test_env(&fake_ssh_dir, &xdg_dir)
+        .run_async(async {
+            let tls = test_tls(&server);
+            let ssh_arguments = install_recording_ssh(&fake_ssh_dir);
+            let pin = xdg_dir
+                .path()
+                .join("openshell/known_hosts/openshell/openshell-pinned.default");
+
+            run::sandbox_connect_editor(
+                &server.endpoint,
+                "openshell",
+                "pinned",
+                run::Editor::Vscode,
+                &tls,
+                "default",
+            )
+            .await
+            .unwrap();
+
+            let ssh_arguments = fs::read_to_string(ssh_arguments).unwrap();
+            let expected = format!("\nUserKnownHostsFile=\"{}\"\n", pin.display());
+            assert!(ssh_arguments.contains(&expected), "{ssh_arguments}");
         })
         .await;
 }
@@ -3472,8 +3609,12 @@ async fn sandbox_create_env_rejects_invalid_key_name() {
     );
 }
 
-fn prepare_cli_xdg(server: &TestServer, xdg_dir: &TempDir) {
-    let tls_dir = xdg_dir.path().join("openshell/gateways/openshell/mtls");
+fn prepare_cli_xdg(server: &TestServer, xdg_dir: &TempDir, profile: &str) {
+    let tls_dir = xdg_dir
+        .path()
+        .join("openshell/gateways")
+        .join(profile)
+        .join("mtls");
     fs::create_dir_all(&tls_dir).unwrap();
     for filename in ["ca.crt", "tls.crt", "tls.key"] {
         fs::copy(server.dir.path().join(filename), tls_dir.join(filename)).unwrap();
@@ -3528,7 +3669,7 @@ async fn run_cli_sandbox_create(
     extra_args: &[&str],
 ) -> std::process::Output {
     let xdg_dir = helpers::tempdir().unwrap();
-    prepare_cli_xdg(server, &xdg_dir);
+    prepare_cli_xdg(server, &xdg_dir, "openshell");
     run_cli_sandbox_create_with_xdg(server, &xdg_dir, name, extra_args).await
 }
 
@@ -3616,7 +3757,11 @@ async fn sandbox_create_upload_warns_and_reaches_ssh_outside_git_repository() {
     let xdg_dir = helpers::tempdir().unwrap();
     test_env(&fake_ssh_dir, &xdg_dir)
         .run_async(async {
-            install_executable_script(&fake_ssh_dir, "ssh", "#!/bin/sh\nexit 7\n");
+            install_executable_script(
+                &fake_ssh_dir,
+                "ssh",
+                "#!/bin/sh\n: > \"$0.called\"\nexit 7\n",
+            );
             let source = tempfile::tempdir().unwrap();
             fs::write(source.path().join("marker.txt"), "dummy content").unwrap();
             let args = ["--detach", "--upload", source.path().to_str().unwrap()];
@@ -3639,12 +3784,7 @@ async fn sandbox_create_upload_warns_and_reaches_ssh_outside_git_repository() {
             assert!(stderr.contains("openshell sandbox delete"), "{stderr}");
             assert_eq!(create_requests(&server).await.len(), 1);
             assert!(
-                server
-                    .openshell
-                    .state
-                    .ssh_session_requests
-                    .load(Ordering::SeqCst)
-                    > 0,
+                fake_ssh_dir.path().join("ssh.called").is_file(),
                 "an upload outside a repository must reach the SSH transport",
             );
         })
@@ -3658,7 +3798,7 @@ async fn run_cli_sandbox_create_with_env(
     environment: &[(&str, &str)],
 ) -> std::process::Output {
     let xdg_dir = helpers::tempdir().unwrap();
-    prepare_cli_xdg(server, &xdg_dir);
+    prepare_cli_xdg(server, &xdg_dir, "openshell");
     run_cli_sandbox_create_with_xdg_and_env(server, &xdg_dir, name, extra_args, environment).await
 }
 
@@ -3810,6 +3950,7 @@ fn write_oidc_test_credentials(
             expires_at: Some(expires_at),
             issuer: issuer.to_string(),
             client_id: "openshell-cli".to_string(),
+            client_credentials: false,
         })
         .unwrap(),
     )
@@ -3824,7 +3965,7 @@ async fn sandbox_create_fails_before_mutation_when_expired_oidc_refresh_is_rejec
     let server = run_server().await;
     let issuer = run_rejected_oidc_refresh_server().await;
     let xdg_dir = helpers::tempdir().unwrap();
-    prepare_cli_xdg(&server, &xdg_dir);
+    prepare_cli_xdg(&server, &xdg_dir, "openshell");
 
     write_oidc_test_credentials(&server, &xdg_dir, &issuer, 0);
 
@@ -3860,7 +4001,7 @@ async fn sandbox_create_continues_with_unexpired_cached_token_when_refresh_fails
     let server = run_server().await;
     let issuer = run_rejected_oidc_refresh_server().await;
     let xdg_dir = helpers::tempdir().unwrap();
-    prepare_cli_xdg(&server, &xdg_dir);
+    prepare_cli_xdg(&server, &xdg_dir, "openshell");
     let expires_at = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
@@ -3956,8 +4097,14 @@ async fn sandbox_template_create_warns_for_credential_env_vars() {
         "template create should warn for credential-looking --env values: {stderr}"
     );
     assert!(
-        stderr.contains("To hide it from the agent, use a provider instead"),
-        "warning should point users toward providers: {stderr}"
+        stderr.contains(
+            "openshell provider create --name my-openai --type openai --credential OPENAI_API_KEY"
+        ),
+        "warning should recommend existing-credential provider setup: {stderr}"
+    );
+    assert!(
+        !stderr.contains("plain-secret"),
+        "warning must not expose the credential value"
     );
 
     let requests = template_create_requests(&server).await;
@@ -4117,7 +4264,7 @@ async fn echo_through_local_forward<T>(
             !forward.is_finished(),
             "service forward exited before the local listener opened"
         );
-        match tokio::net::TcpStream::connect(("127.0.0.1", port)).await {
+        match openshell_core::net::connect_tcp_nodelay_best_effort(("127.0.0.1", port)).await {
             Ok(stream) => break stream,
             Err(err) => {
                 assert!(
@@ -4216,7 +4363,7 @@ async fn service_forward_falls_back_to_session_tokens_once_for_a_legacy_gateway(
     echo_through_local_forward(&forward, port, b"first connection").await;
     wait_for_count(&state.ssh_session_revocations, 1, "revocation").await;
     let inits = state.forward_inits.lock().await.clone();
-    assert_eq!(forward_tokens(&inits), vec!["", "test-token"]);
+    assert_eq!(forward_tokens(&inits), vec!["", "token-id-svc-sandbox"]);
     assert_eq!(state.forward_token_rejections.load(Ordering::SeqCst), 1);
     assert_eq!(state.ssh_session_requests.load(Ordering::SeqCst), 1);
 
@@ -4225,7 +4372,10 @@ async fn service_forward_falls_back_to_session_tokens_once_for_a_legacy_gateway(
     echo_through_local_forward(&forward, port, b"second connection").await;
     wait_for_count(&state.ssh_session_revocations, 2, "revocations").await;
     let inits = state.forward_inits.lock().await.clone();
-    assert_eq!(forward_tokens(&inits), vec!["", "test-token", "test-token"]);
+    assert_eq!(
+        forward_tokens(&inits),
+        vec!["", "token-id-svc-sandbox", "token-id-svc-sandbox"]
+    );
     assert_eq!(state.forward_token_rejections.load(Ordering::SeqCst), 1);
     assert_eq!(state.ssh_session_requests.load(Ordering::SeqCst), 2);
     assert!(
@@ -4234,6 +4384,194 @@ async fn service_forward_falls_back_to_session_tokens_once_for_a_legacy_gateway(
             .all(|init| matches!(init.target, Some(tcp_forward_init::Target::Tcp(_))))
     );
     forward.abort();
+}
+
+#[tokio::test]
+async fn cedar_policy_surfaces_gateway_rejection_without_health_preflight() {
+    let server = run_server().await;
+    server
+        .openshell
+        .state
+        .reject_cedar_policy
+        .store(true, Ordering::SeqCst);
+    let dir = helpers::tempdir().unwrap();
+    let path = dir.path().join("policy.cedar");
+    fs::write(&path, r#"permit(principal, action == Sandbox::Action::"NetworkConnect", resource == Sandbox::NetworkEndpoint::"api.github.com:443");"#).unwrap();
+    let path = path.to_str().unwrap();
+    let tls = test_tls(&server);
+    let error = run::sandbox_create(
+        &server.endpoint,
+        "openshell",
+        run::SandboxCreateConfig {
+            name: Some("cedar-unsupported"),
+            policy: Some(path),
+            ..test_config()
+        },
+        "default",
+        &tls,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("this gateway was built without Cedar policy support"),
+        "{error}"
+    );
+    let requests = create_requests(&server).await;
+    assert_eq!(requests.len(), 1);
+    assert!(
+        requests[0]
+            .spec
+            .as_ref()
+            .unwrap()
+            .policy
+            .as_ref()
+            .unwrap()
+            .is_cedar()
+    );
+    for global in [false, true] {
+        let result = if global {
+            run::sandbox_policy_set_global(&server.endpoint, path, true, false, 1, "default", &tls)
+                .await
+        } else {
+            run::sandbox_policy_set(
+                &server.endpoint,
+                "cedar-unsupported",
+                path,
+                false,
+                1,
+                "default",
+                &tls,
+            )
+            .await
+        };
+        let error = result.unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("this gateway was built without Cedar policy support"),
+            "{error}"
+        );
+    }
+    assert_eq!(
+        server
+            .openshell
+            .state
+            .policy_update_requests
+            .load(Ordering::SeqCst),
+        2
+    );
+    assert_eq!(
+        server
+            .openshell
+            .state
+            .health_requests
+            .load(Ordering::SeqCst),
+        0
+    );
+}
+
+#[tokio::test]
+async fn policy_update_rejects_a_cedar_sandbox_before_merging() {
+    let server = run_server().await;
+    *server.openshell.state.sandbox_config_policy.lock().await =
+        Some(openshell_core::proto::SandboxPolicy {
+            version: 1,
+            cedar_policy: Some(openshell_core::proto::CedarPolicy { source: r#"permit(principal, action == Sandbox::Action::"NetworkConnect", resource == Sandbox::NetworkEndpoint::"api.github.com:443");"#.to_string() }),
+            ..Default::default()
+        });
+    let tls = test_tls(&server);
+    for dry_run in [true, false] {
+        let error = run::sandbox_policy_update(
+            &server.endpoint,
+            "cedar-sandbox",
+            &["api.example.com:443".to_string()],
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            None,
+            false,
+            None,
+            dry_run,
+            false,
+            1,
+            "default",
+            &tls,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("openshell policy set"),
+            "dry_run={dry_run}: {error}"
+        );
+    }
+    assert_eq!(
+        server
+            .openshell
+            .state
+            .policy_update_requests
+            .load(Ordering::SeqCst),
+        0
+    );
+}
+
+#[tokio::test]
+async fn cedar_discovery_sync_surfaces_gateway_rejection_without_preflight() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let gateway = TestOpenShell::default();
+    gateway
+        .state
+        .reject_cedar_policy
+        .store(true, Ordering::SeqCst);
+    let service = gateway.clone();
+    let server = tokio::spawn(async move {
+        Server::builder()
+            .add_service(OpenShellServer::new(service))
+            .serve_with_incoming(TcpListenerStream::new(listener))
+            .await
+            .unwrap();
+    });
+    Environment::from_pairs(&[("OPENSHELL_SANDBOX_TOKEN", "compatibility-test-token")])
+        .run_async(async {
+            let policy = openshell_core::proto::SandboxPolicy {
+                cedar_policy: Some(openshell_core::proto::CedarPolicy {
+                    source: "permit(principal, action, resource);".to_string(),
+                }),
+                ..Default::default()
+            };
+            let gateway_endpoint = openshell_core::grpc_client::GatewayEndpoint::new(
+                endpoint.clone(),
+                openshell_core::grpc_client::GatewayCredentials::from_gateway_token(
+                    "compatibility-test-token",
+                )
+                .expect("test credentials"),
+            );
+            let error = openshell_core::grpc_client::sync_policy(
+                &gateway_endpoint,
+                "cedar-legacy",
+                &policy,
+                "default",
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                error.chain().any(|cause| cause
+                    .to_string()
+                    .contains("this gateway was built without Cedar policy support")),
+                "{error}"
+            );
+            assert_eq!(
+                gateway.state.policy_update_requests.load(Ordering::SeqCst),
+                1
+            );
+            assert_eq!(gateway.state.health_requests.load(Ordering::SeqCst), 0);
+        })
+        .await;
+    server.abort();
 }
 
 #[tokio::test]
@@ -4274,6 +4612,1547 @@ async fn rejected_suspend_preserves_active_forwards() {
                 "rejected suspension must keep the forward process alive"
             );
             forward.kill().await.unwrap();
+        })
+        .await;
+}
+
+fn mutation_lock_timeout(delay: Duration) -> Status {
+    openshell_core::rpc_error::unavailable(
+        openshell_core::rpc_error::MUTATION_LOCK_TIMEOUT,
+        "gateway busy",
+        delay,
+    )
+}
+
+fn name_taken(poll_delay: Option<Duration>) -> Status {
+    let mut details = openshell_core::rpc_error::ErrorDetails::new();
+    if let Some(delay) = poll_delay {
+        details.set_retry_info(Some(delay));
+    }
+    Status::with_error_details(
+        tonic::Code::AlreadyExists,
+        "sandbox 'busy-name' already exists",
+        details,
+    )
+}
+
+/// The gateway's answer when a create sends a staging token it already consumed.
+fn staging_token_spent() -> Status {
+    Status::failed_precondition(
+        "rootfs tar staging token is unknown or expired; re-stage the archive",
+    )
+}
+
+fn assert_empty_request_ids(requests: &[CreateSandboxRequest]) {
+    assert!(
+        requests.iter().all(|request| request.request_id.is_empty()),
+        "every attempt must keep request_id empty so mutation replay cannot surface the failure"
+    );
+}
+
+/// Rootfs staging token carried by a create request's driver config.
+fn rootfs_staging_token(request: &CreateSandboxRequest) -> String {
+    use prost_types::value::Kind;
+
+    let config = request
+        .spec
+        .as_ref()
+        .and_then(|spec| spec.template.as_ref())
+        .and_then(|template| template.driver_config.as_ref())
+        .expect("create request must carry driver config");
+    let Some(Kind::StructValue(vm)) = config
+        .fields
+        .get("vm")
+        .expect("vm driver config")
+        .kind
+        .as_ref()
+    else {
+        panic!("vm driver config must be an object");
+    };
+    let Some(Kind::StringValue(token)) = vm
+        .fields
+        .get("rootfs_tar_staging_token")
+        .expect("staging token")
+        .kind
+        .as_ref()
+    else {
+        panic!("staging token must be a string");
+    };
+    token.clone()
+}
+
+#[tokio::test]
+async fn sandbox_create_retries_mutation_lock_timeout_to_success() {
+    let server = run_server().await;
+    let fake_ssh_dir = helpers::tempdir().unwrap();
+    let xdg_dir = helpers::tempdir().unwrap();
+    server
+        .openshell
+        .state
+        .create_failures
+        .lock()
+        .await
+        .push_back(mutation_lock_timeout(Duration::from_millis(1)));
+
+    test_env(&fake_ssh_dir, &xdg_dir)
+        .run_async(async {
+            let tls = test_tls(&server);
+            install_fake_ssh(&fake_ssh_dir);
+            run::sandbox_create(
+                &server.endpoint,
+                "openshell",
+                run::SandboxCreateConfig {
+                    name: Some("retry-lock-timeout"),
+                    command: &["echo".into(), "OK".into()],
+                    create_retry_timeout_secs: Some(5),
+                    ..test_config()
+                },
+                "default",
+                &tls,
+            )
+            .await
+            .expect("a lock timeout inside the budget should retry");
+
+            let requests = create_requests(&server).await;
+            assert_eq!(
+                requests.len(),
+                2,
+                "the create should be sent again after the lock timeout"
+            );
+            assert_empty_request_ids(&requests);
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn sandbox_create_does_not_retry_other_transient_failures() {
+    let server = run_server().await;
+    let fake_ssh_dir = helpers::tempdir().unwrap();
+    let xdg_dir = helpers::tempdir().unwrap();
+    server
+        .openshell
+        .state
+        .create_failures
+        .lock()
+        .await
+        .push_back(openshell_core::rpc_error::unavailable(
+            "DATABASE_UNAVAILABLE",
+            "database is unavailable",
+            Duration::from_millis(1),
+        ));
+
+    test_env(&fake_ssh_dir, &xdg_dir)
+        .run_async(async {
+            let tls = test_tls(&server);
+            install_fake_ssh(&fake_ssh_dir);
+            let err = run::sandbox_create(
+                &server.endpoint,
+                "openshell",
+                run::SandboxCreateConfig {
+                    name: Some("no-retry-database"),
+                    command: &["echo".into(), "OK".into()],
+                    create_retry_timeout_secs: Some(5),
+                    ..test_config()
+                },
+                "default",
+                &tls,
+            )
+            .await
+            .expect_err("a database outage must not retry a create");
+
+            let msg = err.to_string();
+            assert!(msg.contains("database is unavailable"), "{msg}");
+            assert!(
+                !msg.contains("create retry stopped"),
+                "only mutation lock timeouts are annotated: {msg}"
+            );
+            assert_eq!(
+                create_requests(&server).await.len(),
+                1,
+                "a non-lock failure is terminal"
+            );
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn sandbox_create_retry_budget_exhaustion_surfaces_the_annotated_error() {
+    let server = run_server().await;
+    let fake_ssh_dir = helpers::tempdir().unwrap();
+    let xdg_dir = helpers::tempdir().unwrap();
+    {
+        // A 600ms floor against a 1s budget leaves no room for a third
+        // attempt, whatever jitter the loop picks.
+        let mut failures = server.openshell.state.create_failures.lock().await;
+        for _ in 0..4 {
+            failures.push_back(mutation_lock_timeout(Duration::from_millis(600)));
+        }
+    }
+
+    test_env(&fake_ssh_dir, &xdg_dir)
+        .run_async(async {
+            let tls = test_tls(&server);
+            install_fake_ssh(&fake_ssh_dir);
+            let err = run::sandbox_create(
+                &server.endpoint,
+                "openshell",
+                run::SandboxCreateConfig {
+                    name: Some("retry-budget"),
+                    command: &["echo".into(), "OK".into()],
+                    create_retry_timeout_secs: Some(1),
+                    ..test_config()
+                },
+                "default",
+                &tls,
+            )
+            .await
+            .expect_err("the retry budget should run out");
+
+            let msg = err.to_string();
+            assert!(
+                msg.contains("create retry stopped after 2 create attempts"),
+                "{msg}"
+            );
+            assert!(msg.contains("gateway busy"), "{msg}");
+            let requests = create_requests(&server).await;
+            assert_eq!(requests.len(), 2);
+            assert_empty_request_ids(&requests);
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn sandbox_create_bounds_a_stuck_holder_poll_by_the_retry_budget() {
+    // A GetSandbox that never answers inside the budget must not keep the
+    // retrying create pending: the poll itself is bounded by the remaining
+    // budget, not only the sleeps between polls.
+    let server = run_server().await;
+    let fake_ssh_dir = helpers::tempdir().unwrap();
+    let xdg_dir = helpers::tempdir().unwrap();
+    server
+        .openshell
+        .state
+        .create_failures
+        .lock()
+        .await
+        .push_back(name_taken(Some(Duration::from_millis(1))));
+    *server.openshell.state.get_sandbox_delay.lock().await = Some(Duration::from_secs(3));
+
+    test_env(&fake_ssh_dir, &xdg_dir)
+        .run_async(async {
+            let tls = test_tls(&server);
+            install_fake_ssh(&fake_ssh_dir);
+            let err = tokio::time::timeout(
+                Duration::from_secs(10),
+                run::sandbox_create(
+                    &server.endpoint,
+                    "openshell",
+                    run::SandboxCreateConfig {
+                        name: Some("busy-name"),
+                        command: &["echo".into(), "OK".into()],
+                        create_retry_timeout_secs: Some(1),
+                        ..test_config()
+                    },
+                    "default",
+                    &tls,
+                ),
+            )
+            .await
+            .expect("a stuck holder poll must not outlive the retry budget")
+            .expect_err("the conflict must surface when the poll exhausts the budget");
+
+            let msg = err.to_string();
+            assert!(msg.contains("sandbox 'busy-name' already exists"), "{msg}");
+            assert!(
+                msg.contains("create retry stopped after 1 create attempt"),
+                "the surfaced conflict must carry the budget annotation: {msg}"
+            );
+            assert_eq!(create_requests(&server).await.len(), 1);
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn sandbox_create_waits_out_a_deleting_holder() {
+    let server = run_server().await;
+    let fake_ssh_dir = helpers::tempdir().unwrap();
+    let xdg_dir = helpers::tempdir().unwrap();
+    server
+        .openshell
+        .state
+        .create_failures
+        .lock()
+        .await
+        .push_back(name_taken(Some(Duration::from_millis(1))));
+    server
+        .openshell
+        .state
+        .get_sandbox_phases
+        .lock()
+        .await
+        .push_back(SandboxPhase::Deleting);
+    server
+        .openshell
+        .state
+        .get_sandbox_failures
+        .lock()
+        .await
+        .push_back(Status::not_found("sandbox not found"));
+
+    test_env(&fake_ssh_dir, &xdg_dir)
+        .run_async(async {
+            let tls = test_tls(&server);
+            install_fake_ssh(&fake_ssh_dir);
+            run::sandbox_create(
+                &server.endpoint,
+                "openshell",
+                run::SandboxCreateConfig {
+                    name: Some("busy-name"),
+                    command: &["echo".into(), "OK".into()],
+                    create_retry_timeout_secs: Some(5),
+                    ..test_config()
+                },
+                "default",
+                &tls,
+            )
+            .await
+            .expect("a deleting holder should be waited out");
+
+            let requests = create_requests(&server).await;
+            assert_eq!(
+                requests.len(),
+                2,
+                "the create should be sent again once the name frees"
+            );
+            assert_empty_request_ids(&requests);
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn sandbox_create_waits_out_a_provisioning_holder() {
+    let server = run_server().await;
+    let fake_ssh_dir = helpers::tempdir().unwrap();
+    let xdg_dir = helpers::tempdir().unwrap();
+    {
+        let mut failures = server.openshell.state.create_failures.lock().await;
+        // The lock timeout is what makes the provisioning holder plausibly
+        // ours: an earlier attempt of this command may have left the record.
+        failures.push_back(mutation_lock_timeout(Duration::from_millis(1)));
+        failures.push_back(name_taken(Some(Duration::from_millis(1))));
+    }
+    {
+        // A holder that is still creating is not a live sandbox: its record
+        // can be compensated, so the loop waits and resends the create once
+        // the record disappears.
+        let mut script = server.openshell.state.get_sandbox_script.lock().await;
+        script.push_back(GetSandboxOutcome::Phase(SandboxPhase::Provisioning));
+        script.push_back(GetSandboxOutcome::Missing);
+    }
+
+    test_env(&fake_ssh_dir, &xdg_dir)
+        .run_async(async {
+            let tls = test_tls(&server);
+            install_fake_ssh(&fake_ssh_dir);
+            run::sandbox_create(
+                &server.endpoint,
+                "openshell",
+                run::SandboxCreateConfig {
+                    name: Some("busy-name"),
+                    command: &["echo".into(), "OK".into()],
+                    create_retry_timeout_secs: Some(5),
+                    ..test_config()
+                },
+                "default",
+                &tls,
+            )
+            .await
+            .expect("a provisioning holder left by an earlier attempt should be waited out");
+
+            let requests = create_requests(&server).await;
+            assert_eq!(
+                requests.len(),
+                3,
+                "the create should be sent again once the record disappears"
+            );
+            assert_empty_request_ids(&requests);
+            assert_eq!(
+                server.openshell.state.get_sandbox_script.lock().await.len(),
+                0,
+                "the loop must re-observe the holder after the wait"
+            );
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn sandbox_create_does_not_wait_for_a_foreign_provisioning_holder() {
+    let server = run_server().await;
+    let fake_ssh_dir = helpers::tempdir().unwrap();
+    let xdg_dir = helpers::tempdir().unwrap();
+    server
+        .openshell
+        .state
+        .create_failures
+        .lock()
+        .await
+        .push_back(name_taken(Some(Duration::from_millis(1))));
+    {
+        // A holder another caller is still provisioning keeps the name however
+        // long the wait lasts, so the first-attempt conflict must stop instead
+        // of burning the retry budget.
+        let mut script = server.openshell.state.get_sandbox_script.lock().await;
+        script.push_back(GetSandboxOutcome::Phase(SandboxPhase::Provisioning));
+    }
+
+    test_env(&fake_ssh_dir, &xdg_dir)
+        .run_async(async {
+            let tls = test_tls(&server);
+            install_fake_ssh(&fake_ssh_dir);
+            let err = run::sandbox_create(
+                &server.endpoint,
+                "openshell",
+                run::SandboxCreateConfig {
+                    name: Some("busy-name"),
+                    command: &["echo".into(), "OK".into()],
+                    create_retry_timeout_secs: Some(5),
+                    ..test_config()
+                },
+                "default",
+                &tls,
+            )
+            .await
+            .expect_err("a foreign provisioning holder must surface the conflict");
+
+            let msg = err.to_string();
+            assert!(
+                msg.contains("still being created by another caller"),
+                "the conflict must name the provisioning holder: {msg}"
+            );
+            assert_eq!(
+                create_requests(&server).await.len(),
+                1,
+                "a foreign provisioning holder must not be waited out"
+            );
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn sandbox_create_waits_out_an_own_provisioning_holder_after_a_holder_change() {
+    let server = run_server().await;
+    let fake_ssh_dir = helpers::tempdir().unwrap();
+    let xdg_dir = helpers::tempdir().unwrap();
+    {
+        let mut failures = server.openshell.state.create_failures.lock().await;
+        failures.push_back(name_taken(Some(Duration::from_millis(1))));
+        failures.push_back(mutation_lock_timeout(Duration::from_millis(1)));
+        failures.push_back(name_taken(Some(Duration::from_millis(1))));
+    }
+    {
+        // A NotFound observation drives a create retry, and the retry's lock
+        // timeout persists a fresh record under the same name. The next
+        // conflict's provisioning holder therefore carries a different id than
+        // the one the earlier conflict recorded: the id-change guard must not
+        // stop the wait, because the holder is plausibly this command's own
+        // compensated record.
+        let mut script = server.openshell.state.get_sandbox_script.lock().await;
+        script.push_back(GetSandboxOutcome::Holder {
+            id: "holder-a",
+            phase: SandboxPhase::Deleting,
+        });
+        script.push_back(GetSandboxOutcome::Missing);
+        script.push_back(GetSandboxOutcome::Holder {
+            id: "holder-b",
+            phase: SandboxPhase::Provisioning,
+        });
+        script.push_back(GetSandboxOutcome::Missing);
+    }
+
+    test_env(&fake_ssh_dir, &xdg_dir)
+        .run_async(async {
+            let tls = test_tls(&server);
+            install_fake_ssh(&fake_ssh_dir);
+            run::sandbox_create(
+                &server.endpoint,
+                "openshell",
+                run::SandboxCreateConfig {
+                    name: Some("busy-name"),
+                    command: &["echo".into(), "OK".into()],
+                    create_retry_timeout_secs: Some(5),
+                    ..test_config()
+                },
+                "default",
+                &tls,
+            )
+            .await
+            .expect("an own provisioning holder must be waited out after a holder change");
+
+            assert_eq!(
+                create_requests(&server).await.len(),
+                4,
+                "conflict, retried create, post-timeout conflict, final create"
+            );
+            assert_eq!(
+                server.openshell.state.get_sandbox_script.lock().await.len(),
+                0,
+                "every scripted observation must be consumed"
+            );
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn sandbox_create_names_the_attempt_cap_on_an_own_provisioning_holder() {
+    let server = run_server().await;
+    let fake_ssh_dir = helpers::tempdir().unwrap();
+    let xdg_dir = helpers::tempdir().unwrap();
+    {
+        let mut failures = server.openshell.state.create_failures.lock().await;
+        for _ in 0..4 {
+            failures.push_back(mutation_lock_timeout(Duration::from_millis(1)));
+        }
+        failures.push_back(name_taken(Some(Duration::from_millis(1))));
+    }
+    {
+        // The fifth attempt's conflict observes this command's own provisioning
+        // record, and the spent attempt cap stops the wait: the error must name
+        // the attempt count, not attribute the holder to another caller.
+        let mut script = server.openshell.state.get_sandbox_script.lock().await;
+        script.push_back(GetSandboxOutcome::Phase(SandboxPhase::Provisioning));
+    }
+
+    test_env(&fake_ssh_dir, &xdg_dir)
+        .run_async(async {
+            let tls = test_tls(&server);
+            install_fake_ssh(&fake_ssh_dir);
+            let err = run::sandbox_create(
+                &server.endpoint,
+                "openshell",
+                run::SandboxCreateConfig {
+                    name: Some("busy-name"),
+                    command: &["echo".into(), "OK".into()],
+                    create_retry_timeout_secs: Some(5),
+                    ..test_config()
+                },
+                "default",
+                &tls,
+            )
+            .await
+            .expect_err("the spent attempt cap must stop the wait");
+
+            let msg = err.to_string();
+            assert!(
+                msg.contains("5 create attempts"),
+                "the stop must name the spent attempt cap: {msg}"
+            );
+            assert!(
+                !msg.contains("another caller"),
+                "an own holder must not be attributed to another caller: {msg}"
+            );
+            assert_eq!(
+                create_requests(&server).await.len(),
+                5,
+                "four retries then the conflicting fifth attempt"
+            );
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn sandbox_create_surfaces_the_conflict_when_the_holder_poll_fails() {
+    let server = run_server().await;
+    let fake_ssh_dir = helpers::tempdir().unwrap();
+    let xdg_dir = helpers::tempdir().unwrap();
+    server
+        .openshell
+        .state
+        .create_failures
+        .lock()
+        .await
+        .push_back(name_taken(None));
+    server
+        .openshell
+        .state
+        .get_sandbox_failures
+        .lock()
+        .await
+        .push_back(Status::permission_denied("not allowed to read sandboxes"));
+
+    test_env(&fake_ssh_dir, &xdg_dir)
+        .run_async(async {
+            let tls = test_tls(&server);
+            install_fake_ssh(&fake_ssh_dir);
+            let err = run::sandbox_create(
+                &server.endpoint,
+                "openshell",
+                run::SandboxCreateConfig {
+                    name: Some("busy-name"),
+                    command: &["echo".into(), "OK".into()],
+                    create_retry_timeout_secs: Some(5),
+                    ..test_config()
+                },
+                "default",
+                &tls,
+            )
+            .await
+            .expect_err("an unreadable holder must not hide the name conflict");
+
+            let msg = err.to_string();
+            assert!(
+                msg.contains("sandbox 'busy-name' already exists"),
+                "the conflict must survive the failed poll: {msg}"
+            );
+            assert!(
+                msg.contains("holder status unavailable"),
+                "the poll failure must be reported: {msg}"
+            );
+            assert!(
+                msg.contains("not allowed to read sandboxes"),
+                "the poll failure detail must be reported: {msg}"
+            );
+            assert_eq!(create_requests(&server).await.len(), 1);
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn sandbox_create_keeps_a_rootfs_tar_token_across_a_guard_timeout() {
+    let server = run_server().await;
+    let staging_dir = helpers::tempdir().unwrap();
+    *server.openshell.state.rootfs_staging_dir.lock().await =
+        Some(staging_dir.path().to_path_buf());
+    let source = helpers::tempdir().unwrap();
+    let archive = source.path().join("rootfs.tar");
+    fs::write(&archive, b"rootfs archive").unwrap();
+    server
+        .openshell
+        .state
+        .create_failures
+        .lock()
+        .await
+        .push_back(mutation_lock_timeout(Duration::from_millis(1)));
+    let from = archive.to_str().unwrap().to_string();
+
+    let fake_ssh_dir = helpers::tempdir().unwrap();
+    let xdg_dir = helpers::tempdir().unwrap();
+    test_env(&fake_ssh_dir, &xdg_dir)
+        .run_async(async move {
+            let tls = test_tls(&server);
+            install_fake_ssh(&fake_ssh_dir);
+            run::sandbox_create(
+                &server.endpoint,
+                "openshell",
+                run::SandboxCreateConfig {
+                    name: Some("from-rootfs"),
+                    from: Some(&from),
+                    command: &["echo".into(), "OK".into()],
+                    create_retry_timeout_secs: Some(5),
+                    ..test_config()
+                },
+                "default",
+                &tls,
+            )
+            .await
+            .expect("the retry should succeed");
+
+            assert_eq!(
+                server.openshell.state.staging_requests.lock().await.len(),
+                1,
+                "a pre-record guard timeout leaves the token outstanding, so the retry reuses it"
+            );
+            let requests = create_requests(&server).await;
+            assert_eq!(requests.len(), 2);
+            assert_eq!(
+                rootfs_staging_token(&requests[0]),
+                rootfs_staging_token(&requests[1]),
+                "the retry must re-send the still-valid staging token"
+            );
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn sandbox_create_does_not_spend_staging_slots_on_guard_timeouts() {
+    // The gateway caps a caller at four outstanding staging slots and the
+    // create loop allows five attempts, so every guard-timeout retry must
+    // reuse the still-valid token instead of staging the archive again; a
+    // follow-up will reintroduce re-staging only for tokens the gateway
+    // reports spent.
+    let server = run_server().await;
+    let staging_dir = helpers::tempdir().unwrap();
+    *server.openshell.state.rootfs_staging_dir.lock().await =
+        Some(staging_dir.path().to_path_buf());
+    let source = helpers::tempdir().unwrap();
+    let archive = source.path().join("rootfs.tar");
+    fs::write(&archive, b"rootfs archive").unwrap();
+    {
+        let mut failures = server.openshell.state.create_failures.lock().await;
+        for _ in 0..4 {
+            failures.push_back(mutation_lock_timeout(Duration::from_millis(1)));
+        }
+    }
+    let from = archive.to_str().unwrap().to_string();
+
+    let fake_ssh_dir = helpers::tempdir().unwrap();
+    let xdg_dir = helpers::tempdir().unwrap();
+    test_env(&fake_ssh_dir, &xdg_dir)
+        .run_async(async move {
+            let tls = test_tls(&server);
+            install_fake_ssh(&fake_ssh_dir);
+            run::sandbox_create(
+                &server.endpoint,
+                "openshell",
+                run::SandboxCreateConfig {
+                    name: Some("from-rootfs"),
+                    from: Some(&from),
+                    command: &["echo".into(), "OK".into()],
+                    create_retry_timeout_secs: Some(5),
+                    ..test_config()
+                },
+                "default",
+                &tls,
+            )
+            .await
+            .expect("guard-timeout retries must reuse the outstanding token");
+
+            assert_eq!(
+                server.openshell.state.staging_requests.lock().await.len(),
+                1,
+                "each guard-timeout retry must keep the same staging slot"
+            );
+            let requests = create_requests(&server).await;
+            assert_eq!(requests.len(), 5, "four retries then the successful send");
+            assert!(
+                requests
+                    .windows(2)
+                    .all(|pair| rootfs_staging_token(&pair[0]) == rootfs_staging_token(&pair[1])),
+                "every attempt must carry the same staging token"
+            );
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn sandbox_create_surfaces_a_spent_rootfs_tar_token() {
+    // The SSH identity step reports a lock timeout only after consuming the
+    // staged archive, so the retry that follows carries a spent token. The
+    // gateway answers with its spent-token error, which is terminal here:
+    // re-staging the archive inside the retry loop is tracked separately.
+    let server = run_server().await;
+    let staging_dir = helpers::tempdir().unwrap();
+    *server.openshell.state.rootfs_staging_dir.lock().await =
+        Some(staging_dir.path().to_path_buf());
+    let source = helpers::tempdir().unwrap();
+    let archive = source.path().join("rootfs.tar");
+    fs::write(&archive, b"rootfs archive").unwrap();
+    {
+        let mut failures = server.openshell.state.create_failures.lock().await;
+        failures.push_back(mutation_lock_timeout(Duration::from_millis(1)));
+        failures.push_back(staging_token_spent());
+    }
+    let from = archive.to_str().unwrap().to_string();
+
+    let fake_ssh_dir = helpers::tempdir().unwrap();
+    let xdg_dir = helpers::tempdir().unwrap();
+    test_env(&fake_ssh_dir, &xdg_dir)
+        .run_async(async move {
+            let tls = test_tls(&server);
+            install_fake_ssh(&fake_ssh_dir);
+            let err = run::sandbox_create(
+                &server.endpoint,
+                "openshell",
+                run::SandboxCreateConfig {
+                    name: Some("from-rootfs"),
+                    from: Some(&from),
+                    command: &["echo".into(), "OK".into()],
+                    create_retry_timeout_secs: Some(5),
+                    ..test_config()
+                },
+                "default",
+                &tls,
+            )
+            .await
+            .expect_err("a spent staging token must stay terminal");
+
+            assert!(
+                err.to_string().contains("rootfs tar staging token"),
+                "the spent-token failure must surface: {err}"
+            );
+            assert_eq!(
+                server.openshell.state.staging_requests.lock().await.len(),
+                1,
+                "the loop must not burn another staging slot"
+            );
+            assert_eq!(
+                create_requests(&server).await.len(),
+                2,
+                "the lock-timeout send and the re-send that finds the token spent"
+            );
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn sandbox_create_does_not_wait_for_a_live_holder() {
+    let server = run_server().await;
+    let fake_ssh_dir = helpers::tempdir().unwrap();
+    let xdg_dir = helpers::tempdir().unwrap();
+    server
+        .openshell
+        .state
+        .create_failures
+        .lock()
+        .await
+        .push_back(name_taken(Some(Duration::from_millis(1))));
+
+    test_env(&fake_ssh_dir, &xdg_dir)
+        .run_async(async {
+            let tls = test_tls(&server);
+            install_fake_ssh(&fake_ssh_dir);
+            let err = run::sandbox_create(
+                &server.endpoint,
+                "openshell",
+                run::SandboxCreateConfig {
+                    name: Some("busy-name"),
+                    command: &["echo".into(), "OK".into()],
+                    create_retry_timeout_secs: Some(5),
+                    ..test_config()
+                },
+                "default",
+                &tls,
+            )
+            .await
+            .expect_err("a live holder keeps the name");
+
+            let msg = err.to_string();
+            assert!(
+                msg.contains("hint: delete it first"),
+                "a live holder should explain how to free the name: {msg}"
+            );
+            assert!(
+                !msg.contains("create retry stopped"),
+                "a first-attempt conflict stays plain: {msg}"
+            );
+            assert_eq!(create_requests(&server).await.len(), 1);
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn sandbox_create_stops_when_a_deleting_holder_recovers() {
+    let server = run_server().await;
+    let fake_ssh_dir = helpers::tempdir().unwrap();
+    let xdg_dir = helpers::tempdir().unwrap();
+    server
+        .openshell
+        .state
+        .create_failures
+        .lock()
+        .await
+        .push_back(name_taken(Some(Duration::from_millis(1))));
+    // Deleting on the first poll, then Ready by default: the deletion was
+    // abandoned, so the name stays taken.
+    server
+        .openshell
+        .state
+        .get_sandbox_phases
+        .lock()
+        .await
+        .push_back(SandboxPhase::Deleting);
+
+    test_env(&fake_ssh_dir, &xdg_dir)
+        .run_async(async {
+            let tls = test_tls(&server);
+            install_fake_ssh(&fake_ssh_dir);
+            let err = run::sandbox_create(
+                &server.endpoint,
+                "openshell",
+                run::SandboxCreateConfig {
+                    name: Some("busy-name"),
+                    command: &["echo".into(), "OK".into()],
+                    create_retry_timeout_secs: Some(5),
+                    ..test_config()
+                },
+                "default",
+                &tls,
+            )
+            .await
+            .expect_err("a recovered holder keeps the name");
+
+            let msg = err.to_string();
+            assert!(msg.contains("hint: delete it first"), "{msg}");
+            assert_eq!(create_requests(&server).await.len(), 1);
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn sandbox_create_stops_when_a_different_id_holder_takes_the_name() {
+    let server = run_server().await;
+    let fake_ssh_dir = helpers::tempdir().unwrap();
+    let xdg_dir = helpers::tempdir().unwrap();
+    server
+        .openshell
+        .state
+        .create_failures
+        .lock()
+        .await
+        .push_back(name_taken(Some(Duration::from_millis(1))));
+    {
+        // The name changes hands between polls: the first holder is replaced
+        // by another sandbox, so waiting on it would watch the wrong record.
+        // The third observation would free the name, so a loop that ignores
+        // the id would retry the create instead of stopping.
+        let mut script = server.openshell.state.get_sandbox_script.lock().await;
+        script.push_back(GetSandboxOutcome::Holder {
+            id: "holder-a",
+            phase: SandboxPhase::Deleting,
+        });
+        script.push_back(GetSandboxOutcome::Holder {
+            id: "holder-b",
+            phase: SandboxPhase::Deleting,
+        });
+        script.push_back(GetSandboxOutcome::Missing);
+    }
+
+    test_env(&fake_ssh_dir, &xdg_dir)
+        .run_async(async {
+            let tls = test_tls(&server);
+            install_fake_ssh(&fake_ssh_dir);
+            let err = run::sandbox_create(
+                &server.endpoint,
+                "openshell",
+                run::SandboxCreateConfig {
+                    name: Some("busy-name"),
+                    command: &["echo".into(), "OK".into()],
+                    create_retry_timeout_secs: Some(5),
+                    ..test_config()
+                },
+                "default",
+                &tls,
+            )
+            .await
+            .expect_err("a different id under the same name is a terminal conflict");
+
+            let msg = err.to_string();
+            assert!(msg.contains("sandbox 'busy-name' already exists"), "{msg}");
+            assert_eq!(
+                server.openshell.state.get_sandbox_script.lock().await.len(),
+                1,
+                "the poll must stop as soon as the holder id changes, \
+                 leaving the name-free observation untouched"
+            );
+            assert_eq!(
+                create_requests(&server).await.len(),
+                1,
+                "a changed holder id must not resend the create"
+            );
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn sandbox_create_ignores_a_holder_without_metadata() {
+    let server = run_server().await;
+    let fake_ssh_dir = helpers::tempdir().unwrap();
+    let xdg_dir = helpers::tempdir().unwrap();
+    server
+        .openshell
+        .state
+        .create_failures
+        .lock()
+        .await
+        .push_back(name_taken(Some(Duration::from_millis(1))));
+    {
+        // The first poll omits the holder id. Recording it as an empty string
+        // would make the next poll's real id look like a new holder and stop
+        // the create on a phantom name change.
+        let mut script = server.openshell.state.get_sandbox_script.lock().await;
+        script.push_back(GetSandboxOutcome::NoMetadata(SandboxPhase::Deleting));
+        script.push_back(GetSandboxOutcome::Holder {
+            id: "holder-a",
+            phase: SandboxPhase::Deleting,
+        });
+        script.push_back(GetSandboxOutcome::Missing);
+    }
+
+    test_env(&fake_ssh_dir, &xdg_dir)
+        .run_async(async {
+            let tls = test_tls(&server);
+            install_fake_ssh(&fake_ssh_dir);
+            run::sandbox_create(
+                &server.endpoint,
+                "openshell",
+                run::SandboxCreateConfig {
+                    name: Some("busy-name"),
+                    command: &["echo".into(), "OK".into()],
+                    create_retry_timeout_secs: Some(5),
+                    ..test_config()
+                },
+                "default",
+                &tls,
+            )
+            .await
+            .expect("a holder without metadata must not look like a name change");
+
+            let requests = create_requests(&server).await;
+            assert_eq!(requests.len(), 2, "the name frees, so the create retries");
+            assert_empty_request_ids(&requests);
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn sandbox_create_live_replacement_gets_the_delete_hint() {
+    let server = run_server().await;
+    let fake_ssh_dir = helpers::tempdir().unwrap();
+    let xdg_dir = helpers::tempdir().unwrap();
+    server
+        .openshell
+        .state
+        .create_failures
+        .lock()
+        .await
+        .push_back(name_taken(Some(Duration::from_millis(1))));
+    {
+        // The name changes hands to a live sandbox. Stopping is right, and the
+        // observed phase must drive the delete-first hint: the replacement is
+        // running, not being deleted.
+        let mut script = server.openshell.state.get_sandbox_script.lock().await;
+        script.push_back(GetSandboxOutcome::Holder {
+            id: "holder-a",
+            phase: SandboxPhase::Deleting,
+        });
+        script.push_back(GetSandboxOutcome::Holder {
+            id: "holder-b",
+            phase: SandboxPhase::Ready,
+        });
+    }
+
+    test_env(&fake_ssh_dir, &xdg_dir)
+        .run_async(async {
+            let tls = test_tls(&server);
+            install_fake_ssh(&fake_ssh_dir);
+            let err = run::sandbox_create(
+                &server.endpoint,
+                "openshell",
+                run::SandboxCreateConfig {
+                    name: Some("busy-name"),
+                    command: &["echo".into(), "OK".into()],
+                    create_retry_timeout_secs: Some(5),
+                    ..test_config()
+                },
+                "default",
+                &tls,
+            )
+            .await
+            .expect_err("a live replacement keeps the name");
+
+            let msg = err.to_string();
+            assert!(
+                msg.contains("hint: delete it first"),
+                "a live replacement should explain how to free the name: {msg}"
+            );
+            assert_eq!(create_requests(&server).await.len(), 1);
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn sandbox_create_survives_a_transient_holder_poll_failure() {
+    let server = run_server().await;
+    let fake_ssh_dir = helpers::tempdir().unwrap();
+    let xdg_dir = helpers::tempdir().unwrap();
+    server
+        .openshell
+        .state
+        .create_failures
+        .lock()
+        .await
+        .push_back(name_taken(None));
+    {
+        // UNAVAILABLE says nothing about the holder: the loop must wait and
+        // poll again instead of discarding the retry budget. The next read
+        // reports the name free, so the create succeeds.
+        let mut failures = server.openshell.state.get_sandbox_failures.lock().await;
+        failures.push_back(Status::unavailable("database is unavailable"));
+        failures.push_back(Status::not_found("sandbox not found"));
+    }
+
+    test_env(&fake_ssh_dir, &xdg_dir)
+        .run_async(async {
+            let tls = test_tls(&server);
+            install_fake_ssh(&fake_ssh_dir);
+            run::sandbox_create(
+                &server.endpoint,
+                "openshell",
+                run::SandboxCreateConfig {
+                    name: Some("busy-name"),
+                    command: &["echo".into(), "OK".into()],
+                    create_retry_timeout_secs: Some(5),
+                    ..test_config()
+                },
+                "default",
+                &tls,
+            )
+            .await
+            .expect("a transient poll failure must not end the retry");
+
+            let requests = create_requests(&server).await;
+            assert_eq!(requests.len(), 2, "the create should be retried once");
+            assert_empty_request_ids(&requests);
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn sandbox_create_cleanup_wait_keeps_the_lock_timeout_cause() {
+    let server = run_server().await;
+    let fake_ssh_dir = helpers::tempdir().unwrap();
+    let xdg_dir = helpers::tempdir().unwrap();
+    {
+        let mut failures = server.openshell.state.create_failures.lock().await;
+        failures.push_back(mutation_lock_timeout(Duration::from_millis(1)));
+        failures.push_back(name_taken(Some(Duration::from_millis(400))));
+    }
+    {
+        // The holder never finishes deleting, so the cleanup wait exhausts the
+        // budget instead of resolving the conflict.
+        let mut phases = server.openshell.state.get_sandbox_phases.lock().await;
+        for _ in 0..4 {
+            phases.push_back(SandboxPhase::Deleting);
+        }
+    }
+
+    test_env(&fake_ssh_dir, &xdg_dir)
+        .run_async(async {
+            let tls = test_tls(&server);
+            install_fake_ssh(&fake_ssh_dir);
+            let err = run::sandbox_create(
+                &server.endpoint,
+                "openshell",
+                run::SandboxCreateConfig {
+                    name: Some("busy-name"),
+                    command: &["echo".into(), "OK".into()],
+                    create_retry_timeout_secs: Some(1),
+                    ..test_config()
+                },
+                "default",
+                &tls,
+            )
+            .await
+            .expect_err("the cleanup wait should run out of budget");
+
+            let msg = err.to_string();
+            assert!(
+                msg.contains("create retry stopped after 2 create attempts"),
+                "{msg}"
+            );
+            assert!(
+                msg.contains("last mutation lock timeout: gateway busy"),
+                "a cleanup-wait timeout must not be misread as a bare conflict: {msg}"
+            );
+            assert!(
+                !msg.contains("hint: delete it first"),
+                "the delete-first hint fires only for a live holder: {msg}"
+            );
+            assert_eq!(create_requests(&server).await.len(), 2);
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn sandbox_create_first_attempt_cleanup_wait_exhaustion_is_annotated() {
+    let server = run_server().await;
+    let fake_ssh_dir = helpers::tempdir().unwrap();
+    let xdg_dir = helpers::tempdir().unwrap();
+    server
+        .openshell
+        .state
+        .create_failures
+        .lock()
+        .await
+        .push_back(name_taken(Some(Duration::from_millis(400))));
+    {
+        // The holder never finishes deleting, so the cleanup wait exhausts the
+        // budget on the first create attempt.
+        let mut phases = server.openshell.state.get_sandbox_phases.lock().await;
+        for _ in 0..4 {
+            phases.push_back(SandboxPhase::Deleting);
+        }
+    }
+
+    test_env(&fake_ssh_dir, &xdg_dir)
+        .run_async(async {
+            let tls = test_tls(&server);
+            install_fake_ssh(&fake_ssh_dir);
+            let err = run::sandbox_create(
+                &server.endpoint,
+                "openshell",
+                run::SandboxCreateConfig {
+                    name: Some("busy-name"),
+                    command: &["echo".into(), "OK".into()],
+                    create_retry_timeout_secs: Some(1),
+                    ..test_config()
+                },
+                "default",
+                &tls,
+            )
+            .await
+            .expect_err("the cleanup wait should run out of budget");
+
+            let msg = err.to_string();
+            assert!(
+                msg.contains("create retry stopped after 1 create attempt"),
+                "a first-attempt cleanup-wait timeout must name the attempt: {msg}"
+            );
+            assert!(
+                !msg.contains("hint: delete it first"),
+                "the delete-first hint fires only for a live holder: {msg}"
+            );
+            assert_eq!(create_requests(&server).await.len(), 1);
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn sandbox_create_retry_progress_goes_to_stderr() {
+    let server = run_server().await;
+    server
+        .openshell
+        .state
+        .create_failures
+        .lock()
+        .await
+        .push_back(mutation_lock_timeout(Duration::from_millis(1)));
+
+    let output = run_cli_sandbox_create_with_env(
+        &server,
+        "retry-progress",
+        &["--output=json"],
+        &[("OPENSHELL_CREATE_RETRY_TIMEOUT", "5")],
+    )
+    .await;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "sandbox create failed: {stderr}");
+    assert!(
+        stderr.contains("gateway busy (MUTATION_LOCK_TIMEOUT); retrying in"),
+        "{stderr}"
+    );
+    assert!(
+        !stdout.contains("gateway busy"),
+        "retry progress must not leak into structured output: {stdout}"
+    );
+    let requests = create_requests(&server).await;
+    assert_eq!(requests.len(), 2);
+    assert_empty_request_ids(&requests);
+}
+
+#[tokio::test]
+async fn sandbox_create_cleanup_wait_progress_goes_to_stderr() {
+    let server = run_server().await;
+    server
+        .openshell
+        .state
+        .create_failures
+        .lock()
+        .await
+        .push_back(name_taken(Some(Duration::from_millis(1))));
+    {
+        // A deleting holder, then the name frees. The wait must report itself
+        // on stderr instead of looking hung, and structured output must stay
+        // clean.
+        let mut script = server.openshell.state.get_sandbox_script.lock().await;
+        script.push_back(GetSandboxOutcome::Phase(SandboxPhase::Deleting));
+        script.push_back(GetSandboxOutcome::Missing);
+    }
+
+    let output = run_cli_sandbox_create_with_env(
+        &server,
+        "cleanup-progress",
+        &["--output=json"],
+        &[("OPENSHELL_CREATE_RETRY_TIMEOUT", "5")],
+    )
+    .await;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "sandbox create failed: {stderr}");
+    assert!(
+        stderr.contains("exists and is being deleted; waiting for cleanup"),
+        "{stderr}"
+    );
+    assert!(
+        !stdout.contains("waiting for cleanup"),
+        "cleanup progress must not leak into structured output: {stdout}"
+    );
+}
+
+#[tokio::test]
+async fn sandbox_create_no_create_retry_flag_fails_immediately() {
+    let server = run_server().await;
+    server
+        .openshell
+        .state
+        .create_failures
+        .lock()
+        .await
+        .push_back(mutation_lock_timeout(Duration::from_millis(1)));
+
+    let output = run_cli_sandbox_create(&server, "no-retry", &["--no-create-retry"]).await;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{stderr}");
+    assert!(stderr.contains("gateway busy"), "{stderr}");
+    assert!(
+        !stderr.contains("retrying in"),
+        "--no-create-retry must not retry: {stderr}"
+    );
+    assert_eq!(create_requests(&server).await.len(), 1);
+}
+
+#[tokio::test]
+async fn sandbox_create_no_create_retry_conflict_shows_the_delete_hint() {
+    let server = run_server().await;
+    server
+        .openshell
+        .state
+        .create_failures
+        .lock()
+        .await
+        .push_back(name_taken(None));
+
+    let output = run_cli_sandbox_create(&server, "no-retry-conflict", &["--no-create-retry"]).await;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("hint: delete it first with: openshell sandbox delete"),
+        "a conflict that skips the retry loop must explain how to free the name: {stderr}"
+    );
+    assert!(stderr.contains("or use a different name"), "{stderr}");
+    assert_eq!(create_requests(&server).await.len(), 1);
+}
+
+#[tokio::test]
+async fn sandbox_create_unnamed_conflict_shows_the_delete_hint_without_a_phase_poll() {
+    let server = run_server().await;
+    let fake_ssh_dir = helpers::tempdir().unwrap();
+    let xdg_dir = helpers::tempdir().unwrap();
+    server
+        .openshell
+        .state
+        .create_failures
+        .lock()
+        .await
+        .push_back(name_taken(None));
+    // Consumed only if the loop polls a phase it has no name for.
+    server
+        .openshell
+        .state
+        .get_sandbox_failures
+        .lock()
+        .await
+        .push_back(Status::not_found("sandbox not found"));
+
+    test_env(&fake_ssh_dir, &xdg_dir)
+        .run_async(async {
+            let tls = test_tls(&server);
+            install_fake_ssh(&fake_ssh_dir);
+            let err = run::sandbox_create(
+                &server.endpoint,
+                "openshell",
+                run::SandboxCreateConfig {
+                    name: None,
+                    command: &["echo".into(), "OK".into()],
+                    create_retry_timeout_secs: Some(5),
+                    ..test_config()
+                },
+                "default",
+                &tls,
+            )
+            .await
+            .expect_err("a generated name has no holder to disambiguate");
+
+            let msg = err.to_string();
+            assert!(
+                msg.contains("hint: delete it first with: openshell sandbox delete"),
+                "{msg}"
+            );
+            assert!(msg.contains("or use a different name"), "{msg}");
+            assert_eq!(create_requests(&server).await.len(), 1);
+            assert_eq!(
+                server
+                    .openshell
+                    .state
+                    .get_sandbox_failures
+                    .lock()
+                    .await
+                    .len(),
+                1,
+                "an unnamed conflict must not poll the phase"
+            );
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn sandbox_create_retries_a_missing_holder_up_to_the_cap() {
+    let server = run_server().await;
+    let fake_ssh_dir = helpers::tempdir().unwrap();
+    let xdg_dir = helpers::tempdir().unwrap();
+    {
+        let mut failures = server.openshell.state.create_failures.lock().await;
+        for _ in 0..4 {
+            failures.push_back(name_taken(None));
+        }
+    }
+    {
+        // The name stays missing: a fourth create is already queued to fail.
+        let mut looks = server.openshell.state.get_sandbox_failures.lock().await;
+        for _ in 0..8 {
+            looks.push_back(Status::not_found("sandbox not found"));
+        }
+    }
+
+    test_env(&fake_ssh_dir, &xdg_dir)
+        .run_async(async {
+            let tls = test_tls(&server);
+            install_fake_ssh(&fake_ssh_dir);
+            let err = run::sandbox_create(
+                &server.endpoint,
+                "openshell",
+                run::SandboxCreateConfig {
+                    name: Some("busy-name"),
+                    command: &["echo".into(), "OK".into()],
+                    create_retry_timeout_secs: Some(5),
+                    ..test_config()
+                },
+                "default",
+                &tls,
+            )
+            .await
+            .expect_err("a missing holder may only drive three retries");
+
+            let msg = err.to_string();
+            assert!(
+                msg.contains("create retry stopped after 4 create attempts"),
+                "{msg}"
+            );
+            assert!(
+                !msg.contains("hint: delete it first"),
+                "no live holder kept the name: {msg}"
+            );
+            assert_eq!(create_requests(&server).await.len(), 4);
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn sandbox_create_resets_the_missing_holder_cap_after_a_deleting_poll() {
+    let server = run_server().await;
+    let fake_ssh_dir = helpers::tempdir().unwrap();
+    let xdg_dir = helpers::tempdir().unwrap();
+    {
+        let mut failures = server.openshell.state.create_failures.lock().await;
+        for _ in 0..6 {
+            failures.push_back(name_taken(Some(Duration::from_millis(1))));
+        }
+    }
+    {
+        // Missing twice, then a deleting holder, then missing again: the
+        // non-missing observation resets the consecutive-missing counter.
+        let mut script = server.openshell.state.get_sandbox_script.lock().await;
+        script.push_back(GetSandboxOutcome::Missing);
+        script.push_back(GetSandboxOutcome::Missing);
+        script.push_back(GetSandboxOutcome::Phase(SandboxPhase::Deleting));
+        for _ in 0..4 {
+            script.push_back(GetSandboxOutcome::Missing);
+        }
+    }
+
+    test_env(&fake_ssh_dir, &xdg_dir)
+        .run_async(async {
+            let tls = test_tls(&server);
+            install_fake_ssh(&fake_ssh_dir);
+            let err = run::sandbox_create(
+                &server.endpoint,
+                "openshell",
+                run::SandboxCreateConfig {
+                    name: Some("busy-name"),
+                    command: &["echo".into(), "OK".into()],
+                    create_retry_timeout_secs: Some(5),
+                    ..test_config()
+                },
+                "default",
+                &tls,
+            )
+            .await
+            .expect_err("the reset counter must allow three more retries");
+
+            let msg = err.to_string();
+            assert!(
+                msg.contains("create retry stopped after 5 create attempts"),
+                "a deleting poll must reset the missing-holder counter, and the fifth \
+                 attempt is where the overall cap stops: {msg}"
+            );
+            assert_eq!(create_requests(&server).await.len(), 5);
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn sandbox_create_stops_a_missing_holder_retry_when_the_budget_is_spent() {
+    let server = run_server().await;
+    let fake_ssh_dir = helpers::tempdir().unwrap();
+    let xdg_dir = helpers::tempdir().unwrap();
+    server
+        .openshell
+        .state
+        .create_failures
+        .lock()
+        .await
+        .push_back(name_taken(None));
+    // The create outlives the retry budget, so the missing-holder decision
+    // finds nothing left to spend on another create.
+    *server.openshell.state.create_delay.lock().await = Some(Duration::from_millis(1100));
+    server
+        .openshell
+        .state
+        .get_sandbox_script
+        .lock()
+        .await
+        .push_back(GetSandboxOutcome::Missing);
+
+    test_env(&fake_ssh_dir, &xdg_dir)
+        .run_async(async {
+            let tls = test_tls(&server);
+            install_fake_ssh(&fake_ssh_dir);
+            let err = run::sandbox_create(
+                &server.endpoint,
+                "openshell",
+                run::SandboxCreateConfig {
+                    name: Some("busy-name"),
+                    command: &["echo".into(), "OK".into()],
+                    create_retry_timeout_secs: Some(1),
+                    ..test_config()
+                },
+                "default",
+                &tls,
+            )
+            .await
+            .expect_err("an exhausted budget must not resend the create");
+
+            let msg = err.to_string();
+            assert!(msg.contains("sandbox 'busy-name' already exists"), "{msg}");
+            assert!(
+                !msg.contains("hint: delete it first"),
+                "no live holder kept the name: {msg}"
+            );
+            assert_eq!(
+                create_requests(&server).await.len(),
+                1,
+                "an exhausted budget must not resend the create"
+            );
         })
         .await;
 }
