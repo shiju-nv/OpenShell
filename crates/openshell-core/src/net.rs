@@ -408,6 +408,46 @@ pub fn connect_std_tcp_nodelay_best_effort(
 mod tests {
     use super::*;
 
+    // -- normalize_tcp_forward_host --
+
+    #[test]
+    fn tcp_forward_host_normalizes_loopback_spellings() {
+        for (host, normalized) in [
+            (" LOCALHOST ", "127.0.0.1"),
+            ("127.2.3.4", "127.2.3.4"),
+            ("0:0:0:0:0:0:0:1", "::1"),
+        ] {
+            assert_eq!(
+                normalize_tcp_forward_host(host),
+                Ok(normalized.to_string()),
+                "{host:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn tcp_forward_host_rejects_empty_and_non_loopback_hosts() {
+        assert_eq!(
+            normalize_tcp_forward_host(" "),
+            Err("tcp target host is required")
+        );
+        // An IPv4-mapped loopback address, a zone identifier and a bracketed
+        // literal are not loopback IP addresses to the gateway either.
+        for host in [
+            "example.com",
+            "192.0.2.1",
+            "::ffff:127.0.0.1",
+            "::1%lo0",
+            "[::1]",
+        ] {
+            assert_eq!(
+                normalize_tcp_forward_host(host),
+                Err("tcp target host must be loopback"),
+                "{host:?}"
+            );
+        }
+    }
+
     // -- is_known_metadata_hostname --
 
     #[test]
