@@ -234,6 +234,11 @@ impl OpenShellClient {
         spec: SandboxSpec,
         options: CreateRetryOptions,
     ) -> Result<SandboxRef> {
+        // Checked once, before the first attempt: a gateway that does not
+        // acknowledge budgets would accept the create and drop the budget.
+        if spec.sampled_budget.is_some() {
+            self.require_sampled_budget_support().await?;
+        }
         let request = create_sandbox_request(spec);
         self.create_with_retry(request, "default", options).await
     }
@@ -1382,6 +1387,9 @@ impl WorkspaceScopedClient {
         spec: SandboxSpec,
         options: CreateRetryOptions,
     ) -> Result<SandboxRef> {
+        if spec.sampled_budget.is_some() {
+            self.client.require_sampled_budget_support().await?;
+        }
         let mut request = create_sandbox_request(spec);
         request.workspace_scope = Some(proto::workspace_selector(&self.workspace));
         self.client

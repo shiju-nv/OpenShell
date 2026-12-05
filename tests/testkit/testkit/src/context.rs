@@ -553,9 +553,14 @@ impl SandboxBuilder {
         } else {
             // The SDK's spec has no policy, driver config or log level, so
             // create through gRPC.
+            // This path skips the SDK's check that the gateway acknowledges
+            // sampled budgets, so a budget is rejected here like the fields
+            // the request can't carry.
             crate::ensure!(
-                !self.spec.gpu && self.spec.service_exposures.is_empty(),
-                "testkit doesn't create a sandbox with a policy, driver config or log level and a GPU or service exposures"
+                !self.spec.gpu
+                    && self.spec.sampled_budget.is_none()
+                    && self.spec.service_exposures.is_empty(),
+                "testkit doesn't create a sandbox with a policy, driver config or log level and a GPU, a sampled budget or service exposures"
             );
             let driver_config = self.driver_config.map(driver_config_struct).transpose()?;
             let request = grpc_create_request(
@@ -603,8 +608,8 @@ fn driver_config_struct(config: serde_json::Value) -> Result<prost_types::Struct
 /// `driver_config`, built as the SDK builds one from `spec` alone. The spec
 /// is destructured without `..`, so a field added to the SDK's spec fails to
 /// compile here instead of being dropped. [`SandboxBuilder::create`] rejects
-/// a GPU or service exposures before calling this. Policy and driver config
-/// fields on the SDK's spec would replace this (#5410).
+/// a GPU, a sampled budget or service exposures before calling this. Policy
+/// and driver config fields on the SDK's spec would replace this (#5410).
 fn grpc_create_request(
     spec: SandboxSpec,
     policy: Option<proto::SandboxPolicy>,
@@ -619,6 +624,7 @@ fn grpc_create_request(
         environment,
         providers,
         gpu: _,
+        sampled_budget: _,
         command,
         tty,
         service_exposures: _,

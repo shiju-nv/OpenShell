@@ -97,9 +97,10 @@ hard CPU-rate or memory quota. First-party container and VM drivers currently
 reject sampled budgets; external drivers may provide them.
 
 Raw API clients must check `HealthResponse.supports_sampled_resource_budget`
-before sending sampled budgets. The CLI and curated SDKs check it automatically.
-This confirms that the gateway preserves budget fields; driver support is
-reported separately. Upgrade all gateway replicas before using sampled budgets,
+before sending sampled budgets. The CLI and the Rust SDK's curated calls check
+it automatically. Treat any other SDK as a raw client unless it documents the
+check. The acknowledgement confirms that the gateway preserves budget fields;
+driver support is reported separately. Upgrade all gateway replicas before using sampled budgets,
 because older versions can discard budget fields.
 
 ## Credential Drivers

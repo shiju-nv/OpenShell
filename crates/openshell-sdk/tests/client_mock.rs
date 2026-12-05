@@ -2252,6 +2252,59 @@ async fn workspace_scoped_template_create_with_retry_reuses_the_create_workspace
 }
 
 #[tokio::test]
+async fn create_sandbox_with_retry_requires_the_sampled_budget_acknowledgement() {
+    let state = Arc::new(MockState::default());
+    let endpoint = start_mock(state.clone()).await;
+    let client = connect(&endpoint).await;
+    let scoped = client.workspace("production");
+    let spec = SandboxSpec {
+        sampled_budget: Some(proto::sandbox::v1::SampledResourceBudget {
+            cpu_time: None,
+            resident_bytes: Some(4096),
+        }),
+        ..named_sandbox("my-box")
+    };
+
+    // A gateway that does not acknowledge budgets would accept the create and
+    // drop the budget, so neither retrying entry point may send the request.
+    let error = Box::pin(client.create_sandbox_with_retry(spec.clone(), retry_options()))
+        .await
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("does not acknowledge sampled resource budgets"),
+        "unexpected error: {error}"
+    );
+    assert!(
+        Box::pin(scoped.create_sandbox_with_retry(spec.clone(), retry_options()))
+            .await
+            .is_err()
+    );
+    assert!(state.create_requests.lock().await.is_empty());
+
+    state.sampled_budget_ack.store(true, Ordering::SeqCst);
+    Box::pin(client.create_sandbox_with_retry(spec.clone(), retry_options()))
+        .await
+        .unwrap();
+    Box::pin(scoped.create_sandbox_with_retry(spec, retry_options()))
+        .await
+        .unwrap();
+
+    let requests = state.create_requests.lock().await;
+    assert_eq!(requests.len(), 2);
+    for request in requests.iter() {
+        let budget = request
+            .spec
+            .as_ref()
+            .and_then(|spec| spec.resource_requirements.as_ref())
+            .and_then(|resources| resources.sampled_budget.as_ref())
+            .expect("the create should carry the sampled budget");
+        assert_eq!(budget.resident_bytes, Some(4096));
+    }
+}
+
+#[tokio::test]
 async fn sandbox_template_crud_uses_default_workspace() {
     let state = Arc::new(MockState::default());
     let endpoint = start_mock(state.clone()).await;
