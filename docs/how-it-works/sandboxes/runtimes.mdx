@@ -97,7 +97,7 @@ Use `--cpu`, `--memory`, and `--gpu` on `openshell sandbox create` to request re
 |---|---|---|
 | Docker, Podman | Runtime limits | NVIDIA CDI devices |
 | Kubernetes | Container requests and limits | `nvidia.com/gpu` resource limit |
-| MicroVM | Ignored; use `vcpus` and `mem_mib` | One GPU through `gpu_device_ids` |
+| MicroVM | Rejected; use `vcpus` and `mem_mib` | One GPU through `gpu_device_ids` |
 
 ## Pass Driver Config
 

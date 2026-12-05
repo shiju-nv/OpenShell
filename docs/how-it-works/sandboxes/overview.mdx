@@ -109,8 +109,9 @@ Memory values use byte quantities such as `512Mi`, `4Gi`, or `8G`.
 
 Docker and Podman apply these values as runtime limits. Kubernetes applies each
 value as both the request and the limit so the scheduler reserves the same
-amount the sandbox can use. The VM driver currently accepts these flags but
-does not change VM allocation.
+amount the sandbox can use. The VM driver cannot enforce these values, so the
+gateway rejects a sandbox that sets them. Size a VM sandbox with the driver's
+`vcpus` and `mem_mib` settings.
 
 ### Driver-Specific Configuration
 
