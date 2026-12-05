@@ -26,6 +26,7 @@ mod endpoint_status;
 mod mechanistic_mapper;
 mod otlp_relay;
 mod policy_runtime;
+mod process_activity;
 mod provider_readiness;
 pub mod sandbox_instance_host;
 pub mod shared_host;
@@ -1783,6 +1784,7 @@ pub async fn run_sandbox_instance(
         }
         let _app_listener =
             app_instance.map(|instance| instance.start(running.loopback_connector()));
+        let mut process_activity = running.process_events().map(process_activity::start);
         let agent = running.agent();
         let boundary_access = openshell_supervisor_process::delegated::start_boundary_access(
             sandbox_id.as_deref(),
@@ -1854,12 +1856,18 @@ pub async fn run_sandbox_instance(
                         let _ = agent
                             .signal(openshell_isolation_interface::contract::BoundarySignal::Term)
                             .await;
-                        if let Ok(result) = timeout(WORKLOAD_TERM_GRACE, agent.wait()).await {
-                            result
-                        } else {
-                            let _ = agent.terminate().await;
-                            agent.wait().await
+                        let result =
+                            if let Ok(result) = timeout(WORKLOAD_TERM_GRACE, agent.wait()).await {
+                                result
+                            } else {
+                                let _ = agent.terminate().await;
+                                agent.wait().await
+                            };
+                        // Report the workload's exit before the boundary goes.
+                        if let Some(relay) = process_activity.take() {
+                            relay.finish(process_activity::FINISH_TIMEOUT).await;
                         }
+                        result
                     };
                     let exit_code =
                         Box::pin(stop_workload(wait, || running.terminate(), shutdown_deadline))
@@ -1886,6 +1894,7 @@ pub async fn run_sandbox_instance(
             // TerminateBoundary or publish a main-process exit. Dropping the
             // access plane closes this supervisor's gateway session.
             instance_readiness.release();
+            drop(process_activity);
             drop(running);
             drop(boundary_access);
             // The workload is frozen, so no new spans arrive. Export what the
@@ -1971,6 +1980,9 @@ pub async fn run_sandbox_instance(
         // flush those too before the relay goes away.
         if let Some(relay) = otlp_relay.take() {
             relay.shutdown(otlp_relay::FLUSH_TIMEOUT).await;
+        }
+        if let Some(relay) = process_activity {
+            relay.finish(process_activity::FINISH_TIMEOUT).await;
         }
         drop(instance_readiness);
         drop(running);

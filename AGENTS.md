@@ -200,6 +200,10 @@ Follow `CONTRIBUTING.md` and `create-github-pr`. Authors without target-reposito
 
 Create PRs with `gh pr create`, which enables "Allow edits by maintainers" by default; never pass `--no-maintainer-edit`. Review Readiness fails a ready PR from a personal fork when that setting is off. Fix a PR that lacks it with `gh api -X PATCH repos/OWNER/REPO/pulls/NUMBER -F maintainer_can_modify=true`.
 
+## License Headers
+
+- Start new source files with only `SPDX-License-Identifier: Apache-2.0`, even when neighboring files also carry an `SPDX-FileCopyrightText` line. Never add a copyright line, and never remove an existing one.
+
 ## Commits
 
 - Always use [Conventional Commits](https://www.conventionalcommits.org/) format for commit messages

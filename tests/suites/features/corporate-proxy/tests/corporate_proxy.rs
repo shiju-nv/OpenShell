@@ -98,7 +98,7 @@ async fn approved_egress_uses_authenticated_proxy(cx: &mut Context) -> testkit::
         allow(&mut policy, port).tls_skip();
     }
     let cursor = proxy.log_cursor()?;
-    let sandbox = python_sandbox(cx, "cpegr", policy).await?;
+    let sandbox = cx.python_sandbox("cpegr", policy).create_ready().await?;
     let results = fetch(
         &sandbox,
         "insecure",
@@ -158,7 +158,7 @@ async fn intercepting_proxy_ca_is_trusted_by_supervisor_and_workload(
     allow(&mut policy, inspected.port);
     allow(&mut policy, raw.port).tls_skip();
     let cursor = proxy.log_cursor()?;
-    let sandbox = python_sandbox(cx, "cpca", policy).await?;
+    let sandbox = cx.python_sandbox("cpca", policy).create_ready().await?;
     let results = fetch(
         &sandbox,
         "verify",
@@ -227,19 +227,6 @@ fn allow(policy: &mut proto::SandboxPolicy, port: u16) -> &mut proto::NetworkEnd
     );
     endpoint.allowed_ips = HOST_RANGES.iter().map(ToString::to_string).collect();
     endpoint
-}
-
-async fn python_sandbox(
-    cx: &Context,
-    suffix: &str,
-    policy: proto::SandboxPolicy,
-) -> testkit::Result<Sandbox> {
-    cx.sandbox(suffix)
-        .image(testkit::python_image())
-        .command(["sleep", "infinity"])
-        .policy(policy)
-        .create_ready()
-        .await
 }
 
 /// Run [`CLIENT`] in `sandbox` for each `(name, port, attempts)`.

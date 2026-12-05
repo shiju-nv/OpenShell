@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 id: gator
-payload_version: 16
+payload_version: 24
 display_name: Gator Gate Agent
 description: Validate and monitor OpenShell GitHub issues and pull requests through the gator state machine.
 
@@ -15,13 +15,27 @@ harness:
   default: codex
   supported:
     codex:
-      model: gpt-6.1-sol
+      model: gpt-6.2-sol
       reasoning: medium
 
 runtime:
   mode: watch
   poll_interval_seconds: 900
   max_transient_failures: 5
+  options:
+    # single: generalist only. team: generalist with scoped specialist consults.
+    reviewer:
+      values: [single, team]
+      default: single
+    specialist_budget:
+      min_integer: 0
+      values: [any, "-1"]
+      default: 1
+    # user: the operator's `gh auth token`. app: the gator-review-bot GitHub App,
+    # with the private key path in GATOR_GITHUB_APP_PRIVATE_KEY_FILE.
+    github:
+      values: [user, app]
+      default: user
 
 profile_paths:
   - providers
@@ -36,6 +50,7 @@ providers:
   - id: github
     name: github-gator
     profile: github-gator
+    option: {github: user}
     credential_mode: explicit
     credentials:
       - env: GITHUB_TOKEN
@@ -43,6 +58,32 @@ providers:
           kind: host_command
           command: gh auth token
         export: true
+
+  - id: github-app
+    # The old provider keeps its read-only Contents scope on refresh.
+    name: github-gator-app-v2
+    profile: github-app-gator
+    option: {github: app}
+    credential_mode: runtime
+    refresh:
+      credential_key: GITHUB_TOKEN
+      strategy: github-app-installation
+      materials:
+        - name: client_id
+          value: Iv23liXeS0Vd5XOUzVgN
+        - name: installation_id
+          value: "187638323"
+        # ai-openshell/openshell
+        - name: repository_ids
+          value: "[1166129534]"
+        - name: permissions
+          # GitHub requires Contents write for resolveReviewThread.
+          value: '{"actions":"write","checks":"read","contents":"write","issues":"write","members":"read","pull_requests":"write","statuses":"write"}'
+        - name: private_key
+          secret: true
+          source:
+            kind: file
+            path_env: GATOR_GITHUB_APP_PRIVATE_KEY_FILE
 
   - id: codex
     name: codex-gator
@@ -84,11 +125,38 @@ resources:
   - id: gator-review-findings-schema
     source: agent://skills/gator-gate/references/review-findings-schema.md
     destination: skills/gator-gate/references/review-findings-schema.md
+  - id: gator-review-team-config
+    source: agent://skills/gator-gate/references/review-team.json
+    destination: skills/gator-gate/references/review-team.json
+  - id: gator-review-team-member-rules
+    source: agent://skills/gator-gate/references/review-team-member.md
+    destination: skills/gator-gate/references/review-team-member.md
+  - id: gator-networking-checklist
+    source: agent://skills/gator-gate/references/networking-checklist.md
+    destination: skills/gator-gate/references/networking-checklist.md
 
 subagents:
   - id: principal-engineer-reviewer
     source: repo://.agents/agents/principal-engineer-reviewer/prompts/principal-engineer-reviewer.md
     destination: subagents/principal-engineer-reviewer.md
     expose_as: REVIEWER_COMMAND
+  - id: review-correctness
+    source: agent://prompts/review-correctness.md
+    destination: subagents/review-correctness.md
+  - id: review-security
+    source: agent://prompts/review-security.md
+    destination: subagents/review-security.md
+  - id: review-contracts
+    source: agent://prompts/review-contracts.md
+    destination: subagents/review-contracts.md
+  - id: review-compatibility
+    source: agent://prompts/review-compatibility.md
+    destination: subagents/review-compatibility.md
+  - id: review-networking
+    source: agent://prompts/review-networking.md
+    destination: subagents/review-networking.md
+  - id: review-merge
+    source: agent://prompts/review-merge.md
+    destination: subagents/review-merge.md
 
 prompt_template: prompts/gator.md

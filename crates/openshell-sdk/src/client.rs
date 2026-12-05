@@ -1050,19 +1050,20 @@ impl OpenShellClient {
     }
 
     /// Retrying create shared by every create surface.
-    fn create_with_retry(
+    async fn create_with_retry(
         &self,
         request: proto::CreateSandboxRequest,
         workspace: &str,
         options: CreateRetryOptions,
-    ) -> impl Future<Output = Result<SandboxRef>> {
-        self.create_with_retry_using(
+    ) -> Result<SandboxRef> {
+        Box::pin(self.create_with_retry_using(
             request,
             workspace,
             options,
             create_retry_seed(),
             tokio::time::sleep,
-        )
+        ))
+        .await
     }
 
     /// [`OpenShellClient::create_with_retry`] with the jitter seed and the

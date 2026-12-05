@@ -6,6 +6,12 @@
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+/// Gateway browser credentials are reserved on both application access paths.
+pub fn is_gateway_service_auth_cookie(name: &[u8]) -> bool {
+    name.eq_ignore_ascii_case(b"__Host-openshell-service-session")
+        || name.eq_ignore_ascii_case(b"__Host-openshell-service-login")
+}
+
 /// Explicitly enabled application ingress. Deployment details such as TLS
 /// Secret names belong to the driver, not to this common configuration.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

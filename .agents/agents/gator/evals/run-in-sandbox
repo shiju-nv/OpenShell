@@ -1,0 +1,90 @@
+#!/usr/bin/env bash
+
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+set -euo pipefail
+
+input="$1"
+command="$2"
+output="$3"
+dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+timeout_cmd="$(command -v timeout || command -v gtimeout)" || {
+    echo "replay requires GNU timeout (timeout or gtimeout)" >&2
+    exit 1
+}
+suffix="$(mktemp -d "${TMPDIR:-/tmp}/gator-eval.XXXXXXXX")"
+name="gre-${suffix##*.}"
+name="$(tr '[:upper:]' '[:lower:]' <<< "$name")"
+rmdir "$suffix"
+gateway_cmd() { "${OPENSHELL_BIN:-openshell}" --gateway "$REPLAY_GATEWAY" "$@"; }
+cleanup() {
+    local status=$? cleanup_status=0
+    "$timeout_cmd" --kill-after=5 30 "${OPENSHELL_BIN:-openshell}" \
+        --gateway "$REPLAY_GATEWAY" sandbox delete "$name" \
+        >/dev/null </dev/null || cleanup_status=$?
+    if (( cleanup_status != 0 )); then
+        echo "replay: could not delete sandbox $name (exit $cleanup_status)" >&2
+        (( status != 0 )) || status=1
+    fi
+    exit "$status"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+provider_args=()
+if [[ -n "${REPLAY_PROVIDER:-}" ]]; then
+    provider_args=(--provider "$REPLAY_PROVIDER")
+fi
+gateway_cmd sandbox create --name "$name" --from "$REPLAY_IMAGE" \
+    --policy "$dir/policy.yaml" --no-auto-providers "${provider_args[@]}" \
+    --no-tty --detach -- sleep infinity >&2
+gateway_cmd sandbox upload --no-git-ignore "$name" "$input" /sandbox/replay >&2
+gateway_cmd sandbox upload --no-git-ignore "$name" "$REPLAY_PAYLOAD" /sandbox/replay-payload >&2
+guest_command="$(cat <<'BASH'
+set -euo pipefail
+export HOME=/sandbox/replay-home CODEX_HOME=/sandbox/replay-home/.codex
+export OPENSHELL_AGENT_PAYLOAD_DIR=/sandbox/replay-payload/payload
+export OPENSHELL_AGENT_HARNESS="$3"
+export OPENSHELL_AGENT_OPTION_SPECIALIST_BUDGET="$REVIEW_TEAM_SPECIALIST_BUDGET"
+export PATH="$OPENSHELL_AGENT_PAYLOAD_DIR/bin:$PATH"
+if [[ -n "$CODEX_ACCOUNT_ID" ]]; then
+    source "$OPENSHELL_AGENT_PAYLOAD_DIR/runtime/harnesses/codex/prepare-auth.sh"
+fi
+
+# The sandbox disallows group-wide kill syscalls from workloads.
+# Use a dedicated group and have pkill signal its members by PID.
+timeout --foreground --kill-after=10 "$4" bash -c '
+    stop_reviewer() {
+        echo "replay: command timed out; terminating reviewer process group" >&2
+        if pkill -TERM -g "$reviewer_pid"; then
+            sleep 5
+            if pkill -KILL -g "$reviewer_pid"; then
+                echo "replay: sent SIGKILL to remaining reviewer processes" >&2
+            fi
+        fi
+        exit 124
+    }
+    setsid bash -c "$1" <&0 >&2 &
+    reviewer_pid=$!
+    trap stop_reviewer TERM
+    wait "$reviewer_pid"
+' _ "$1"
+cat -- "$2"
+BASH
+)"
+# Give the in-sandbox watchdog time to escalate before cutting the transport.
+transport_timeout=$(( REPLAY_TIMEOUT_SECONDS + 15 ))
+"$timeout_cmd" --foreground --kill-after=5 "$transport_timeout" \
+    "${OPENSHELL_BIN:-openshell}" --gateway "$REPLAY_GATEWAY" \
+    sandbox exec --no-login-shell --no-tty --timeout "$transport_timeout" \
+    --workdir "/sandbox/replay/$(basename "$input")" \
+    --env "CODEX_ACCOUNT_ID=${REPLAY_ACCOUNT_ID:-}" \
+    --env "CODEX_MODEL=${CODEX_MODEL:-gpt-5.5}" \
+    --env "CODEX_REASONING=${CODEX_REASONING:-high}" \
+    --env "REVIEW_TEAM_MEMBERS=${REVIEW_TEAM_MEMBERS:-}" \
+    --env "REVIEW_TEAM_MEMBER_REASONING=${REVIEW_TEAM_MEMBER_REASONING:-}" \
+    --env "REVIEW_TEAM_SPECIALIST_BUDGET=${REPLAY_SPECIALIST_BUDGET:-1}" \
+    "$name" -- bash -c "$guest_command" _ "$command" "$output" \
+    "${OPENSHELL_AGENT_HARNESS:-codex}" "$REPLAY_TIMEOUT_SECONDS"

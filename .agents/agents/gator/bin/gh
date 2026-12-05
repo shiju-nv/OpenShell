@@ -7,7 +7,17 @@ set -euo pipefail
 
 REAL_GH="${OPENSHELL_REAL_GH:-/usr/bin/gh}"
 GATOR_MARKER='> **gator-agent**'
+GATOR_APP_ID=363243726
 GATOR_PAYLOAD_VERSION="${OPENSHELL_AGENT_PAYLOAD_VERSION:-5}"
+
+if [[ "${OPENSHELL_AGENT_OPTION_GITHUB:-user}" == app && "${1:-}" == pr && "${2:-}" == review ]]; then
+    for argument in "${@:3}"; do
+        if [[ "$argument" == --approve || "$argument" == -a ]]; then
+            echo "openshell-agent: use the Gator approval API request with an explicit reviewed commit_id" >&2
+            exit 23
+        fi
+    done
+fi
 
 if [[ $# -lt 1 || "$1" != "api" ]]; then
     exec "$REAL_GH" "$@"
@@ -16,6 +26,8 @@ fi
 method="GET"
 input_file=""
 body_field=""
+event_field=""
+commit_id_field=""
 endpoint=""
 args=("$@")
 
@@ -50,14 +62,22 @@ for ((i = 1; i < ${#args[@]}; i++)); do
         -f|--field|-F|--raw-field)
             if (( i + 1 < ${#args[@]} )); then
                 field="${args[$((i + 1))]}"
-                if [[ "$field" == body=* ]]; then
-                    body_field="${field#body=}"
-                fi
+                case "$field" in
+                    body=*) body_field="${field#body=}" ;;
+                    event=*) event_field="${field#event=}" ;;
+                    commit_id=*) commit_id_field="${field#commit_id=}" ;;
+                esac
                 consume_next=true
             fi
             ;;
         -fbody=*|--field=body=*|-Fbody=*|--raw-field=body=*)
-            body_field="${arg#*=body=}"
+            body_field="${arg#*body=}"
+            ;;
+        -fevent=*|--field=event=*|-Fevent=*|--raw-field=event=*)
+            event_field="${arg#*event=}"
+            ;;
+        -fcommit_id=*|--field=commit_id=*|-Fcommit_id=*|--raw-field=commit_id=*)
+            commit_id_field="${arg#*commit_id=}"
             ;;
         --*)
             ;;
@@ -68,6 +88,15 @@ for ((i = 1; i < ${#args[@]}; i++)); do
             ;;
     esac
 done
+
+read_field() {
+    local name="$1" fallback="$2"
+    if [[ -n "$input_file" && -f "$input_file" ]]; then
+        jq -r --arg name "$name" '.[$name] // empty' "$input_file" 2>/dev/null || true
+        return
+    fi
+    printf '%s' "$fallback"
+}
 
 read_body() {
     if [[ -n "$input_file" && -f "$input_file" ]]; then
@@ -190,12 +219,21 @@ guard_duplicate_gator_disposition() {
         return 20
     fi
 
-    local existing_comments existing_reviews
-    if ! existing_comments="$($REAL_GH api "repos/$owner/$repo/issues/$number/comments" --paginate --jq '.[] | select(.body | contains("> **gator-agent**")) | .body | @json' 2>/dev/null)"; then
+    local reviewer_id="$GATOR_APP_ID"
+    if [[ "${OPENSHELL_AGENT_OPTION_GITHUB:-user}" == user ]]; then
+        if ! reviewer_id="$("$REAL_GH" api user | jq -er '.id | numbers | select(. > 0)')"; then
+            echo "openshell-agent: blocked gator write because authenticated GitHub user lookup failed" >&2
+            return 21
+        fi
+    fi
+
+    local history_filter existing_comments existing_reviews
+    history_filter='.[] | select(.user.id == '"$reviewer_id"' and ((.body // "") | contains("> **gator-agent**"))) | .body | @json'
+    if ! existing_comments="$("$REAL_GH" api "repos/$owner/$repo/issues/$number/comments" --paginate --jq "$history_filter" 2>/dev/null)"; then
         echo "openshell-agent: blocked gator write because existing comment lookup failed for $owner/$repo#$number" >&2
         return 21
     fi
-    if ! existing_reviews="$($REAL_GH api "repos/$owner/$repo/pulls/$number/reviews" --paginate --jq '.[] | select(.body | contains("> **gator-agent**")) | .body | @json' 2>/dev/null)"; then
+    if ! existing_reviews="$("$REAL_GH" api "repos/$owner/$repo/pulls/$number/reviews" --paginate --jq "$history_filter" 2>/dev/null)"; then
         echo "openshell-agent: blocked gator write because existing review lookup failed for $owner/$repo#$number" >&2
         return 21
     fi
@@ -217,6 +255,144 @@ guard_duplicate_gator_disposition() {
         fi
     fi
 }
+
+guard_gator_approval_review() {
+    local repo="$1" number="$2" commit="$3" maintainer_logins="$4"
+    local ledger
+    ledger="$(review-feedback-ledger --skip-patch-identity "${repo%/*}" "${repo#*/}" "$number")" || return 21
+    if ! jq -e --arg commit "$commit" '.current_head_sha == $commit' <<< "$ledger" >/dev/null; then
+        echo "openshell-agent: the PR head changed during the Gator review lookup" >&2
+        return 23
+    fi
+    if jq -e '.app_has_decisive_review' <<< "$ledger" >/dev/null; then
+        echo "openshell-agent: Gator already submitted a decisive review for this head" >&2
+        return 20
+    fi
+    if ! jq -e '
+        (.review_decision | IN("APPROVED", "REVIEW_REQUIRED")) and
+        all(.threads[]; .is_resolved == true)
+    ' <<< "$ledger" >/dev/null; then
+        echo "openshell-agent: Gator approval requires resolved feedback and no outstanding changes requested" >&2
+        return 23
+    fi
+    # The validated disposition advances to watch-pipeline only when the review
+    # is complete and clear. A maintainer can also clear it without a push.
+    if ! jq -e --arg commit "$commit" --argjson app_id "$GATOR_APP_ID" --argjson maintainers "$maintainer_logins" '
+        def blocker_entries:
+            gsub("\r\n"; "\n") | split("\n")
+            | reduce .[] as $line ({in_blockers: false, entries: []};
+                if ($line | test("^(Blocking findings|Carried findings|Remaining items):[ \\t]*$")) then
+                    .in_blockers = true
+                elif ($line | test("^(Non-blocking suggestions:|Action required:|<details>[ \\t]*$)")) then
+                    .in_blockers = false
+                elif .in_blockers and ($line | test("^[ \\t]*$") | not) then
+                    .entries += [$line]
+                else . end)
+            | [.entries[] | select(test("^- (?:None|No blocking (?:findings|items) remain)\\.?$"; "i") | not)];
+        def maintainer_cleared($threads; $id):
+            [$threads[] | select(.finding_id == $id)]
+            | length == 1 and .[0].is_resolved == true and
+              ((.[0].resolved_by // "" | ascii_downcase) as $resolver |
+               ($maintainers | index($resolver)) != null);
+        .threads as $threads |
+        [.dispositions[] | select(.author_id == $app_id and .head_sha == $commit and .is_code_review
+            and (.kind == "issue_comment" or .state == "COMMENTED"))] | last
+        | (.summary_body // "") as $body
+        | [$body | scan("(?m)^- Next state: ([^\\r\\n]+)\\r?$")[] | gsub("`"; "")] as $next
+        | ($next | IN(["gator:watch-pipeline"], ["gator:approval-needed"], ["gator:merge-ready"])) or
+          ($next == ["gator:in-review"] and
+           ($body | test("(?m)^- Maintainer decision required: `?yes\\b"; "i") | not) and
+           ($body | blocker_entries | length > 0 and all(.[];
+               ([capture("^- `?(?<id>GATOR-[0-9A-Fa-f]{8}-[0-9]{2})\\b").id] | first // null) as $id |
+               $id != null and maintainer_cleared($threads; $id))))
+    ' <<< "$ledger" >/dev/null; then
+        echo "openshell-agent: Gator approval requires a clean App review or verified maintainer clearance on this head" >&2
+        return 23
+    fi
+}
+
+guard_gator_approval_checks() {
+    local repo="$1" number="$2" base_ref="$3"
+    local encoded_ref rules required checks
+    encoded_ref="$(jq -nr --arg ref "$base_ref" '$ref | @uri')" || return 21
+    rules="$("$REAL_GH" api "repos/$repo/rules/branches/$encoded_ref")" || return 21
+    if ! jq -e '
+        type == "array" and
+        any(.[]; .type == "required_status_checks" and
+            any(.parameters.required_status_checks[]?;
+                .context == "OpenShell / Maintainer Approval" and .integration_id == 15368))
+    ' <<< "$rules" >/dev/null; then
+        echo "openshell-agent: the base branch must require OpenShell / Maintainer Approval from GitHub Actions" >&2
+        return 23
+    fi
+    required="$(jq -c '
+        [ .[] | select(.type == "required_status_checks") |
+          .parameters.required_status_checks[].context |
+          select(. != "OpenShell / Maintainer Approval") ] | unique
+    ' <<< "$rules")" || return 21
+    [[ "$required" != "[]" ]] || return 0
+    checks="$("$REAL_GH" pr checks "$number" --repo "$repo" --required --json name,bucket)" || return 21
+    if ! jq -e --argjson required "$required" '
+        . as $checks |
+        all($required[]; . as $name | any($checks[]; .name == $name)) and
+        all($checks[] | select(.name != "OpenShell / Maintainer Approval"); .bucket | IN("pass", "skipping"))
+    ' <<< "$checks" >/dev/null; then
+        echo "openshell-agent: Gator approval requires passing required CI checks other than Maintainer Approval" >&2
+        return 23
+    fi
+}
+
+guard_gator_approval() {
+    local repo="$1" number="$2" body="$3" commit="$4"
+    local pull default_branch base_ref author maintainers maintainer_logins
+    if [[ "${OPENSHELL_AGENT_OPTION_GITHUB:-user}" != app ||
+        "${repo,,}" != ai-openshell/openshell ||
+        "$body" != "$GATOR_MARKER"* ]]; then
+        echo "openshell-agent: Gator approval requires the App identity and a marked review in ai-openshell/openshell" >&2
+        return 23
+    fi
+    pull="$("$REAL_GH" api "repos/$repo/pulls/$number")" || return 21
+    if ! jq -e --arg commit "$commit" '
+        ($commit | test("^[0-9a-f]{40}$")) and
+        .state == "open" and .draft == false and .head.sha == $commit
+    ' <<< "$pull" >/dev/null; then
+        echo "openshell-agent: Gator approval requires the current head of an open, ready PR" >&2
+        return 23
+    fi
+    author="$(jq -er '.user.login' <<< "$pull")" || return 21
+    default_branch="$(jq -er '.base.repo.default_branch' <<< "$pull")" || return 21
+    base_ref="$(jq -er '.base.ref | strings | select(length > 0)' <<< "$pull")" || return 21
+    maintainers="$("$REAL_GH" api -X GET -H 'Accept: application/vnd.github.raw' \
+        "repos/$repo/contents/MAINTAINERS.md" --raw-field "ref=$default_branch")" || return 21
+    maintainer_logins="$(jq -nc --arg roster "$maintainers" '
+        [$roster | scan("\\[@([A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)\\]\\(https://github\\.com/")[] |
+         ascii_downcase] | unique
+    ')" || return 21
+    if ! jq -e --arg author "${author,,}" 'index($author) != null' <<< "$maintainer_logins" >/dev/null; then
+        echo "openshell-agent: Gator approval requires a maintainer-authored PR" >&2
+        return 23
+    fi
+    guard_gator_approval_checks "$repo" "$number" "$base_ref" || return $?
+    guard_gator_approval_review "$repo" "$number" "$commit" "$maintainer_logins" || return $?
+
+    pull="$("$REAL_GH" api "repos/$repo/pulls/$number")" || return 21
+    if ! jq -e --arg commit "$commit" --arg base "$base_ref" '
+        .state == "open" and .draft == false and .head.sha == $commit and .base.ref == $base
+    ' <<< "$pull" >/dev/null; then
+        echo "openshell-agent: the PR changed during Gator approval checks" >&2
+        return 23
+    fi
+}
+
+# gh api defaults to POST when fields are supplied, even without --method.
+if [[ "$endpoint" =~ ^repos/([^/]+/[^/]+)/pulls/([0-9]+)/reviews$ ]]; then
+    review_event="$(read_field event "$event_field")"
+    if [[ "${review_event^^}" == APPROVE ]]; then
+        guard_gator_approval "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}" \
+            "$(read_body)" "$(read_field commit_id "$commit_id_field")"
+        exec "$REAL_GH" "$@"
+    fi
+fi
 
 if [[ "${OPENSHELL_GATOR_ALLOW_SAME_SHA_COMMENT:-}" != "1" && "${method^^}" == "POST" ]]; then
     request_body="$(read_body)"

@@ -31,8 +31,7 @@ e2e_write_podman_gateway_config() {
   local supervisor_image=${12}
   local sandbox_runtime_image=${13}
   local podman_socket=${14}
-  local oidc_mode=${15}
-  local oidc_issuer=${16}
+  local oidc_issuer=${15}
   local configured_with_tls
 
   cp "${root}/deploy/rpm/gateway.toml.default" "${output}"
@@ -73,11 +72,9 @@ e2e_write_podman_gateway_config() {
       printf 'enabled = false\n'
     fi
     e2e_write_gateway_jwt_config "${jwt_dir}" "${gateway_id}"
-    if [ "${oidc_mode}" != "1" ]; then
-      e2e_write_gateway_mtls_auth_config
-      if [ -n "${oidc_issuer}" ]; then
-        e2e_write_gateway_oidc_config "${oidc_issuer}"
-      fi
+    e2e_write_gateway_mtls_auth_config
+    if [ -n "${oidc_issuer}" ]; then
+      e2e_write_gateway_oidc_config "${oidc_issuer}"
     fi
   } >>"${output}"
 }

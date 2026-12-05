@@ -117,18 +117,11 @@ PODMAN_SERVICE_PID=""
 PODMAN_SERVICE_LOG="${WORKDIR}/podman-service.log"
 PODMAN_SOCKET=""
 GPU_MODE="${OPENSHELL_E2E_PODMAN_GPU:-0}"
-OIDC_MODE="${OPENSHELL_E2E_OIDC_GATEWAY:-0}"
-OIDC_ISSUER="${OPENSHELL_E2E_OIDC_ISSUER:-}"
 ADDITIONAL_CA_MODE="${OPENSHELL_E2E_ADDITIONAL_CA:-0}"
 ADDITIONAL_CA_SERVER_PID=""
 ADDITIONAL_CA_SERVER_LOG="${WORKDIR}/additional-ca-server.log"
 ADDITIONAL_CA_DIR="${WORKDIR}/additional-ca"
 ADDITIONAL_CA_PORT=""
-
-if [ "${OIDC_MODE}" = "1" ] && [ -z "${OIDC_ISSUER}" ]; then
-  echo "ERROR: OPENSHELL_E2E_OIDC_ISSUER is required when OPENSHELL_E2E_OIDC_GATEWAY=1" >&2
-  exit 2
-fi
 
 # Isolate CLI/SDK gateway metadata from the developer's real config.
 export XDG_CONFIG_HOME="${WORKDIR}/config"
@@ -572,7 +565,6 @@ e2e_write_podman_gateway_config \
   "${SUPERVISOR_IMAGE}" \
   "${SANDBOX_BOUNDARY_IMAGE}" \
   "${OPENSHELL_PODMAN_SOCKET:-}" \
-  "${OIDC_MODE}" \
   "${OPENSHELL_OIDC_ISSUER:-}"
 if [ "${ADDITIONAL_CA_MODE}" = "1" ]; then
   CONFIG_WITH_ADDITIONAL_CA="${GATEWAY_CONFIG}.additional-ca"
@@ -642,24 +634,8 @@ GATEWAY_ARGS=(
   --enable-websocket-tunnel true
   --db-url "sqlite:${STATE_DIR}/gateway.db?mode=rwc"
   --log-level info
+  --tls-client-ca "${PKI_DIR}/ca.crt"
 )
-
-if [ "${OIDC_MODE}" = "1" ]; then
-  GATEWAY_ARGS+=(
-    --oidc-issuer "${OIDC_ISSUER}"
-    --oidc-audience openshell-cli
-    --oidc-scopes-claim scope
-  )
-  case "${OIDC_ISSUER}" in
-    http://127.*|http://\[::1\]*)
-      GATEWAY_ARGS+=(--oidc-dangerously-allow-insecure-http true)
-      ;;
-  esac
-else
-  GATEWAY_ARGS+=(
-    --tls-client-ca "${PKI_DIR}/ca.crt"
-  )
-fi
 
 e2e_write_gateway_args_file "${GATEWAY_ARGS_FILE}" "${GATEWAY_ARGS[@]}"
 e2e_export_gateway_restart_metadata \
@@ -676,24 +652,19 @@ GATEWAY_PID=$!
 printf '%s\n' "${GATEWAY_PID}" >"${GATEWAY_PID_FILE}"
 
 GATEWAY_NAME="openshell-e2e-podman-${HOST_PORT}"
-if [ "${OIDC_MODE}" = "1" ]; then
-  CLI_GATEWAY_ENDPOINT="https://${CLI_ENDPOINT_HOST}:${HOST_PORT}"
-  export OPENSHELL_E2E_OIDC_GATEWAY_ENDPOINT="${CLI_GATEWAY_ENDPOINT}"
-else
-  CLI_GATEWAY_ENDPOINT="https://${CLI_ENDPOINT_HOST}:${HOST_PORT}"
-  e2e_register_mtls_gateway \
-    "${XDG_CONFIG_HOME}" \
-    "${GATEWAY_NAME}" \
-    "${CLI_GATEWAY_ENDPOINT}" \
-    "${HOST_PORT}" \
-    "${PKI_DIR}" \
-    "${OPENSHELL_OIDC_ISSUER:-}"
-fi
+CLI_GATEWAY_ENDPOINT="https://${CLI_ENDPOINT_HOST}:${HOST_PORT}"
+e2e_register_mtls_gateway \
+  "${XDG_CONFIG_HOME}" \
+  "${GATEWAY_NAME}" \
+  "${CLI_GATEWAY_ENDPOINT}" \
+  "${HOST_PORT}" \
+  "${PKI_DIR}" \
+  "${OPENSHELL_OIDC_ISSUER:-}"
 
 export OPENSHELL_GATEWAY="${GATEWAY_NAME}"
 export OPENSHELL_PROVISION_TIMEOUT="${OPENSHELL_PROVISION_TIMEOUT:-300}"
 
-if [ "${OIDC_MODE}" = "1" ] || [ -n "${OPENSHELL_OIDC_ISSUER:-}" ]; then
+if [ -n "${OPENSHELL_OIDC_ISSUER:-}" ]; then
   export OPENSHELL_E2E_OIDC=1
   export OPENSHELL_E2E_OIDC_SCOPES=1
 fi
@@ -719,22 +690,7 @@ if [ "${elapsed}" -ge "${timeout}" ]; then
   exit 1
 fi
 
-# Seed the example profiles the provider tests rely on. The mTLS lanes already
-# have a registered gateway identity; the OIDC lanes deliberately skip
-# registration and have no token yet, so establish an administrator session
-# first rather than importing unauthenticated.
-if [ "${OIDC_MODE}" = "1" ]; then
-  e2e_register_oidc_admin_session \
-    "${XDG_CONFIG_HOME}" \
-    "${GATEWAY_NAME}" \
-    "${CLI_GATEWAY_ENDPOINT}" \
-    "${HOST_PORT}" \
-    "${OIDC_ISSUER}" \
-    "${OPENSHELL_E2E_OIDC_USERNAME:-admin@test}" \
-    "${OPENSHELL_E2E_OIDC_PASSWORD:-admin}" \
-    "${PKI_DIR}" \
-    "${CLI_BIN}" || exit 1
-fi
+# Seed the example profiles the provider tests rely on.
 e2e_import_example_provider_profiles "${CLI_BIN}" "${ROOT}" || exit 1
 
 echo "Running e2e command against ${CLI_GATEWAY_ENDPOINT}: $*"

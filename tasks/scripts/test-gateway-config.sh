@@ -44,12 +44,12 @@ e2e_write_podman_gateway_config \
   "${WORK}/podman.toml" "${ROOT}" "${WORK}/pki" "${WORK}/jwt" \
   test-gateway 0 "${WORK}/driver.sock" test-network 18181 \
   workload:test 15 supervisor:test sandbox:test \
-  "${WORK}/podman.sock" 0 ""
+  "${WORK}/podman.sock" ""
 e2e_write_podman_gateway_config \
   "${WORK}/podman-external.toml" "${ROOT}" "${WORK}/pki" "${WORK}/jwt" \
   test-gateway 1 "${WORK}/driver.sock" test-network 18181 \
   workload:test 15 supervisor:test sandbox:test \
-  "${WORK}/podman.sock" 0 ""
+  "${WORK}/podman.sock" ""
 
 printf '%s\n' \
   'import sys, tomllib' \

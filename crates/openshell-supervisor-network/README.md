@@ -113,6 +113,8 @@ Later WebSocket frames do not reuse the handshake receipt. Terminal errors carry
 and policy-reload cancellation records the active request before dropping it.
 Idle connection closures have no HTTP receipt.
 The request span ends after its owned stages, not when response headers are logged.
+Credential stages finish with a `CredentialPreparation` built from what the
+rewriter reports it substituted.
 The `openshell.upstream.send` stage measures request writes and flush; response
 handling is measured separately. Handled middleware failures remain stage errors
 even when the local rejection response is delivered successfully. Receipt
