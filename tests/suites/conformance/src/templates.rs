@@ -50,9 +50,12 @@ async fn create_template(
         .await
 }
 
-/// A template stores its labels, environment and resources, is listed, and a
-/// sandbox created from it runs with its environment and records which
-/// template it came from.
+/// A template stores its labels, environment and resources and is listed. A
+/// sandbox created from a template runs with its environment and records
+/// which template it came from. That sandbox comes from a second template
+/// without CPU or memory limits: for a driver that negotiates the resource
+/// contract, the gateway refuses a limit the driver does not report as
+/// enforced, so a launch with limits is not behavior that every driver has.
 #[testkit::test]
 async fn sandbox_from_template_uses_its_workload(cx: &mut Context) -> testkit::Result {
     let template_name = cx.name("tp");
@@ -106,13 +109,22 @@ async fn sandbox_from_template_uses_its_workload(cx: &mut Context) -> testkit::R
         "template list does not include {template_name}"
     );
 
+    // The same workload without the limits, so the launch passes on a driver
+    // that enforces none.
+    let launch_template = cx.name("tl");
+    let launch_workload = SandboxWorkloadConfig {
+        resources: None,
+        ..workload.clone()
+    };
+    create_template(cx, &launch_template, labels, launch_workload).await?;
+
     // `SandboxBuilder` can't create from a template, so name, track and adopt by hand.
     let sandbox_name = cx.name("ts");
     cx.track(&sandbox_name);
     cx.client()
         .create_sandbox_from_template(SandboxTemplateCreateSpec {
             name: Some(sandbox_name.clone()),
-            template_name: template_name.clone(),
+            template_name: launch_template.clone(),
             command: vec!["sleep".to_string(), "infinity".to_string()],
             ..SandboxTemplateCreateSpec::default()
         })
@@ -121,8 +133,8 @@ async fn sandbox_from_template_uses_its_workload(cx: &mut Context) -> testkit::R
     let ready = sandbox.wait_ready().await?;
     let provenance = ready.created_from_workload_template.as_ref();
     testkit::ensure!(
-        provenance.is_some_and(|p| p.name == template_name),
-        "sandbox {sandbox_name} records template {provenance:?}; expected {template_name:?}"
+        provenance.is_some_and(|p| p.name == launch_template),
+        "sandbox {sandbox_name} records template {provenance:?}; expected {launch_template:?}"
     );
 
     sandbox
