@@ -301,7 +301,29 @@ test_missing_runtime_task_fails_closed() {
     printf 'ok - missing runtime task fails closed\n'
 }
 
+test_renders_runtime_options() {
+    local tmp
+    tmp="$(mktemp -d)"
+    make_payload "$tmp/payload" '
+cat "$1" > "${OPENSHELL_AGENT_TEST_STATE}.prompt"
+printf "%s\n" "OPENSHELL_AGENT_RESULT {\"status\":\"complete\",\"reason\":\"done\"}"
+'
+    printf '%s\n' 'Reviewer: {{OPTION_REVIEWER}}' '{{USER_PROMPT}}' > "$tmp/payload/agent-prompt.md"
+    OPENSHELL_AGENT_OPTION_REVIEWER=team OPENSHELL_AGENT_TASK=task \
+        OPENSHELL_AGENT_TEST_STATE="$tmp/state" run_supervisor "$tmp/payload" once "$tmp/output" ||
+        fail "runtime option prompt failed"
+    assert_contains "$tmp/state.prompt" 'Reviewer: team'
+    # A template that uses an option the launcher did not pass fails closed.
+    if OPENSHELL_AGENT_TASK=task OPENSHELL_AGENT_TEST_STATE="$tmp/missing" \
+        run_supervisor "$tmp/payload" once "$tmp/output"; then
+        fail "missing runtime option accepted"
+    fi
+    assert_contains "$tmp/output" 'Missing or unsupported runtime prompt variable: OPTION_REVIEWER'
+    printf 'ok - runtime options render into the prompt and fail closed when missing\n'
+}
+
 test_once_requires_sentinel
+test_renders_runtime_options
 test_watch_retries_missing_sentinel_until_complete
 test_watch_retries_invalid_status_until_complete
 test_watch_retries_malformed_terminal_json_until_complete

@@ -123,7 +123,15 @@ JSON output for scripting:
 gh run list --json databaseId,status,headBranch,url --jq '.[] | {id: .databaseId, status: .status, branch: .headBranch, url: .url}'
 ```
 
+## E2E and dev release concurrency
+
+`Release Dev` finishes its active run and replaces pending runs when new commits arrive. Other callers retain E2E cancellation. Inspect job annotations for cancellation reasons.
+
 ## View Job Logs
+
+For Branch Checks `Reviewer Roster` failures, the log lists non-collaborators in
+`REVIEWERS.md`. Remove those entries or arrange repository access before rerunning.
+Lookup errors fail the check rather than treating missing results as eligibility.
 
 For Kubernetes app-listener E2E failures during kind setup, inspect the uploaded
 `results/app-listener/cni-setup/` evidence. It includes node and Calico pod

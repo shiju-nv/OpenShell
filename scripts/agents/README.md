@@ -5,6 +5,9 @@ manifest plus prompt assets that the shared launcher turns into an OpenShell
 sandbox run. Agents do not own harness implementations. Harness-specific setup
 and execution live in `runtime/harnesses/<name>/`.
 
+Agent-specific bundles live in `.agents/agents/<name>/`; see the
+[agent layout](../../.agents/agents/README.md).
+
 ## Directory Layout
 
 ```text
@@ -44,8 +47,11 @@ sections:
 - `sandbox`: default sandbox name prefix, gateway, and source image or Dockerfile.
 - `harness`: default harness and per-harness settings such as model and
   reasoning effort.
-- `runtime`: in-sandbox run mode (`once` or `watch`), watch poll interval, and
-  transient failure logging threshold.
+- `runtime`: in-sandbox run mode (`once` or `watch`), watch poll interval,
+  transient failure logging threshold, and `options`: named runtime choices
+  with a `default` and allowed `values`, a `min_integer` for a numeric range,
+  or both. Select one at launch with
+  `--option NAME=VALUE`; the prompt reads it as `{{OPTION_<NAME>}}`.
 - `profile_paths`: ordered directories to scan for provider profile YAML files.
 - `settings`: sandbox-scoped settings to apply after the sandbox is created.
 - `providers`: provider instances to create or update, credential sources, and
@@ -76,9 +82,11 @@ Manifest paths support these prefixes:
 6. Optionally copy a host Codex binary into the shared Codex runtime path when
    `--codex-bin` is supplied.
 7. Copy manifest-declared skills and subagents into the payload.
-8. Render the prompt template with runtime values such as `{{HARNESS}}`,
+8. Render the prompt template with manifest-declared subagent variables such
+   as `{{REVIEWER_COMMAND}}`. Runtime values such as `{{HARNESS}}`,
    `{{RUN_MODE}}`, `{{POLL_INTERVAL_SECONDS}}`, `{{USER_PROMPT}}`, and
-   manifest-declared subagent variables such as `{{REVIEWER_COMMAND}}`.
+   `{{OPTION_<NAME>}}` stay in the template; the in-sandbox supervisor fills
+   them from the launch environment.
 9. Query the gateway's compute driver, then build a temporary image context
    with its Docker or Podman image store. The image bakes the rendered payload
    into `/etc/openshell/agent-payload`.
@@ -89,7 +97,7 @@ Manifest paths support these prefixes:
      manifest values.
 13. Create or update each provider instance and attach every selected provider
      to the sandbox.
-14. Configure and rotate refresh-backed provider credentials when declared by
+14. Reuse or initialize refresh-backed provider credentials when declared by
      the manifest.
 15. Run `openshell sandbox create` from the resulting image reference, with the
     runtime entrypoint persisted as the detached canonical main process.
@@ -159,13 +167,12 @@ as each cycle can reconcile from that state.
 Use `--once` or `--watch` to override the manifest default. Use
 `--poll-interval <seconds>` to override the watch sleep interval.
 
-Refresh-backed providers are bootstrapped from manifest credential sources when
-no gateway refresh state exists. Later launches preserve gateway-owned refresh
-material and request a credential rotation first. If that rotation fails, the
-launcher treats the host credential source as a repair source, replaces the
-gateway refresh material, and retries rotation once. Use `--reset-refresh` to
-skip the preserve-first path and intentionally replace gateway refresh material
-from the host credential source before rotating.
+Refresh-backed providers are bootstrapped and rotated from manifest credential
+sources when no gateway refresh state exists. Later launches reuse gateway-owned
+refresh material. An App launch retries an incomplete or transiently failed
+mint before it starts the sandbox. For Codex, use `--reset-refresh` to replace
+gateway refresh material from host auth. For an App key replacement, launch
+with a new `--github-provider` name so the existing provider stays active.
 
 Long-lived harnesses must not persist revision-scoped provider placeholders such
 as `openshell:resolve:env:v123_TOKEN` into files they reuse across refreshes.
@@ -185,7 +192,9 @@ bash /etc/openshell/agent-payload/runtime/subagent.sh <subagent-id> < task.md
 
 The shared subagent dispatcher forwards the task to the active harness adapter.
 For Codex, this runs a separate bounded `codex exec` invocation using the same
-model and reasoning defaults as the parent harness.
+model and reasoning defaults as the parent harness. Set
+`OPENSHELL_SUBAGENT_REASONING` (for example `high`) to override the reasoning
+effort for one subagent call; adapters map it to their harness setting.
 
 ## Providers
 
@@ -193,6 +202,18 @@ Listing a provider in `agent.yaml` means the provider is attached to the sandbox
 Provider profiles describe credential shape, endpoint policy, discovery metadata,
 and refresh metadata. The launcher only creates provider instances and supplies
 runtime credential values.
+
+A provider with `option: {NAME: VALUE}` is attached only when that runtime
+option has that value, so a launch option can choose between providers.
+
+Each credential or refresh material has a `source`: `value`, `host_command`,
+`file_json` (a JSON field from a host file), or `file` (a whole host file). A
+`file` or `file_json` source can take its path from the host environment with
+`path_env`; the launch fails when that variable is unset. Use
+`credential_mode: runtime` for a provider whose only credential comes from
+gateway refresh, such as a GitHub App installation token. The launcher passes
+secret refresh material to the CLI through its environment, not its command
+line.
 
 `profile_paths` are ordered. The first profile file with the requested `id` wins.
 If the same directory contains duplicate profile IDs, the launcher fails. If a

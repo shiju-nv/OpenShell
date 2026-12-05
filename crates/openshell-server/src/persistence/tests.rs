@@ -10,6 +10,84 @@ use openshell_core::proto::{ObjectForTest, Sandbox, SandboxPolicy, SandboxSpec};
 use prost::Message;
 use std::collections::HashMap as StdHashMap;
 
+async fn object_stamps_are_batched_and_scoped(store: &Store) {
+    let names: Vec<_> = (0..=super::OBJECT_STAMPS_BATCH_SIZE)
+        .map(|index| format!("route-{index}"))
+        .collect();
+    for name in &names {
+        store
+            .put("watched", name, name, "workspace-a", b"payload", None)
+            .await
+            .unwrap();
+    }
+    store
+        .put(
+            "watched",
+            "other-workspace",
+            &names[0],
+            "workspace-b",
+            b"payload",
+            None,
+        )
+        .await
+        .unwrap();
+    store
+        .put(
+            "other-type",
+            "other-type-id",
+            &names[0],
+            "workspace-a",
+            b"payload",
+            None,
+        )
+        .await
+        .unwrap();
+    store
+        .put_if(
+            "watched",
+            &names[0],
+            &names[0],
+            "workspace-a",
+            b"updated",
+            None,
+            super::WriteCondition::Unconditional,
+        )
+        .await
+        .unwrap();
+    let mut requested = names.clone();
+    requested.extend(["missing".into(), "' OR 1=1 --".into(), names[0].clone()]);
+    let stamps = store
+        .object_stamps("watched", "workspace-a", &requested)
+        .await
+        .unwrap();
+    assert_eq!(stamps.len(), names.len());
+    assert_eq!(stamps[&names[0]].id, names[0]);
+    assert_eq!(stamps[&names[0]].resource_version, 2);
+    assert_eq!(stamps[names.last().unwrap()].resource_version, 1);
+    assert!(
+        store
+            .object_stamps("watched", "workspace-a", &[])
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn sqlite_object_stamps_are_batched_and_scoped() {
+    object_stamps_are_batched_and_scoped(&test_store().await).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database in OPENSHELL_TEST_POSTGRES_URL; run mise run test:rust:postgres"]
+async fn postgres_object_stamps_are_batched_and_scoped() {
+    let schema = super::test_postgres::TestSchema::create("object_stamps").await;
+    let store = schema.connect_store().await;
+    object_stamps_are_batched_and_scoped(&store).await;
+    store.close().await;
+    schema.drop_schema().await;
+}
+
 /// A failed store call must be visible as a failure in the trace, not as a
 /// span that merely happened to return nothing.
 #[tokio::test]
@@ -315,9 +393,10 @@ async fn in_memory_sqlite_pins_the_pool_to_one_connection() {
     assert_eq!(store.max_connections(), 1);
 }
 
-/// The SSH identity lock keeps one data connection while it queries the
-/// pool, so a single-connection `PostgreSQL` pool is refused at startup. The
-/// check runs before any connection opens, so nothing listens on the URL.
+/// On `PostgreSQL`, an SSH identity or provider-refresh lock holder keeps one
+/// data connection for its lock and queries the pool on another, so a
+/// single-connection pool is refused at startup.
+/// The check runs before any connection opens, so nothing listens on the URL.
 #[tokio::test]
 async fn postgres_rejects_a_single_connection_data_pool_before_connecting() {
     for url in [
@@ -337,8 +416,8 @@ async fn postgres_rejects_a_single_connection_data_pool_before_connecting() {
     }
 }
 
-/// `SQLite` takes the SSH identity lock without a pool connection, so one
-/// connection is enough there, on disk and in memory.
+/// `SQLite` takes the SSH identity and provider-refresh locks without a pool
+/// connection, so one connection is enough there, on disk and in memory.
 #[tokio::test]
 async fn sqlite_accepts_a_single_connection_data_pool() {
     let tmp = tempfile::tempdir().expect("tempdir");
@@ -880,6 +959,40 @@ async fn delete_many_is_bounded_idempotent_and_type_scoped() {
     assert_eq!(store.delete_many("sandbox", &ids).await.unwrap(), 0);
     assert_eq!(store.delete_many("sandbox", &[]).await.unwrap(), 0);
     assert!(store.get("provider", "other-type").await.unwrap().is_some());
+}
+
+#[tokio::test]
+async fn existing_ids_spans_batches_and_is_type_scoped() {
+    let store = test_store().await;
+    let mut ids: Vec<String> = (0..=super::EXISTING_IDS_BATCH_SIZE)
+        .map(|idx| format!("missing-{idx}"))
+        .collect();
+    for id in ["sandbox-first", "sandbox-last"] {
+        store
+            .put("sandbox", id, id, "default", b"payload", None)
+            .await
+            .unwrap();
+    }
+    store
+        .put(
+            "provider",
+            "other-type",
+            "other-type",
+            "default",
+            b"payload",
+            None,
+        )
+        .await
+        .unwrap();
+    ids.insert(0, "sandbox-first".to_string());
+    ids.extend(["other-type".to_string(), "sandbox-last".to_string()]);
+
+    let existing = store.existing_ids("sandbox", &ids).await.unwrap();
+    assert_eq!(
+        existing,
+        std::collections::HashSet::from(["sandbox-first".to_string(), "sandbox-last".to_string()])
+    );
+    assert!(store.existing_ids("sandbox", &[]).await.unwrap().is_empty());
 }
 
 #[tokio::test]

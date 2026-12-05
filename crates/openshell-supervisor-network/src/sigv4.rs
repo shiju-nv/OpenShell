@@ -2,13 +2,25 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use aws_credential_types::Credentials;
+use aws_sigv4::SigningOutput;
 use aws_sigv4::http_request::{
-    PayloadChecksumKind, SignableBody, SignableRequest, SigningSettings, sign,
+    PayloadChecksumKind, PercentEncodingMode, SignableBody, SignableRequest, SigningInstructions,
+    SigningSettings, UriPathNormalizationMode, sign,
 };
 use aws_sigv4::sign::v4;
 use aws_smithy_runtime_api::client::identity::Identity;
 use miette::{Result, miette};
 use std::time::SystemTime;
+
+/// Keep AWS signer diagnostics out of supervisor log sinks: the canonical
+/// request can contain the raw session token added during signing.
+fn sign_without_tracing<'a>(
+    request: SignableRequest<'a>,
+    params: &'a aws_sigv4::http_request::SigningParams<'a>,
+) -> std::result::Result<SigningOutput<SigningInstructions>, aws_sigv4::http_request::SigningError>
+{
+    tracing::dispatcher::with_default(&tracing::Dispatch::none(), || sign(request, params))
+}
 
 /// AWS regions contain a hyphen followed by a digit (e.g., `us-east-1`).
 /// Service names like `s3` or `bedrock-runtime` do not.
@@ -201,6 +213,13 @@ fn parse_request_parts(header_str: &str) -> RequestParts<'_> {
     }
 }
 
+/// S3 signs the URI path exactly as sent: single-encoded and not
+/// normalized. Every other service signs it double-encoded and normalized,
+/// which is the `aws-sigv4` default. The AWS SDKs apply the same split.
+fn signs_path_as_sent(service: &str) -> bool {
+    matches!(service, "s3" | "s3-object-lambda" | "s3-outposts")
+}
+
 fn build_signing_params<'a>(
     identity: &'a Identity,
     region: &'a str,
@@ -208,6 +227,10 @@ fn build_signing_params<'a>(
 ) -> Result<aws_sigv4::http_request::SigningParams<'a>> {
     let mut settings = SigningSettings::default();
     settings.payload_checksum_kind = PayloadChecksumKind::XAmzSha256;
+    if signs_path_as_sent(service) {
+        settings.percent_encoding_mode = PercentEncodingMode::Single;
+        settings.uri_path_normalization_mode = UriPathNormalizationMode::Disabled;
+    }
 
     Ok(v4::SigningParams::builder()
         .identity(identity)
@@ -233,7 +256,7 @@ fn build_identity(access_key: &str, secret_key: &str, session_token: Option<&str
 
 fn rebuild_request(
     parts: &RequestParts<'_>,
-    instructions: &aws_sigv4::http_request::SigningInstructions,
+    instructions: &SigningInstructions,
     body: &[u8],
 ) -> Vec<u8> {
     let mut output = Vec::with_capacity(256 + body.len());
@@ -297,7 +320,7 @@ pub fn apply_sigv4_to_request(
     )
     .map_err(|e| miette!("SigV4 signable request: {e}"))?;
 
-    let (instructions, _signature) = sign(signable_request, &signing_params)
+    let (instructions, _signature) = sign_without_tracing(signable_request, &signing_params)
         .map_err(|e| miette!("SigV4 signing failed: {e}"))?
         .into_parts();
 
@@ -364,7 +387,7 @@ pub fn apply_sigv4_headers_only_with_body(
     )
     .map_err(|e| miette!("SigV4 signable request: {e}"))?;
 
-    let (instructions, _signature) = sign(signable_request, &signing_params)
+    let (instructions, _signature) = sign_without_tracing(signable_request, &signing_params)
         .map_err(|e| miette!("SigV4 signing failed: {e}"))?
         .into_parts();
 
@@ -374,6 +397,55 @@ pub fn apply_sigv4_headers_only_with_body(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn signing_does_not_emit_the_canonical_request_to_tracing() {
+        let log = tempfile::NamedTempFile::new().unwrap();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::TRACE)
+            .with_ansi(false)
+            .with_writer(log.reopen().unwrap())
+            .finish();
+        let session_token = "SYNTHETIC_SIGV4_SESSION_TOKEN";
+        let raw = b"GET /bucket/key HTTP/1.1\r\nHost: s3.us-east-1.amazonaws.com\r\n\r\n";
+
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::trace!(target: "test_capture", "before signing");
+            apply_sigv4_to_request(
+                raw,
+                "s3.us-east-1.amazonaws.com",
+                "us-east-1",
+                "s3",
+                "ASIATEST",
+                "synthetic-secret",
+                Some(session_token),
+            )
+            .unwrap();
+            for body in [
+                SignableBody::UnsignedPayload,
+                SignableBody::StreamingUnsignedPayloadTrailer,
+            ] {
+                apply_sigv4_headers_only_with_body(
+                    raw,
+                    "s3.us-east-1.amazonaws.com",
+                    "us-east-1",
+                    "s3",
+                    "ASIATEST",
+                    "synthetic-secret",
+                    Some(session_token),
+                    body,
+                )
+                .unwrap();
+            }
+            tracing::trace!(target: "test_capture", "after signing");
+        });
+
+        let events = std::fs::read_to_string(log.path()).unwrap();
+        assert!(events.contains("before signing"));
+        assert!(events.contains("after signing"));
+        assert!(!events.contains("aws_sigv4"));
+        assert!(!events.contains(session_token));
+    }
 
     #[test]
     fn extract_region_from_hostname() {
@@ -520,6 +592,135 @@ mod tests {
         assert!(result_str.contains("authorization: AWS4-HMAC-SHA256 Credential=AKIATEST/"));
         assert!(!result_str.contains("old-invalid-sig"));
         assert!(!result_str.contains("old-date"));
+    }
+
+    /// Parse an `x-amz-date` value (`YYYYMMDDTHHMMSSZ`) into a `SystemTime`.
+    fn parse_amz_date(value: &str) -> SystemTime {
+        let field = |range: std::ops::Range<usize>| -> i64 { value[range].parse().unwrap() };
+        let (year, month, day) = (field(0..4), field(4..6), field(6..8));
+        let (hour, minute, second) = (field(9..11), field(11..13), field(13..15));
+        // Days from the civil date (proleptic Gregorian), per H. Hinnant.
+        let year = if month <= 2 { year - 1 } else { year };
+        let era = year.div_euclid(400);
+        let year_of_era = year - era * 400;
+        let day_of_year = (153 * ((month + 9) % 12) + 2) / 5 + day - 1;
+        let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+        let days = era * 146_097 + day_of_era - 719_468;
+        let seconds = days * 86_400 + hour * 3_600 + minute * 60 + second;
+        SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(u64::try_from(seconds).unwrap())
+    }
+
+    fn header_value<'a>(request: &'a str, name: &str) -> &'a str {
+        request
+            .split("\r\n")
+            .find_map(|line| line.strip_prefix(name)?.strip_prefix(": "))
+            .unwrap_or_else(|| panic!("{name} header missing from {request:?}"))
+    }
+
+    /// The `authorization` header an AWS SDK computes for a body-less `GET`
+    /// carrying only a `Host` header, with the URI encoding settings the SDK
+    /// uses for `service`, at `time`.
+    fn sdk_authorization(
+        path: &str,
+        host: &str,
+        region: &str,
+        service: &str,
+        time: SystemTime,
+        percent_encoding_mode: PercentEncodingMode,
+        uri_path_normalization_mode: UriPathNormalizationMode,
+    ) -> String {
+        let identity = build_identity(
+            "AKIAIOSFODNN7EXAMPLE",
+            "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+            None,
+        );
+        let mut settings = SigningSettings::default();
+        settings.payload_checksum_kind = PayloadChecksumKind::XAmzSha256;
+        settings.percent_encoding_mode = percent_encoding_mode;
+        settings.uri_path_normalization_mode = uri_path_normalization_mode;
+        let params: aws_sigv4::http_request::SigningParams<'_> = v4::SigningParams::builder()
+            .identity(&identity)
+            .region(region)
+            .name(service)
+            .time(time)
+            .settings(settings)
+            .build()
+            .unwrap()
+            .into();
+        let uri = format!("https://{host}{path}");
+        let request = SignableRequest::new(
+            "GET",
+            &uri,
+            [("host", host)].into_iter(),
+            SignableBody::Bytes(&[]),
+        )
+        .unwrap();
+        let (instructions, _) = sign(request, &params).unwrap().into_parts();
+        instructions
+            .headers()
+            .find(|(name, _)| *name == "authorization")
+            .map(|(_, value)| value.to_string())
+            .expect("authorization header")
+    }
+
+    fn supervisor_signed(path: &str, host: &str, region: &str, service: &str) -> String {
+        let raw = format!("GET {path} HTTP/1.1\r\nHost: {host}\r\n\r\n");
+        let signed = apply_sigv4_to_request(
+            raw.as_bytes(),
+            host,
+            region,
+            service,
+            "AKIAIOSFODNN7EXAMPLE",
+            "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+            None,
+        )
+        .unwrap();
+        String::from_utf8(signed).unwrap()
+    }
+
+    #[test]
+    fn s3_requests_sign_the_path_without_double_encoding() {
+        // S3 signs the URI path as sent: single-encoded and not normalized.
+        // Double-encoding turns an object key's `%2F` or `%20` into `%252F`
+        // or `%2520` in the canonical request, and S3 rejects the signature.
+        let host = "my-bucket.s3.eu-west-2.amazonaws.com";
+        for path in ["/folder%2Freport%20final.csv", "/a%3Ab%2Bc%3Dd.txt"] {
+            let signed = supervisor_signed(path, host, "eu-west-2", "s3");
+            let time = parse_amz_date(header_value(&signed, "x-amz-date"));
+            assert_eq!(
+                header_value(&signed, "authorization"),
+                sdk_authorization(
+                    path,
+                    host,
+                    "eu-west-2",
+                    "s3",
+                    time,
+                    PercentEncodingMode::Single,
+                    UriPathNormalizationMode::Disabled,
+                ),
+                "S3 signature for {path}"
+            );
+        }
+    }
+
+    #[test]
+    fn non_s3_requests_keep_double_encoding() {
+        let host = "eks.eu-west-2.amazonaws.com";
+        let path = "/tags/arn%3Aaws%3Aeks%3Aeu-west-2%3A123456789012%3Acluster%2Fdemo";
+        let signed = supervisor_signed(path, host, "eu-west-2", "eks");
+        let time = parse_amz_date(header_value(&signed, "x-amz-date"));
+        assert_eq!(
+            header_value(&signed, "authorization"),
+            sdk_authorization(
+                path,
+                host,
+                "eu-west-2",
+                "eks",
+                time,
+                PercentEncodingMode::Double,
+                UriPathNormalizationMode::Enabled,
+            )
+        );
     }
 
     #[test]

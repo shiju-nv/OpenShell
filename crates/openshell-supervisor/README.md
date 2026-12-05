@@ -57,7 +57,13 @@ loads the launch configuration from its arguments and environment and prepares
 push and the OCSF JSON settings with its logging layers, so renewal by either
 gateway client keeps both current. `run_sandbox_with_backend` sets the
 process-wide OCSF context, binds the readiness socket and port to instance
-readiness, and stops the instance on SIGTERM or SIGINT.
+readiness, and stops the instance on SIGTERM or SIGINT. Stopping gives the
+workload 5 seconds to exit after TERM, and the instance stops, including its
+exit report and trace flush, within 8 seconds. Telemetry exporters shut down
+after that and are not covered by this bound. A boundary connection lost while
+the process stops is not recovered; the workload's exit status is reported
+when the boundary returned it, otherwise the workload is reported as
+terminated.
 
 `sandbox_instance_host::SandboxInstanceHost` runs several sandbox instances in
 one process. Each instance gets its own Tokio runtime; every thread of that
@@ -73,8 +79,9 @@ is a single path component, then, under the registry lock, accepts the same
 launch fingerprint for an occupied key again, rejects a different one, and
 rejects any admission while the key is being removed. A new instance gets an
 empty private directory under the host root, and `sandbox_instance_launch`
-prepares its bindings and body there. A failed admission leaves no entry and
-no files.
+prepares its bindings and body there. A failed admission retains no entry;
+its directory is deleted on a best-effort basis, and the next admission of the
+key must delete any stale files before reusing it.
 
 Removing an instance stops its workload, shuts down only its runtime, which
 drops its runtime route, and revokes its gateway credentials; only then is its
@@ -118,6 +125,8 @@ reported only after `StartAgent` succeeds. No retention state or policy is carri
 in the shared supervisor bootstrap metadata.
 
 ## Console logging
+
+Dedicated warm supervisors log the claim wait and registration retries to stderr and optional log files before assignment. Sandbox log push and OTLP export start after the claim supplies the sandbox identity and credentials. Pre-claim diagnostics are not replayed into sandbox logs.
 
 Diagnostics and OCSF shorthand share a bounded, nonblocking stderr writer. With `ocsf_json_enabled=true`, the same writer also receives timestamped `OCSF-JSON` records. Each formatter submits a complete line in one write so concurrent producers cannot interleave records in the queue. The 1,024-line queue drops new lines when full rather than waiting for stderr.
 
@@ -252,15 +261,19 @@ control listener: it dials the gateway and receives its assignments from it.
   deferred, reported as starting, and retried at the heartbeat cadence. The
   host follows the gateway's heartbeat interval, offers each instance's
   runtime the recovery deadline of the latest snapshot
-  (`recovery_timeout_secs`) when it attaches, feeds the route directory to the
-  runtime router for redirects, and on SIGTERM announces that it is
+  (`recovery_timeout_secs`) when it attaches, redirects a runtime that reaches
+  it for a route it does not own to the owner the gateway names
+  (`RouteLookup`), and on SIGTERM announces that it is
   leaving, waits up to 40 seconds for the gateway to move its instances, and
   relinquishes what remains.
 
-Sandbox instances get no upstream proxy, extra CA bundle, or provider workload identity:
-the Kubernetes driver refuses the topology when an upstream proxy or provider
-SPIFFE identity is configured, so a workload never silently loses them. The
-host also initializes no OTLP trace or OCSF exporters, because one process
+Sandbox instances get no upstream proxy or extra CA bundle: the Kubernetes driver
+refuses the topology when an upstream proxy is configured, so a workload never
+silently loses it. The process's own SPIFFE identity never stands in for a
+sandbox. Shared sandbox instances obtain final provider access tokens through the gateway's
+`GetSandboxProviderAccessToken` RPC. They hold no SPIRE socket, SVID, or
+intermediate token. The gateway owns identity authorization, acquisition,
+exchange, and caching. The host also initializes no OTLP trace or OCSF exporters, because one process
 cannot export each instance's records with that instance's collector headers and
 identity. Its console logs and each instance's gateway log push remain, and the
 Kubernetes driver warns at startup when the gateway configures supervisor
@@ -284,9 +297,16 @@ With the listener enabled, both polling and push maintenance cap their sleep at
 five seconds, even if the configured polling interval is longer. Failed polls
 do not renew routes. Ending the configuration loop suspends routes.
 
+Rejected route installations emit an OCSF configuration-change failure with
+the reason, configuration revision, and sandbox/workspace identity when available.
+Identical rejections are logged once per configuration instance/revision and
+reason until installation succeeds. Normal shutdown does not emit a rejection.
+
 `OPENSHELL_APP_LISTENER_ENABLED=true` explicitly enables the process listener.
-`OPENSHELL_APP_LISTEN_ADDRESS`, `OPENSHELL_APP_SERVICE_DOMAIN`,
-`OPENSHELL_APP_TLS_CERT`, and `OPENSHELL_APP_TLS_KEY` are then required. Hosted
+`OPENSHELL_APP_LISTEN_ADDRESS`, `OPENSHELL_APP_BASE_URL`,
+`OPENSHELL_APP_TLS_CERT`, and `OPENSHELL_APP_TLS_KEY` are then required. The domain
+is derived from the HTTPS base URL; its public port does not change the listen
+address. Hosted
 instances receive the process router explicitly and never read another
 instance's configuration from process environment. TLS configuration uses
 `openshell-crypto`; certificates are read at process startup. Restart the
@@ -295,7 +315,8 @@ supervisor to reload application certificates.
 This path uses application or trusted-edge authentication independently from
 gateway authentication. It validates Host against SNI, preserves public
 Host/Origin and application cookies, strips gateway/edge identity material, and
-retains service-specific bearer passthrough. Hop-by-hop headers are removed from
+retains service-specific bearer passthrough. Reserved gateway authentication cookies
+are removed from both requests and responses. Hop-by-hop headers are removed from
 requests and responses, preserving successful WebSocket upgrades. An application
 closing its upstream HTTP connection does not close the client connection.
 It has no discovery API or public
@@ -326,3 +347,9 @@ seconds from issuance, independently of configuration freshness. Expiry closes
 streams; later renewal cannot revive them. Takeover preserves the workload and
 public hostname while replacing the app endpoint. Clients reconnect after an
 interruption; sockets are not migrated.
+
+The gateway supplies a canonical `application_hostname` with each installed
+service route. The listener dispatches exact hashed or readable SNI names to
+the correct sandbox instance, validates HTTP Host against SNI, and fences old
+streams when a hostname changes. Readable aliases remain accepted during
+migration; an older gateway omitting the field retains readable routing.

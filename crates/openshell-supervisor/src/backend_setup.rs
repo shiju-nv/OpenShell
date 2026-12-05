@@ -38,6 +38,7 @@ pub struct BackendServices {
     pub ca_file_paths: Arc<Mutex<Option<(PathBuf, PathBuf)>>>,
     pub provider_credentials: ProviderCredentialState,
     pub sandbox_bearer: SessionBearerTokenSlot,
+    pub attach_request_timeout: std::time::Duration,
     /// Gateway-granted authority to replace the generation's current owner.
     pub takeover: Option<openshell_sandbox_backend::BoundaryTakeover>,
     /// Recovery deadline (seconds) offered to the runtime at every attach.
@@ -75,6 +76,7 @@ pub trait PreparedBackend: Send + Sync {
     async fn discover_policy(
         &self,
         bearer: SessionBearerTokenSlot,
+        attach_request_timeout: std::time::Duration,
     ) -> std::result::Result<(Option<String>, bool), BackendError>;
 
     /// Consume prepared launch data and retain the supervisor's live handles.
@@ -159,9 +161,10 @@ impl SelectedBackend {
     pub async fn discover_policy(
         &self,
         bearer: SessionBearerTokenSlot,
+        attach_request_timeout: std::time::Duration,
     ) -> Result<(Option<String>, bool)> {
         self.prepared
-            .discover_policy(bearer)
+            .discover_policy(bearer, attach_request_timeout)
             .await
             .map_err(|error| miette::miette!("discover workload image policy: {error}"))
     }
@@ -255,6 +258,7 @@ impl BackendSetup for OpenShellBackendSetup {
 pub struct RoutedBackendSetup {
     router: Arc<openshell_sandbox_backend::runtime_routed::RuntimeRouter>,
     route: String,
+    prepared_route: Option<Arc<openshell_sandbox_backend::runtime_routed::RouteRegistration>>,
 }
 
 impl RoutedBackendSetup {
@@ -263,7 +267,21 @@ impl RoutedBackendSetup {
         router: Arc<openshell_sandbox_backend::runtime_routed::RuntimeRouter>,
         route: String,
     ) -> Self {
-        Self { router, route }
+        Self {
+            router,
+            route,
+            prepared_route: None,
+        }
+    }
+
+    /// Adopt a prepared route without closing its authenticated spare streams.
+    #[must_use]
+    pub fn with_prepared_route(
+        mut self,
+        registration: Arc<openshell_sandbox_backend::runtime_routed::RouteRegistration>,
+    ) -> Self {
+        self.prepared_route = Some(registration);
+        self
     }
 }
 
@@ -281,7 +299,15 @@ impl BackendSetup for RoutedBackendSetup {
                 BackendError::Descriptor(format!("decode sandbox runtime descriptor: {error}"))
             })?;
         openshell_sandbox_backend::validate_runtime_coordinates(&descriptor)?;
-        let registration = self.router.register(&self.route, &descriptor.tls)?;
+        let registration = match &self.prepared_route {
+            Some(registration) if registration.handle() == self.route => registration.clone(),
+            Some(_) => {
+                return Err(BackendError::Descriptor(
+                    "prepared registration uses a different route".into(),
+                ));
+            }
+            None => self.router.register(&self.route, &descriptor.tls)?,
+        };
         let transport =
             openshell_sandbox_backend::BoundaryTransport::routed(&descriptor, registration)?;
         let identity = LaunchIdentity {
@@ -314,11 +340,13 @@ impl PreparedBackend for OpenShellLaunch {
     async fn discover_policy(
         &self,
         bearer: SessionBearerTokenSlot,
+        attach_request_timeout: std::time::Duration,
     ) -> std::result::Result<(Option<String>, bool), BackendError> {
         openshell_sandbox_backend::OpenShellRuntimeBackend::discover_policy(
             self.descriptor.clone(),
             bearer,
             self.transport.clone(),
+            attach_request_timeout,
         )
         .await
     }
@@ -334,6 +362,7 @@ impl PreparedBackend for OpenShellLaunch {
             services.sandbox_bearer,
         )
         .with_transport(self.transport)
+        .with_attach_request_timeout(services.attach_request_timeout)
         .with_recovery_timeout_secs(services.supervisor_recovery_timeout_secs);
         if let Some(takeover) = services.takeover {
             backend = backend.with_takeover(takeover);

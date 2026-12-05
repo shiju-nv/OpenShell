@@ -59,11 +59,28 @@ enum ConfigCommand {
     Preflight(ConfigPreflightArgs),
 }
 
+/// Parse a path, accepting the empty string that clap's `PathBuf` parser rejects.
+fn allow_empty_path() -> impl clap::builder::TypedValueParser<Value = PathBuf> {
+    use clap::builder::TypedValueParser as _;
+    clap::builder::OsStringValueParser::new().map(PathBuf::from)
+}
+
 #[derive(clap::Args, Debug, Default)]
 struct ConfigPreflightArgs {
     /// Explicit configuration path. Overrides `OPENSHELL_GATEWAY_CONFIG` and XDG discovery.
-    #[arg(long, conflicts_with = "gateway_args")]
+    ///
+    /// `--config` is an alias that matches the daemon flag.
+    #[arg(long, visible_alias = "config", conflicts_with = "gateway_args")]
     path: Option<PathBuf>,
+
+    /// Explicit drop-in directory. Defaults to `gateway.d` next to the base file.
+    /// An empty value disables drop-in configs.
+    #[arg(
+        long,
+        conflicts_with = "gateway_args",
+        value_parser = allow_empty_path()
+    )]
+    config_dir: Option<PathBuf>,
 
     /// Gateway daemon arguments to replay after `--`.
     #[arg(last = true, allow_hyphen_values = true, value_name = "GATEWAY_ARGS")]
@@ -80,6 +97,15 @@ struct RunArgs {
     /// variables continue to take precedence over gateway file values.
     #[arg(long, env = "OPENSHELL_GATEWAY_CONFIG")]
     config: Option<PathBuf>,
+
+    /// Directory of `*.toml` drop-in configs merged over the base file.
+    ///
+    /// Drop-in configs apply in lexical order and a later drop-in config wins. Tables
+    /// merge key by key; scalars and arrays replace. Defaults to `gateway.d`
+    /// next to the base file when that directory exists. An empty value
+    /// disables drop-in configs.
+    #[arg(long, env = "OPENSHELL_GATEWAY_CONFIG_DIR", value_parser = allow_empty_path())]
+    config_dir: Option<PathBuf>,
 
     /// Operator-assigned name for this gateway installation.
     #[arg(
@@ -154,16 +180,23 @@ struct RunArgs {
     #[arg(long, env = "OPENSHELL_DB_URL")]
     db_url: Option<String>,
 
+    /// Database identity source: default or azure-workload-identity.
+    #[arg(long, env = "OPENSHELL_DB_AUTH")]
+    db_auth: Option<openshell_core::config::DatabaseAuthMode>,
+
     /// Connection ceiling for the database pool, shared by every
     /// database-backed request.
     ///
     /// When unset, the gateway uses its backend default: 10 with Postgres,
     /// 5 with an on-disk `SQLite` database. An in-memory `SQLite` database is
-    /// always a single connection. Postgres needs at least 2, because the SSH
-    /// identity lock keeps one connection while it queries the pool, so the
-    /// gateway rejects 1 there at startup. Each replica opens its own pool,
-    /// plus a mutation lock pool on Postgres (`--db-lock-max-connections`), so
-    /// keep the total below what the database server itself admits.
+    /// always a single connection. Postgres needs at least 2, so the gateway
+    /// rejects 1 there at startup: an SSH identity or provider-refresh lock
+    /// holder keeps one data connection for its lock and queries the pool on
+    /// another, and the gateway caps those holders at half of
+    /// `database_max_connections` per replica. Each replica opens its own
+    /// pool, plus a mutation lock pool on Postgres
+    /// (`--db-lock-max-connections`), so keep the total below what the
+    /// database server itself admits.
     #[arg(
         long,
         env = "OPENSHELL_DB_MAX_CONNECTIONS",
@@ -217,6 +250,12 @@ struct RunArgs {
     /// requests against the issuer's JWKS endpoint.
     #[arg(long, env = "OPENSHELL_OIDC_ISSUER")]
     oidc_issuer: Option<String>,
+
+    /// Path to a PEM CA bundle for an OIDC issuer signed by a private CA.
+    /// Must be a regular file no larger than 1 MiB. The certificates augment
+    /// platform trust roots for OIDC requests only.
+    #[arg(long, env = "OPENSHELL_OIDC_CA_BUNDLE")]
+    oidc_ca_bundle: Option<PathBuf>,
 
     /// Development only: permit OIDC metadata and JWKS over HTTP when the
     /// endpoint uses a numeric loopback address.
@@ -312,12 +351,21 @@ struct RunArgs {
     )]
     server_sans: Vec<String>,
 
+    /// Authenticate sandbox application requests using configured gateway auth.
+    /// TLS-enabled loopback service URLs use HTTPS when enabled.
+    #[arg(long, env = "OPENSHELL_ENABLE_GATEWAY_SERVICE_AUTH", default_value_t = false, action = ArgAction::Set)]
+    enable_gateway_service_auth: bool,
+
     /// Hostname format for exposed sandbox services: `readable` (default)
     /// keeps `<workspace>--<sandbox>[--<service>]` hostnames; `hashed` mints
     /// opaque one-label hostnames discriminated by the gateway installation
     /// name.
     #[arg(long, env = "OPENSHELL_SERVICE_HOSTNAME_FORMAT")]
     service_hostname_format: Option<ServiceHostnameFormat>,
+
+    /// Publish gateway service URLs and enable gateway-mediated application routing.
+    #[arg(long, env = "OPENSHELL_ENABLE_GATEWAY_SERVICE_ROUTING", default_value_t = true, action = ArgAction::Set)]
+    enable_gateway_service_routing: bool,
 
     /// Enable plaintext HTTP routing for loopback sandbox service URLs.
     #[arg(
@@ -341,6 +389,15 @@ struct RunArgs {
     /// and settling its outstanding driver operations. See HA upgrade guidance.
     #[arg(long, env = "OPENSHELL_ENABLE_SANDBOX_UPDATES", default_value_t = false, action = ArgAction::Set)]
     enable_sandbox_updates: bool,
+
+    /// Activate workspace secrets only after every gateway that can serve traffic supports
+    /// them. See the workspace secrets activation guidance.
+    #[arg(long, env = "OPENSHELL_ENABLE_WORKSPACE_SECRETS", default_value_t = false, action = ArgAction::Set)]
+    enable_workspace_secrets: bool,
+
+    /// Allow `RevealSecret` to return workspace secret values to mTLS operators.
+    #[arg(long, env = "OPENSHELL_ENABLE_SECRET_REVEAL", default_value_t = false, action = ArgAction::Set)]
+    enable_secret_reveal: bool,
 }
 
 pub fn command() -> Command {
@@ -410,6 +467,18 @@ fn resolve_legacy_driver_selector_env(args: &mut RunArgs) -> Result<bool> {
     Ok(true)
 }
 
+fn in_range(name: &str, value: u32, range: std::ops::RangeInclusive<u32>) -> Result<u32> {
+    if range.contains(&value) {
+        Ok(value)
+    } else {
+        Err(miette::miette!(
+            "{name} must be between {} and {}",
+            range.start(),
+            range.end()
+        ))
+    }
+}
+
 #[cfg(test)]
 fn prepare_server_config(args: &mut RunArgs, matches: &ArgMatches) -> Result<ServerStartupConfig> {
     prepare_server_config_with_drivers(args, matches, &ComputeDriverRegistry::new())
@@ -423,19 +492,19 @@ fn prepare_server_config_with_drivers(
     // Load TOML when explicitly requested, or from the default XDG location
     // when that file exists. Missing default config is not an error: runtime
     // defaults and OPENSHELL_* env vars are enough for package-managed starts.
-    let config_path = resolve_config_path(args)?;
-    let mut file: Option<ConfigFile> = if let Some(path) = config_path {
-        Some(config_file::load(&path).map_err(|e| miette::miette!("{e}"))?)
-    } else {
-        None
-    };
-    if let Some(file) = file.as_ref() {
-        merge_file_into_args(args, &file.openshell.gateway, matches);
-    }
+    let LoadedConfig {
+        mut file,
+        sources: config_sources,
+        ..
+    } = load_config(args, matches, None, None, ConfigLoad::Startup)?;
     let legacy_compute_driver_env_seen = resolve_legacy_driver_selector_env(args)?;
     normalize_compute_driver_socket_args(args)?;
     let compute_driver = compute_drivers
-        .select(args.compute_driver.as_deref())
+        .select_with_file(
+            args.compute_driver.as_deref(),
+            file.as_ref(),
+            &args.log_level,
+        )
         .map_err(|error| miette::miette!("{error}"))?;
     if let Some(file) = file.as_mut() {
         config_file::normalize_legacy_podman_ca_bundle(file, compute_driver.name())
@@ -466,10 +535,69 @@ fn prepare_server_config_with_drivers(
         None => defaults::complete_local_jwt_config()?,
     };
 
+    let config = assemble_server_config(args, matches, file.as_ref(), gateway_jwt)?;
+
+    if let Some(normalized) = normalized_network_trust.as_ref() {
+        // Use the same resolver as runtime construction, with the explicit
+        // configuration marker but no synthetic/staged artifact. This rejects
+        // remote endpoints and factories that have not opted into trust
+        // propagation before any state is written.
+        let driver_startup = crate::compute::driver_config::DriverStartupContext {
+            file: file.as_ref(),
+            guest_tls: guest_tls.as_ref(),
+            network_trust: None,
+            network_trust_configured: true,
+            gateway_port: config.bind_address.port(),
+            gateway_tls_enabled: config.tls.is_some(),
+            endpoint_overrides: &config.compute_driver_endpoints,
+        };
+        crate::validate_compute_driver_config(
+            compute_drivers,
+            compute_driver.name(),
+            &config.name,
+            config.bind_address,
+            &config.log_level,
+            driver_startup,
+            false,
+        )
+        .map_err(|error| {
+            miette::miette!(
+                "Network supervisor additional destination trust configured: certificate_count={} digest={}: {error}",
+                normalized.certificate_count(),
+                normalized.digest()
+            )
+        })?;
+    }
+    let network_trust = normalized_network_trust
+        .map(crate::network_trust::stage_normalized)
+        .transpose()?;
+
+    Ok(ServerStartupConfig {
+        config,
+        config_file: file,
+        config_sources,
+        guest_tls,
+        network_trust,
+        compute_driver,
+        legacy_compute_driver_env_seen,
+    })
+}
+
+/// Build the gateway's runtime configuration from the effective arguments and
+/// the configuration file. This has no side effects beyond reading
+/// `OPENSHELL_PROVISIONING_REPAIR_WINDOW_SECONDS`: it creates no directories,
+/// stages no artifacts and probes no drivers, so a failure here is a pure
+/// configuration error.
+fn assemble_server_config(
+    args: &RunArgs,
+    matches: &ArgMatches,
+    file: Option<&ConfigFile>,
+    gateway_jwt: Option<openshell_core::GatewayJwtConfig>,
+) -> Result<openshell_core::Config> {
     let bind = SocketAddr::new(args.bind_address, args.port);
 
     let has_client_ca = args.tls_client_ca.is_some();
-    let mtls_auth_enabled = resolve_mtls_auth_enabled(args, matches, file.as_ref());
+    let mtls_auth_enabled = resolve_mtls_auth_enabled(args, matches, file);
 
     if args.disable_tls && has_client_ca {
         return Err(miette::miette!(
@@ -547,6 +675,12 @@ fn prepare_server_config_with_drivers(
     if let Some(auth) = file.as_ref().and_then(|f| f.openshell.gateway.auth.clone()) {
         config.auth = auth;
     }
+    if let Some(audit) = file
+        .as_ref()
+        .and_then(|f| f.openshell.gateway.audit.clone())
+    {
+        config.audit = audit;
+    }
     config.mtls_auth.enabled = mtls_auth_enabled;
     config.mtls_auth.operator_enabled = args.enable_operator_auth;
 
@@ -611,6 +745,7 @@ fn prepare_server_config_with_drivers(
 
     config = config
         .with_database_url(db_url)
+        .with_database_auth(args.db_auth.unwrap_or_default())
         .with_database_max_connections(args.db_max_connections)
         .with_database_lock_max_connections(args.db_lock_max_connections);
     if let Some(driver) = &args.compute_driver {
@@ -628,14 +763,22 @@ fn prepare_server_config_with_drivers(
         )
         .with_server_sans(args.server_sans.clone())
         .with_service_hostname_format(args.service_hostname_format.unwrap_or_default())
+        .with_service_routing(args.enable_gateway_service_routing)
+        .with_service_auth(args.enable_gateway_service_auth)
         .with_loopback_service_http(args.enable_loopback_service_http)
         .with_websocket_tunnel(args.enable_websocket_tunnel);
+    config.service_routing.service_auth_login_origins = file
+        .as_ref()
+        .and_then(|file| file.openshell.gateway.service_auth_login_origins.clone())
+        .unwrap_or_default();
     config
         .service_routing
         .validate(&config.name)
         .map_err(|error| miette::miette!("invalid service routing configuration: {error}"))?;
 
     config.enable_sandbox_updates = args.enable_sandbox_updates;
+    config.workspace_secrets.enabled = args.enable_workspace_secrets;
+    config.workspace_secrets.reveal_enabled = args.enable_secret_reveal;
 
     config.supervisor_app_listener = file
         .as_ref()
@@ -679,6 +822,19 @@ fn prepare_server_config_with_drivers(
         config = config.with_ssh_session_ttl_secs(ttl);
     }
 
+    if let Some(gateway_file) = file.as_ref().map(|f| &f.openshell.gateway) {
+        apply_connection_cap(
+            "max_ssh_connections_per_sandbox",
+            gateway_file.max_ssh_connections_per_sandbox,
+            &mut config.max_ssh_connections_per_sandbox,
+        )?;
+        apply_connection_cap(
+            "max_service_connections_per_sandbox",
+            gateway_file.max_service_connections_per_sandbox,
+            &mut config.max_service_connections_per_sandbox,
+        )?;
+    }
+
     if let Some(mode) = file
         .as_ref()
         .and_then(|f| f.openshell.gateway.policy_validation_failure_mode)
@@ -705,9 +861,53 @@ fn prepare_server_config_with_drivers(
         config.image_preparation_timeout_seconds = seconds;
     }
 
+    if let Some(limit) = file
+        .as_ref()
+        .and_then(|f| f.openshell.gateway.mutation_admission_limit_per_caller)
+    {
+        config.mutation_admission_limit_per_caller = in_range(
+            "mutation_admission_limit_per_caller",
+            limit,
+            openshell_core::config::MUTATION_ADMISSION_LIMIT_PER_CALLER_RANGE,
+        )?;
+    }
+
+    if let Some(seconds) = file
+        .as_ref()
+        .and_then(|f| f.openshell.gateway.mutation_replay_window_seconds)
+    {
+        config.mutation_replay_window_seconds = in_range(
+            "mutation_replay_window_seconds",
+            seconds,
+            openshell_core::config::MUTATION_REPLAY_WINDOW_SECONDS_RANGE,
+        )?;
+    }
+
+    if let Some(raw) = std::env::var_os("OPENSHELL_PROVISIONING_REPAIR_WINDOW_SECONDS") {
+        let raw = raw.to_str().ok_or_else(|| {
+            miette::miette!(
+                "OPENSHELL_PROVISIONING_REPAIR_WINDOW_SECONDS must be an integer number of seconds"
+            )
+        })?;
+        let window = raw.parse::<i64>().map_err(|_| {
+            miette::miette!(
+                "OPENSHELL_PROVISIONING_REPAIR_WINDOW_SECONDS must be an integer number of seconds"
+            )
+        })?;
+        validate_provisioning_repair_window_seconds(window)?;
+        config.provisioning_repair_window_seconds = window;
+    } else if let Some(window) = file
+        .as_ref()
+        .and_then(|f| f.openshell.gateway.provisioning_repair_window_seconds)
+    {
+        validate_provisioning_repair_window_seconds(window)?;
+        config.provisioning_repair_window_seconds = window;
+    }
+
     if let Some(issuer) = args.oidc_issuer.clone() {
         config = config.with_oidc(openshell_core::OidcConfig {
             issuer,
+            ca_bundle: args.oidc_ca_bundle.clone(),
             dangerously_allow_insecure_http: args.oidc_dangerously_allow_insecure_http,
             jwks_allowed_origins: args.oidc_jwks_allowed_origins.clone(),
             audience: args.oidc_audience.clone(),
@@ -724,55 +924,57 @@ fn prepare_server_config_with_drivers(
     // the generated TLS bundle so upgrades pick up sandbox auth without a
     // user-authored config file.
     config.gateway_jwt = gateway_jwt;
+    config.spiffe_broker = file
+        .as_ref()
+        .and_then(|file| file.openshell.gateway.spiffe_broker.clone());
 
-    if let Some(normalized) = normalized_network_trust.as_ref() {
-        // Use the same resolver as runtime construction, with the explicit
-        // configuration marker but no synthetic/staged artifact. This rejects
-        // remote endpoints and factories that have not opted into trust
-        // propagation before any state is written.
-        let driver_startup = crate::compute::driver_config::DriverStartupContext {
-            file: file.as_ref(),
-            guest_tls: guest_tls.as_ref(),
-            network_trust: None,
-            network_trust_configured: true,
-            gateway_port: config.bind_address.port(),
-            gateway_tls_enabled: config.tls.is_some(),
-            endpoint_overrides: &config.compute_driver_endpoints,
-        };
-        crate::validate_compute_driver_config(
-            compute_drivers,
-            compute_driver.name(),
-            &config.name,
-            config.bind_address,
-            &config.log_level,
-            driver_startup,
-            false,
-        )
-        .map_err(|error| {
-            miette::miette!(
-                "Network supervisor additional destination trust configured: certificate_count={} digest={}: {error}",
-                normalized.certificate_count(),
-                normalized.digest()
-            )
-        })?;
+    if let Some(kubernetes) = file
+        .as_ref()
+        .and_then(|file| file.openshell.drivers.get("kubernetes"))
+        && kubernetes
+            .get("supervisor_topology")
+            .and_then(toml::Value::as_str)
+            == Some("gateway")
+        && kubernetes
+            .get("provider_spiffe_workload_api_socket_path")
+            .and_then(toml::Value::as_str)
+            .is_some_and(|socket| !socket.is_empty())
+        && config.spiffe_broker.is_none()
+    {
+        return Err(miette::miette!(
+            "shared supervisor SPIFFE grants require spiffe_broker; remove provider_spiffe_workload_api_socket_path from the shared supervisor"
+        ));
     }
-    let network_trust = normalized_network_trust
-        .map(crate::network_trust::stage_normalized)
-        .transpose()?;
 
-    Ok(ServerStartupConfig {
-        config,
-        config_file: file,
-        guest_tls,
-        network_trust,
-        compute_driver,
-        legacy_compute_driver_env_seen,
-    })
+    // Reject invalid broker before startup; gateway state parses it later.
+    crate::spiffe_broker::validate_config(&config).map_err(|error| miette::miette!("{error}"))?;
+
+    Ok(config)
+}
+
+const UNAUTHENTICATED_USERS_WARNING: &str = "unauthenticated user access is enabled; only use this for trusted local development or a fully trusted fronting proxy";
+
+fn unauthenticated_users_allowed(file: Option<&ConfigFile>) -> bool {
+    file.and_then(|file| file.openshell.gateway.auth.as_ref())
+        .is_some_and(|auth| auth.allow_unauthenticated_users)
 }
 
 /// Reject an implicit development gateway before starting any listeners or services.
 fn validate_user_auth(config: &openshell_core::Config) -> Result<()> {
+    if config.auth.discovery_grants_file.is_some()
+        && config
+            .tls
+            .as_ref()
+            .and_then(|tls| tls.client_ca_path.as_ref())
+            .is_none()
+    {
+        return Err(miette::miette!(
+            "discovery grants require TLS and a client CA"
+        ));
+    }
+
     if !config.auth.allow_unauthenticated_users
+        && config.auth.discovery_grants_file.is_none()
         && !config.mtls_auth.enabled
         && !config.mtls_auth.operator_enabled
         && config.oidc.is_none()
@@ -798,6 +1000,11 @@ async fn run_from_args(
 ) -> Result<()> {
     let prepared = prepare_server_config_with_drivers(&mut args, &matches, &compute_drivers)?;
     validate_user_auth(&prepared.config)?;
+    crate::auth::discovery::validate_configured(
+        prepared.config.auth.discovery_grants_file.as_deref(),
+    )
+    .await
+    .map_err(|error| miette::miette!("{error}"))?;
 
     openshell_ocsf::register_trace_correlation_extractor(
         openshell_otel::current_ocsf_trace_correlation,
@@ -832,8 +1039,15 @@ async fn run_from_args(
         &prepared.compute_driver,
         &prepared.config.compute_driver_endpoints,
     );
-    let (otlp_export, otlp_error) =
+    let (mut otlp_export, otlp_error) =
         crate::otel_tracing::OtlpExport::start(otlp_config, gateway_resource);
+    let (metrics_recorder, metrics_error) = match (otlp_export.as_mut(), otlp_config) {
+        (Some(export), Some(config)) => match export.start_metrics(config, gateway_resource) {
+            Ok(recorder) => (recorder, None),
+            Err(error) => (None, Some(error)),
+        },
+        _ => (None, None),
+    };
     let (tracing_handle, driver_otlp_error) = crate::tracing_setup::install(
         &EnvFilter::try_from_default_env()
             .unwrap_or_else(|_| EnvFilter::new(&prepared.config.log_level))
@@ -845,6 +1059,12 @@ async fn run_from_args(
         gateway_resource,
     );
 
+    if !prepared.config_sources.is_empty() {
+        info!(
+            files = ?prepared.config_sources,
+            "Gateway configuration loaded from base file and drop-in configs"
+        );
+    }
     if prepared.legacy_compute_driver_env_seen {
         warn!("OPENSHELL_DRIVERS is deprecated; migrate to OPENSHELL_COMPUTE_DRIVER");
     }
@@ -863,6 +1083,23 @@ async fn run_from_args(
         warn!(
             "openshell.drivers.podman.additional_ca_bundle is deprecated; use openshell.supervisor.network.additional_ca_bundle"
         );
+    }
+    // Auto-detection ran before tracing was installed, so report now which
+    // candidates it passed over.
+    for skipped in prepared.compute_driver.skipped() {
+        if skipped.invalid_config {
+            warn!(
+                driver = %skipped.name,
+                reason = %skipped.reason,
+                "ignoring compute driver whose configuration is invalid"
+            );
+        } else {
+            info!(
+                driver = %skipped.name,
+                reason = %skipped.reason,
+                "compute driver passed over by auto-detection"
+            );
+        }
     }
     if let Some(bundle) = prepared.network_trust.as_ref() {
         info!(
@@ -900,6 +1137,9 @@ async fn run_from_args(
     if has_oidc {
         info!("OIDC authentication enabled");
     }
+    if let Some(error) = metrics_error {
+        error!(%error, "OTLP metrics could not be started; continuing without metric export");
+    }
     if let Some(err) = otlp_error.as_ref().or(driver_otlp_error.as_ref()) {
         error!(
             error = %err,
@@ -915,18 +1155,57 @@ async fn run_from_args(
             ocsf_protocol = otlp.ocsf_protocol().map(tracing::field::display),
             agent_endpoint = otlp.agent_endpoint().map(tracing::field::display),
             agent_protocol = otlp.agent_protocol().map(tracing::field::display),
+            metrics_endpoint = otlp.metrics_endpoint().map(tracing::field::display),
             "OTLP exporting enabled"
         );
     }
     if prepared.config.auth.allow_unauthenticated_users {
+        warn!("{UNAUTHENTICATED_USERS_WARNING}");
+    }
+
+    if !prepared.config.service_routing.enabled && !prepared.config.supervisor_app_listener.enabled
+    {
         warn!(
-            "Unauthenticated user access enabled — only use this for trusted local development or a fully trusted fronting proxy"
+            "Sandbox service routing disabled: neither gateway routing nor the app listener is enabled"
         );
+    }
+
+    if prepared.config.supervisor_app_listener.enabled {
+        info!(
+            domain = %prepared.config.supervisor_app_listener.domain(),
+            port = prepared.config.supervisor_app_listener.port,
+            "App-listener-based service routing enabled"
+        );
+    }
+
+    if prepared.config.service_routing.enabled {
+        info!("Gateway-based service routing enabled");
+        if prepared.config.service_routing.enable_gateway_service_auth {
+            info!("Gateway-mediated service authentication enabled");
+            if prepared
+                .config
+                .service_routing
+                .service_auth_login_origins
+                .is_empty()
+            {
+                info!(
+                    "Browser service login disabled: service_auth_login_origins is empty (configure through gateway TOML or Helm gatewayConfig)"
+                );
+            }
+        } else {
+            info!("Gateway-mediated service authentication disabled");
+        }
     }
 
     info!(bind = %prepared.config.bind_address, "Starting OpenShell server");
 
-    let result = Box::pin(run_server(prepared, tracing_log_bus, compute_drivers)).await;
+    let result = Box::pin(run_server(
+        prepared,
+        tracing_log_bus,
+        compute_drivers,
+        metrics_recorder,
+    ))
+    .await;
 
     tracing_handle.shutdown();
 
@@ -1002,7 +1281,13 @@ fn run_config_preflight_with_drivers(
     compute_drivers: &ComputeDriverRegistry,
 ) -> Result<Option<crate::ConfiguredComputeDriver>> {
     if args.gateway_args.is_empty() {
-        return run_effective_config_preflight(args.path, run, matches, compute_drivers);
+        return run_effective_config_preflight(
+            args.path,
+            args.config_dir,
+            run,
+            matches,
+            compute_drivers,
+        );
     }
 
     let replay_matches = match command().try_get_matches_from(
@@ -1026,26 +1311,29 @@ fn run_config_preflight_with_drivers(
         // configuration. Let the immediately following invocation perform it.
         return Ok(None);
     }
-    run_effective_config_preflight(None, replay.run, &replay_matches, compute_drivers)
+    run_effective_config_preflight(None, None, replay.run, &replay_matches, compute_drivers)
 }
 
 fn run_effective_config_preflight(
     path_override: Option<PathBuf>,
+    dir_override: Option<PathBuf>,
     mut run: RunArgs,
     matches: &ArgMatches,
     compute_drivers: &ComputeDriverRegistry,
 ) -> Result<Option<crate::ConfiguredComputeDriver>> {
-    let path = if path_override.is_some() {
-        path_override
-    } else {
-        resolve_config_path(&run)?
-    };
-    let mut file = path
-        .as_ref()
-        .map(|path| config_file::preflight(path).map_err(|error| miette::miette!("{error}")))
-        .transpose()?;
-    if let Some(file) = file.as_ref() {
-        merge_file_into_args(&mut run, &file.openshell.gateway, matches);
+    let LoadedConfig {
+        path,
+        mut file,
+        sources,
+    } = load_config(
+        &mut run,
+        matches,
+        path_override,
+        dir_override,
+        ConfigLoad::Preflight,
+    )?;
+    for source in &sources {
+        println!("config: merged {}", source.display());
     }
 
     let validation = (|| {
@@ -1161,7 +1449,12 @@ fn run_effective_config_preflight(
     })();
 
     match (validation, path.as_ref()) {
-        (Ok(driver), _) => Ok(driver),
+        (Ok(driver), _) => {
+            if unauthenticated_users_allowed(file.as_ref()) {
+                eprintln!("warning: {UNAUTHENTICATED_USERS_WARNING}");
+            }
+            Ok(driver)
+        }
         (Err(_), Some(path)) => Err(miette::miette!(
             "{}",
             config_file::ConfigPreflightError::invalid_current(path)
@@ -1342,19 +1635,152 @@ fn validate_preflight_semantics(
     Ok(())
 }
 
-fn resolve_config_path(args: &RunArgs) -> Result<Option<PathBuf>> {
-    if let Some(path) = args.config.clone() {
-        return Ok(Some(path));
-    }
+/// Where gateway configuration is read from: an optional base file and an
+/// optional directory of `*.toml` drop-in configs merged over it.
+#[derive(Debug, Default)]
+struct ConfigSources {
+    base: Option<PathBuf>,
+    dir: Option<PathBuf>,
+    /// `dir` was not named by the operator but derived from the base file.
+    implicit_dir: bool,
+}
 
-    let default_path = defaults::default_gateway_config_path()?;
-    match std::fs::symlink_metadata(&default_path) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        // Fail closed when the path exists or cannot be inspected. Returning it
-        // lets the shared loader produce the same safe, path-specific error used
-        // for an explicit configuration instead of treating it as absent.
-        Ok(_) | Err(_) => Ok(Some(default_path)),
+impl ConfigSources {
+    fn is_empty(&self) -> bool {
+        self.base.is_none() && self.dir.is_none()
     }
+}
+
+fn resolve_config_sources(
+    args: &RunArgs,
+    base_override: Option<PathBuf>,
+    dir_override: Option<PathBuf>,
+) -> Result<ConfigSources> {
+    let base = if let Some(path) = base_override.or_else(|| args.config.clone()) {
+        Some(path)
+    } else {
+        let default_path = defaults::default_gateway_config_path()?;
+        match std::fs::symlink_metadata(&default_path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            // Fail closed when the path exists or cannot be inspected.
+            // Returning it lets the shared loader produce the same safe,
+            // path-specific error used for an explicit configuration.
+            Ok(_) | Err(_) => Some(default_path),
+        }
+    };
+    // An explicit directory must exist, and an empty one turns drop-in configs
+    // off. Otherwise use `gateway.d` beside the base file (or beside the
+    // default location) when it is there.
+    let explicit_dir = dir_override.or_else(|| args.config_dir.clone());
+    let implicit_dir = explicit_dir.is_none();
+    let dir = if let Some(dir) = explicit_dir {
+        (!dir.as_os_str().is_empty()).then_some(dir)
+    } else {
+        let anchor = match base.clone() {
+            Some(path) => path,
+            None => defaults::default_gateway_config_path()?,
+        };
+        // Only a missing `gateway.d` is absent. Anything else that is not a
+        // usable directory, such as a dangling symlink or a regular file,
+        // fails when the loader lists it, so overrides are never dropped
+        // silently.
+        anchor
+            .parent()
+            .map(|parent| parent.join("gateway.d"))
+            .filter(|dir| {
+                !matches!(
+                    std::fs::symlink_metadata(dir),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound
+                )
+            })
+    };
+    // A directory with no drop-in configs and no base file holds no
+    // configuration, so the gateway starts on its defaults as it would
+    // without the directory.
+    let dir = match (&base, dir) {
+        (None, Some(dir))
+            if config_file::drop_in_paths(&dir).is_ok_and(|paths| paths.is_empty()) =>
+        {
+            None
+        }
+        (_, dir) => dir,
+    };
+    let implicit_dir = implicit_dir && dir.is_some();
+    Ok(ConfigSources {
+        base,
+        dir,
+        implicit_dir,
+    })
+}
+
+/// How a configuration is loaded. Preflight reports a failure in its stable
+/// format, while startup reports the full error.
+#[derive(Clone, Copy)]
+enum ConfigLoad {
+    Startup,
+    Preflight,
+}
+
+/// The configuration a command selected, if any.
+struct LoadedConfig {
+    /// The base file, or the drop-in directory when there is none, for
+    /// messages that name where the configuration came from.
+    path: Option<PathBuf>,
+    file: Option<ConfigFile>,
+    /// Files merged into `file`, base first, then drop-in configs.
+    sources: Vec<PathBuf>,
+}
+
+/// Load the configuration selected by the overrides, `--config`,
+/// `--config-dir` or the default location, and fold its gateway section into
+/// `args`. Startup and preflight both go through here so they select, read
+/// and merge the same files.
+fn load_config(
+    args: &mut RunArgs,
+    matches: &ArgMatches,
+    base_override: Option<PathBuf>,
+    dir_override: Option<PathBuf>,
+    mode: ConfigLoad,
+) -> Result<LoadedConfig> {
+    let selected = resolve_config_sources(args, base_override, dir_override)?;
+    let path = selected.base.clone().or_else(|| selected.dir.clone());
+    if selected.is_empty() {
+        return Ok(LoadedConfig {
+            path,
+            file: None,
+            sources: Vec::new(),
+        });
+    }
+    let layered = match mode {
+        ConfigLoad::Startup => {
+            config_file::load_layered(selected.base.as_deref(), selected.dir.as_deref()).map_err(
+                |e| {
+                    // The operator never named the directory, so say how to
+                    // run without it.
+                    if selected.implicit_dir
+                        && matches!(&e, config_file::ConfigFileError::Io { path, .. }
+                            if Some(path) == selected.dir.as_ref())
+                    {
+                        miette::miette!(
+                            "{e}; set --config-dir \"\" or OPENSHELL_GATEWAY_CONFIG_DIR= to ignore it"
+                        )
+                    } else {
+                        miette::miette!("{e}")
+                    }
+                },
+            )?
+        }
+        ConfigLoad::Preflight => {
+            config_file::preflight_layered(selected.base.as_deref(), selected.dir.as_deref())
+                .map_err(|e| miette::miette!("{e}"))?
+        }
+    };
+    merge_file_into_args(args, &layered.file.openshell.gateway, matches);
+    Ok(LoadedConfig {
+        path,
+        file: Some(layered.file),
+        sources: layered.sources,
+    })
 }
 
 fn apply_runtime_defaults(args: &mut RunArgs) -> Result<Option<LocalTlsPaths>> {
@@ -1508,6 +1934,16 @@ fn merge_file_into_args(args: &mut RunArgs, file: &GatewayFileSection, matches: 
     {
         args.service_hostname_format = Some(*format);
     }
+    if let Some(enabled) = file.enable_gateway_service_routing
+        && arg_defaulted(matches, "enable_gateway_service_routing")
+    {
+        args.enable_gateway_service_routing = enabled;
+    }
+    if let Some(enabled) = file.enable_gateway_service_auth
+        && arg_defaulted(matches, "enable_gateway_service_auth")
+    {
+        args.enable_gateway_service_auth = enabled;
+    }
     if let Some(enabled) = file.enable_loopback_service_http
         && arg_defaulted(matches, "enable_loopback_service_http")
     {
@@ -1522,6 +1958,16 @@ fn merge_file_into_args(args: &mut RunArgs, file: &GatewayFileSection, matches: 
         && arg_defaulted(matches, "enable_sandbox_updates")
     {
         args.enable_sandbox_updates = enabled;
+    }
+    if let Some(enabled) = file.enable_workspace_secrets
+        && arg_defaulted(matches, "enable_workspace_secrets")
+    {
+        args.enable_workspace_secrets = enabled;
+    }
+    if let Some(enabled) = file.enable_secret_reveal
+        && arg_defaulted(matches, "enable_secret_reveal")
+    {
+        args.enable_secret_reveal = enabled;
     }
     if let Some(mtls_auth) = &file.mtls_auth
         && arg_defaulted(matches, "enable_mtls_auth")
@@ -1570,6 +2016,9 @@ fn merge_file_into_args(args: &mut RunArgs, file: &GatewayFileSection, matches: 
         if args.oidc_issuer.is_none() && arg_defaulted(matches, "oidc_issuer") {
             args.oidc_issuer = Some(oidc.issuer.clone());
         }
+        if args.oidc_ca_bundle.is_none() && arg_defaulted(matches, "oidc_ca_bundle") {
+            args.oidc_ca_bundle.clone_from(&oidc.ca_bundle);
+        }
         if arg_defaulted(matches, "oidc_dangerously_allow_insecure_http") {
             args.oidc_dangerously_allow_insecure_http = oidc.dangerously_allow_insecure_http;
         }
@@ -1610,6 +2059,12 @@ fn merge_file_into_args(args: &mut RunArgs, file: &GatewayFileSection, matches: 
     {
         args.grpc_rate_limit_window_seconds = Some(window);
     }
+    if let Some(mode) = file.database_auth
+        && args.db_auth.is_none()
+        && arg_defaulted(matches, "db_auth")
+    {
+        args.db_auth = Some(mode);
+    }
     if let Some(max_connections) = file.database_max_connections
         && args.db_max_connections.is_none()
         && arg_defaulted(matches, "db_max_connections")
@@ -1622,6 +2077,15 @@ fn merge_file_into_args(args: &mut RunArgs, file: &GatewayFileSection, matches: 
     {
         args.db_lock_max_connections = Some(max_connections);
     }
+}
+
+fn validate_provisioning_repair_window_seconds(window: i64) -> Result<()> {
+    if !(1..=86_400).contains(&window) {
+        return Err(miette::miette!(
+            "provisioning_repair_window_seconds must be between 1 and 86400"
+        ));
+    }
+    Ok(())
 }
 
 fn validate_grpc_rate_limit_args(requests: Option<u64>, window_seconds: Option<u64>) -> Result<()> {
@@ -1639,6 +2103,17 @@ fn validate_grpc_rate_limit_args(requests: Option<u64>, window_seconds: Option<u
         return Err(miette::miette!(
             "gRPC rate limiting requires both --grpc-rate-limit-requests and --grpc-rate-limit-window-seconds (TOML keys grpc_rate_limit_requests and grpc_rate_limit_window_seconds) to be positive; set either value to 0 to disable"
         ));
+    }
+    Ok(())
+}
+
+/// Apply an optional per-sandbox relay cap from the gateway config file.
+fn apply_connection_cap(name: &str, value: Option<u32>, cap: &mut u32) -> Result<()> {
+    if let Some(value) = value {
+        if value == 0 {
+            return Err(miette::miette!("{name} must be at least 1"));
+        }
+        *cap = value;
     }
     Ok(())
 }
@@ -1693,7 +2168,7 @@ mod tests {
     use super::{Cli, command};
     use crate::test_environment::Environment;
     use clap::Parser;
-    use openshell_core::config::ServiceHostnameFormat;
+    use openshell_core::config::{DatabaseAuthMode, ServiceHostnameFormat};
     use std::net::{IpAddr, Ipv4Addr};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -1723,6 +2198,20 @@ mod tests {
                 "authentication combination {mechanisms}"
             );
         }
+    }
+
+    #[test]
+    fn preflight_detects_unauthenticated_users_opt_in() {
+        let parse =
+            |auth: &str| config_file_from_toml(&format!("[openshell]\nversion = 2\n{auth}"));
+        assert!(!super::unauthenticated_users_allowed(None));
+        assert!(!super::unauthenticated_users_allowed(Some(&parse(""))));
+        assert!(!super::unauthenticated_users_allowed(Some(&parse(
+            "[openshell.gateway.auth]\nallow_unauthenticated_users = false\n"
+        ))));
+        assert!(super::unauthenticated_users_allowed(Some(&parse(
+            "[openshell.gateway.auth]\nallow_unauthenticated_users = true\n"
+        ))));
     }
 
     #[test]
@@ -1757,11 +2246,7 @@ mod tests {
                         .build()
                         .unwrap();
                     let error = runtime
-                        .block_on(super::run_from_args(
-                            args,
-                            matches,
-                            test_registry("test", true),
-                        ))
+                        .block_on(super::run_from_args(args, matches, test_registry("test")))
                         .unwrap_err()
                         .to_string();
                     for expected in [
@@ -1917,12 +2402,9 @@ mod tests {
         }
     }
 
-    fn test_registry(name: &str, singleplayer: bool) -> crate::ComputeDriverRegistry {
-        let mut registration =
+    fn test_registry(name: &str) -> crate::ComputeDriverRegistry {
+        let registration =
             crate::ComputeDriverRegistration::new(name, 100, None, TestFactory).unwrap();
-        if singleplayer {
-            registration = registration.with_local_singleplayer();
-        }
         let mut registry = crate::ComputeDriverRegistry::new();
         registry.install(registration).unwrap();
         registry
@@ -1935,8 +2417,7 @@ mod tests {
             Some(detect_registered_local),
             TestFactory,
         )
-        .unwrap()
-        .with_local_singleplayer();
+        .unwrap();
         let mut registry = crate::ComputeDriverRegistry::new();
         registry.install(registration).unwrap();
         registry
@@ -1964,6 +2445,30 @@ mod tests {
                 Cli::try_parse_from(["openshell-gateway", "--db-url", "sqlite::memory:"]).unwrap();
             assert_eq!(cli.run.bind_address, IpAddr::V4(Ipv4Addr::LOCALHOST));
         });
+    }
+
+    #[test]
+    fn preflight_accepts_config_as_an_alias_for_path() {
+        for flag in ["--path", "--config"] {
+            let cli = Cli::try_parse_from([
+                "openshell-gateway",
+                "config",
+                "preflight",
+                flag,
+                "/etc/gateway.toml",
+            ])
+            .unwrap();
+            let Some(super::Commands::Config(super::ConfigArgs {
+                command: super::ConfigCommand::Preflight(args),
+            })) = cli.command
+            else {
+                panic!("expected the preflight subcommand");
+            };
+            assert_eq!(
+                args.path,
+                Some(std::path::PathBuf::from("/etc/gateway.toml"))
+            );
+        }
     }
 
     #[test]
@@ -2196,7 +2701,7 @@ mod tests {
                     "sqlite::memory:",
                     "--disable-tls",
                 ]);
-                let registry = test_registry("podman", true);
+                let registry = test_registry("podman");
 
                 let prepared =
                     super::prepare_server_config_with_drivers(&mut args, &matches, &registry)
@@ -2506,7 +3011,7 @@ mod tests {
         "#,
                 )
                 .unwrap();
-                let registry = test_registry("local", true);
+                let registry = test_registry("local");
                 let preflight = |argv: &[&str]| {
                     let (run, matches) = parse_with_args(argv);
                     super::run_config_preflight_with_drivers(
@@ -2561,7 +3066,7 @@ mod tests {
             .set("OPENSHELL_DRIVERS", "podman,docker")
             .run(|| {
                 let (run, matches) = parse_with_args(&["openshell-gateway"]);
-                let registry = test_registry("podman", true);
+                let registry = test_registry("podman");
 
                 let error = super::run_config_preflight_with_drivers(
                     super::ConfigPreflightArgs::default(),
@@ -2648,7 +3153,7 @@ mod tests {
             .remove("OPENSHELL_COMPUTE_DRIVER")
             .remove("OPENSHELL_DRIVERS")
             .run(|| {
-                preflight(&test_registry("local", false))
+                preflight(&test_registry("local"))
                     .expect_err("a pool table without a shared supervision driver must fail");
 
                 let mut registry = crate::ComputeDriverRegistry::new();
@@ -2845,7 +3350,7 @@ mod tests {
                     "--enable-mtls-auth",
                     "true",
                 ]);
-                let registry = test_registry("shared", false);
+                let registry = test_registry("shared");
 
                 super::run_config_preflight_with_drivers(
                     super::ConfigPreflightArgs::default(),
@@ -3466,7 +3971,7 @@ require_client_auth = true
                     "--metrics-tls-key",
                     "/metrics/tls.key",
                 ]);
-                let registry = test_registry("podman", true);
+                let registry = test_registry("podman");
 
                 let Err(error) =
                     super::prepare_server_config_with_drivers(&mut args, &matches, &registry)
@@ -3563,13 +4068,23 @@ require_client_auth = true
                 let tmp = std::path::PathBuf::from(std::env::var_os("XDG_CONFIG_HOME").unwrap());
 
                 let (args, _) = parse_with_args(&["openshell-gateway"]);
-                assert_eq!(super::resolve_config_path(&args).unwrap(), None);
+                assert_eq!(
+                    super::resolve_config_sources(&args, None, None)
+                        .unwrap()
+                        .base,
+                    None
+                );
 
                 let config = tmp.join("openshell").join("gateway.toml");
                 std::fs::create_dir_all(config.parent().unwrap()).unwrap();
                 std::fs::write(&config, "[openshell]\nversion = 2\n").unwrap();
 
-                assert_eq!(super::resolve_config_path(&args).unwrap(), Some(config));
+                assert_eq!(
+                    super::resolve_config_sources(&args, None, None)
+                        .unwrap()
+                        .base,
+                    Some(config)
+                );
             });
     }
 
@@ -3582,10 +4097,333 @@ require_client_auth = true
                     parse_with_args(&["openshell-gateway", "--config", "/tmp/missing.toml"]);
 
                 assert_eq!(
-                    super::resolve_config_path(&args).unwrap(),
+                    super::resolve_config_sources(&args, None, None)
+                        .unwrap()
+                        .base,
                     Some(std::path::PathBuf::from("/tmp/missing.toml"))
                 );
             });
+    }
+
+    #[test]
+    fn config_dir_defaults_to_gateway_d_beside_the_base_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().join("gateway.toml");
+        std::fs::write(&base, "[openshell]\nversion = 2\n").unwrap();
+        Environment::new()
+            .remove("OPENSHELL_GATEWAY_CONFIG")
+            .remove("OPENSHELL_GATEWAY_CONFIG_DIR")
+            .run(|| {
+                let (args, _) =
+                    parse_with_args(&["openshell-gateway", "--config", base.to_str().unwrap()]);
+                assert_eq!(
+                    super::resolve_config_sources(&args, None, None)
+                        .unwrap()
+                        .dir,
+                    None,
+                    "a missing gateway.d is not an error"
+                );
+                std::fs::create_dir(tmp.path().join("gateway.d")).unwrap();
+                assert_eq!(
+                    super::resolve_config_sources(&args, None, None)
+                        .unwrap()
+                        .dir,
+                    Some(tmp.path().join("gateway.d"))
+                );
+            });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_implicit_gateway_d_that_is_not_a_usable_directory_fails_closed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().join("gateway.toml");
+        std::fs::write(&base, "[openshell]\nversion = 2\n").unwrap();
+        let gateway_d = tmp.path().join("gateway.d");
+        Environment::new()
+            .remove("OPENSHELL_GATEWAY_CONFIG")
+            .remove("OPENSHELL_GATEWAY_CONFIG_DIR")
+            .run(|| {
+                let (args, _) =
+                    parse_with_args(&["openshell-gateway", "--config", base.to_str().unwrap()]);
+                // A dangling symlink, such as a volume that did not mount.
+                std::os::unix::fs::symlink(tmp.path().join("missing"), &gateway_d).unwrap();
+                assert_eq!(
+                    super::resolve_config_sources(&args, None, None)
+                        .unwrap()
+                        .dir,
+                    Some(gateway_d.clone())
+                );
+                let error =
+                    crate::config_file::load_layered(Some(&base), Some(&gateway_d)).unwrap_err();
+                assert!(error.to_string().contains("gateway.d"), "{error}");
+                // Startup goes through `load_config`, which names how to
+                // ignore a directory the operator never chose.
+                let (mut run_args, run_matches) =
+                    parse_with_args(&["openshell-gateway", "--config", base.to_str().unwrap()]);
+                let startup = super::prepare_server_config(&mut run_args, &run_matches)
+                    .err()
+                    .expect("a broken gateway.d stops startup");
+                let startup = startup.to_string();
+                assert!(startup.contains("gateway.d"), "{startup}");
+                assert!(startup.contains("--config-dir \"\""), "{startup}");
+                let preflight =
+                    crate::config_file::preflight_layered(Some(&base), Some(&gateway_d))
+                        .unwrap_err();
+                assert!(
+                    preflight.to_string().contains("category=missing_path"),
+                    "{preflight}"
+                );
+
+                // A regular file named gateway.d.
+                std::fs::remove_file(&gateway_d).unwrap();
+                std::fs::write(&gateway_d, "not a directory").unwrap();
+                assert_eq!(
+                    super::resolve_config_sources(&args, None, None)
+                        .unwrap()
+                        .dir,
+                    Some(gateway_d.clone())
+                );
+                assert!(crate::config_file::load_layered(Some(&base), Some(&gateway_d)).is_err());
+                let (mut run_args, run_matches) =
+                    parse_with_args(&["openshell-gateway", "--config", base.to_str().unwrap()]);
+                let startup = super::prepare_server_config(&mut run_args, &run_matches)
+                    .err()
+                    .expect("a broken gateway.d stops startup");
+                assert!(
+                    startup.to_string().contains("--config-dir \"\""),
+                    "{startup}"
+                );
+
+                // An empty directory value still turns drop-ins off.
+                let (args, _) = parse_with_args(&[
+                    "openshell-gateway",
+                    "--config",
+                    base.to_str().unwrap(),
+                    "--config-dir",
+                    "",
+                ]);
+                assert_eq!(
+                    super::resolve_config_sources(&args, None, None)
+                        .unwrap()
+                        .dir,
+                    None
+                );
+            });
+    }
+
+    #[test]
+    fn a_config_dir_without_drop_ins_or_a_base_file_is_no_configuration() {
+        let xdg = tempfile::tempdir().unwrap();
+        Environment::new()
+            .set("XDG_CONFIG_HOME", xdg.path().to_str().unwrap())
+            .remove("OPENSHELL_GATEWAY_CONFIG")
+            .remove("OPENSHELL_GATEWAY_CONFIG_DIR")
+            .run(|| {
+                // The environment runs this closure in a child process that
+                // inherits `XDG_CONFIG_HOME`, so build paths from it.
+                let dir = std::path::PathBuf::from(std::env::var_os("XDG_CONFIG_HOME").unwrap())
+                    .join("openshell")
+                    .join("gateway.d");
+                std::fs::create_dir_all(&dir).unwrap();
+                std::fs::write(dir.join("notes.txt"), "not a drop-in").unwrap();
+                let (args, _) = parse_with_args(&["openshell-gateway"]);
+                assert!(
+                    super::resolve_config_sources(&args, None, None)
+                        .unwrap()
+                        .is_empty()
+                );
+                std::fs::write(dir.join("10-a.toml"), "[openshell]\nversion = 2\n").unwrap();
+                assert_eq!(
+                    super::resolve_config_sources(&args, None, None)
+                        .unwrap()
+                        .dir,
+                    Some(dir)
+                );
+            });
+    }
+
+    #[test]
+    fn explicit_config_dir_overrides_the_implicit_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let other = tmp.path().join("other");
+        let base = tmp.path().join("gateway.toml");
+        std::fs::write(&base, "[openshell]\nversion = 2\n").unwrap();
+        std::fs::create_dir(tmp.path().join("gateway.d")).unwrap();
+        Environment::new()
+            .remove("OPENSHELL_GATEWAY_CONFIG")
+            .remove("OPENSHELL_GATEWAY_CONFIG_DIR")
+            .run(|| {
+                let (args, _) = parse_with_args(&[
+                    "openshell-gateway",
+                    "--config",
+                    base.to_str().unwrap(),
+                    "--config-dir",
+                    other.to_str().unwrap(),
+                ]);
+                assert_eq!(
+                    super::resolve_config_sources(&args, None, None)
+                        .unwrap()
+                        .dir,
+                    Some(other.clone())
+                );
+            });
+    }
+
+    #[test]
+    fn an_empty_config_dir_disables_drop_in_configs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().join("gateway.toml");
+        std::fs::write(&base, "[openshell]\nversion = 2\n").unwrap();
+        std::fs::create_dir(tmp.path().join("gateway.d")).unwrap();
+        std::fs::write(
+            tmp.path().join("gateway.d").join("10-a.toml"),
+            "[openshell]\nversion = 2\n",
+        )
+        .unwrap();
+        let base_arg = base.to_str().unwrap();
+        // The flag, then the environment variable.
+        Environment::new()
+            .remove("OPENSHELL_GATEWAY_CONFIG")
+            .remove("OPENSHELL_GATEWAY_CONFIG_DIR")
+            .run(|| {
+                let (args, _) = parse_with_args(&[
+                    "openshell-gateway",
+                    "--config",
+                    base_arg,
+                    "--config-dir",
+                    "",
+                ]);
+                assert_eq!(
+                    super::resolve_config_sources(&args, None, None)
+                        .unwrap()
+                        .dir,
+                    None
+                );
+            });
+        Environment::new()
+            .remove("OPENSHELL_GATEWAY_CONFIG")
+            .set("OPENSHELL_GATEWAY_CONFIG_DIR", "")
+            .run(|| {
+                let (args, _) = parse_with_args(&["openshell-gateway", "--config", base_arg]);
+                assert_eq!(
+                    super::resolve_config_sources(&args, None, None)
+                        .unwrap()
+                        .dir,
+                    None
+                );
+            });
+    }
+
+    #[test]
+    fn preflight_merges_drop_ins_and_names_a_bad_drop_in() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().join("gateway.toml");
+        std::fs::write(&base, "[openshell]\nversion = 2\n").unwrap();
+        let dir = tmp.path().join("gateway.d");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(
+            dir.join("10-ok.toml"),
+            "[openshell]\nversion = 2\n[openshell.gateway]\nlog_level = 'debug'\n",
+        )
+        .unwrap();
+        let xdg = tempfile::tempdir().unwrap();
+        Environment::new()
+            .set("XDG_CONFIG_HOME", xdg.path().to_str().unwrap())
+            .set("XDG_STATE_HOME", xdg.path().to_str().unwrap())
+            .remove("OPENSHELL_GATEWAY_CONFIG")
+            .remove("OPENSHELL_GATEWAY_CONFIG_DIR")
+            .remove("OPENSHELL_COMPUTE_DRIVER")
+            .remove("OPENSHELL_DRIVERS")
+            .run(|| {
+                let args = || super::ConfigPreflightArgs {
+                    path: Some(base.clone()),
+                    ..Default::default()
+                };
+                let (run, matches) = parse_with_args(&["openshell-gateway", "--disable-tls"]);
+                super::run_config_preflight(args(), run, &matches).unwrap();
+
+                std::fs::write(
+                    dir.join("20-bad.toml"),
+                    "[openshell]\nversion = 2\n[openshell.gateway]\nnot_a_field = 1\n",
+                )
+                .unwrap();
+                let (run, matches) = parse_with_args(&["openshell-gateway", "--disable-tls"]);
+                let error = super::run_config_preflight(args(), run, &matches)
+                    .unwrap_err()
+                    .to_string();
+                assert!(error.contains("category=malformed"), "{error}");
+                assert!(error.contains("20-bad.toml"), "{error}");
+            });
+    }
+
+    #[test]
+    fn an_explicit_config_dir_that_does_not_exist_fails_and_names_the_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().join("gateway.toml");
+        std::fs::write(&base, "[openshell]\nversion = 2\n").unwrap();
+        let missing = tmp.path().join("missing.d");
+        let xdg = tempfile::tempdir().unwrap();
+        Environment::new()
+            .set("XDG_CONFIG_HOME", xdg.path().to_str().unwrap())
+            .set("XDG_STATE_HOME", xdg.path().to_str().unwrap())
+            .remove("OPENSHELL_GATEWAY_CONFIG")
+            .remove("OPENSHELL_GATEWAY_CONFIG_DIR")
+            .remove("OPENSHELL_COMPUTE_DRIVER")
+            .remove("OPENSHELL_DRIVERS")
+            .run(|| {
+                let (mut run, matches) = parse_with_args(&[
+                    "openshell-gateway",
+                    "--disable-tls",
+                    "--config",
+                    base.to_str().unwrap(),
+                    "--config-dir",
+                    missing.to_str().unwrap(),
+                ]);
+                let error = super::prepare_server_config(&mut run, &matches)
+                    .err()
+                    .expect("a missing directory must fail startup")
+                    .to_string();
+                assert!(error.contains("missing.d"), "{error}");
+
+                let args = super::ConfigPreflightArgs {
+                    path: Some(base.clone()),
+                    config_dir: Some(missing.clone()),
+                    ..Default::default()
+                };
+                let (run, matches) = parse_with_args(&["openshell-gateway", "--disable-tls"]);
+                let error = super::run_config_preflight(args, run, &matches)
+                    .unwrap_err()
+                    .to_string();
+                assert!(error.contains("missing.d"), "{error}");
+            });
+    }
+
+    #[test]
+    fn preflight_parses_config_dir_alongside_path() {
+        for (value, expected) in [("/etc/gateway.d", "/etc/gateway.d"), ("", "")] {
+            let cli = Cli::try_parse_from([
+                "openshell-gateway",
+                "config",
+                "preflight",
+                "--path",
+                "/etc/gateway.toml",
+                "--config-dir",
+                value,
+            ])
+            .unwrap();
+            let Some(super::Commands::Config(super::ConfigArgs {
+                command: super::ConfigCommand::Preflight(args),
+            })) = cli.command
+            else {
+                panic!("expected the preflight subcommand");
+            };
+            assert_eq!(
+                args.path,
+                Some(std::path::PathBuf::from("/etc/gateway.toml"))
+            );
+            assert_eq!(args.config_dir, Some(std::path::PathBuf::from(expected)));
+        }
     }
 
     #[test]
@@ -3664,7 +4502,7 @@ require_client_auth = true
             .remove("OPENSHELL_GATEWAY_CONFIG")
             .remove("OPENSHELL_DRIVERS")
             .run(|| {
-                let registry = test_registry("shared", false);
+                let registry = test_registry("shared");
 
                 for (oidc_issuer, expected) in
                     [(None, false), (Some("https://idp.example.com"), false)]
@@ -3790,13 +4628,18 @@ require_client_auth = true
                     Some(detect_registered_local),
                     TestFactory,
                 )
-                .unwrap()
-                .with_local_singleplayer(),
+                .unwrap(),
             )
             .unwrap();
         let (preflight_args, preflight_matches) = parse_with_args(&argv);
-        super::run_effective_config_preflight(None, preflight_args, &preflight_matches, &registry)
-            .expect("selected or candidate Podman preflight accepts the legacy alias");
+        super::run_effective_config_preflight(
+            None,
+            None,
+            preflight_args,
+            &preflight_matches,
+            &registry,
+        )
+        .expect("selected or candidate Podman preflight accepts the legacy alias");
         assert!(!state.path().join("network-supervisor").exists());
         let prepared = super::prepare_server_config_with_drivers(&mut run, &matches, &registry)
             .expect("global network trust should normalize during startup preparation");
@@ -3831,8 +4674,7 @@ require_client_auth = true
                     Some(detect_registered_local),
                     TestFactory,
                 )
-                .unwrap()
-                .with_local_singleplayer(),
+                .unwrap(),
             )
             .unwrap();
 
@@ -3878,7 +4720,7 @@ require_client_auth = true
                         argv.extend(["--compute-driver", "docker"]);
                     }
                     let (run, matches) = parse_with_args(&argv);
-                    super::run_effective_config_preflight(None, run, &matches, &registry)
+                    super::run_effective_config_preflight(None, None, run, &matches, &registry)
                         .expect("inactive Podman settings must not affect preflight");
                     let (mut run, matches) = parse_with_args(&argv);
                     let prepared =
@@ -4060,6 +4902,79 @@ enabled = false
     }
 
     #[test]
+    fn browser_service_login_origins_load_from_gateway_configuration() {
+        Environment::new().run(|| {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("gateway.toml");
+            std::fs::write(
+                &path,
+                r#"
+[openshell]
+version = 2
+[openshell.gateway]
+service_auth_login_origins = ["https://gateway.example.com:8443"]
+"#,
+            )
+            .unwrap();
+            let (mut args, matches) = parse_with_args(&[
+                "openshell-gateway",
+                "--config",
+                path.to_str().unwrap(),
+                "--db-url",
+                "sqlite::memory:",
+                "--compute-driver",
+                "podman",
+                "--disable-tls",
+            ]);
+            let prepared = super::prepare_server_config(&mut args, &matches).unwrap();
+            assert_eq!(
+                prepared.config.service_routing.service_auth_login_origins,
+                ["https://gateway.example.com:8443"]
+            );
+        });
+    }
+
+    #[test]
+    fn service_auth_is_opt_in_with_explicit_cli_environment_and_file_precedence() {
+        Environment::new()
+            .remove("OPENSHELL_ENABLE_GATEWAY_SERVICE_AUTH")
+            .run(|| {
+                let file = toml::from_str::<ConfigFile>(
+                    "[openshell.gateway]\nenable_gateway_service_auth = true\n",
+                )
+                .unwrap();
+                let (mut args, matches) = parse_with_args(&["openshell-gateway"]);
+                assert!(!args.enable_gateway_service_auth);
+                merge_file_into_args(&mut args, &file.openshell.gateway, &matches);
+                assert!(args.enable_gateway_service_auth);
+                let (mut args, matches) = parse_with_args(&[
+                    "openshell-gateway",
+                    "--enable-gateway-service-auth",
+                    "false",
+                ]);
+                merge_file_into_args(&mut args, &file.openshell.gateway, &matches);
+                assert!(!args.enable_gateway_service_auth);
+            });
+        Environment::new()
+            .set("OPENSHELL_ENABLE_GATEWAY_SERVICE_AUTH", "false")
+            .run(|| {
+                let file = toml::from_str::<ConfigFile>(
+                    "[openshell.gateway]\nenable_gateway_service_auth = true\n",
+                )
+                .unwrap();
+                let (mut args, matches) = parse_with_args(&["openshell-gateway"]);
+                merge_file_into_args(&mut args, &file.openshell.gateway, &matches);
+                assert!(!args.enable_gateway_service_auth);
+                let (args, _) = parse_with_args(&[
+                    "openshell-gateway",
+                    "--enable-gateway-service-auth",
+                    "true",
+                ]);
+                assert!(args.enable_gateway_service_auth);
+            });
+    }
+
+    #[test]
     fn operator_auth_is_opt_in_and_file_flag_precedence_is_explicit() {
         Environment::new()
             .remove("OPENSHELL_ENABLE_OPERATOR_AUTH")
@@ -4088,7 +5003,7 @@ enabled = false
             .remove("OPENSHELL_DRIVERS")
             .remove("OPENSHELL_ENABLE_OPERATOR_AUTH")
             .run(|| {
-                let registry = test_registry("shared", false);
+                let registry = test_registry("shared");
                 for tls_args in [vec!["--disable-tls"], vec![]] {
                     let mut argv = vec![
                         "openshell-gateway",
@@ -4287,6 +5202,7 @@ compute_driver = "podman"
             .remove("OPENSHELL_OIDC_AUDIENCE")
             .remove("OPENSHELL_OIDC_DANGEROUSLY_ALLOW_INSECURE_HTTP")
             .remove("OPENSHELL_OIDC_JWKS_ALLOWED_ORIGINS")
+            .remove("OPENSHELL_OIDC_CA_BUNDLE")
             .run(|| {
                 let (mut args, matches) =
                     parse_with_args(&["openshell-gateway", "--db-url", "sqlite::memory:"]);
@@ -4294,6 +5210,7 @@ compute_driver = "podman"
                     r#"
 [openshell.gateway.oidc]
 issuer = "https://idp.example.com"
+ca_bundle = "/etc/openshell/oidc-ca.pem"
 audience = "openshell-cli"
 dangerously_allow_insecure_http = true
 jwks_allowed_origins = ["https://keys.example.com"]
@@ -4302,6 +5219,10 @@ jwks_allowed_origins = ["https://keys.example.com"]
                 merge_file_into_args(&mut args, &file.openshell.gateway, &matches);
 
                 assert_eq!(args.oidc_issuer.as_deref(), Some("https://idp.example.com"));
+                assert_eq!(
+                    args.oidc_ca_bundle.as_deref(),
+                    Some(std::path::Path::new("/etc/openshell/oidc-ca.pem"))
+                );
                 assert_eq!(args.oidc_audience, "openshell-cli");
                 assert!(args.oidc_dangerously_allow_insecure_http);
                 assert_eq!(
@@ -4348,6 +5269,33 @@ grpc_rate_limit_window_seconds = 30
 
         assert_eq!(args.grpc_rate_limit_requests, Some(20));
         assert_eq!(args.grpc_rate_limit_window_seconds, Some(30));
+    }
+
+    #[test]
+    fn database_auth_file_and_explicit_overrides() {
+        Environment::new().remove("OPENSHELL_DB_AUTH").run(|| {
+            let file = config_file_from_toml(
+                "[openshell.gateway]\ndatabase_auth = \"azure-workload-identity\"\n",
+            );
+            let (mut args, matches) = parse_with_args(&["openshell-gateway"]);
+            assert_eq!(args.db_auth, None);
+            merge_file_into_args(&mut args, &file.openshell.gateway, &matches);
+            assert_eq!(args.db_auth, Some(DatabaseAuthMode::AzureWorkloadIdentity));
+            let (mut args, matches) =
+                parse_with_args(&["openshell-gateway", "--db-auth", "default"]);
+            merge_file_into_args(&mut args, &file.openshell.gateway, &matches);
+            assert_eq!(args.db_auth, Some(DatabaseAuthMode::Default));
+        });
+        Environment::new()
+            .set("OPENSHELL_DB_AUTH", "default")
+            .run(|| {
+                let file = config_file_from_toml(
+                    "[openshell.gateway]\ndatabase_auth = \"azure-workload-identity\"\n",
+                );
+                let (mut args, matches) = parse_with_args(&["openshell-gateway"]);
+                merge_file_into_args(&mut args, &file.openshell.gateway, &matches);
+                assert_eq!(args.db_auth, Some(DatabaseAuthMode::Default));
+            });
     }
 
     #[test]
@@ -4775,6 +5723,44 @@ enable_loopback_service_http = false
     }
 
     #[test]
+    fn gateway_service_routing_defaults_on_and_honors_config_precedence() {
+        Environment::new()
+            .remove("OPENSHELL_ENABLE_GATEWAY_SERVICE_ROUTING")
+            .run(|| {
+                let (mut args, matches) = parse_with_args(&["openshell-gateway"]);
+                assert!(args.enable_gateway_service_routing);
+                assert!(openshell_core::Config::new(None).service_routing.enabled);
+                let file = config_file_from_toml(
+                    "[openshell.gateway]\nenable_gateway_service_routing = false\n",
+                );
+                merge_file_into_args(&mut args, &file.openshell.gateway, &matches);
+                assert!(!args.enable_gateway_service_routing);
+                let (mut args, matches) = parse_with_args(&[
+                    "openshell-gateway",
+                    "--enable-gateway-service-routing=true",
+                ]);
+                merge_file_into_args(&mut args, &file.openshell.gateway, &matches);
+                assert!(args.enable_gateway_service_routing);
+            });
+        Environment::new()
+            .set("OPENSHELL_ENABLE_GATEWAY_SERVICE_ROUTING", "true")
+            .run(|| {
+                let file = config_file_from_toml(
+                    "[openshell.gateway]\nenable_gateway_service_routing = false\n",
+                );
+                let (mut args, matches) = parse_with_args(&["openshell-gateway"]);
+                merge_file_into_args(&mut args, &file.openshell.gateway, &matches);
+                assert!(args.enable_gateway_service_routing);
+                let (mut args, matches) = parse_with_args(&[
+                    "openshell-gateway",
+                    "--enable-gateway-service-routing=false",
+                ]);
+                merge_file_into_args(&mut args, &file.openshell.gateway, &matches);
+                assert!(!args.enable_gateway_service_routing);
+            });
+    }
+
+    #[test]
     fn server_config_preparation_applies_and_validates_hashed_hostnames() {
         let state = tempfile::tempdir().unwrap();
         let local_tls = tempfile::tempdir().unwrap();
@@ -4786,11 +5772,12 @@ enable_loopback_service_http = false
                 local_tls.path().to_str().unwrap(),
             )
             .remove("OPENSHELL_SERVICE_HOSTNAME_FORMAT")
+            .remove("OPENSHELL_ENABLE_GATEWAY_SERVICE_ROUTING")
             .run(|| {
                 let config_path = state.path().join("gateway.toml");
                 std::fs::write(
                     &config_path,
-                    "[openshell]\nversion = 2\n\n[openshell.gateway]\nname = \"gateway-west\"\nservice_hostname_format = \"hashed\"\n",
+                    "[openshell]\nversion = 2\n\n[openshell.gateway]\nname = \"gateway-west\"\nservice_hostname_format = \"hashed\"\nenable_gateway_service_routing = false\n",
                 )
                 .unwrap();
 
@@ -4807,6 +5794,7 @@ enable_loopback_service_http = false
 
                 let prepared = super::prepare_server_config(&mut args, &matches)
                     .expect("server config is prepared");
+                assert!(!prepared.config.service_routing.enabled);
                 assert_eq!(
                     prepared.config.service_routing_discriminator(),
                     Some("gateway-west")
@@ -4942,6 +5930,253 @@ mem_mib = "not-a-number"
                     .contains("image_preparation_timeout_seconds must be between 1 and 86400")
             );
         }
+            });
+    }
+
+    fn with_gateway_toml(
+        gateway: &str,
+        check: impl FnOnce(miette::Result<super::ServerStartupConfig>),
+    ) {
+        let state = tempfile::tempdir().unwrap();
+        let tls = tempfile::tempdir().unwrap();
+        Environment::new()
+            .set("XDG_STATE_HOME", state.path().to_str().unwrap())
+            .set("OPENSHELL_LOCAL_TLS_DIR", tls.path().to_str().unwrap())
+            .run(|| {
+                let state = std::path::PathBuf::from(std::env::var_os("XDG_STATE_HOME").unwrap());
+                let config_path = state.join("gateway.toml");
+                std::fs::write(
+                    &config_path,
+                    format!("[openshell]\nversion = 2\n[openshell.gateway]\n{gateway}\n"),
+                )
+                .unwrap();
+                let (mut args, matches) = parse_with_args(&[
+                    "openshell-gateway",
+                    "--config",
+                    config_path.to_str().unwrap(),
+                    "--db-url",
+                    "sqlite::memory:",
+                    "--compute-driver",
+                    "podman",
+                    "--disable-tls",
+                ]);
+                check(super::prepare_server_config(&mut args, &matches));
+            });
+    }
+
+    #[test]
+    fn server_config_prepares_mutation_admission_settings_from_toml() {
+        with_gateway_toml("", |prepared| {
+            let config = prepared.expect("defaults are accepted").config;
+            assert_eq!(config.mutation_admission_limit_per_caller, 1000);
+            assert_eq!(config.mutation_replay_window_seconds, 86_400);
+        });
+        with_gateway_toml(
+            "mutation_admission_limit_per_caller = 5000\nmutation_replay_window_seconds = 3600",
+            |prepared| {
+                let config = prepared.expect("bounded settings are accepted").config;
+                assert_eq!(config.mutation_admission_limit_per_caller, 5000);
+                assert_eq!(config.mutation_replay_window_seconds, 3600);
+            },
+        );
+    }
+
+    #[test]
+    fn server_config_rejects_unbounded_mutation_admission_settings() {
+        for (gateway, message) in [
+            (
+                "mutation_admission_limit_per_caller = 0",
+                "mutation_admission_limit_per_caller must be between 1 and 1000000",
+            ),
+            (
+                "mutation_admission_limit_per_caller = 1000001",
+                "mutation_admission_limit_per_caller must be between 1 and 1000000",
+            ),
+            (
+                "mutation_replay_window_seconds = 59",
+                "mutation_replay_window_seconds must be between 60 and 604800",
+            ),
+            (
+                "mutation_replay_window_seconds = 604801",
+                "mutation_replay_window_seconds must be between 60 and 604800",
+            ),
+        ] {
+            with_gateway_toml(gateway, |prepared| {
+                let Err(error) = prepared else {
+                    panic!("{gateway} must be rejected");
+                };
+                assert!(error.to_string().contains(message), "{error}");
+            });
+        }
+    }
+
+    #[test]
+    fn server_config_prepares_provisioning_repair_window_from_toml() {
+        assert_eq!(
+            openshell_core::Config::new(None).provisioning_repair_window_seconds,
+            300
+        );
+        for seconds in [1, 86_400] {
+            super::validate_provisioning_repair_window_seconds(seconds).unwrap();
+        }
+        let state = tempfile::tempdir().unwrap();
+        let tls = tempfile::tempdir().unwrap();
+        Environment::new()
+            .set("XDG_STATE_HOME", state.path().to_str().unwrap())
+            .set("OPENSHELL_LOCAL_TLS_DIR", tls.path().to_str().unwrap())
+            .run(|| {
+                let state =
+                    std::path::PathBuf::from(std::env::var_os("XDG_STATE_HOME").unwrap());
+                let config_path = state.join("gateway.toml");
+                std::fs::write(
+                    &config_path,
+                    "[openshell]\nversion = 2\n[openshell.gateway]\nprovisioning_repair_window_seconds = 900\n",
+                )
+                .unwrap();
+                let (mut args, matches) = parse_with_args(&[
+                    "openshell-gateway",
+                    "--config",
+                    config_path.to_str().unwrap(),
+                    "--db-url",
+                    "sqlite::memory:",
+                    "--compute-driver",
+                    "podman",
+                    "--disable-tls",
+                ]);
+                let prepared = super::prepare_server_config(&mut args, &matches)
+                    .expect("server config is prepared");
+                assert_eq!(prepared.config.provisioning_repair_window_seconds, 900);
+            });
+    }
+
+    #[test]
+    fn server_config_rejects_unbounded_provisioning_repair_window() {
+        let state = tempfile::tempdir().unwrap();
+        let tls = tempfile::tempdir().unwrap();
+        Environment::new()
+            .set("XDG_STATE_HOME", state.path().to_str().unwrap())
+            .set("OPENSHELL_LOCAL_TLS_DIR", tls.path().to_str().unwrap())
+            .run(|| {
+                let state =
+                    std::path::PathBuf::from(std::env::var_os("XDG_STATE_HOME").unwrap());
+                let config_path = state.join("gateway.toml");
+                for window in [-1, 0, 86_401] {
+                    std::fs::write(
+                        &config_path,
+                        format!(
+                            "[openshell]\nversion = 2\n[openshell.gateway]\nprovisioning_repair_window_seconds = {window}\n"
+                        ),
+                    )
+                    .unwrap();
+                    let (mut args, matches) = parse_with_args(&[
+                        "openshell-gateway",
+                        "--config",
+                        config_path.to_str().unwrap(),
+                        "--db-url",
+                        "sqlite::memory:",
+                        "--compute-driver",
+                        "podman",
+                        "--disable-tls",
+                    ]);
+                    let Err(error) = super::prepare_server_config(&mut args, &matches) else {
+                        panic!("unbounded repair window must be rejected");
+                    };
+                    assert!(
+                        error
+                            .to_string()
+                            .contains("provisioning_repair_window_seconds must be between 1 and 86400")
+                    );
+                }
+            });
+    }
+
+    #[test]
+    fn server_config_env_overrides_provisioning_repair_window() {
+        let state = tempfile::tempdir().unwrap();
+        let tls = tempfile::tempdir().unwrap();
+        Environment::new()
+            .set("XDG_STATE_HOME", state.path().to_str().unwrap())
+            .set("OPENSHELL_LOCAL_TLS_DIR", tls.path().to_str().unwrap())
+            .set("OPENSHELL_PROVISIONING_REPAIR_WINDOW_SECONDS", "600")
+            .run(|| {
+                let state =
+                    std::path::PathBuf::from(std::env::var_os("XDG_STATE_HOME").unwrap());
+                let config_path = state.join("gateway.toml");
+                std::fs::write(
+                    &config_path,
+                    "[openshell]\nversion = 2\n[openshell.gateway]\nprovisioning_repair_window_seconds = 900\n",
+                )
+                .unwrap();
+                let (mut args, matches) = parse_with_args(&[
+                    "openshell-gateway",
+                    "--config",
+                    config_path.to_str().unwrap(),
+                    "--db-url",
+                    "sqlite::memory:",
+                    "--compute-driver",
+                    "podman",
+                    "--disable-tls",
+                ]);
+                let prepared = super::prepare_server_config(&mut args, &matches)
+                    .expect("server config is prepared");
+                assert_eq!(prepared.config.provisioning_repair_window_seconds, 600);
+            });
+    }
+
+    #[test]
+    fn server_config_sets_and_validates_per_sandbox_connection_caps() {
+        let state = tempfile::tempdir().unwrap();
+        let tls = tempfile::tempdir().unwrap();
+        Environment::new()
+            .set("XDG_STATE_HOME", state.path().to_str().unwrap())
+            .set("OPENSHELL_LOCAL_TLS_DIR", tls.path().to_str().unwrap())
+            .run(|| {
+                let state = std::path::PathBuf::from(std::env::var_os("XDG_STATE_HOME").unwrap());
+                let config_path = state.join("gateway.toml");
+                let prepare = |gateway: &str| {
+                    std::fs::write(
+                        &config_path,
+                        format!("[openshell]\nversion = 2\n[openshell.gateway]\n{gateway}\n"),
+                    )
+                    .unwrap();
+                    let (mut args, matches) = parse_with_args(&[
+                        "openshell-gateway",
+                        "--config",
+                        config_path.to_str().unwrap(),
+                        "--db-url",
+                        "sqlite::memory:",
+                        "--compute-driver",
+                        "docker",
+                        "--disable-tls",
+                    ]);
+                    super::prepare_server_config(&mut args, &matches)
+                };
+
+                let defaults = prepare("").expect("defaults");
+                assert_eq!(defaults.config.max_ssh_connections_per_sandbox, 20);
+                assert_eq!(defaults.config.max_service_connections_per_sandbox, 20);
+
+                let set = prepare(
+                    "max_ssh_connections_per_sandbox = 5\nmax_service_connections_per_sandbox = 50",
+                )
+                .expect("caps are applied");
+                assert_eq!(set.config.max_ssh_connections_per_sandbox, 5);
+                assert_eq!(set.config.max_service_connections_per_sandbox, 50);
+
+                for key in [
+                    "max_ssh_connections_per_sandbox",
+                    "max_service_connections_per_sandbox",
+                ] {
+                    let Err(error) = prepare(&format!("{key} = 0")) else {
+                        panic!("a zero cap must be rejected");
+                    };
+                    assert!(
+                        error
+                            .to_string()
+                            .contains(&format!("{key} must be at least 1")),
+                        "{error}"
+                    );
+                }
             });
     }
 

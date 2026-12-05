@@ -8,9 +8,32 @@
 //! `#[testkit::test]` also registers them, so the `openshell-conformance`
 //! program in `src/main.rs` runs them by linking this library.
 
+mod attach;
 mod cli;
+mod create_upload;
+mod credential_gating;
+mod exec_cli;
 mod file_transfer;
+mod filesystem_policy;
+mod image;
+mod labels;
 mod lifecycle;
+mod network;
+mod network_egress;
+mod network_l7;
 mod persistent_workspace;
 mod policy_advisor;
+mod policy_dns_ipv6;
+mod policy_enforcement;
+mod policy_update;
+mod policy_validation;
+mod port_forward;
+mod process;
+mod provider_credentials;
+mod providers;
+mod settings;
+mod signals_scheduling;
 mod smoke;
+mod ssh;
+mod templates;
+mod workspaces;

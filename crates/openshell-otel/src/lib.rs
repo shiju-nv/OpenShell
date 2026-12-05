@@ -1,14 +1,14 @@
 // SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Shared OpenTelemetry trace and log export support for `OpenShell` services.
+//! Shared OpenTelemetry export support for `OpenShell` services.
 //!
 //! The crate has two tiers:
 //!
 //! - Trace-context propagation, always compiled in: W3C `traceparent` /
 //!   `tracestate` extraction and injection for HTTP headers, tonic metadata,
 //!   and process environments.
-//! - The `export` feature (on by default): OTLP tracer providers, tracing
+//! - The `export` feature (on by default): OTLP tracer and meter providers, tracing
 //!   layers, compute-driver and gRPC tracing machinery, and the OCSF log
 //!   bridge. Services that report to a collector keep the default; clients
 //!   that only forward trace context (e.g. the CLI) opt out with
@@ -35,6 +35,8 @@ mod headers;
 #[cfg(feature = "export")]
 mod logs;
 #[cfg(feature = "export")]
+mod metrics;
+#[cfg(feature = "export")]
 mod ocsf;
 #[cfg(feature = "export")]
 mod setup;
@@ -52,8 +54,9 @@ pub use correlation::current_ocsf_trace_correlation;
 
 #[cfg(feature = "export")]
 pub use driver::{
-    BoxGrpcStream, ComputeDriverTracing, DriverTracingConfig, DriverTracingHandle,
-    IN_PROCESS_COMPUTE_DRIVER_TARGET, InProcessRpcTracer, install_driver_tracing,
+    BoxGrpcStream, ComputeDriverTracing, DeferredDriverTracing, DeferredExportConfig,
+    DriverTracingConfig, DriverTracingHandle, IN_PROCESS_COMPUTE_DRIVER_TARGET, InProcessRpcTracer,
+    install_deferred_driver_tracing, install_driver_tracing,
 };
 #[cfg(feature = "export")]
 pub use grpc::{

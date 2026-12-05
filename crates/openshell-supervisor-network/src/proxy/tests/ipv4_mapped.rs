@@ -5,18 +5,22 @@
 
 use super::*;
 
-fn engine_for(host: &str) -> OpaEngine {
-    native_identity_engine(
-        include_str!("../../../data/sandbox-policy.rego"),
-        &policy_with_native_executable_paths(&POLICY_DNS_OPEN_POLICY.replace("db.example", host)),
+fn engine_for(host: &str) -> Arc<OpaEngine> {
+    Arc::new(
+        native_identity_engine(
+            include_str!("../../../data/sandbox-policy.rego"),
+            &policy_with_native_executable_paths(
+                &POLICY_DNS_OPEN_POLICY.replace("db.example", host),
+            ),
+        )
+        .unwrap(),
     )
-    .unwrap()
 }
 
 async fn probe(
     destination: SocketAddr,
     store: Option<&Arc<ResolvedEndpointStore>>,
-    engine: &OpaEngine,
+    engine: &Arc<OpaEngine>,
 ) -> (
     Option<TransparentOpen>,
     TcpOpenDecision,
@@ -24,10 +28,12 @@ async fn probe(
 ) {
     let (open, completion) = staged_curl_open(destination, engine.current_generation());
     let (denial_tx, mut denial_rx) = mpsc::unbounded_channel();
+    let network_engine = PolicyEngine::from(Arc::clone(engine));
+    let dns = store.map(|store| policy_dns_test_service(store, &network_engine));
     let accepted = preauthorize_transparent_open(
         open,
-        store,
-        engine,
+        dns.as_ref(),
+        &network_engine,
         &BinaryIdentityCache::new(),
         None,
         None,
@@ -67,13 +73,7 @@ async fn allowed_ipv4_endpoint_accepts_mapped_form() {
 async fn policy_dns_recovers_hostname_for_mapped_form() {
     let engine = engine_for("db.example");
     let store = policy_dns_test_store();
-    let record = publish_mapping(
-        &store,
-        "db.example",
-        "database",
-        5432,
-        engine.current_generation(),
-    );
+    let record = publish_mapping(&store, "db.example", engine.current_generation());
     let IpAddr::V4(ipv4) = record.synthetic_address else {
         panic!("test publishes an IPv4 mapping");
     };

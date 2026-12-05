@@ -8,7 +8,7 @@
 //! channel, endpoint, token, or replica id. The scrape target already identifies the replica.
 //!
 //! Metric handles bind to whichever recorder is current when a macro runs. `run_server`
-//! installs the Prometheus recorder after it builds `ServerState`, so never cache a handle in a
+//! installs the recorder after it builds `ServerState`, so never cache a handle in a
 //! static or in state built before [`install_global_recorder`]. [`GaugeSlot`] acquires its
 //! handle when the tracked object is created and releases it through the same handle, so a
 //! slot can never drive a series negative.
@@ -19,10 +19,17 @@ use metrics::{
     Gauge, Unit, counter, describe_counter, describe_gauge, describe_histogram, gauge, histogram,
 };
 use metrics_exporter_prometheus::{BuildError, Matcher, PrometheusBuilder, PrometheusHandle};
+use metrics_util::layers::FanoutBuilder;
+use openshell_supervisor_control::warm_pool::metrics as warm_pool;
 use tonic::{Code, Status};
+
+mod otlp_recorder;
+pub use otlp_recorder::OtlpRecorder;
 
 // Gauges
 pub const SUPERVISOR_SESSIONS: &str = "openshell_server_supervisor_sessions";
+pub const SUPERVISOR_HOSTS: &str = "openshell_server_supervisor_hosts";
+pub const SUPERVISOR_HOST_INSTANCES_MAX: &str = "openshell_server_supervisor_host_instances_max";
 pub const RELAY_PENDING: &str = "openshell_server_relay_pending";
 pub const RELAY_PENDING_CAPACITY: &str = "openshell_server_relay_pending_capacity";
 pub const MUTATION_LOCK_CONNECTIONS_IN_USE: &str =
@@ -64,13 +71,14 @@ const LATENCY_BUCKETS_SECONDS: [f64; 14] = [
 
 /// Only these names render as Prometheus histograms. Every existing `*_duration_seconds` metric
 /// keeps its summary format, so current dashboards are unaffected.
-const BUCKETED_HISTOGRAMS: [&str; 6] = [
+const BUCKETED_HISTOGRAMS: [&str; 7] = [
     RELAY_CLAIM_DURATION_SECONDS,
     PEER_REQUEST_DURATION_SECONDS,
     SUPERVISOR_CONFIG_BUILD_DURATION_SECONDS,
     SUPERVISOR_CONFIG_APPLY_DURATION_SECONDS,
     MUTATION_LOCK_WAIT_SECONDS,
     MUTATION_LOCK_HOLD_SECONDS,
+    warm_pool::CLAIM_DURATION_SECONDS,
 ];
 
 /// Protocol the supervisor is asked to relay. Never label metrics with the target address.
@@ -245,10 +253,38 @@ pub fn configure_exporter(builder: PrometheusBuilder) -> Result<PrometheusBuilde
 /// once, from `run_server`. `mutation_lock_connections` is the `PostgreSQL` lock pool size,
 /// `None` on a backend without a lock pool.
 pub fn install_global_recorder(
+    prometheus: bool,
+    otlp: Option<OtlpRecorder>,
     relay: RelayCapacity,
     mutation_lock_connections: Option<u32>,
-) -> Result<PrometheusHandle, BuildError> {
-    let handle = configure_exporter(PrometheusBuilder::new())?.install_recorder()?;
+) -> anyhow::Result<Option<PrometheusHandle>> {
+    if !prometheus && otlp.is_none() {
+        return Ok(None);
+    }
+    let recorder = prometheus
+        .then(|| {
+            configure_exporter(PrometheusBuilder::new()).map(PrometheusBuilder::build_recorder)
+        })
+        .transpose()?;
+    let handle = recorder
+        .as_ref()
+        .map(metrics_exporter_prometheus::PrometheusRecorder::handle);
+    match (recorder, otlp) {
+        (Some(prometheus), Some(otlp)) => metrics::set_global_recorder(
+            FanoutBuilder::default()
+                .add_recorder(prometheus)
+                .add_recorder(otlp)
+                .build(),
+        )
+        .map_err(|error| anyhow::anyhow!("{error}"))?,
+        (Some(prometheus), None) => {
+            metrics::set_global_recorder(prometheus).map_err(|error| anyhow::anyhow!("{error}"))?;
+        }
+        (None, Some(otlp)) => {
+            metrics::set_global_recorder(otlp).map_err(|error| anyhow::anyhow!("{error}"))?;
+        }
+        (None, None) => unreachable!(),
+    }
     describe_and_initialize(relay, mutation_lock_connections);
     Ok(handle)
 }
@@ -261,6 +297,16 @@ pub fn describe_and_initialize(relay: RelayCapacity, mutation_lock_connections: 
         SUPERVISOR_SESSIONS,
         Unit::Count,
         "Supervisor control sessions registered on this gateway replica."
+    );
+    describe_gauge!(
+        SUPERVISOR_HOSTS,
+        Unit::Count,
+        "Shared supervisors whose assignment streams this gateway replica serves."
+    );
+    describe_gauge!(
+        SUPERVISOR_HOST_INSTANCES_MAX,
+        Unit::Count,
+        "Most sandbox instances placed on one shared supervisor this gateway replica serves."
     );
     describe_gauge!(
         RELAY_PENDING,
@@ -332,9 +378,38 @@ pub fn describe_and_initialize(relay: RelayCapacity, mutation_lock_connections: 
         Unit::Seconds,
         "Time a mutation lock was held, from acquisition to release, including requests cancelled while holding it."
     );
+    describe_counter!(
+        warm_pool::CLAIMS_TOTAL,
+        Unit::Count,
+        "Sandbox creates that a template warm pool could serve, by whether they claimed a spare, fell back to a cold start, or failed."
+    );
+    describe_histogram!(
+        warm_pool::CLAIM_DURATION_SECONDS,
+        Unit::Seconds,
+        "Time an eligible claim attempt spent selecting, claiming, and arbitrating launch ownership, including recovery and cold fencing."
+    );
+    describe_gauge!(
+        warm_pool::SPARES,
+        Unit::Count,
+        "Unclaimed warm spares across all template pools in the last reconcile pass, by state."
+    );
+    describe_gauge!(
+        warm_pool::SUSPENDED_POOLS,
+        Unit::Count,
+        "Template pools this replica cannot refill because its configuration differs from the recorded pool."
+    );
+
+    describe_gauge!(
+        warm_pool::OBSERVATION_INCOMPLETE,
+        Unit::Count,
+        "Whether journal contention omitted pools from this replica's spare observation."
+    );
+    gauge!(warm_pool::OBSERVATION_INCOMPLETE).increment(0.0);
 
     // `increment(0)` registers a series without overwriting a value recorded earlier.
     gauge!(SUPERVISOR_SESSIONS).increment(0.0);
+    gauge!(SUPERVISOR_HOSTS).increment(0.0);
+    gauge!(SUPERVISOR_HOST_INSTANCES_MAX).increment(0.0);
     gauge!(RELAY_PENDING).increment(0.0);
     gauge!(RELAY_PENDING_CAPACITY).set(count_as_f64(relay.per_replica));
     for kind in RelayKind::ALL {
@@ -362,6 +437,13 @@ pub fn describe_and_initialize(relay: RelayCapacity, mutation_lock_connections: 
         counter!(PROVISIONING_DEADLINE_SKIPS_TOTAL, LABEL_OVERDUE => overdue_label(overdue))
             .increment(0);
     }
+    for outcome in warm_pool::OUTCOMES {
+        counter!(warm_pool::CLAIMS_TOTAL, warm_pool::LABEL_OUTCOME => outcome).increment(0);
+    }
+    for state in warm_pool::STATES {
+        gauge!(warm_pool::SPARES, warm_pool::LABEL_STATE => state).increment(0.0);
+    }
+    gauge!(warm_pool::SUSPENDED_POOLS).increment(0.0);
     if let Some(capacity) = mutation_lock_connections {
         describe_gauge!(
             MUTATION_LOCK_CONNECTIONS_IN_USE,
@@ -431,6 +513,11 @@ impl Drop for GaugeSlot {
     fn drop(&mut self) {
         self.0.decrement(1.0);
     }
+}
+
+pub fn record_supervisor_hosts(hosts: usize, most_instances: usize) {
+    gauge!(SUPERVISOR_HOSTS).set(count_as_f64(hosts));
+    gauge!(SUPERVISOR_HOST_INSTANCES_MAX).set(count_as_f64(most_instances));
 }
 
 pub fn record_relay_rejected(reason: RelayRejection) {
@@ -642,6 +729,8 @@ mod tests {
             ("openshell_server_mutation_lock_connections_capacity", 4),
             ("openshell_server_mutation_lock_connections_in_use", 0),
             ("openshell_server_supervisor_sessions", 0),
+            ("openshell_server_supervisor_hosts", 0),
+            ("openshell_server_supervisor_host_instances_max", 0),
             ("openshell_server_relay_pending", 0),
             (
                 "openshell_server_relay_rejected_total{reason=\"replica_capacity\"}",
@@ -684,6 +773,13 @@ mod tests {
                 "openshell_server_provisioning_deadline_skips_total{overdue=\"true\"}",
                 0,
             ),
+            ("openshell_warm_pool_claims_total{outcome=\"warm\"}", 0),
+            ("openshell_warm_pool_claims_total{outcome=\"cold\"}", 0),
+            ("openshell_warm_pool_claims_total{outcome=\"error\"}", 0),
+            ("openshell_warm_pool_spares{state=\"ready\"}", 0),
+            ("openshell_warm_pool_spares{state=\"pending\"}", 0),
+            ("openshell_warm_pool_spares{state=\"retiring\"}", 0),
+            ("openshell_warm_pool_suspended_pools", 0),
         ] {
             assert_eq!(metrics.value(series), Some(expected), "{series}");
         }
@@ -808,6 +904,11 @@ mod tests {
         )
         .record(sample);
         histogram!("openshell_gateway_interceptor_latency_seconds").record(sample);
+        histogram!(
+            warm_pool::CLAIM_DURATION_SECONDS,
+            warm_pool::LABEL_OUTCOME => warm_pool::OUTCOME_WARM
+        )
+        .record(sample);
 
         let rendered = metrics.render();
         for name in BUCKETED_HISTOGRAMS {
@@ -833,6 +934,85 @@ mod tests {
         assert!(
             rendered.contains("openshell_server_relay_claim_duration_seconds_bucket{le=\"15\"}")
         );
+    }
+
+    #[test]
+    fn recorder_modes_preserve_gateway_metric_values() {
+        use opentelemetry::metrics::MeterProvider as _;
+        use opentelemetry_sdk::metrics::data::{AggregatedMetrics, MetricData, ScopeMetrics};
+        use opentelemetry_sdk::metrics::{
+            InMemoryMetricExporter, PeriodicReader, SdkMeterProvider,
+        };
+
+        for (prometheus, otlp) in [(false, false), (true, false), (false, true), (true, true)] {
+            crate::test_environment::Environment::new().run(|| {
+                let exporter = InMemoryMetricExporter::default();
+                let provider = SdkMeterProvider::builder()
+                    .with_reader(PeriodicReader::builder(exporter.clone()).build())
+                    .build();
+                let recorder = otlp.then(|| OtlpRecorder::new(provider.meter("test")));
+                let handle = install_global_recorder(prometheus, recorder, RelayCapacity { per_replica: 256 }, None).unwrap();
+                let requests = counter!("openshell_server_grpc_requests_total", "method" => "ListSandboxes", "code" => "0");
+                requests.increment(2);
+                requests.absolute(3);
+                requests.absolute(2);
+                let pending = gauge!(RELAY_PENDING);
+                pending.set(4.0);
+                gauge!(RELAY_PENDING).increment(2.0);
+                pending.decrement(3.0);
+                histogram!(RELAY_CLAIM_DURATION_SECONDS).record(0.005);
+                let queue_wait_name = "openshell_supervisor_config_queue_wait_seconds";
+                histogram!(queue_wait_name).record(0.2);
+                assert_eq!(handle.is_some(), prometheus);
+                if let Some(handle) = handle {
+                    let rendered = handle.render();
+                    let request = rendered.lines().find(|line| line.starts_with("openshell_server_grpc_requests_total{")).unwrap();
+                    assert!(request.contains("method=\"ListSandboxes\""));
+                    assert!(request.contains("code=\"0\""));
+                    assert!(request.ends_with(" 3"), "{request}");
+                    assert!(rendered.contains("openshell_server_relay_pending 3"));
+                    assert!(rendered.contains("openshell_server_relay_claim_duration_seconds_count 1"));
+                    assert!(rendered.contains(&format!("# TYPE {queue_wait_name} summary")));
+                }
+                for _ in 0..2 {
+                    provider.force_flush().unwrap();
+                    let batches = exporter.get_finished_metrics().unwrap();
+                    if !otlp {
+                        assert!(batches.is_empty());
+                        continue;
+                    }
+                    let metrics: Vec<_> = batches.last().unwrap().scope_metrics()
+                        .flat_map(ScopeMetrics::metrics).collect();
+                    let counter = metrics.iter().find(|metric| metric.name() == "openshell_server_grpc_requests_total").unwrap();
+                    let AggregatedMetrics::U64(MetricData::Sum(sum)) = counter.data() else { panic!("expected counter") };
+                    assert!(sum.is_monotonic());
+                    assert_eq!(sum.data_points().next().unwrap().value(), 3);
+                    let gauge = metrics.iter().find(|metric| metric.name() == RELAY_PENDING).unwrap();
+                    assert_eq!(gauge.unit(), "1");
+                    let AggregatedMetrics::F64(MetricData::Gauge(gauge)) = gauge.data() else { panic!("expected gauge") };
+                    assert!((gauge.data_points().next().unwrap().value() - 3.0).abs() < f64::EPSILON);
+                    let histogram = metrics.iter().find(|metric| metric.name() == RELAY_CLAIM_DURATION_SECONDS).unwrap();
+                    assert_eq!(histogram.unit(), "s");
+                    let AggregatedMetrics::F64(MetricData::Histogram(histogram)) = histogram.data() else { panic!("expected histogram") };
+                    let point = histogram.data_points().next().unwrap();
+                    assert_eq!(point.count(), 1);
+                    assert!((point.sum() - 0.005).abs() < f64::EPSILON);
+                    assert_eq!(point.bounds().collect::<Vec<_>>(), LATENCY_BUCKETS_SECONDS);
+
+                    let queue_wait = metrics
+                        .iter()
+                        .find(|metric| metric.name() == queue_wait_name)
+                        .unwrap();
+                    let AggregatedMetrics::F64(MetricData::Histogram(queue_wait)) = queue_wait.data()
+                    else {
+                        panic!("expected queue wait histogram");
+                    };
+                    let point = queue_wait.data_points().next().unwrap();
+                    assert_eq!(point.bounds().collect::<Vec<_>>(), LATENCY_BUCKETS_SECONDS);
+                }
+                provider.shutdown().unwrap();
+            });
+        }
     }
 
     #[test]

@@ -42,12 +42,10 @@ pub enum Userns {
 impl Userns {
     /// Read [`USERNS_ENV`].
     pub fn from_env() -> Result<Self> {
-        let value = std::env::var(USERNS_ENV).unwrap_or_default();
-        testkit::ensure!(
-            !value.is_empty(),
-            "{USERNS_ENV} is not set; this suite needs the gateway's Podman user-namespace mode (see the podman-support crate docs)"
-        );
-        Self::parse(&value)
+        Self::parse(&testkit::required_env(
+            USERNS_ENV,
+            "the gateway's Podman user-namespace mode (see the podman-support crate docs)",
+        )?)
     }
 
     pub fn parse(value: &str) -> Result<Self> {

@@ -11,7 +11,7 @@ run = "cargo run --release -p openshell-sandbox --features perf-harness --bin op
 description = "Check all Rust crates for errors"
 depends = ["rust:lockfiles:check"]
 run = [
-  "cargo check --workspace",
+  "cargo check --workspace --features experimental",
   "cargo check -p openshell-sandbox --all-targets --features perf-harness",
 ]
 run_windows = "powershell -NoProfile -ExecutionPolicy Bypass -File tasks/scripts/windows-msvc.ps1 check native"
@@ -30,7 +30,8 @@ hide = true
 description = "Lint Rust code with Clippy (deny warnings)"
 depends = ["rust:lockfiles:check"]
 run = [
-  "cargo clippy --workspace --all-targets -- -D warnings",
+  # Rust 1.95 can ICE in Clippy's future_not_send check when reusing this crate's incremental state.
+  "cargo clippy --workspace --all-targets --features experimental --config 'profile.dev.package.openshell-supervisor-network.incremental=false' -- -D warnings",
   "cargo clippy -p openshell-sandbox --all-targets --features perf-harness -- -D warnings",
   "cargo clippy --manifest-path e2e/rust/Cargo.toml --all-targets -- -D warnings",
   "cargo clippy --manifest-path examples/governance-interceptor/Cargo.toml --all-targets -- -D warnings",
@@ -40,6 +41,8 @@ run = [
   "cargo clippy --manifest-path tests/tmachine/Cargo.toml --all-targets -- -D warnings",
   "cargo clippy --manifest-path tests/runner/Cargo.toml --all-targets -- -D warnings",
   "cargo clippy --manifest-path tests/suites/conformance/Cargo.toml --workspace --all-targets -- -D warnings",
+  "cargo clippy --manifest-path tests/suites/continuity/Cargo.toml --workspace --all-targets -- -D warnings",
+  "cargo clippy --manifest-path tests/suites/drivers/docker/Cargo.toml --workspace --all-targets -- -D warnings",
   "cargo clippy --manifest-path tests/suites/drivers/podman/Cargo.toml --workspace --all-targets -- -D warnings",
   "cargo clippy --manifest-path tests/suites/features/Cargo.toml --workspace --all-targets -- -D warnings",
   "cargo clippy --manifest-path tests/support/Cargo.toml --all-targets -- -D warnings",
@@ -59,6 +62,8 @@ run = [
   "cargo fmt --manifest-path tests/tmachine/Cargo.toml --all",
   "cargo fmt --manifest-path tests/runner/Cargo.toml --all",
   "cargo fmt --manifest-path tests/suites/conformance/Cargo.toml --all",
+  "cargo fmt --manifest-path tests/suites/continuity/Cargo.toml --all",
+  "cargo fmt --manifest-path tests/suites/drivers/docker/Cargo.toml --all",
   "cargo fmt --manifest-path tests/suites/drivers/podman/Cargo.toml --all",
   "cargo fmt --manifest-path tests/suites/features/Cargo.toml --all",
   "cargo fmt --manifest-path tests/support/Cargo.toml --all",
@@ -77,6 +82,8 @@ run = [
   "cargo fmt --manifest-path tests/tmachine/Cargo.toml --all -- --check",
   "cargo fmt --manifest-path tests/runner/Cargo.toml --all -- --check",
   "cargo fmt --manifest-path tests/suites/conformance/Cargo.toml --all -- --check",
+  "cargo fmt --manifest-path tests/suites/continuity/Cargo.toml --all -- --check",
+  "cargo fmt --manifest-path tests/suites/drivers/docker/Cargo.toml --all -- --check",
   "cargo fmt --manifest-path tests/suites/drivers/podman/Cargo.toml --all -- --check",
   "cargo fmt --manifest-path tests/suites/features/Cargo.toml --all -- --check",
   "cargo fmt --manifest-path tests/support/Cargo.toml --all -- --check",
@@ -129,3 +136,7 @@ run = [
   # Guard: webpki-root-certs must not appear either (webpki-roots re-exports it).
   "bash -c 'if cargo tree -p openshell-supervisor -i webpki-root-certs --no-default-features --features system-ca-roots 2>/dev/null | grep -q webpki-root-certs; then echo \"ERROR: webpki-root-certs found in system CA roots build\" >&2; exit 1; fi'",
 ]
+
+["test:gateway-service-auth:browser"]
+description = "Run the real-Chrome gateway service login regression (set OPENSHELL_BROWSER_E2E_CHROME)"
+run = "cargo test -p openshell-server --lib gateway_service_auth_real_browser_cross_site_login -- --ignored"

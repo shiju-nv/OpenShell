@@ -97,18 +97,6 @@ podman_cmd() {
 WORKDIR_PARENT="${TMPDIR:-/tmp}"
 WORKDIR_PARENT="${WORKDIR_PARENT%/}"
 WORKDIR="$(mktemp -d "${WORKDIR_PARENT}/openshell-e2e-podman.XXXXXX")"
-if [ "${OPENSHELL_E2E_SPIFFE_FIXTURE:-0}" = "1" ]; then
-  mkdir -p "${WORKDIR}/spiffe"
-  export OPENSHELL_E2E_GATEWAY_SPIFFE_SOCKET="${OPENSHELL_E2E_GATEWAY_SPIFFE_SOCKET:-${WORKDIR}/spiffe/gateway.sock}"
-  export OPENSHELL_GATEWAY_SPIFFE_WORKLOAD_API_SOCKET="${OPENSHELL_E2E_GATEWAY_SPIFFE_SOCKET}"
-  if [ -z "${OPENSHELL_E2E_PROVIDER_SPIFFE_SOCKET:-}" ]; then
-    OPENSHELL_E2E_PROVIDER_SPIFFE_PORT="$(e2e_pick_port)"
-    export OPENSHELL_E2E_PROVIDER_SPIFFE_LISTEN="0.0.0.0:${OPENSHELL_E2E_PROVIDER_SPIFFE_PORT}"
-    # Podman supervisors run with host networking, so reach the host-side
-    # Workload API fixture over loopback rather than the workload bridge.
-    export OPENSHELL_E2E_PROVIDER_SPIFFE_SOCKET="tcp:127.0.0.1:${OPENSHELL_E2E_PROVIDER_SPIFFE_PORT}"
-  fi
-fi
 GATEWAY_BIN=""
 CLI_BIN=""
 GATEWAY_PID=""
@@ -129,18 +117,11 @@ PODMAN_SERVICE_PID=""
 PODMAN_SERVICE_LOG="${WORKDIR}/podman-service.log"
 PODMAN_SOCKET=""
 GPU_MODE="${OPENSHELL_E2E_PODMAN_GPU:-0}"
-OIDC_MODE="${OPENSHELL_E2E_OIDC_GATEWAY:-0}"
-OIDC_ISSUER="${OPENSHELL_E2E_OIDC_ISSUER:-}"
 ADDITIONAL_CA_MODE="${OPENSHELL_E2E_ADDITIONAL_CA:-0}"
 ADDITIONAL_CA_SERVER_PID=""
 ADDITIONAL_CA_SERVER_LOG="${WORKDIR}/additional-ca-server.log"
 ADDITIONAL_CA_DIR="${WORKDIR}/additional-ca"
 ADDITIONAL_CA_PORT=""
-
-if [ "${OIDC_MODE}" = "1" ] && [ -z "${OIDC_ISSUER}" ]; then
-  echo "ERROR: OPENSHELL_E2E_OIDC_ISSUER is required when OPENSHELL_E2E_OIDC_GATEWAY=1" >&2
-  exit 2
-fi
 
 # Isolate CLI/SDK gateway metadata from the developer's real config.
 export XDG_CONFIG_HOME="${WORKDIR}/config"
@@ -357,7 +338,7 @@ resolve_podman_supervisor_image() {
       exit 2
     fi
 
-    local registry="${OPENSHELL_REGISTRY:-ghcr.io/nvidia/openshell}"
+    local registry="${OPENSHELL_REGISTRY:-ghcr.io/ai-openshell/openshell}"
     printf '%s/supervisor:%s\n' "${registry%/}" "${IMAGE_TAG}"
     return 0
   fi
@@ -381,7 +362,7 @@ resolve_podman_sandbox_runtime_image() {
       exit 2
     fi
 
-    local registry="${OPENSHELL_REGISTRY:-ghcr.io/nvidia/openshell}"
+    local registry="${OPENSHELL_REGISTRY:-ghcr.io/ai-openshell/openshell}"
     printf '%s/sandbox:%s\n' "${registry%/}" "${IMAGE_TAG}"
     return 0
   fi
@@ -500,10 +481,10 @@ fi
 
 e2e_build_gateway_binaries "${ROOT}" TARGET_DIR GATEWAY_BIN CLI_BIN
 export OPENSHELL_BIN="${CLI_BIN}"
-if [ "${OPENSHELL_E2E_EXTERNAL_COMPUTE_DRIVER:-0}" = "1" ]; then
-  e2e_build_external_driver \
-    "${ROOT}" openshell-driver-podman openshell-driver-podman DRIVER_BIN
-fi
+# A standalone lane starts the driver itself. Otherwise the gateway launches
+# it, so build it (or use the prebuilt one) and point the gateway at it.
+e2e_build_external_driver \
+  "${ROOT}" openshell-driver-podman openshell-driver-podman DRIVER_BIN
 
 SUPERVISOR_IMAGE="$(resolve_podman_supervisor_image)"
 ensure_podman_supervisor_image "${SUPERVISOR_IMAGE}"
@@ -583,9 +564,7 @@ e2e_write_podman_gateway_config \
   "${PODMAN_STOP_TIMEOUT_SECS}" \
   "${SUPERVISOR_IMAGE}" \
   "${SANDBOX_BOUNDARY_IMAGE}" \
-  "${OPENSHELL_E2E_PROVIDER_SPIFFE_SOCKET:-}" \
   "${OPENSHELL_PODMAN_SOCKET:-}" \
-  "${OIDC_MODE}" \
   "${OPENSHELL_OIDC_ISSUER:-}"
 if [ "${ADDITIONAL_CA_MODE}" = "1" ]; then
   CONFIG_WITH_ADDITIONAL_CA="${GATEWAY_CONFIG}.additional-ca"
@@ -600,6 +579,21 @@ if [ "${ADDITIONAL_CA_MODE}" = "1" ]; then
     END { if (!inserted) exit 42 }
   ' "${GATEWAY_CONFIG}" >"${CONFIG_WITH_ADDITIONAL_CA}"
   mv "${CONFIG_WITH_ADDITIONAL_CA}" "${GATEWAY_CONFIG}"
+fi
+if [ "${OPENSHELL_E2E_EXTERNAL_COMPUTE_DRIVER:-0}" != "1" ]; then
+  # The gateway launches the Podman driver from this directory.
+  CONFIG_WITH_DRIVER_DIR="${GATEWAY_CONFIG}.driver-dir"
+  awk -v driver_dir="$(e2e_podman_toml_string "$(dirname "${DRIVER_BIN}")")" '
+    !inserted && $0 == "[openshell.gateway]" {
+      print
+      print "driver_dir = " driver_dir
+      inserted = 1
+      next
+    }
+    { print }
+    END { if (!inserted) exit 42 }
+  ' "${GATEWAY_CONFIG}" >"${CONFIG_WITH_DRIVER_DIR}"
+  mv "${CONFIG_WITH_DRIVER_DIR}" "${GATEWAY_CONFIG}"
 fi
 EXTERNAL_DRIVER_GRPC_ENDPOINT="https://127.0.0.1:${HOST_PORT}"
 EXTERNAL_DRIVER_HEALTH_CHECK_INTERVAL_SECS=10
@@ -640,24 +634,8 @@ GATEWAY_ARGS=(
   --enable-websocket-tunnel true
   --db-url "sqlite:${STATE_DIR}/gateway.db?mode=rwc"
   --log-level info
+  --tls-client-ca "${PKI_DIR}/ca.crt"
 )
-
-if [ "${OIDC_MODE}" = "1" ]; then
-  GATEWAY_ARGS+=(
-    --oidc-issuer "${OIDC_ISSUER}"
-    --oidc-audience openshell-cli
-    --oidc-scopes-claim scope
-  )
-  case "${OIDC_ISSUER}" in
-    http://127.*|http://\[::1\]*)
-      GATEWAY_ARGS+=(--oidc-dangerously-allow-insecure-http true)
-      ;;
-  esac
-else
-  GATEWAY_ARGS+=(
-    --tls-client-ca "${PKI_DIR}/ca.crt"
-  )
-fi
 
 e2e_write_gateway_args_file "${GATEWAY_ARGS_FILE}" "${GATEWAY_ARGS[@]}"
 e2e_export_gateway_restart_metadata \
@@ -674,24 +652,19 @@ GATEWAY_PID=$!
 printf '%s\n' "${GATEWAY_PID}" >"${GATEWAY_PID_FILE}"
 
 GATEWAY_NAME="openshell-e2e-podman-${HOST_PORT}"
-if [ "${OIDC_MODE}" = "1" ]; then
-  CLI_GATEWAY_ENDPOINT="https://${CLI_ENDPOINT_HOST}:${HOST_PORT}"
-  export OPENSHELL_E2E_OIDC_GATEWAY_ENDPOINT="${CLI_GATEWAY_ENDPOINT}"
-else
-  CLI_GATEWAY_ENDPOINT="https://${CLI_ENDPOINT_HOST}:${HOST_PORT}"
-  e2e_register_mtls_gateway \
-    "${XDG_CONFIG_HOME}" \
-    "${GATEWAY_NAME}" \
-    "${CLI_GATEWAY_ENDPOINT}" \
-    "${HOST_PORT}" \
-    "${PKI_DIR}" \
-    "${OPENSHELL_OIDC_ISSUER:-}"
-fi
+CLI_GATEWAY_ENDPOINT="https://${CLI_ENDPOINT_HOST}:${HOST_PORT}"
+e2e_register_mtls_gateway \
+  "${XDG_CONFIG_HOME}" \
+  "${GATEWAY_NAME}" \
+  "${CLI_GATEWAY_ENDPOINT}" \
+  "${HOST_PORT}" \
+  "${PKI_DIR}" \
+  "${OPENSHELL_OIDC_ISSUER:-}"
 
 export OPENSHELL_GATEWAY="${GATEWAY_NAME}"
 export OPENSHELL_PROVISION_TIMEOUT="${OPENSHELL_PROVISION_TIMEOUT:-300}"
 
-if [ "${OIDC_MODE}" = "1" ] || [ -n "${OPENSHELL_OIDC_ISSUER:-}" ]; then
+if [ -n "${OPENSHELL_OIDC_ISSUER:-}" ]; then
   export OPENSHELL_E2E_OIDC=1
   export OPENSHELL_E2E_OIDC_SCOPES=1
 fi
@@ -717,22 +690,7 @@ if [ "${elapsed}" -ge "${timeout}" ]; then
   exit 1
 fi
 
-# Seed the example profiles the provider tests rely on. The mTLS lanes already
-# have a registered gateway identity; the OIDC lanes deliberately skip
-# registration and have no token yet, so establish an administrator session
-# first rather than importing unauthenticated.
-if [ "${OIDC_MODE}" = "1" ]; then
-  e2e_register_oidc_admin_session \
-    "${XDG_CONFIG_HOME}" \
-    "${GATEWAY_NAME}" \
-    "${CLI_GATEWAY_ENDPOINT}" \
-    "${HOST_PORT}" \
-    "${OIDC_ISSUER}" \
-    "${OPENSHELL_E2E_OIDC_USERNAME:-admin@test}" \
-    "${OPENSHELL_E2E_OIDC_PASSWORD:-admin}" \
-    "${PKI_DIR}" \
-    "${CLI_BIN}" || exit 1
-fi
+# Seed the example profiles the provider tests rely on.
 e2e_import_example_provider_profiles "${CLI_BIN}" "${ROOT}" || exit 1
 
 echo "Running e2e command against ${CLI_GATEWAY_ENDPOINT}: $*"

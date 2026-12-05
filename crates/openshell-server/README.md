@@ -18,6 +18,13 @@ Retries reuse that generation and session, including after gateway restart.
 Credential renewal retains both; credentials for an older launch cannot
 authorize the new one.
 
+A successful warm claim adopts the prepared physical generation and TLS session
+instead. Its resource claims are persisted with the Sandbox identity and included
+in Sandbox Protocol tokens, including refresh replays and takeover credentials.
+The gateway-facing token keeps its ordinary logical identity claims, with a new
+lineage that revokes the proposed launch's token. A fresh start clears the prepared
+identity and resumes the ordinary session derivation.
+
 ## Shared supervisor pool
 
 The `SharedSupervision` the gateway hands a compute driver that asks for it
@@ -61,7 +68,8 @@ replica, independent of which replica runs the compute driver's watch:
   can never publish or be admitted; a reservation or admitting record older
   than two minutes (a stalled, failed, or crashed launch) is fenced by
   removing it at its version, and its material is then collected. A
-  withdrawal removes the material and then the record, or fences a reserved or
+  withdrawal atomically removes the record and records its material for cleanup,
+  or fences a reserved or
   admitting row; an ended generation
   (sandbox gone, replaced, stopped, or deleting) is withdrawn by the sweep; and
   the compute driver's recovery backfills instances it runs without a record and
@@ -99,11 +107,78 @@ replica, independent of which replica runs the compute driver's watch:
   started waits 30 seconds before taking over, so members reconnect after a
   gateway restart first. The takeover log names its `cause`: `expired`,
   `leaving`, or `restarted`.
+- **Prepared runtimes.** `SharedSupervision::prepare` reserves an unassigned
+  physical runtime on a live member using the same atomic capacity admission.
+  The assignment records its workspace and bootstrap epoch without requiring a
+  Sandbox. Recovery loads the prepared assignment and preserves its owner;
+  sandbox-generation pruning and takeover exclude preparations. Activation
+  validates the exact physical descriptor and the claiming Sandbox's workspace,
+  expected launch generation, and epoch. Only a Provisioning or Starting Sandbox
+  may claim. Activation mints bound credentials and atomically adopts the prepared
+  generation, epoch, and TLS session, replacing the material and logical identity
+  under the assignment, owner, and Sandbox record versions. The member,
+  process, and capacity slot remain unchanged. A material staging row also fences
+  activation, so collection of a stalled attempt cannot race its publication.
+  The gateway writes each claim or activation once to the credential backend,
+  encrypted with a fresh AES-GCM key. The versioned staging row holds its
+  handle, key and nonce. Collection fences publication and deletes the backend
+  object. A crash before journaling can leave undecryptable ciphertext.
+  The old material becomes collectible in the same transaction. A losing claim
+  leaves the reservation intact; an exact retry of the winner is idempotent.
+  A lost or leaving prepared owner requires withdrawal and replacement by the
+  warm-pool controller, rather than an unfenced takeover. Workspace-scoped
+  preparation inventory supplies physical coordinates, original-owner
+  availability, and an exact reservation revision. Conditional release fences
+  claims before retiring material and retaining a physical-route
+  fence; it never enqueues an unconditional route withdrawal. Retirement can
+  also fence an absent or not-yet-admitted preparation, preventing delayed
+  retries from recreating it. The fence has no credentials or capacity charge.
+  Retirement moves the row out of live assignment inventory in the same transaction.
+  A shared unique index reserves the route across both object types. Claim recovery
+  checks fences for observed physical resources. Reconciliation reads up to 64
+  expired retirement rows per pass by timestamp and ID after 24 hours,
+  once no warm-pool journal references their physical session. Missing session
+  identity or unreadable journals defer collection. Preparation reserves its route
+  atomically with a version check of its live journal entry and bootstrap epoch,
+  so delayed requests cannot recreate a collected route. Existing preparations
+  remain recoverable without a new admission.
+  The Kubernetes driver's warm pooling is disabled by default. When enabled, its
+  reconciler derives capacity from templates with startup tuning. It stores bounded
+  creation intents in `warm_pool_journal`, scoped by workspace and immutable
+  template ID. Template deletion leaves drain targets for restart-safe cleanup; sandbox creates are
+  restricted to their original template ID, recorded in a gateway-owned annotation.
+  Compare-and-swap updates and monotonically increasing configuration revisions
+  prevent replica overfill and stale configuration rollback. Public runtime
+  trust comes from the session authority without minting tenant credentials.
+  These journals do not authorize claims; the existing assignment/owner
+  transaction remains authoritative. Kubernetes creation journals its claim
+  before activation and persists the returned canonical registration for recovery.
+  The activation transaction records the proposed generation it replaced, so the
+  owning create operation can settle across this specific identity transition.
+  Unrelated restart and takeover changes still invalidate that result.
 - **Credentials.** Each replica mints a takeover term's grant and session
   credentials only for members it serves, from the granted record and the
   persisted identity, and mints them again after half the grant's lifetime.
   Other replicas send the term without credentials; a host that already runs
   it keeps it.
+
+- **Dedicated warm capacity.** A separate in-process coordinator uses the same
+  preparation, credential storage, retirement fences, and atomic claim transaction.
+  Dedicated records are excluded from shared placement and takeover. There is no
+  shared owner or capacity row: the Kubernetes driver binds and checks the original
+  dedicated supervisor Pod UID. Its deferred `RegisterSupervisor` stream returns
+  the committed launch material after rechecking that physical binding and the
+  current sandbox identity and credentials. Bootstrap principals may only register;
+  they cannot call sandbox or shared-host APIs. One observer per replica checks
+  row IDs and versions for subscribed routes in batches of 256, normally once per
+  second, backing off to ten seconds on store errors. Local commits notify only
+  the affected route. Unchanged preparations require no further credential reads.
+  Each replica admits up to 4096 registrations; a reconnect replaces the old
+  local stream for its route, and disconnect removes the subscription. Excess
+  registrations retry with backoff. Notifications only trigger revalidation;
+  physical authentication and durable claim checks still precede delivery.
+  Cleanup retires ended generations without
+  running shared membership reconciliation.
 
 - **Observations.** The replica serving an owner records what the owner reports
   of its instances (`supervisor_instance_report`; no error text), one record per
@@ -268,6 +343,65 @@ runs under `mise run test:rust:postgres` (see `TESTING.md`) and still accepts
 It exercises independent sessions without the local mutex. Do not point this
 fixture at an existing deployment database.
 
+### Partial gRPC test services
+
+With `test-support`, import mock server traits and servers from
+`openshell_server::test_support::grpc::open_shell_server`. These are generated
+from the public protobuf schema with the production message types and RPC paths.
+Omitted methods return `UNIMPLEMENTED`, so new RPCs need no edits to unrelated
+mocks. The production traits in `openshell_core::proto` still require every
+handler.
+
+The [mTLS fixture](../openshell-cli/tests/mtls_integration.rs) implements its
+successful responses, and the [streaming fixture](../openshell-cli/tests/sandbox_exec_streaming_integration.rs)
+implements only its three exercised RPCs. Streaming overrides return
+`tonic::codegen::BoxStream<T>` rather than declaring associated stream types.
+
+## Sandbox identity broker
+
+`openshell.gateway.spiffe_broker` enables gateway-owned SPIFFE Broker API
+acquisition over mTLS for the Kubernetes shared supervisor. The gateway obtains
+its own X.509-SVID through the CSI Workload API socket. `GetSandboxProviderAccessToken` accepts an
+endpoint-bound configured credential key; sandbox identity comes from the
+verified, currently authorized session JWT. The key must equal one of the
+gateway's configured keys, including its endpoint owner, once the supervisor's
+revision and installation are removed. Provider attachment and profile
+configuration determine the endpoint, audience, and scopes. The gateway performs
+RFC 7523 or both RFC 8693 exchanges and returns only the final access token.
+Its bounded cache is isolated by sandbox generation, credential epoch, provider
+revision, the matched configured key and grant, and the subject token, which is
+resolved before every lookup so its revocation or rotation also applies to
+cached tokens. Concurrent misses for one cache key wait for a single
+acquisition, then use its cached token. A token is served until the usual skew
+before the earliest of its `expires_in`, its JWT `exp`, and the session, SVID,
+and subject expiries, and no longer than the default cache lifetime; a
+configured cache TTL can only shorten that. The response reports the remaining
+lifetime. The session is authorized again around each SPIRE and
+token-service call. A cache hit and a fresh token then pass the same final
+check: the grant configuration still matches and the session is still
+authorized. A fresh token is cached only after that check. Startup validates
+the Broker API settings, and gateway state construction builds the
+[`openshell-spire`](../openshell-spire/README.md) adapter once and returns a
+configuration error when they are invalid. The broker depends only on
+[`openshell-spiffe`](../openshell-spiffe/README.md)'s `SandboxIdentityProvider`
+with `TokenGrantFailure` as its error, which returns a JWT-SVID
+verified for the requested gateway, sandbox, and audience; each cache miss
+fetches a new SVID and the agent's current JWT bundle. SPIRE attests the referenced Sandbox resource UID and enforces the gateway's
+`impersonate-via-spire` authorization for that object.
+
+`openshell_core::token_grant_failure` defines the time limits: SPIRE and
+Workload API calls, token-service requests, the gateway's deadline for one
+request (including waiting for a concurrent acquisition), and the longer
+supervisor deadline that covers connecting to the gateway.
+
+Deployments must enable the SPIFFE Broker endpoint, authorize the gateway
+SPIFFE ID and Kubernetes object-reference type, and set the Kubernetes workload
+attestor's `access_policy` to `enforced`. The gateway's persisted driver runtime
+identity supplies the Sandbox CR UID. SPIRE resolves that reference and matches
+its attested selectors against registrations distributed to each selected agent.
+The adapter fetches current gateway X.509 credentials and bundles on every
+acquisition, allowing rotation without restarting the gateway.
+
 ## Application route installation records
 
 Supervisor installation reports arrive only through the authenticated sandbox
@@ -295,3 +429,135 @@ timeouts; bounded record attempts prevent a malformed or stalled record from
 starving later cleanup. Failed attempts are revisited on the next scan.
 Discovery consumers must not treat these
 records as application health or external ingress readiness.
+
+## Workspace service discovery
+
+Both discovery RPCs require `supervisor_app_listener.enabled = true`. When the
+listener is disabled, they return `FAILED_PRECONDITION` without collecting routes
+or starting a watch.
+
+`openshell.v1.ServiceDiscovery.GetServiceRouteSnapshot` and `WatchServiceRoutes` expose accepted installations
+for one explicit active workspace. They require `sandbox:read` and workspace
+user access. Omitted selectors and sandbox principals are rejected. Dedicated
+reader grants and cross-workspace scopes are described below.
+
+Each successful response replaces the complete view. Consumers preserve the
+returned hostname as TLS SNI and HTTP authority when dialing the supervisor
+endpoint, remove absent routes, and expire cached entries at `expires_at` even
+when discovery is unavailable. An error is not an empty replacement. The opaque
+snapshot revision includes lease renewals; `installation_version` remains stable
+across those renewals and changes when installation identity changes. These
+records establish neither application health nor ingress readiness.
+
+Collection shares the provider catalog, global settings and bounded service
+declarations within one scan, and checks their versions before publication.
+Large or unsuitable declaration batches retain the per-sandbox lookup. Sandbox
+policy, provider records, settings and live ownership remain individually checked.
+Before publication, discovery reads the latest accepted receipts: unchanged
+serving identities can use renewed deadlines after configuration revalidation;
+replacement or withdrawn installations are omitted. Lease renewals do not
+invalidate the whole view, and reads never manufacture or extend a lease.
+This is not a cross-resource transaction. Reads are bounded
+to 1,000 records, 4,096 routes, 4 MiB, and ten seconds. A per-workspace cache shares
+one collection for a one-second refresh interval, retains at most 16 workspaces,
+and never returns expired routes. At most four collections and 16 unary snapshot
+requests run concurrently per gateway. Collections wait for a free slot within
+the ten-second timeout. Unary admission permits four requests per
+principal and eight per workspace. Overflow returns `RESOURCE_EXHAUSTED`; storage
+failure, configuration changes during collection or timeout return `UNAVAILABLE`;
+malformed records return `INTERNAL`.
+Watches recheck bearer authentication and workspace authorization each second,
+use a one-message buffer, and end after one minute or a five-second blocked send.
+Each gateway allows 32 watches, at most four per principal. The eight-snapshot /
+16-watch per-workspace limits apply only to explicit single-workspace requests;
+finite and all-workspace consumers use caller/global limits independently.
+Cache reuse adds at most one refresh interval to collection freshness; consumers
+must independently honor the advertised lease expiry.
+Reconnect and relist on stream termination; revisions are opaque
+equality tokens, not resumable cursors or an ordering across gateway replicas.
+
+## Gateway application authentication
+
+Gateway service authentication defaults to disabled, independently of the app
+listener. Disabled mode preserves application routing, reserved-looking paths,
+and the pre-existing header/cookie policy. CLI `--enable-gateway-service-auth` and
+`OPENSHELL_ENABLE_GATEWAY_SERVICE_AUTH` override the TOML setting.
+
+With `[openshell.gateway].enable_gateway_service_auth = true`, gateway-mediated
+application HTTP requests and WebSocket upgrades authenticate
+through the gateway chain or verified TLS client identity before endpoint lookup,
+independently of app-listener enablement. User access requires TCP-forwarding
+role/scope policy (`sandbox:write` when enforced) and current workspace membership;
+operators retain their platform grant. Internal principals are rejected. Only
+explicit local-development unauthenticated access bypasses this gate.
+
+`/auth/services` hosts browser login on an exact control-plane origin allowed by
+`[openshell.gateway].service_auth_login_origins`. The empty default disables
+browser login without affecting bearer or mTLS application access. The application
+origin receives a single-use bootstrap code bound to a browser login nonce, then
+a distinct host-only, Secure/HttpOnly session cookie. Shared metadata contains
+only credential-driver handles and hashes; the configured credential driver
+stores the access token. Login codes expire after two minutes, sessions after
+at most ten minutes or token expiry. Every request revalidates the token and
+workspace authorization. Session deletion, credential revocation, and redemption
+CAS use the shared database. Redemption atomically replaces the pending record
+without consuming another session slot. Admission is per authenticated principal:
+1,024 sessions and 12 login attempts per rolling minute, enforced in the shared
+store. A paginated background reaper retires expired sessions, credential secrets,
+and revocations on a ten-second cadence. WebSockets close at session/credential
+expiry and check shared revocation state every five seconds with a two-second
+check timeout.
+The application path consumes standard gateway bearer headers, or authenticates
+through a separate `X-OpenShell-Authorization`, browser session, or mTLS identity
+while preserving application bearer passthrough and cookies. Gateway headers and
+reserved cookies never reach the workload, and workloads cannot set reserved
+browser auth cookies. Browser ambient credentials require origin checks for
+unsafe methods and WebSocket upgrades. Direct supervisor ingress delegates
+application authentication to its ingress provider.
+
+The optional real-Chrome login test uses an isolated profile and local test
+credentials. Run it with `OPENSHELL_BROWSER_E2E_CHROME` pointing to Chrome:
+
+```shell
+OPENSHELL_BROWSER_E2E_CHROME='/Applications/Google Chrome.app/Contents/MacOS/Google Chrome' \
+  mise run test:gateway-service-auth:browser
+```
+
+## Application URL publication
+
+See [Supervisor application listener](../../docs/how-it-works/gateways/configuration.mdx#supervisor-application-listener)
+for public URL configuration, response fields, and replay behavior.
+
+Application hostname mode follows `service_hostname_format` for both access
+paths. The gateway sends each canonical app hostname in `SandboxServiceRoute`;
+URL responses and discovery agree with that installed name. A mode or gateway
+name change changes configuration identity, withdrawing old discovery evidence
+until the supervisor acknowledges the replacement. Hash inputs and encoding are
+shared with gateway-mediated routing in `openshell-core::app_listener`.
+
+Discovery accepts an explicit workspace or the existing all-workspaces selector;
+omission fails. Consumers of a finite grant open one watch per granted workspace
+and combine the resulting views, replacing only the updated workspace's routes.
+Workspace users retain role/scope/membership authorization for every requested
+workspace; all-workspaces access requires platform administration or a dedicated
+certificate grant. Discovery certificates carry `OU=discovery`, use the configured
+TLS client CA, and receive authority only through the operator-managed fingerprint
+mapping at `gateway.auth.discovery_grants_file`. They never become user/operator
+principals. Certificate expiry and grant removal are rechecked on active watches.
+
+`gateway.auth.discovery.max_watches` (128) and `max_watches_per_principal` (64)
+bound concurrent watches per gateway process. Size these for the number of
+consumer replicas times their workspace subscriptions. Unary and per-workspace
+admission budgets remain independent.
+
+All-workspaces collection includes future active workspaces and omits terminating
+ones, without a fixed workspace-count ceiling. Active workspace metadata is
+bounded to 4 MiB within the collection deadline. Selected-workspace collection
+does not scan unrelated workspaces. Combined snapshots retain the 4,096-route/4-MiB output bound
+and ten-second deadline covering setup, collection, and final reauthorization.
+Caller/global capacity is reserved before workspace lookups. Watches retain
+caller capacity, with tenant-local permits only for single-workspace requests.
+Each refresh has the same ten-second deadline. Each workspace scan retains its existing
+1,000-record/4-MiB input bounds. Overflow and storage failures are errors, never
+partial successful views. A workspace-set change during collection requires a
+retry; this is not a cross-resource transactional snapshot.

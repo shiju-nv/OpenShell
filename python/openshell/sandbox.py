@@ -28,7 +28,6 @@ from ._proto import (
     datamodel_pb2,
     openshell_pb2,
     openshell_pb2_grpc,
-    sandbox_pb2,
 )
 from .errors import _error_mapping_channel, from_grpc_error
 from .mutations import DeletionOutcome, DeletionResult
@@ -146,16 +145,6 @@ def _retry_unrouted(error: grpc.RpcError) -> bool:
         or "no healthy upstream" in details
         or "connection failure" in details
     )
-
-
-def _require_sampled_budget_support(stub: Any, timeout: float) -> None:
-    # This protocol acknowledgement is public; driver guarantees are checked
-    # by the gateway. Never write fields an older gateway would discard.
-    response = stub.Health(openshell_pb2.HealthRequest(), timeout=timeout)
-    if not response.supports_sampled_resource_budget:
-        raise SandboxError(
-            "gateway does not acknowledge sampled resource budgets; upgrade it before creating this workload"
-        )
 
 
 def _workspace_scope(workspace: str) -> datamodel_pb2.WorkspaceSelector:
@@ -691,9 +680,16 @@ class SandboxSession:
             timeout_seconds=timeout_seconds,
         )
 
-    def delete(self, *, allow_missing: bool = False) -> DeletionResult:
+    def delete(
+        self, *, allow_missing: bool = False, timeout_seconds: float | None = None
+    ) -> DeletionResult:
+        # Forward `timeout_seconds` only on opt-in so older clients still work.
+        extra = {} if timeout_seconds is None else {"timeout_seconds": timeout_seconds}
         return self._client.delete(
-            self.sandbox.name, workspace=self._workspace, allow_missing=allow_missing
+            self.sandbox.name,
+            workspace=self._workspace,
+            allow_missing=allow_missing,
+            **extra,
         )
 
     def stop(self) -> SandboxRef:
@@ -936,8 +932,6 @@ class SandboxClient:
         service_exposures: Sequence[ServiceExposure] | None = None,
     ) -> SandboxRef:
         request_spec = spec if spec is not None else _default_spec()
-        if request_spec.resource_requirements.HasField("sampled_budget"):
-            _require_sampled_budget_support(self._stub, self._timeout)
         response = self._stub.CreateSandbox(
             openshell_pb2.CreateSandboxRequest(
                 workspace_scope=_workspace_scope(workspace),
@@ -1151,15 +1145,25 @@ class SandboxClient:
         ]
 
     def delete(
-        self, name: str, *, workspace: str, allow_missing: bool = False
+        self,
+        name: str,
+        *,
+        workspace: str,
+        allow_missing: bool = False,
+        timeout_seconds: float | None = None,
     ) -> DeletionResult:
+        """Delete a sandbox.
+
+        `timeout_seconds` is the gRPC deadline for this call (default: the
+        client timeout).
+        """
         response = self._stub.DeleteSandbox(
             openshell_pb2.DeleteSandboxRequest(
                 workspace_scope=_workspace_scope(workspace),
                 name=name,
                 allow_missing=allow_missing,
             ),
-            timeout=self._timeout,
+            timeout=self._timeout if timeout_seconds is None else timeout_seconds,
         )
         return DeletionResult(
             DeletionOutcome(response.outcome), response.sandbox_id or None
@@ -1510,7 +1514,6 @@ class SandboxTemplateClient:
         memory: str | None = None,
         gpu_count: int | None = None,
         gpu: bool = False,
-        sampled_budget: sandbox_pb2.SampledResourceBudget | None = None,
         driver_config: Mapping[str, Any] | None = None,
     ) -> openshell_pb2.SandboxWorkloadTemplate:
         if template is None:
@@ -1526,14 +1529,10 @@ class SandboxTemplateClient:
                 memory=memory,
                 gpu_count=gpu_count,
                 gpu=gpu,
-                sampled_budget=sampled_budget,
                 driver_config=driver_config,
             )
         elif (
-            any(
-                value is not None
-                for value in (name, image, cpu, memory, gpu_count, sampled_budget)
-            )
+            any(value is not None for value in (name, image, cpu, memory, gpu_count))
             or any(
                 bool(value)
                 for value in (labels, annotations, environment, driver_config)
@@ -1543,9 +1542,6 @@ class SandboxTemplateClient:
             raise SandboxError(
                 "template cannot be combined with template builder fields"
             )
-
-        if template.spec.workload.resources.HasField("sampled_budget"):
-            _require_sampled_budget_support(self._stub, self._timeout)
 
         response = self._stub.CreateSandboxTemplate(
             openshell_pb2.CreateSandboxTemplateRequest(
@@ -1772,12 +1768,17 @@ class Sandbox:
         workload_template: str | None = None,
         timeout: float = 30.0,
         ready_timeout_seconds: float = 120.0,
+        delete_timeout_seconds: float | None = None,
         auto_refresh: bool = True,
         write_back: bool = True,
         insecure: bool = False,
         client_credentials: ClientCredentialsAuth | None = None,
     ) -> None:
         """Bind a Sandbox context to the active gateway.
+
+        `delete_timeout_seconds` bounds the delete RPC on exit and defaults to
+        `timeout`. Raise it for drivers that hold the delete open while the
+        workload terminates.
 
         OIDC kwargs (`auto_refresh`, `write_back`, `insecure`, and
         `client_credentials`) forward
@@ -1798,6 +1799,7 @@ class Sandbox:
         self._workload_template = workload_template
         self._timeout = timeout
         self._ready_timeout_seconds = ready_timeout_seconds
+        self._delete_timeout_seconds = delete_timeout_seconds
         self._auto_refresh = auto_refresh
         self._write_back = write_back
         self._insecure = insecure
@@ -1893,7 +1895,9 @@ class Sandbox:
                 and self._session is not None
                 and self._client is not None
             ):
-                result = self._session.delete(allow_missing=True)
+                result = self._session.delete(
+                    allow_missing=True, timeout_seconds=self._delete_timeout_seconds
+                )
                 if result.outcome == DeletionOutcome.ACCEPTED:
                     self._client.wait_deleted(
                         self._session.sandbox.name,
@@ -2061,7 +2065,6 @@ def _sandbox_workload_template(
     memory: str | None = None,
     gpu_count: int | None = None,
     gpu: bool = False,
-    sampled_budget: sandbox_pb2.SampledResourceBudget | None = None,
     driver_config: Mapping[str, Any] | None = None,
 ) -> openshell_pb2.SandboxWorkloadTemplate:
     if gpu_count is not None and gpu_count <= 0:
@@ -2081,8 +2084,6 @@ def _sandbox_workload_template(
         template.spec.workload.image = image
     if environment:
         template.spec.workload.environment.update(dict(environment))
-    if sampled_budget is not None:
-        template.spec.workload.resources.sampled_budget.CopyFrom(sampled_budget)
     if cpu is not None:
         template.spec.workload.resources.cpu = cpu
     if memory is not None:
