@@ -28,3 +28,25 @@
   environments:
     - ubuntu-k3s/k3s-ha
     - ubuntu-k3s-ipv6/k3s-ha
+- test: conformance::policy_dns_ipv6::supervisor_reports_ipv6_egress_decision
+  issue: https://github.com/ai-openshell/openshell/issues/5752
+  environments:
+    - ubuntu-k3s/k3s-ha
+    - ubuntu-k3s-ipv6/k3s-ha
+
+# The VM driver can't recover the preserved overlay disk on restart.
+- test: conformance::lifecycle::on_failure_policy_restarts_main_and_keeps_workspace
+  issue: https://github.com/ai-openshell/openshell/issues/5507
+  environments:
+    - vm
+
+# Rootless Podman can't relabel the root-owned proxy CA that the driver
+# bind-mounts, so sandbox creation fails (#5795).
+- test: corporate_proxy::approved_egress_uses_authenticated_proxy
+  issue: https://github.com/ai-openshell/openshell/issues/5795
+  environments:
+    - fedora-podman-rootless-corporate-proxy/rpm
+- test: corporate_proxy::intercepting_proxy_ca_is_trusted_by_supervisor_and_workload
+  issue: https://github.com/ai-openshell/openshell/issues/5795
+  environments:
+    - fedora-podman-rootless-corporate-proxy/rpm

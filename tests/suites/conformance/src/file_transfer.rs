@@ -34,8 +34,8 @@ async fn upload_download_round_trip(cx: &mut Context) -> testkit::Result {
 }
 
 /// Uploads from a Git work tree skip ignored files, a single file uploads
-/// alone, and an upload whose selection is entirely ignored is rejected
-/// unless `--no-git-ignore` is given.
+/// to the requested filename, and an upload whose selection is entirely
+/// ignored is rejected unless `--no-git-ignore` is given.
 #[testkit::test]
 async fn upload_respects_gitignore(cx: &mut Context) -> testkit::Result {
     let ft = Transfer::new(cx, "fg").await?;
@@ -398,14 +398,21 @@ impl<'a> Transfer<'a> {
         write(&repository.join("tracked.txt"), "should-not-upload")?;
         write(&repository.join("ignored.log"), "ignored")?;
 
+        git(&repository, &["add", "nested/config.txt", "tracked.txt"])?;
+        let destination_name = "renamed-config.txt";
         let remote = format!("{}/single-from-repo", self.remote_root);
-        self.upload(&repository.join("nested/config.txt"), &remote, false)
-            .await?
-            .success()?;
+        self.upload(
+            &repository.join("nested/config.txt"),
+            &format!("{remote}/{destination_name}"),
+            false,
+        )
+        .await?
+        .success()?;
         let destination = self.local("single-repo-download");
         create_dir_all(&destination)?;
         self.download(&remote, &destination).await?.success()?;
-        require_text(&destination.join("config.txt"), "single-file-from-repo")?;
+        require_text(&destination.join(destination_name), "single-file-from-repo")?;
+        require_absent(&destination.join("config.txt"))?;
         require_absent(&destination.join("tracked.txt"))?;
         require_absent(&destination.join("ignored.log"))
     }

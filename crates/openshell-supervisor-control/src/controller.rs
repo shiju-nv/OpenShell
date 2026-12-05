@@ -236,6 +236,7 @@ struct Assigned {
 #[derive(Default)]
 struct Desired {
     initialized: bool,
+    pending_activations: BTreeMap<String, String>,
     revision: u64,
     assignments: BTreeMap<String, Assigned>,
     /// Withdrawn instances to stop, with the owner and the time of
@@ -523,6 +524,16 @@ impl SupervisorHostController {
     pub fn assign(&self, assignment: SandboxInstanceAssignment) -> Result<(), AssignmentError> {
         let max_pool_instances = self.max_pool_instances();
         let mut desired = lock(&self.inner.desired);
+        // A delayed preparation response must not undo a claim already seen
+        // on this replica. The host also rejects an active-to-prepared change.
+        if assignment.prepared
+            && desired
+                .assignments
+                .get(&assignment.route)
+                .is_some_and(|current| !current.assignment.prepared)
+        {
+            return Ok(());
+        }
         if !desired.assignments.contains_key(&assignment.route)
             && desired.assignments.len() >= max_pool_instances
         {
@@ -544,6 +555,20 @@ impl SupervisorHostController {
         Ok(())
     }
 
+    /// Fence observations after activation without publishing launch material.
+    /// Only durable reconciliation may publish the new logical assignment.
+    pub fn await_activation(&self, route: &str, sandbox_id: &str) {
+        let mut desired = lock(&self.inner.desired);
+        let pool = lock(&self.inner.pool);
+        if desired.stopping.contains_key(route) || pool.withdrawals.contains(route) {
+            return;
+        }
+        desired
+            .pending_activations
+            .insert(route.into(), sandbox_id.into());
+        self.bump(&mut desired);
+    }
+
     /// Withdraw one instance so its owner stops it. The withdrawal is also
     /// listed for the gateway to remove the instance's durable record (see
     /// [`Self::pool_withdrawals`]).
@@ -556,6 +581,7 @@ impl SupervisorHostController {
             pool.view.desired.remove(route);
             pool.view.owners.get(route).cloned()
         };
+        desired.pending_activations.remove(route);
         let removed = desired.assignments.remove(route).is_some();
         if let Some(owner) = &owner {
             desired.stopping.insert(
@@ -620,6 +646,12 @@ impl SupervisorHostController {
             .stopping
             .retain(|route, _| !view.desired.contains(route));
         let stops_changed = desired.stopping.len() != stopping_before;
+        desired.pending_activations.retain(|route, expected| {
+            view.desired.contains(route)
+                && !view.assignments.get(route).is_some_and(|assignment| {
+                    !assignment.prepared && assignment.sandbox_id == *expected
+                })
+        });
         if pool.loaded && desired.initialized && pool.view == view && !stops_changed {
             return;
         }
@@ -802,6 +834,24 @@ impl SupervisorHostController {
         let Some(owner) = pool.view.owners.get(route) else {
             return ObservedInstance::NoHost;
         };
+        let report = |status: &SandboxInstanceStatus| {
+            let expected = desired
+                .pending_activations
+                .get(route)
+                .map(String::as_str)
+                .or_else(|| {
+                    desired
+                        .assignments
+                        .get(route)
+                        .filter(|assigned| !assigned.assignment.prepared)
+                        .map(|assigned| assigned.assignment.sandbox_id.as_str())
+                });
+            if expected.is_some_and(|expected| status.sandbox_id != expected) {
+                ObservedInstance::Pending
+            } else {
+                ObservedInstance::Reported(status.clone())
+            }
+        };
         let Some(session) = observed.sessions.values().find(|session| {
             session.member_id() == owner.member_id && session.instance_id == owner.process_id
         }) else {
@@ -811,9 +861,7 @@ impl SupervisorHostController {
                 .view
                 .reports
                 .get(route)
-                .map_or(ObservedInstance::NoHost, |status| {
-                    ObservedInstance::Reported(status.clone())
-                });
+                .map_or(ObservedInstance::NoHost, report);
         };
         let assigned = desired
             .assignments
@@ -831,17 +879,19 @@ impl SupervisorHostController {
         }) {
             return ObservedInstance::Pending;
         }
+        // Preparation and activation share an ownership term; an older
+        // PREPARED report cannot render a verdict on the new claim.
+        if assigned_revision.is_some_and(|revision| revision > status.applied_revision) {
+            return ObservedInstance::Pending;
+        }
         if let Some(instance) = status
             .instances
             .iter()
             .find(|instance| instance.route == route)
         {
-            return ObservedInstance::Reported(instance.clone());
+            return report(instance);
         }
-        match assigned_revision {
-            Some(revision) if revision > status.applied_revision => ObservedInstance::Pending,
-            _ => ObservedInstance::Absent,
-        }
+        ObservedInstance::Absent
     }
 
     /// Serve one authenticated host stream. Reads the hello, supersedes any
@@ -1199,6 +1249,26 @@ impl SupervisorHostController {
         })
     }
 
+    fn snapshot_requires_ack(&self, snapshot: &AssignmentSnapshot, previous_revision: u64) -> bool {
+        let desired = lock(&self.inner.desired);
+        let pool = lock(&self.inner.pool);
+        snapshot
+            .instances
+            .iter()
+            .map(|instance| instance.route.as_str())
+            .chain(snapshot.keep_routes.iter().map(String::as_str))
+            .any(|route| {
+                desired
+                    .assignments
+                    .get(route)
+                    .is_some_and(|assigned| assigned.revision > previous_revision)
+                    || pool
+                        .owned_since
+                        .get(route)
+                        .is_some_and(|revision| *revision > previous_revision)
+            })
+    }
+
     async fn run_session(
         &self,
         session_id: u64,
@@ -1216,7 +1286,7 @@ impl SupervisorHostController {
             (POOL_HEARTBEAT_INTERVAL, POOL_SILENCE_TIMEOUT, SEND_TIMEOUT);
         let mut revision = self.inner.revision.subscribe();
         let mut last_snapshot: Option<AssignmentSnapshot> = None;
-        let mut sent_revision = 0;
+        let mut processed_revision = 0;
         let mut last_heard = tokio::time::Instant::now();
         let mut heartbeat = tokio::time::interval(heartbeat_interval);
         heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -1237,7 +1307,7 @@ impl SupervisorHostController {
         };
         loop {
             let current = *revision.borrow_and_update();
-            if current > sent_revision
+            if current > processed_revision
                 && let Some(snapshot) = self.snapshot(session_id)
             {
                 // Members are only sent snapshots that change something they
@@ -1247,7 +1317,10 @@ impl SupervisorHostController {
                         && previous.stop_routes == snapshot.stop_routes
                         && previous.keep_routes == snapshot.keep_routes
                 });
-                if !unchanged {
+                let needs_ack = last_snapshot.as_ref().is_some_and(|previous| {
+                    self.snapshot_requires_ack(&snapshot, previous.revision)
+                });
+                if !unchanged || needs_ack {
                     tracing::debug!(
                         session = session_id,
                         revision = snapshot.revision,
@@ -1261,7 +1334,7 @@ impl SupervisorHostController {
                     self.record_sent(session_id, revision_sent);
                     last_snapshot = Some(snapshot);
                 }
-                sent_revision = current;
+                processed_revision = current;
             }
             tokio::select! {
                 changed = revision.changed() => {
@@ -1390,6 +1463,7 @@ mod tests {
             generation: "gen".to_string(),
             launch_material: material.to_vec(),
             takeover: None,
+            prepared: false,
         }
     }
 
@@ -1760,6 +1834,59 @@ mod tests {
     }
 
     #[test]
+    fn activation_waits_for_its_revision_even_with_the_same_owner_term() {
+        let supervision = crate::SharedSupervision::new();
+        let controller = supervision.controller();
+        let (session, _) = controller
+            .begin_session(identity(), &member_hello("m1", "p1", 1))
+            .unwrap();
+        let mut view = loaded_view(
+            vec![member_view("m1", "p1")],
+            [("rt-a", owner("m1", "p1", 1))],
+        );
+        let prepared = view.assignments.get_mut("rt-a").unwrap();
+        prepared.prepared = true;
+        prepared.sandbox_id.clear();
+        let prepared = prepared.clone();
+        controller.update_pool(view, tokio::time::Instant::now());
+        let revision = controller.snapshot(session).unwrap().revision;
+        controller.record_sent(session, revision);
+        let mut report = status(revision, &["rt-a"]);
+        report.instances[0].sandbox_id.clear();
+        report.instances[0].phase = crate::proto::SandboxInstancePhase::Prepared as i32;
+        report.instances[0].ready = false;
+        controller.record_status(session, report.clone()).unwrap();
+        assert!(!supervision.prepared_connection_ready("rt-a"));
+        report.instances[0].ready = true;
+        controller.record_status(session, report).unwrap();
+        assert!(supervision.prepared_connection_ready("rt-a"));
+        assert_ne!(
+            supervision.supervision("rt-a", ""),
+            crate::InstanceSupervision::Available
+        );
+        controller.await_activation("rt-a", &assignment("rt-a", b"claimed").sandbox_id);
+        assert_eq!(controller.observed("rt-a"), ObservedInstance::Pending);
+        assert_eq!(
+            supervision.supervision("rt-a", "sandbox-rt-a"),
+            crate::InstanceSupervision::Degraded
+        );
+        controller.assign(assignment("rt-a", b"claimed")).unwrap();
+        assert_eq!(controller.observed("rt-a"), ObservedInstance::Pending);
+        assert!(!supervision.prepared_connection_ready("rt-a"));
+        controller.assign(prepared).unwrap();
+        assert!(!controller.assignment("rt-a").unwrap().prepared);
+        let revision = controller.snapshot(session).unwrap().revision;
+        controller.record_sent(session, revision);
+        controller
+            .record_status(session, status(revision, &["rt-a"]))
+            .unwrap();
+        assert!(
+            matches!(controller.observed("rt-a"), ObservedInstance::Reported(status) if status.ready)
+        );
+        assert!(!supervision.prepared_connection_ready("rt-a"));
+    }
+
+    #[test]
     fn reports_count_only_for_the_term_their_stream_acknowledged() {
         use crate::coordinator::{InstanceSupervision, SharedSupervision};
         let supervision = SharedSupervision::new();
@@ -2016,6 +2143,74 @@ mod tests {
         );
         assert!(controller.snapshot(one).unwrap().stop_routes.is_empty());
         assert!(controller.stopping_routes().is_empty());
+    }
+
+    #[test]
+    fn activation_waits_for_remote_identity_without_reviving_a_stopped_route() {
+        let controller = SupervisorHostController::new();
+        let mut view = loaded_view(
+            vec![member_view("m1", "p1")],
+            [("rt-a", owner("m1", "p1", 1))],
+        );
+        let prepared = view.assignments.get_mut("rt-a").unwrap();
+        prepared.prepared = true;
+        prepared.sandbox_id.clear();
+        let mut report = status(1, &["rt-a"]).instances.remove(0);
+        report.sandbox_id.clear();
+        report.phase = crate::proto::SandboxInstancePhase::Prepared as i32;
+        view.reports.insert("rt-a".into(), report);
+        controller.update_pool(view.clone(), tokio::time::Instant::now());
+        let claimed = assignment("rt-a", b"claimed");
+        controller.await_activation("rt-a", &claimed.sandbox_id);
+        assert_eq!(controller.observed("rt-a"), ObservedInstance::Pending);
+        view.assignments.insert("rt-a".into(), claimed.clone());
+        controller.update_pool(view.clone(), tokio::time::Instant::now());
+        assert_eq!(controller.observed("rt-a"), ObservedInstance::Pending);
+        view.reports.get_mut("rt-a").unwrap().sandbox_id = claimed.sandbox_id.clone();
+        controller.update_pool(view, tokio::time::Instant::now());
+        assert!(matches!(
+            controller.observed("rt-a"),
+            ObservedInstance::Reported(_)
+        ));
+        controller.unassign("rt-a");
+        controller.await_activation("rt-a", &claimed.sandbox_id);
+        assert!(controller.assignment("rt-a").is_none());
+        assert!(
+            !lock(&controller.inner.desired)
+                .pending_activations
+                .contains_key("rt-a")
+        );
+    }
+
+    #[test]
+    fn identical_restored_snapshot_requires_ack_but_unrelated_changes_do_not() {
+        let controller = SupervisorHostController::new();
+        let (session, _) = controller
+            .begin_session(identity(), &member_hello("m1", "p1", 1))
+            .unwrap();
+        let view = loaded_view(
+            vec![member_view("m1", "p1")],
+            [("rt-a", owner("m1", "p1", 1))],
+        );
+        controller.update_pool(view.clone(), tokio::time::Instant::now());
+        let sent = controller.snapshot(session).unwrap();
+        controller.record_sent(session, sent.revision);
+        assert!(!controller.snapshot_requires_ack(&sent, sent.revision));
+        let mut kept = view.clone();
+        kept.assignments.clear();
+        controller.update_pool(kept, tokio::time::Instant::now());
+        controller.update_pool(view, tokio::time::Instant::now());
+        let restored = controller.snapshot(session).unwrap();
+        assert_eq!(restored.instances, sent.instances);
+        assert!(controller.snapshot_requires_ack(&restored, sent.revision));
+        controller.record_sent(session, restored.revision);
+        controller
+            .record_status(session, status(restored.revision, &["rt-a"]))
+            .unwrap();
+        assert!(matches!(
+            controller.observed("rt-a"),
+            ObservedInstance::Reported(_)
+        ));
     }
 
     #[test]

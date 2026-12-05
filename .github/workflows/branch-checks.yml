@@ -201,20 +201,30 @@ jobs:
   license-headers:
     name: License Headers
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    container:
-      image: ghcr.io/ai-openshell/openshell/ci:82e753ba3ffdfb40c118e7cb416ced7f350381d5@sha256:d816f3b4b2de675928e2ecfd26ec6b937be35fe9986542c87d440bc3de5a29de
-      credentials:
-        username: ${{ github.actor }}
-        password: ${{ secrets.GITHUB_TOKEN }}
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
 
-      - name: Install tools
-        run: mise install --locked
-
+      # Keep include and exclude in step with scripts/update_license_headers.py.
       - name: Check license headers
-        run: mise run license:check
+        uses: ai-openshell/workflows/spdx-check@8f4d5a0f393e5c30ad4d09810357a062031c4fc4
+        with:
+          include: >-
+            *.rs *.proto *.py *.sh *.toml *.yaml *.yml *.rego
+            *.ts *.tsx *.mts *.cts *.mjs *.css *.in *.service *.tpl
+            Dockerfile* */Dockerfile* scripts/bin/openshell
+            scripts/keycloak-realm.json
+            sdk/conformance/oauth-client-credentials.json
+            sdk/conformance/oidc-token-bundle.json
+          exclude: >-
+            target/* e2e/rust/target/* plans/* architecture/plans/*
+            .cache/* .venv/* python/openshell/_proto/*
+            .github/* .agents/* .claude/* :(glob)**/node_modules/**
+            .gitlab-ci.yml */.gitlab-ci.yml
+          base: ${{ github.event.merge_group.base_sha || github.event.pull_request.base.sha }}
 
   cargo-deny:
     name: Cargo Deny
@@ -269,6 +279,7 @@ jobs:
           cargo fmt --manifest-path tests/runner/Cargo.toml --all -- --check
           cargo fmt --manifest-path tests/suites/conformance/Cargo.toml --all -- --check
           cargo fmt --manifest-path tests/suites/continuity/Cargo.toml --all -- --check
+          cargo fmt --manifest-path tests/suites/drivers/docker/Cargo.toml --all -- --check
           cargo fmt --manifest-path tests/suites/drivers/podman/Cargo.toml --all -- --check
           cargo fmt --manifest-path tests/suites/features/Cargo.toml --all -- --check
           cargo fmt --manifest-path tests/support/Cargo.toml --all -- --check
@@ -331,6 +342,7 @@ jobs:
           cargo clippy --locked --manifest-path tests/runner/Cargo.toml --all-targets -- -D warnings
           cargo clippy --locked --manifest-path tests/suites/conformance/Cargo.toml --workspace --all-targets -- -D warnings
           cargo clippy --locked --manifest-path tests/suites/continuity/Cargo.toml --workspace --all-targets -- -D warnings
+          cargo clippy --locked --manifest-path tests/suites/drivers/docker/Cargo.toml --workspace --all-targets -- -D warnings
           cargo clippy --locked --manifest-path tests/suites/drivers/podman/Cargo.toml --workspace --all-targets -- -D warnings
           cargo clippy --locked --manifest-path tests/suites/features/Cargo.toml --workspace --all-targets -- -D warnings
           cargo clippy --locked --manifest-path tests/support/Cargo.toml --all-targets -- -D warnings
@@ -554,9 +566,8 @@ jobs:
         shell: nix develop -c bash -euo pipefail {0}
         run: |
           cargo nextest run --locked --profile ci -p openshell-gateway --all-targets --no-default-features
-          cargo nextest run --locked --profile ci -p openshell-gateway --all-targets --no-default-features --features compute-driver-docker
+          cargo nextest run --locked --profile ci -p openshell-gateway --all-targets --no-default-features --features driver-launcher
           cargo nextest run --locked --profile ci -p openshell-gateway --all-targets --no-default-features --features compute-driver-kubernetes
-          cargo nextest run --locked --profile ci -p openshell-gateway --all-targets --no-default-features --features compute-driver-podman
 
   rust-gateway-extended-features:
     name: Rust gateway extended features
@@ -578,9 +589,7 @@ jobs:
       - name: Verify extended gateway compute-driver feature sets
         shell: nix develop -c bash -euo pipefail {0}
         run: |
-          cargo nextest run --locked --profile ci -p openshell-gateway --all-targets --no-default-features --features compute-driver-vm
           cargo nextest run --locked --profile ci -p openshell-gateway --all-targets --no-default-features --features compute-driver-mxc
-          cargo nextest run --locked --profile ci -p openshell-gateway --all-targets --no-default-features --features compute-driver-docker,compute-driver-vm
 
   python:
     name: Python (${{ matrix.runner }})
@@ -627,14 +636,16 @@ jobs:
       - name: Test release qualification summary
         run: mise run test:qualification-summary
 
-      - name: Test accepted-work library, review-readiness, and issue labeling
-        run: "mise run test:accepted-work ::: test:review-readiness ::: test:label-issue"
+      - name: Test review readiness and stale closure provenance
+        run: "mise run test:review-readiness ::: test:stale-closure"
+
+      - name: Test labeling agent
+        run: mise run test:labeling-agent
+
   python-sdk-freeze:
-    # The Python SDK moved to ai-openshell/sdk-python (#5287), which imported it
-    # at v0.1.7. Its files stay only until core removes them, so PRs must not
-    # add or change them. Deleting files is allowed (the removal PR). The paths
-    # are the ones the import moved: all of python/ plus the two SDK build
-    # scripts. The shared root pyproject.toml and uv.lock stay editable.
+    # The Python SDK moved to ai-openshell/sdk-python (#5287). PRs must not add
+    # or change its files; deleting them is allowed (the removal PR). The paths
+    # and message live in .github/frozen-paths.toml ("python-sdk" freeze).
     # Merge queue runs skip this job; the PR already passed it.
     name: Python SDK Freeze
     if: github.event_name == 'pull_request'
@@ -653,19 +664,7 @@ jobs:
           # recorded base SHA can lag main, and diffing the merge commit would
           # then report main's own changes as the PR's.
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-        run: |
-          set -euo pipefail
-          changed=$(git diff --name-only --diff-filter=d "${BASE_SHA}...${HEAD_SHA}" -- \
-            python \
-            tasks/scripts/generate_python_proto.py)
-          if [ -z "$changed" ]; then
-            echo "No added or changed Python SDK files."
-            exit 0
-          fi
-          echo "::error title=Python SDK moved::The Python SDK moved to https://github.com/ai-openshell/sdk-python. Drop the Python SDK changes from this PR and open SDK changes there. Regenerated bindings are not needed here; sdk-python regenerates them from core releases."
-          echo "Changed Python SDK files:"
-          echo "$changed"
-          exit 1
+        run: python3 tasks/scripts/check_frozen_paths.py --group python-sdk --base "$BASE_SHA" --head "$HEAD_SHA"
 
   markdown:
     name: Markdown
@@ -684,42 +683,6 @@ jobs:
 
       - name: Lint
         run: mise run markdown:lint
-
-  typescript-sdk-freeze:
-    name: TypeScript SDK Freeze
-    if: github.event_name == 'pull_request'
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-
-      - name: Reject changes to the TypeScript SDK
-        env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          # See the Python SDK freeze: diff the PR head, not the merge commit.
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-        run: |
-          set -euo pipefail
-          # The package is a stub that re-exports @ai-openshell/sdk. Its files stay
-          # editable so the stub and its moved notice can be maintained.
-          changed=$(git diff --no-renames --name-only --diff-filter=d "${BASE_SHA}...${HEAD_SHA}" -- sdk/typescript \
-            ':(exclude)sdk/typescript/package.json' \
-            ':(exclude)sdk/typescript/README.md' \
-            ':(exclude)sdk/typescript/index.js' \
-            ':(exclude)sdk/typescript/index.d.ts' \
-            ':(exclude)sdk/typescript/raw.js' \
-            ':(exclude)sdk/typescript/raw.d.ts')
-          if [ -z "$changed" ]; then
-            echo "No added or changed TypeScript SDK files."
-            exit 0
-          fi
-          echo "::error title=TypeScript SDK moved::Open TypeScript SDK changes at https://github.com/ai-openshell/sdk-typescript. Drop sdk/typescript changes from this PR. Core proto changes need no TypeScript bindings here; sdk-typescript generates them from core releases."
-          echo "Changed TypeScript SDK files:"
-          echo "$changed"
-          exit 1
 
   install-script:
     name: install.sh

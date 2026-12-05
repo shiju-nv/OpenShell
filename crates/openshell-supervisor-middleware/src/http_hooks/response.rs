@@ -37,6 +37,7 @@ use super::pipeline::{
     Pipeline, PipelineSpec, PipelineTimeouts, PreflightFields, StageHead, StagePreflight,
 };
 use super::{has_content_coding, validate_head_input, validate_header_input};
+use crate::PlatformFailure;
 use crate::headers::HeaderAuthority;
 use crate::{
     ChainRunner, DescribedChainEntry, HttpResponsePreflightInput, MAX_MIDDLEWARE_CHAIN_TIMEOUT,
@@ -397,7 +398,11 @@ impl ChainRunner {
         &self,
         described: &[DescribedChainEntry],
     ) -> HttpResponsePipelinePreflight {
-        chain_failure(described, Vec::new(), "response_input_unrepresentable")
+        chain_failure(
+            described,
+            Vec::new(),
+            PlatformFailure::ResponseInputUnrepresentable,
+        )
     }
 }
 
@@ -421,9 +426,10 @@ fn outcome(
 fn chain_failure(
     entries: &[DescribedChainEntry],
     headers: Vec<HttpHeader>,
-    reason: &str,
+    reason: PlatformFailure,
 ) -> HttpResponsePipelinePreflight {
     let Some(entry) = entries.first() else {
+        let (reason, _, _) = reason.details();
         return HttpResponsePipelinePreflight {
             allowed: false,
             reason: format!("middleware_failed: {reason}"),
@@ -451,7 +457,7 @@ fn capacity_exhausted(
             config_name: None,
             code: HttpFailureCode::Unavailable,
         }),
-        ..chain_failure(entries, headers, "session_capacity_exhausted")
+        ..chain_failure(entries, headers, PlatformFailure::SessionCapacityExhausted)
     }
 }
 

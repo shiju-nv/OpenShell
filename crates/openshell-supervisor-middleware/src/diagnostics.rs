@@ -4,23 +4,28 @@
 use crate::{
     EXTERNAL_FINDING_LABEL, MAX_MIDDLEWARE_FINDING_BYTES, MAX_MIDDLEWARE_FINDINGS_PER_STAGE,
     MAX_MIDDLEWARE_METADATA_BYTES, MAX_MIDDLEWARE_METADATA_ENTRIES, MAX_MIDDLEWARE_REASON_BYTES,
-    MAX_MIDDLEWARE_REASON_CODE_BYTES, MiddlewareDiagnosticPolicy, is_stable_reason_code,
+    MAX_MIDDLEWARE_REASON_CODE_BYTES, MiddlewareDiagnosticPolicy, PlatformFailure,
+    is_stable_reason_code,
 };
 use openshell_core::proto::MiddlewareDiagnostics;
 use prost::Message;
 
 pub fn validate_diagnostics(
     diagnostics: Option<&MiddlewareDiagnostics>,
-) -> Result<MiddlewareDiagnostics, &'static str> {
+) -> Result<MiddlewareDiagnostics, PlatformFailure> {
     let diagnostics = diagnostics.cloned().unwrap_or_default();
     if diagnostics.reason.len() > MAX_MIDDLEWARE_REASON_BYTES {
-        return Err("diagnostics_reason_over_capacity");
+        return Err(PlatformFailure::Capacity(
+            "diagnostics_reason_over_capacity",
+        ));
     }
     if !diagnostics.reason_code.is_empty()
         && (diagnostics.reason_code.len() > MAX_MIDDLEWARE_REASON_CODE_BYTES
             || !is_stable_reason_code(&diagnostics.reason_code))
     {
-        return Err("diagnostics_reason_code_invalid");
+        return Err(PlatformFailure::InvalidResult(
+            "diagnostics_reason_code_invalid",
+        ));
     }
     if diagnostics.findings.len() > MAX_MIDDLEWARE_FINDINGS_PER_STAGE
         || diagnostics
@@ -28,7 +33,9 @@ pub fn validate_diagnostics(
             .iter()
             .any(|finding| finding.encoded_len() > MAX_MIDDLEWARE_FINDING_BYTES)
     {
-        return Err("diagnostics_findings_over_capacity");
+        return Err(PlatformFailure::Capacity(
+            "diagnostics_findings_over_capacity",
+        ));
     }
     if diagnostics.metadata.len() > MAX_MIDDLEWARE_METADATA_ENTRIES
         || diagnostics
@@ -38,7 +45,9 @@ pub fn validate_diagnostics(
             .fold(0usize, usize::saturating_add)
             > MAX_MIDDLEWARE_METADATA_BYTES
     {
-        return Err("diagnostics_metadata_over_capacity");
+        return Err(PlatformFailure::Capacity(
+            "diagnostics_metadata_over_capacity",
+        ));
     }
     Ok(diagnostics)
 }

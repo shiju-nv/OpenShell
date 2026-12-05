@@ -26,22 +26,29 @@ target (`harness = false`), so `openshell-conformance run`,
 | `network-egress` | Transparent egress: policy reloads close open connections, ambiguous updates are rejected, `tls: skip` relays raw bytes, middleware redacts or blocks traffic, pipelined requests are authorized one at a time |
 | `policy-update` | `policy set` and `policy update`: revisions and versions, repeated updates, scoped endpoint changes, the revision for a sparse initial policy |
 | `port-forward` | `forward start` reaches a server on the sandbox's loopback; `forward stop` closes the port |
+| `providers` | Provider profile files: path, mode, config update, detach; `sandbox create --auto-providers` creates a provider from local credentials and injects a placeholder |
 | `image` | A sandbox runs the default image or the one it is created from |
 | `labels` | Labels are stored and select sandboxes in `sandbox list` |
 | `templates` | A sandbox created from a template uses its workload; duplicate, deleted and missing templates return the right errors |
 | `settings` | Sandbox-scoped settings |
 | `workspaces` | Workspace create, get, list and delete; a template is scoped to its workspace; a workspace holding a resource goes Terminating, rejects creates and deletes once empty |
 | `process` | Core dumps are disabled for sandbox processes |
+| `signals-scheduling` | Scheduling, priority, resource-limit and signal calls succeed on the workload's own thread group and fail with `EPERM` on any other process |
+| `policy-dns-ipv6` | The supervisor reads its routing tables and reports the policy DNS IPv6 egress decision; `auto` turns it on only on an IPv6-only network |
 | `filesystem-policy` | Landlock: a hard requirement accepts added device paths; a replaced policy path rejects the next launch |
+| `policy-validation` | Create refuses a root workload user, `..` in a filesystem path, a writable `/`, and endpoints pinned to different addresses; an MCP endpoint without a version is stored and served with the default |
+| `policy-enforcement` | Landlock allows and refuses reads, writes and cross-directory renames per the policy; connections no rule allows fail with `EPERM` or `EACCES` |
+| `provider-credentials` | A credential in a request location its profile doesn't name is refused; the Google Cloud metadata server returns a placeholder token, or 503 without a binding; create refuses an unknown provider; credentials stay out of the stored sandbox spec |
 
 `smoke` is the smallest end-to-end check that the runner can run a real test in a
 tmachine environment on CI. The other suites are ports of the old
-`conformance/cli` scenarios and of Evan Lezar's suites in ai-openshell/openshell#4629
-(credited in each file). `file-transfer` runs `git` on the machine that runs the
+`conformance/cli` scenarios, of Evan Lezar's suites in ai-openshell/openshell#4629
+(credited in each file), and of the Python E2E suites (`policy-validation`,
+`policy-enforcement` and `provider-credentials`). `file-transfer` runs `git` on the machine that runs the
 tests, so a test environment needs it installed
 (`tests/tmachine/ansible/playbooks/test-tools.yaml` does that for the tmachine
-environments). `credential-gating`, `network`, `network-l7`, and
-`network-egress` start servers (`tests/support/host-server`) on the machine
+environments). `credential-gating`, `network`, `network-l7`, `network-egress`,
+and `provider-credentials` start servers (`tests/support/host-server`) on the machine
 that runs the tests and
 reaches them from sandboxes created from `testkit::python_image()` through
 `host.openshell.internal`. `ssh` runs `ssh` and `ssh-keygen` there and needs a named

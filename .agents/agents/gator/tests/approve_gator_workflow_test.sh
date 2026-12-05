@@ -46,4 +46,11 @@ WORKFLOW=.github/workflows/release.yml reject --operator-authorized 42 123
 FILE=.github/workflows/branch-checks.yml reject --operator-authorized 42 123
 PREVIOUS_FILE=.github/workflows/branch-checks.yml reject --operator-authorized 42 123
 CHANGED_FILES=2 reject --operator-authorized 42 123
+# As a GitHub App, the helper skips the user permission lookup but keeps the
+# run and PR guards.
+: > "$CALLS"
+OPENSHELL_AGENT_OPTION_GITHUB=app check --operator-authorized 42 123
+if grep -Eq '^api user|/permission' "$CALLS"; then echo 'app identity looked up a user' >&2; exit 1; fi
+grep -Fq 'api --method POST repos/ai-openshell/openshell/actions/runs/123/approve' "$CALLS"
+OPENSHELL_AGENT_OPTION_GITHUB=app FILE=.github/workflows/branch-checks.yml reject --operator-authorized 42 123
 echo 'PASS: workflow approval scope and fail-closed guards'

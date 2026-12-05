@@ -21,10 +21,10 @@ ledger="$1"
 shift
 
 jq -e '
-    .schema_version == 4 and
+    .schema_version == 5 and
     (.threads | type == "array")
 ' "$ledger" >/dev/null || {
-    echo "invalid gator review feedback ledger" >&2
+    echo "invalid gator review feedback ledger; regenerate it before resolving threads" >&2
     exit 2
 }
 
@@ -40,6 +40,7 @@ mutation='mutation ResolveGatorReviewThread($threadId: ID!) {
 finding_ids=("$@")
 thread_ids=()
 resolution_states=()
+blocked_ids=()
 declare -A seen_finding_ids=()
 
 # Validate the complete request before performing the first GitHub write so a
@@ -81,7 +82,25 @@ for finding_id in "${finding_ids[@]}"; do
 
     thread_ids+=("$thread_id")
     resolution_states+=("$(jq -r '.[0].is_resolved' <<< "$matching_threads")")
+    # GitHub can report viewerCanResolve=false even for an installation token
+    # allowed to call resolveReviewThread. Use the mutation result in App mode.
+    if [[ "${OPENSHELL_AGENT_OPTION_GITHUB:-user}" != app ]] &&
+        jq -e '.[0] | .is_resolved == false and .viewer_can_resolve == false' \
+            <<< "$matching_threads" >/dev/null; then
+        blocked_ids+=("$finding_id")
+    fi
 done
+
+# A known denial requires a human, not a retry. Check the whole batch before
+# sending mutations. Older ledgers have no permission field.
+if (( ${#blocked_ids[@]} )); then
+    echo "GitHub requires a permitted user to resolve Gator findings:" >&2
+    printf '%s\n' "${blocked_ids[@]}" >&2
+    exit 3
+fi
+
+gh_errors="$(mktemp)"
+trap 'rm -f -- "$gh_errors"' EXIT
 
 for ((i = 0; i < ${#finding_ids[@]}; i++)); do
     finding_id="${finding_ids[$i]}"
@@ -91,9 +110,18 @@ for ((i = 0; i < ${#finding_ids[@]}; i++)); do
         continue
     fi
 
-    response="$(gh api graphql \
+    if ! response="$(gh api graphql \
         -f query="$mutation" \
-        -f threadId="$thread_id")"
+        -f threadId="$thread_id" 2>"$gh_errors")"; then
+        cat "$gh_errors" >&2
+        if grep -Fq "Resource not accessible by integration" "$gh_errors" ||
+            [[ "$response" == *"Resource not accessible by integration"* ]]; then
+            echo "GitHub requires a permitted user to resolve Gator finding $finding_id" >&2
+            exit 3
+        fi
+        exit 1
+    fi
+    cat "$gh_errors" >&2
     jq -e --arg thread_id "$thread_id" '
         .data.resolveReviewThread.thread
         | .id == $thread_id and .isResolved == true

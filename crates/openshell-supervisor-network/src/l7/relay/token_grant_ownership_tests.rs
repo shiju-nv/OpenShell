@@ -49,6 +49,7 @@ struct GrantCall {
 struct ScriptedResolver {
     calls: Mutex<Vec<GrantCall>>,
     fail_once: AtomicBool,
+    reject_once: AtomicBool,
     hold_once: AtomicBool,
     entered: Notify,
     release: Notify,
@@ -79,6 +80,12 @@ impl TokenGrantResolver for ScriptedResolver {
                 return Err(TokenGrantFailure::new(
                     TokenGrantFailureKind::Unavailable,
                     TokenGrantStage::TokenEndpoint,
+                ));
+            }
+            if self.reject_once.swap(false, Ordering::SeqCst) {
+                return Err(TokenGrantFailure::new(
+                    TokenGrantFailureKind::WorkloadIdentityRejected,
+                    TokenGrantStage::WorkloadIdentity,
                 ));
             }
             Ok(format!("inert-{}", request.audience))
@@ -996,6 +1003,91 @@ async fn failure_then_reconnect(route_selection: bool) {
         (&fixture.grant_key("/a/**", "a"), "aud-a"),
         (&fixture.grant_key("/a/**", "a"), "aud-a"),
     ]);
+}
+
+#[tokio::test]
+async fn token_grant_stage_describes_preparation_outcome() {
+    use super::correlation_dispatch_tests::capture_request_spans;
+    use crate::test_support::request_tracing::span_attribute;
+
+    for (fail, reject, expected) in [
+        (
+            false,
+            false,
+            [
+                ("openshell.credential.preparation", Some("prepared")),
+                ("openshell.credential.mechanism", Some("token_grant")),
+                ("openshell.credential.placement", Some("header")),
+                ("openshell.request.failure_reason", None),
+                ("openshell.credential.failure_code", None),
+                ("openshell.credential.failure_stage", None),
+            ],
+        ),
+        (
+            true,
+            false,
+            [
+                ("openshell.credential.preparation", Some("failed")),
+                ("openshell.credential.mechanism", None),
+                ("openshell.credential.placement", None),
+                (
+                    "openshell.request.failure_reason",
+                    Some("token_grant_failed"),
+                ),
+                ("openshell.credential.failure_code", Some("unavailable")),
+                ("openshell.credential.failure_stage", Some("token_endpoint")),
+            ],
+        ),
+        (
+            false,
+            true,
+            [
+                ("openshell.credential.preparation", Some("refused")),
+                ("openshell.credential.mechanism", None),
+                ("openshell.credential.placement", None),
+                (
+                    "openshell.request.failure_reason",
+                    Some("token_grant_refused"),
+                ),
+                (
+                    "openshell.credential.failure_code",
+                    Some("workload_identity_rejected"),
+                ),
+                (
+                    "openshell.credential.failure_stage",
+                    Some("workload_identity"),
+                ),
+            ],
+        ),
+    ] {
+        let evidence = capture_request_spans(true, async {
+            let fixture = Fixture::new(&[route("a", "/a/**")], &[("/a/**", "a", "aud-a")], 1);
+            fixture.resolver.fail_once.store(fail, Ordering::SeqCst);
+            fixture.resolver.reject_once.store(reject, Ordering::SeqCst);
+            let mut connection = fixture.connect();
+            let response = connection.exchange("GET", "/a/item", true).await;
+            connection.finish().await;
+            response
+        })
+        .await;
+        let stage = evidence
+            .spans
+            .iter()
+            .find(|span| span.name == "openshell.credential.prepare")
+            .expect("credential preparation stage");
+        for (name, value) in expected {
+            assert_eq!(
+                span_attribute(stage, name).map(|value| value.as_str().into_owned()),
+                value.map(str::to_owned),
+                "{name} (fail={fail}, reject={reject})"
+            );
+        }
+        assert_eq!(
+            matches!(stage.status, opentelemetry::trace::Status::Error { .. }),
+            fail || reject
+        );
+        assert!(!format!("{stage:?}").contains("inert-"), "{stage:?}");
+    }
 }
 
 #[tokio::test]

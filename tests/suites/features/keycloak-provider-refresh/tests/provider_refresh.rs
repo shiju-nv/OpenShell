@@ -9,7 +9,7 @@
 use keycloak_support::KeycloakContext;
 use testkit::policy::{Access, Endpoint as _};
 use testkit::sdk::raw::proto;
-use testkit::{CliOutput, Context, Credential, Profile};
+use testkit::{Context, Credential, Profile};
 
 fn main() -> std::process::ExitCode {
     testkit::main()
@@ -67,20 +67,20 @@ async fn revoked_refresh_grant_requires_user_reauthorization(cx: &mut Context) -
     kc.cli(refresh("rotate")).await?.success()?;
     let status = kc.cli(refresh("status")).await?.success()?;
     testkit::ensure!(
-        combined(&status).contains("refreshed"),
+        status.output().contains("refreshed"),
         "a valid refresh did not reach the refreshed state:\n{}",
-        combined(&status)
+        status.output()
     );
 
     kc.keycloak().revoke(&grant.refresh_token).await?;
     let rotate = kc.cli(refresh("rotate")).await?.failure()?;
     testkit::ensure!(
-        combined(&rotate).contains("invalid_grant"),
+        rotate.output().contains("invalid_grant"),
         "a revoked refresh failed without invalid_grant:\n{}",
-        combined(&rotate)
+        rotate.output()
     );
 
-    let status = combined(&kc.cli(refresh("status")).await?.success()?);
+    let status = kc.cli(refresh("status")).await?.success()?.output();
     for expected in [
         "reauthorization_required",
         "reauthorize",
@@ -99,10 +99,6 @@ async fn revoked_refresh_grant_requires_user_reauthorization(cx: &mut Context) -
         status
     );
     Ok(())
-}
-
-fn combined(output: &CliOutput) -> String {
-    format!("{}{}", output.stdout, output.stderr)
 }
 
 /// A profile whose `access_token` the gateway refreshes from `keycloak`

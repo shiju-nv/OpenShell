@@ -1447,6 +1447,45 @@ WHERE object_type = $1 AND workspace = $2 AND name = $3
         Ok(row.map(row_to_object_record))
     }
 
+    pub(super) async fn object_stamps(
+        &self,
+        object_type: &str,
+        workspace: &str,
+        names: &[String],
+    ) -> PersistenceResult<std::collections::HashMap<String, super::ObjectStamp>> {
+        let mut stamps = std::collections::HashMap::new();
+        for batch in names.chunks(super::OBJECT_STAMPS_BATCH_SIZE) {
+            let mut query = QueryBuilder::<Postgres>::new(
+                "SELECT name, id, resource_version FROM objects WHERE object_type = ",
+            );
+            query
+                .push_bind(object_type)
+                .push(" AND workspace = ")
+                .push_bind(workspace);
+            query.push(" AND name IN (");
+            let mut separated = query.separated(", ");
+            for name in batch {
+                separated.push_bind(name);
+            }
+            separated.push_unseparated(")");
+            let rows = query
+                .build()
+                .fetch_all(&self.pool)
+                .await
+                .map_err(|e| map_db_error(&e))?;
+            for row in rows {
+                stamps.insert(
+                    row.get("name"),
+                    super::ObjectStamp {
+                        id: row.get("id"),
+                        resource_version: row.get::<i64, _>("resource_version").cast_unsigned(),
+                    },
+                );
+            }
+        }
+        Ok(stamps)
+    }
+
     pub async fn delete(&self, object_type: &str, id: &str) -> PersistenceResult<bool> {
         let result = sqlx::query("DELETE FROM objects WHERE object_type = $1 AND id = $2")
             .bind(object_type)
@@ -1639,6 +1678,29 @@ LIMIT $2 OFFSET $3
         } else {
             sqlx::query("SELECT object_type, id, name, workspace, payload, created_at_ms, updated_at_ms, labels, resource_version FROM objects WHERE object_type = $1 ORDER BY created_at_ms, name, workspace, id LIMIT $2").bind(object_type).bind(i64::from(limit)).fetch_all(&self.pool).await
         }.map_err(|e| map_db_error(&e))?;
+        Ok(rows.into_iter().map(row_to_object_record).collect())
+    }
+
+    pub(super) async fn expired_supervisor_retirements(
+        &self,
+        cutoff: i64,
+        after: Option<&(i64, String)>,
+        limit: u32,
+    ) -> PersistenceResult<Vec<ObjectRecord>> {
+        let (updated_at_ms, id) = after.map_or((i64::MIN, ""), |(at, id)| (*at, id.as_str()));
+        let rows = sqlx::query(
+            "SELECT object_type, id, name, workspace, payload, created_at_ms, updated_at_ms, labels, resource_version
+             FROM objects WHERE object_type = 'supervisor_instance_retired'
+               AND updated_at_ms <= $1 AND (updated_at_ms, id) > ($2, $3)
+             ORDER BY updated_at_ms, id LIMIT $4",
+        )
+        .bind(cutoff)
+        .bind(updated_at_ms)
+        .bind(id)
+        .bind(i64::from(limit))
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|error| map_db_error(&error))?;
         Ok(rows.into_iter().map(row_to_object_record).collect())
     }
 
@@ -2776,15 +2838,16 @@ impl PostgresStore {
         }
     }
 
-    /// Test support only: a `PostgreSQL` URL on a loopback port where nothing
-    /// listens, so every connection attempt is refused.
-    pub(crate) async fn refusing_url_for_tests() -> String {
+    /// Hold a listener that never answers the `PostgreSQL` handshake.
+    pub(crate) async fn unresponsive_url_for_tests() -> (tokio::net::TcpListener, String) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
-            .expect("reserve a loopback port");
-        let port = listener.local_addr().expect("loopback address").port();
-        drop(listener);
-        format!("postgres://openshell@127.0.0.1:{port}/openshell")
+            .expect("bind a silent database endpoint");
+        let url = format!(
+            "postgres://openshell@{}/openshell",
+            listener.local_addr().unwrap()
+        );
+        (listener, url)
     }
 }
 
@@ -2793,14 +2856,43 @@ mod tests {
     use super::super::mutation_lock::SSH_IDENTITY_LOCK_KEY;
     use super::*;
 
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn connect_to_a_refusing_server_fails_unavailable_within_the_acquire_timeout() {
-        let url = PostgresStore::refusing_url_for_tests().await;
+        // Linux refuses connections to a bound, non-listening socket. Keeping
+        // it bound also excludes listeners with SO_REUSEADDR enabled.
+        let socket =
+            socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
+        socket
+            .bind(&std::net::SocketAddr::from(([127, 0, 0, 1], 0)).into())
+            .unwrap();
+        let address = socket.local_addr().unwrap().as_socket().unwrap();
+        assert!(tokio::net::TcpListener::bind(address).await.is_err());
+        assert_eq!(
+            openshell_core::net::connect_tcp_nodelay_best_effort(address)
+                .await
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::ConnectionRefused
+        );
+        let url = format!("postgres://openshell@{address}/openshell");
+        let started = std::time::Instant::now();
+        let error = PostgresStore::connect(&url, None, None).await.unwrap_err();
+        assert!(
+            matches!(error, PersistenceError::Unavailable(_)),
+            "{error:?}"
+        );
+        assert!(started.elapsed() < DATA_POOL_ACQUIRE_TIMEOUT + Duration::from_secs(3));
+    }
+
+    #[tokio::test]
+    async fn connect_to_an_unresponsive_server_fails_unavailable_within_the_acquire_timeout() {
+        let (_listener, url) = PostgresStore::unresponsive_url_for_tests().await;
         let started = std::time::Instant::now();
 
         let error = PostgresStore::connect(&url, None, None)
             .await
-            .expect_err("nothing listens on the port");
+            .expect_err("the database never answers");
 
         assert!(
             matches!(error, PersistenceError::Unavailable(_)),
@@ -2844,10 +2936,8 @@ mod tests {
 
     #[tokio::test]
     async fn lock_connection_timeout_is_contention_only_if_the_pool_filled_during_the_wait() {
-        let store = PostgresStore::connect_lazy_for_tests(
-            &PostgresStore::refusing_url_for_tests().await,
-            2,
-        );
+        let (_listener, url) = PostgresStore::unresponsive_url_for_tests().await;
+        let store = PostgresStore::connect_lazy_for_tests(&url, 2);
         let usage = &store.lock_usage;
         let is_contention = |error: PersistenceError| match error {
             PersistenceError::LockTimeout(detail) => {
@@ -2890,10 +2980,8 @@ mod tests {
     async fn lock_connection_checkout_tracks_the_in_use_gauge() {
         const IN_USE: &str = "openshell_server_mutation_lock_connections_in_use";
         let metrics = crate::gateway_metrics::MetricsCapture::install();
-        let store = PostgresStore::connect_lazy_for_tests(
-            &PostgresStore::refusing_url_for_tests().await,
-            2,
-        );
+        let (_listener, url) = PostgresStore::unresponsive_url_for_tests().await;
+        let store = PostgresStore::connect_lazy_for_tests(&url, 2);
         let usage = &store.lock_usage;
 
         let first = LockConnectionCheckout::new(usage);
@@ -2917,10 +3005,8 @@ mod tests {
 
     #[tokio::test]
     async fn lock_connection_timeout_without_time_to_connect_is_a_lock_timeout() {
-        let store = PostgresStore::connect_lazy_for_tests(
-            &PostgresStore::refusing_url_for_tests().await,
-            1,
-        );
+        let (_listener, url) = PostgresStore::unresponsive_url_for_tests().await;
+        let store = PostgresStore::connect_lazy_for_tests(&url, 1);
         // The pool never fills, but an earlier wait left too little time to
         // open a connection.
         let start = store.lock_usage.snapshot();
@@ -2930,7 +3016,7 @@ mod tests {
             PersistenceError::LockTimeout(_)
         ));
 
-        // SQLx retries the refused connection until the deadline.
+        // The handshake stays pending until the acquisition deadline.
         let deadline = tokio::time::Instant::now() + LOCK_CONNECTION_MIN_BUDGET / 4;
         match store
             .acquire_mutation_locks(&MutationLockSet::default(), deadline)
@@ -2940,19 +3026,17 @@ mod tests {
                 assert_eq!(detail, "waiting for a mutation lock connection");
             }
             Err(error) => panic!("expected a lock timeout, got {error:?}"),
-            Ok(_) => panic!("nothing listens, yet a lock connection opened"),
+            Ok(_) => panic!("the database never answers, yet a lock connection opened"),
         }
         assert_eq!(store.lock_usage.in_use.load(Ordering::Acquire), 0);
     }
 
     #[tokio::test]
-    async fn refused_lock_connection_is_a_database_error_not_a_lock_timeout() {
-        let store = PostgresStore::connect_lazy_for_tests(
-            &PostgresStore::refusing_url_for_tests().await,
-            1,
-        );
-        // SQLx retries a refused connection until the deadline, which leaves
-        // ample time to open one.
+    async fn unresponsive_lock_connection_is_a_database_error_not_a_lock_timeout() {
+        let (_listener, url) = PostgresStore::unresponsive_url_for_tests().await;
+        let store = PostgresStore::connect_lazy_for_tests(&url, 1);
+        // Give acquisition enough budget to classify an unanswered handshake
+        // as a database error rather than lock contention.
         let deadline =
             tokio::time::Instant::now() + LOCK_CONNECTION_MIN_BUDGET + Duration::from_millis(300);
         match store
@@ -2964,7 +3048,7 @@ mod tests {
                 "{detail}"
             ),
             Err(error) => panic!("expected a database error, got {error:?}"),
-            Ok(_) => panic!("nothing listens, yet a lock connection opened"),
+            Ok(_) => panic!("the database never answers, yet a lock connection opened"),
         }
         assert_eq!(store.lock_usage.in_use.load(Ordering::Acquire), 0);
     }
@@ -3000,10 +3084,8 @@ mod tests {
                 .with_writer(move || LogWriter(writer.clone()))
                 .finish(),
         );
-        let store = PostgresStore::connect_lazy_for_tests(
-            &PostgresStore::refusing_url_for_tests().await,
-            1,
-        );
+        let (_listener, url) = PostgresStore::unresponsive_url_for_tests().await;
+        let store = PostgresStore::connect_lazy_for_tests(&url, 1);
         let available = u32::try_from(store.data_lock_slots.available_permits())
             .expect("the slot count fits in u32");
         let _held = Arc::clone(&store.data_lock_slots)
@@ -3012,7 +3094,7 @@ mod tests {
 
         // The outer timeout turns a missing bound into a failure instead of a
         // hang. It also fails a data connection acquired before the slot:
-        // SQLx retries the refused connection until its 30-second acquire
+        // The handshake waits for the 30-second acquire
         // timeout, past this one.
         match tokio::time::timeout(
             MUTATION_LOCK_TIMEOUT * 2,
@@ -3039,12 +3121,10 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn failed_data_pool_lock_acquisition_returns_its_slot() {
-        let store = PostgresStore::connect_lazy_for_tests(
-            &PostgresStore::refusing_url_for_tests().await,
-            1,
-        );
+        let (_listener, url) = PostgresStore::unresponsive_url_for_tests().await;
+        let store = PostgresStore::connect_lazy_for_tests(&url, 1);
         let slots = store.data_lock_slots.available_permits();
-        // SQLx retries the refused connection until its 30-second acquire
+        // The handshake waits for the 30-second acquire
         // timeout, so the acquisition's own deadline ends the wait first.
         match tokio::time::timeout(
             MUTATION_LOCK_TIMEOUT * 2,
@@ -3057,7 +3137,7 @@ mod tests {
                 assert_eq!(detail, "waiting for a data-pool lock connection");
             }
             Err(error) => panic!("expected a lock timeout, got {error:?}"),
-            Ok(_) => panic!("nothing listens, yet a data-pool lock was acquired"),
+            Ok(_) => panic!("the database never answers, yet a data-pool lock was acquired"),
         }
         assert_eq!(
             store.data_lock_slots.available_permits(),

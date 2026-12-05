@@ -47,8 +47,11 @@ sections:
 - `sandbox`: default sandbox name prefix, gateway, and source image or Dockerfile.
 - `harness`: default harness and per-harness settings such as model and
   reasoning effort.
-- `runtime`: in-sandbox run mode (`once` or `watch`), watch poll interval, and
-  transient failure logging threshold.
+- `runtime`: in-sandbox run mode (`once` or `watch`), watch poll interval,
+  transient failure logging threshold, and `options`: named runtime choices
+  with a `default` and allowed `values`, a `min_integer` for a numeric range,
+  or both. Select one at launch with
+  `--option NAME=VALUE`; the prompt reads it as `{{OPTION_<NAME>}}`.
 - `profile_paths`: ordered directories to scan for provider profile YAML files.
 - `settings`: sandbox-scoped settings to apply after the sandbox is created.
 - `providers`: provider instances to create or update, credential sources, and
@@ -79,9 +82,11 @@ Manifest paths support these prefixes:
 6. Optionally copy a host Codex binary into the shared Codex runtime path when
    `--codex-bin` is supplied.
 7. Copy manifest-declared skills and subagents into the payload.
-8. Render the prompt template with runtime values such as `{{HARNESS}}`,
+8. Render the prompt template with manifest-declared subagent variables such
+   as `{{REVIEWER_COMMAND}}`. Runtime values such as `{{HARNESS}}`,
    `{{RUN_MODE}}`, `{{POLL_INTERVAL_SECONDS}}`, `{{USER_PROMPT}}`, and
-   manifest-declared subagent variables such as `{{REVIEWER_COMMAND}}`.
+   `{{OPTION_<NAME>}}` stay in the template; the in-sandbox supervisor fills
+   them from the launch environment.
 9. Query the gateway's compute driver, then build a temporary image context
    with its Docker or Podman image store. The image bakes the rendered payload
    into `/etc/openshell/agent-payload`.
@@ -164,10 +169,10 @@ Use `--once` or `--watch` to override the manifest default. Use
 
 Refresh-backed providers are bootstrapped and rotated from manifest credential
 sources when no gateway refresh state exists. Later launches reuse gateway-owned
-refresh state without reading host refresh material or forcing rotation. Status,
-configuration, and rotation errors stop the launch; they never trigger automatic
-credential replacement. Use `--reset-refresh` to intentionally replace gateway
-refresh material from the host credential source and rotate once.
+refresh material. An App launch retries an incomplete or transiently failed
+mint before it starts the sandbox. For Codex, use `--reset-refresh` to replace
+gateway refresh material from host auth. For an App key replacement, launch
+with a new `--github-provider` name so the existing provider stays active.
 
 Long-lived harnesses must not persist revision-scoped provider placeholders such
 as `openshell:resolve:env:v123_TOKEN` into files they reuse across refreshes.
@@ -187,7 +192,9 @@ bash /etc/openshell/agent-payload/runtime/subagent.sh <subagent-id> < task.md
 
 The shared subagent dispatcher forwards the task to the active harness adapter.
 For Codex, this runs a separate bounded `codex exec` invocation using the same
-model and reasoning defaults as the parent harness.
+model and reasoning defaults as the parent harness. Set
+`OPENSHELL_SUBAGENT_REASONING` (for example `high`) to override the reasoning
+effort for one subagent call; adapters map it to their harness setting.
 
 ## Providers
 
@@ -195,6 +202,18 @@ Listing a provider in `agent.yaml` means the provider is attached to the sandbox
 Provider profiles describe credential shape, endpoint policy, discovery metadata,
 and refresh metadata. The launcher only creates provider instances and supplies
 runtime credential values.
+
+A provider with `option: {NAME: VALUE}` is attached only when that runtime
+option has that value, so a launch option can choose between providers.
+
+Each credential or refresh material has a `source`: `value`, `host_command`,
+`file_json` (a JSON field from a host file), or `file` (a whole host file). A
+`file` or `file_json` source can take its path from the host environment with
+`path_env`; the launch fails when that variable is unset. Use
+`credential_mode: runtime` for a provider whose only credential comes from
+gateway refresh, such as a GitHub App installation token. The launcher passes
+secret refresh material to the CLI through its environment, not its command
+line.
 
 `profile_paths` are ordered. The first profile file with the requested `id` wins.
 If the same directory contains duplicate profile IDs, the launcher fails. If a

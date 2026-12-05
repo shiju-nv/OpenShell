@@ -56,10 +56,6 @@ become current CI behavior until the corresponding workflows implement them.
 
 Merge queue validation is a second integration gate for `main`. After a PR has passed the required PR-head statuses, a maintainer adds it to the merge queue. GitHub creates a temporary merge-group branch that combines the latest `main`, the queued PR, and any earlier queued PRs. The same required `OpenShell / ...` status contexts are then published against the merge-group SHA before GitHub merges it.
 
-### TypeScript SDK freeze
-
-The TypeScript SDK moved to [ai-openshell/sdk-typescript](https://github.com/ai-openshell/sdk-typescript), and the `TypeScript SDK Freeze` job rejects changes to `sdk/typescript/` other than the `@nvidia/openshell-sdk` re-export stub.
-
 ### Monitoring dashboards
 
 `Monitoring Mixin` runs in Branch Checks when files under
@@ -221,11 +217,11 @@ selected. DEB and RPM packages build only when integration qualification is sele
 the DEB on Ubuntu with Docker and installs the CLI and gateway RPMs on Fedora with
 rootful and rootless Podman. These lanes run conformance using the matching runtime
 images. Release Dev, Release, and Pre-release use the same package installers.
-The feature suites (`tests/suites/features`) and the Podman driver suite
-(`tests/suites/drivers/podman`) run the same way, on the package installers; the
-driver suite's environments merge their Podman settings into the packaged
-gateway's configuration (see `TESTING.md`). The `e2e-podman` lane runs on the
-RPM installer as well. The driver suite and `e2e-podman` run
+The feature suites (`tests/suites/features`) and the Docker and Podman driver
+suites (`tests/suites/drivers/{docker,podman}`) run the same way, on the package
+installers; the Podman driver suite's environments merge their Podman settings
+into the packaged gateway's configuration (see `TESTING.md`). The `e2e-podman`
+lane runs on the RPM installer as well. The driver suites and `e2e-podman` run
 only in `Branch E2E Checks`. The manual Integration Tests workflow runs the
 remaining tmachine testsuites, such as `e2e-podman`, and downloads the packages
 selected by its matrix.
@@ -248,8 +244,9 @@ The `OpenShell / E2E` required status is evaluated from the `Core E2E result` jo
 The continuity suites (`tests/suites/continuity`) check that state created before
 a disruption survives it. Each row of `e2e-suites.yml` names one disruption:
 `gateway-restart` restarts the gateway, and `upgrade` installs the candidate package
-over the latest published release. Each upgrade row downloads that release's
-package and runtime images itself, with the `prepare-upgrade-source` action and a tag
+over the latest published release: the Debian package on Ubuntu and Docker, and the
+RPM packages on Fedora and Podman. Each upgrade row downloads that release's
+packages and runtime images itself, with the `prepare-upgrade-source` action and a tag
 that `select` resolves once, so a failed download affects only that row. Callers run
 the row with `upgrade-source`. Release Dev and Pre-release run them.
 
@@ -334,8 +331,8 @@ scanners upload results directly:
   warn-only mode. A preflight turns an unavailable GitHub Dependency Graph into
   a warning, so the workflow remains neutral until the repository feature is
   available.
-- `CodeQL` analyzes product Rust code, examples, and the Python and
-  TypeScript SDKs. Rust `cfg(test)` blocks, Rust integration-test targets, and
+- `CodeQL` analyzes product Rust code, examples, and the Python
+  SDK. Rust `cfg(test)` blocks, Rust integration-test targets, and
   E2E test code are excluded. It runs nightly on `main`, remains manually
   dispatchable for diagnostics, uploads results to Code Scanning, and retains
   workflow artifacts.
@@ -671,6 +668,32 @@ missing from the candidate fails the scan; a new fixture absent from the base
 has no baseline profile. Invalid Trivy reports fail closed. Image package and
 operating-system CVEs remain the responsibility of the standalone scan.
 
+### Frozen paths
+
+`Frozen Paths` (`.github/workflows/frozen-paths.yml`) fails a pull request that
+adds or modifies a file under the `desktop-drivers` paths in `.github/frozen-paths.toml`. Those
+paths are the desktop compute drivers (Docker, Podman, VM) and their support
+files, which are moving to `ai-openshell/desktop` with their git history
+([ai-openshell/openshell#5200](https://github.com/ai-openshell/openshell/issues/5200)).
+Changes landing here after the import would be lost, so driver work goes to
+`ai-openshell/desktop` instead.
+
+Deletions pass, and so does renaming a file out of a frozen path; renaming one
+in fails. The workflow runs on `pull_request_target`, loads
+`tasks/scripts/check_frozen_paths.py` and the path list from the default branch,
+and reads the changed files through the API, so a pull request cannot edit its
+own rules.
+
+`.github/frozen-paths.toml` is the one place that lists frozen paths, each freeze
+with its own failure message. It also holds the `python-sdk` freeze, which the
+`Python SDK Freeze` job in `Branch Checks` enforces through the same script
+(`--group python-sdk`); that job has no label bypass. Edit the file as moves
+are decided.
+
+To bypass the check for a porting or removal pull request, a maintainer applies
+the `tmp:migrate` label; the check re-runs and passes. Run it
+locally with `python3 tasks/scripts/check_frozen_paths.py --base origin/main`.
+
 ## Commit signing
 
 Org members and collaborators sign their commits cryptographically.
@@ -730,6 +753,7 @@ GitHub merge queue is required for `main`. Repository administrators must enable
 - `OpenShell / Branch Checks`
 - `OpenShell / Helm Lint`
 - `OpenShell / Trivy Changes`
+- `OpenShell / Frozen Paths`
 
 `Required CI Gates` publishes the stable statuses for `Branch Checks`, `Helm Lint`, and `Branch E2E Checks`.
 `Trivy Changes` runs directly on pull requests and merge groups and publishes
@@ -760,12 +784,12 @@ Maintainers should add ready PRs to the queue rather than pressing a direct merg
 | `.github/workflows/helm-lint.yml` | Helm chart validation. PRs skip lint jobs unless Helm inputs changed; merge groups always validate Helm because they represent the final integration state. |
 | `.github/actions/setup-nix/action.yml` | Installs Nix and configures the OpenShell Cachix cache, using read-only cache access when no authentication token is available. |
 | `.github/actions/setup-rust/action.yml` | Restores the Rust target and registry cache. Other branches can restore only their own caches and `main`'s, so per-binary release build caches are saved only on `main`. |
-| `.github/workflows/rust-cache.yml` | Builds the Branch Checks test targets on each push to `main` to save the `rust-checks` cache that PRs and merge groups restore. Skips the build when the cache already matches. |
+| `.github/workflows/rust-cache.yml` | Builds the Branch Checks test targets on each push to `main` to save the `rust-checks` cache that PRs and merge groups restore. Skips the build when the cache already matches. Also saves the mise cache that E2E jobs restore, so those jobs download mise and its tools from GitHub only when a PR changes them. |
 | `.github/workflows/required-ci-gates.yml` | Posts required PR-head and merge-group statuses for gated CI workflows, including for fork PRs. This is what branch protection and merge queue should require. |
 | `.github/workflows/review-readiness.yml` | Labels newly opened accepted-work PRs using the shared read-only acceptance library, including drafts; routes matching reviewers when a PR is ready and classified. |
 | `.github/workflows/workflow-security.yml` | Runs informational Actionlint and High-severity Zizmor reports on GitHub-hosted runners. |
 | `.github/workflows/dependency-review.yml` | Reports dependency changes when GitHub Dependency Graph is available; otherwise publishes a neutral warning. |
-| `.github/workflows/codeql.yml` | Runs nightly informational CodeQL analysis on `main` for Rust and the Python and TypeScript SDKs and retains SARIF artifacts. |
+| `.github/workflows/codeql.yml` | Runs nightly informational CodeQL analysis on `main` for Rust and the Python SDK and retains SARIF artifacts. |
 | `.github/workflows/codex-security.yml` | Advisory scan during prerelease qualification; scans the stable-to-candidate diff and publishes train-scoped SARIF on `main`. |
 | `.github/workflows/codex-compatibility.yml` | Reviews branch and cumulative tagged-release compatibility with Codex and retains advisory findings, PR acknowledgements, and coverage; it does not gate merging or publication. |
 | `.github/workflows/trivy-changes.yml` | Blocks pull requests and merge groups that introduce new High or Critical Helm or Dockerfile misconfigurations. |
@@ -791,7 +815,6 @@ CI builds push SHA-tagged images to the private CI registry, `ghcr.io/<owner>/op
 | `.github/workflows/release-qualification.yml` | Reusable qualification suites and result aggregation. Runs security scans, conformance, continuity, and feature integration, Docker and VM E2E, and protobuf compatibility. Both Codex review jobs are temporarily skipped pending fixes. |
 | `.github/workflows/snap-package.yml` | Builds snap and component artifacts for Release Dev, Release, and Pre-release without Store credentials or publication. |
 | `.github/workflows/snap-publish.yml` | Uploads existing snap and component artifacts directly to a Store channel without rebuilding. Automatic publishing to `latest/edge`, `latest/beta`, and `latest/stable` is disabled pending migration to the upcoming packages repository under `ai-openshell`. Uploads queue per channel and architecture, so tagged beta and stable jobs recheck repository tags after earlier publication finishes and before updating their floating channels. Manual dispatch uploads the `snap-linux-*` artifacts from `artifact-run-id`. |
-| `.github/workflows/sdk-typescript-publish.yml` | Publishes the deprecated `@nvidia/openshell-sdk` stub to GitHub Packages. Manual dispatch only: run it for a stable tag after ai-openshell/sdk-typescript publishes the matching `@ai-openshell/sdk` release. |
 | `.github/workflows/release-canary.yml` | Smoke-tests published dev artifacts in the `macos`, `ubuntu-deb`, `ubuntu-snap-system-docker`, `fedora`, and `kubernetes` (kind + Helm) jobs. Each job reaches its gateway and creates, exercises, and deletes a sandbox. The `ubuntu-snap-system-docker` job verifies a compatible system Docker lifecycle, while `ubuntu-snap-docker-preflight` tests fail-fast behavior when Docker is absent or supplied by the Docker snap. The positive snap lane also runs a local policy containment check with the packaged prover. It runs automatically after `Release Dev` succeeds and supports manual dispatch (`gh workflow run release-canary.yml --ref <branch>`). See the `test-release-canary` skill for the playbook and local kind reproduction. |
 
 ## Required status contexts

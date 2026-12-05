@@ -32,6 +32,7 @@ pub use response::{HttpResponseDelivery, HttpResponsePipeline, HttpResponsePipel
 use crate::{
     DescribedChainEntry, HttpHookVersion, MAX_MIDDLEWARE_CONTEXT_BYTES,
     MAX_MIDDLEWARE_HEADER_BYTES, MAX_MIDDLEWARE_HEADERS, MAX_MIDDLEWARE_TARGET_BYTES,
+    PlatformFailure,
 };
 
 /// HTTP hook version a described chain runs on.
@@ -95,17 +96,17 @@ fn validate_head_input(
     context: &RequestContext,
     target: &HttpRequestTarget,
     headers: &[HttpHeader],
-) -> Result<(), &'static str> {
+) -> Result<(), PlatformFailure> {
     if context.encoded_len() > MAX_MIDDLEWARE_CONTEXT_BYTES
         || target.encoded_len() > MAX_MIDDLEWARE_TARGET_BYTES
     {
-        return Err("head_input_over_capacity");
+        return Err(PlatformFailure::HeadInputOverCapacity);
     }
     validate_header_input(headers)
 }
 
 /// Platform limits on one header list shown to every stage.
-fn validate_header_input(headers: &[HttpHeader]) -> Result<(), &'static str> {
+fn validate_header_input(headers: &[HttpHeader]) -> Result<(), PlatformFailure> {
     if headers.len() > MAX_MIDDLEWARE_HEADERS
         || headers
             .iter()
@@ -113,7 +114,7 @@ fn validate_header_input(headers: &[HttpHeader]) -> Result<(), &'static str> {
             .fold(0usize, usize::saturating_add)
             > MAX_MIDDLEWARE_HEADER_BYTES
     {
-        return Err("head_input_over_capacity");
+        return Err(PlatformFailure::HeadInputOverCapacity);
     }
     Ok(())
 }

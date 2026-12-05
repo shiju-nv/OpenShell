@@ -384,6 +384,26 @@ pub struct PolicyGenerationGuard {
     revalidator: Option<Arc<dyn ConnectionRevalidator>>,
 }
 
+/// The policy that authorized a request no longer applies.
+#[derive(Debug)]
+pub struct StalePolicyGeneration {
+    captured: u64,
+    current: u64,
+}
+
+impl std::fmt::Display for StalePolicyGeneration {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "policy generation is stale [captured_generation:{} current_generation:{}]",
+            self.captured, self.current
+        )
+    }
+}
+
+impl std::error::Error for StalePolicyGeneration {}
+impl miette::Diagnostic for StalePolicyGeneration {}
+
 /// Builds a [`PolicyGenerationGuard`] for any state holding a plain
 /// `Arc<AtomicU64>` generation counter and matching `watch::Sender<u64>`.
 ///
@@ -445,11 +465,11 @@ impl PolicyGenerationGuard {
 
     pub fn ensure_current(&self) -> Result<()> {
         if self.is_stale() {
-            return Err(miette::miette!(
-                "policy generation is stale [captured_generation:{} current_generation:{}]",
-                self.captured_generation(),
-                self.current_generation(),
-            ));
+            return Err(StalePolicyGeneration {
+                captured: self.captured_generation(),
+                current: self.current_generation(),
+            }
+            .into());
         }
         Ok(())
     }

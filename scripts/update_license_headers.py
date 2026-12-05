@@ -20,7 +20,6 @@ from __future__ import annotations
 
 import argparse
 import os
-import re
 import subprocess
 import sys
 from pathlib import Path
@@ -29,9 +28,6 @@ from pathlib import Path
 # Configuration
 # ---------------------------------------------------------------------------
 
-COPYRIGHT_TEXT = (
-    "Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved."
-)
 LICENSE_ID = "Apache-2.0"
 
 # Map file extensions to their line-comment prefix.
@@ -102,18 +98,10 @@ EXCLUDE_DIR_PREFIXES: tuple[str, ...] = (
 
 
 def make_header(comment: str) -> str:
-    """Return the two-line SPDX header for a given comment prefix."""
+    """Return the SPDX license header for a given comment prefix."""
     if comment == "/*":
-        return (
-            "/*\n"
-            f" * SPDX-FileCopyrightText: {COPYRIGHT_TEXT}\n"
-            f" * SPDX-License-Identifier: {LICENSE_ID}\n"
-            " */\n"
-        )
-    return (
-        f"{comment} SPDX-FileCopyrightText: {COPYRIGHT_TEXT}\n"
-        f"{comment} SPDX-License-Identifier: {LICENSE_ID}\n"
-    )
+        return f"/*\n * SPDX-License-Identifier: {LICENSE_ID}\n */\n"
+    return f"{comment} SPDX-License-Identifier: {LICENSE_ID}\n"
 
 
 # ---------------------------------------------------------------------------
@@ -251,20 +239,11 @@ def discover_files(root: Path) -> list[Path]:
 # ---------------------------------------------------------------------------
 
 SPDX_MARKER = "SPDX-License-Identifier"
-SPDX_COPYRIGHT_RE = re.compile(
-    r"SPDX-FileCopyrightText: Copyright \(c\) \d{4}(?:-\d{4})? "
-    r"NVIDIA CORPORATION & AFFILIATES\. All rights reserved\."
-)
 
 
 def has_header(lines: list[str]) -> bool:
-    """Check if the complete NVIDIA SPDX header is in the first 10 lines."""
-    header_lines = lines[:10]
-    has_license = any(
-        f"{SPDX_MARKER}: {LICENSE_ID}" in line for line in header_lines
-    )
-    has_copyright = any(SPDX_COPYRIGHT_RE.search(line) for line in header_lines)
-    return has_license and has_copyright
+    """Check if the SPDX license identifier is in the first 10 lines."""
+    return any(f"{SPDX_MARKER}: {LICENSE_ID}" in line for line in lines[:10])
 
 
 def find_insertion_point(lines: list[str], path: Path) -> int:
@@ -335,11 +314,7 @@ def process_file(path: Path, root: Path, *, check: bool, verbose: bool) -> bool:
         if check:
             print(f"  MISSING: {rel} ({sidecar.name})")
             return False
-        sidecar.write_text(
-            f"SPDX-FileCopyrightText: {COPYRIGHT_TEXT}\n"
-            f"SPDX-License-Identifier: {LICENSE_ID}\n",
-            encoding="utf-8",
-        )
+        sidecar.write_text(f"{SPDX_MARKER}: {LICENSE_ID}\n", encoding="utf-8")
         if verbose:
             print(f"  added: {rel} ({sidecar.name})")
         return True

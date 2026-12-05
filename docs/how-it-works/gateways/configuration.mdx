@@ -56,6 +56,32 @@ preflight and gateway startup.
 
 `name` assigns an operator-facing identity to the gateway installation. Set it with `[openshell.gateway].name`, `--name`, or `OPENSHELL_GATEWAY_NAME`. It defaults to `openshell`; the Helm chart defaults it to the chart fullname so all replicas in one installation share a name. Chart fullnames are only unique within their Kubernetes namespace, so set `server.name` explicitly when one collector receives telemetry from multiple namespaces or clusters. This identity is independent of client-side gateway aliases, TLS names, and `gateway_jwt.gateway_id`.
 
+## Drop-In Configs
+
+The gateway merges `*.toml` drop-in configs from a directory over the base file. Use drop-in configs to customize a package-seeded `gateway.toml` without editing it. Set the directory with `--config-dir` or `OPENSHELL_GATEWAY_CONFIG_DIR`. When you do not set it, the gateway uses `gateway.d` next to the base file if that directory exists. An explicit directory must exist. A `gateway.d` that exists but is not a readable directory, such as a dangling symlink or a regular file, stops the gateway instead of being skipped, so overrides are never dropped silently. Set `--config-dir` or `OPENSHELL_GATEWAY_CONFIG_DIR` to an empty value to turn drop-in configs off, which also ignores a broken `gateway.d`. The gateway reads only files whose names end in lowercase `.toml` and ignores everything else without a message, so `10-tls.TOML` and `override.conf` have no effect, and neither do hidden files.
+
+The gateway trusts everyone who can write the drop-in directory, because its files override the base file. That includes the `gateway.d` next to an explicit `--config` file. If the base file sits in a directory that other users can write to, set `--config-dir ""` (or `OPENSHELL_GATEWAY_CONFIG_DIR=`) to turn drop-in discovery off. Ownership and permission checks on drop-in files are tracked in [issue 5704](https://github.com/NVIDIA/OpenShell/issues/5704).
+
+Drop-in configs apply in lexical order by file name, and a later one wins. Each file must declare `[openshell] version = 2` as an integer. The merge works as follows:
+
+- Tables merge key by key.
+- Scalars and arrays replace the earlier value. An array in a drop-in config replaces the whole array.
+- A drop-in config cannot unset a key. Set it to a different value instead.
+- Hidden files and files without a `.toml` extension are ignored.
+- The gateway does not follow a symlinked base file. A drop-in config can be a symlink only when it resolves to a file inside the drop-in directory, as in a Kubernetes ConfigMap mount; a link that leaves the directory fails startup.
+- A `gateway.d` directory next to an explicit `--config` file is merged too, so remove files you do not want applied.
+
+The gateway reads each file, requires its version, merges the files, and validates the merged result once. A drop-in config can set part of a table, such as a single key under `[openshell.gateway.tls]`, and a key a file sets wrongly is reported against that file: an unknown key, a value of the wrong type, or a value that must come from the environment. With a single file, an error also gives the line and column. With several files, it gives the key path, which holds key names and never values. A required key that no file sets, and rules that relate keys across files, name the merged configuration and list the files merged. The gateway logs the files it merged at startup. The precedence is: command-line flag, then `OPENSHELL_*` environment variable, then drop-in configs, then the base file, then the built-in default.
+
+```toml
+# ~/.config/openshell/gateway.d/10-podman.toml
+[openshell]
+version = 2
+
+[openshell.drivers.podman]
+userns = "keep-id"
+```
+
 ## Package-Managed Locations
 
 Package-managed gateways use either built-in defaults or a package-seeded TOML file. Set `OPENSHELL_GATEWAY_CONFIG` in the launch environment to use a different file.
@@ -118,6 +144,10 @@ variables override TOML values.
 | `sandbox_attach_request_timeout_seconds` | `[openshell.drivers.kubernetes]`: dedicated supervisor startup | `OPENSHELL_ATTACH_REQUEST_TIMEOUT_SECONDS` |
 
 For a 15-minute Kubernetes startup window, set both driver settings to `900`.
+`runtime_bootstrap_grace_seconds` also sets how long the Kubernetes driver
+waits before it reclaims a start abandoned by a failed gateway replica. Until
+then, the workload stays gated, and the driver checks the namespace workload
+fence but defers runtime drift checks.
 On shared supervisor deployments, set `OPENSHELL_ATTACH_REQUEST_TIMEOUT_SECONDS=900`
 directly; the driver setting does not configure shared hosts. Directly launched
 supervisors also accept `--attach-request-timeout-seconds`.
@@ -506,7 +536,8 @@ Set `[openshell.gateway.mtls_auth] enabled = true` to map a verified client cert
 
 Set `[openshell.gateway.mtls_auth] operator_enabled = true`,
 `--enable-operator-auth true`, or `OPENSHELL_ENABLE_OPERATOR_AUTH=true` to enable
-direct mTLS operators. The default is false. TLS and a client CA are required.
+an operator application or user to authenticate through direct mTLS as a gateway
+administrative principal. The default is false. TLS and a client CA are required.
 This setting is independent of `enabled` and OIDC. A verified certificate with
 the exact `OU=operator` grants user/platform-admin capabilities across all
 workspaces and access to `GetProviderCredentials`. Do not combine an operator
@@ -517,6 +548,12 @@ certificate trust boundary.
 With operator authentication enabled and user mTLS disabled, callers without a
 verified operator certificate receive `Unauthenticated` unless another configured
 authentication mechanism accepts them or `allow_unauthenticated_users = true`.
+
+On Helm deployments, set
+`gatewayConfig["openshell.gateway.mtls_auth"].operator_enabled=true` and use an
+operator client certificate signed by a trusted client CA.
+See [Managing Certificates](/kubernetes/managing-certificates#issue-an-operator-client-certificate)
+for an example using cert-manager to issue an operator client certificate.
 
 The client-certificate handshake policy has no `require_client_auth` TOML field. Client certificates are optional at the transport layer; gateway RPC authorization enforces the configured user or sandbox identity.
 
@@ -1739,6 +1776,116 @@ releasing a sandbox Pod. Your cluster CNI must enforce ingress and egress
 `NetworkPolicy` in every sandbox namespace; the Kubernetes API does not verify
 enforcement.
 
+#### Experimental warm capacity
+
+Warm pooling is disabled by default. Set `warm_pool.enabled = true` on every
+gateway replica to use it for Kubernetes in `managed`, `shared` or `operator`
+workspace mode, with dedicated or shared supervisors. It requires gateway TLS and
+JWT signing. Dedicated warm supervisors reserve port 5501 for readiness. Choose a
+different `sandbox_runtime.boundary_port`. No capacity is created until a sandbox template sets both
+`desired_service_level.startup.ready_within` and a positive `max_burst`.
+See [Sandbox Templates](/how-it-works/sandboxes/templates) for the CLI configuration.
+A create from that template claims a ready spare with matching Pod configuration
+and environment, or uses cold creation when none is available. Temporary pool
+discovery failures also allow cold creation after the gateway confirms that no
+warm claim owns the launch. Permission and claim recovery errors still fail the
+request. Creates without a
+template do not consume template pools. `ready_within` is a requested service level,
+not a guaranteed startup deadline.
+
+The following driver settings enable pooling and control operator limits, not
+pool definitions. The example increments the default revision from 1 to 2 for
+first enablement; the size and timing values show their defaults:
+
+```toml
+[openshell.drivers.kubernetes.warm_pool]
+enabled = true
+revision = 2
+max_size = 16
+max_age_secs = 3600
+preparation_timeout_secs = 300
+refill_per_pass = 4
+```
+
+The target count is the template's `max_burst`, capped by `max_size`. Pending and
+deleting spares count against this per-template maximum (1–256).
+Each replica reconciles every pool about every 5 seconds. `refill_per_pass`
+(1–64) limits how many spares one pass creates, resumes or retires per
+template, and how many of those Kubernetes requests run at once. It paces work
+on each replica and does not need a `revision` increase.
+Each gateway replica accepts up to 4096 pending dedicated supervisor registrations
+across templates and workspaces. Supervisors retry with backoff when that limit is
+reached.
+`max_age_secs` accepts 60–86400 seconds; `preparation_timeout_secs` accepts
+30–3600 seconds and must not exceed the maximum age. Increase `revision` when
+enabling or disabling pooling, changing these limits, or changing the effective runtime configuration, including runtime
+images and gateway verification keys. Gateway upgrades can change the default
+OpenShell runtime images, so include a revision increase in those deployments.
+Use a higher revision for rollbacks too; older replicas cannot overwrite a newer
+plan.
+
+A revision increase retains compatible spares and applies the new capacity and
+expiry limits. It replaces unclaimed spares only when their effective workload,
+supervisor, bootstrap, or trust configuration changes. Unused defaults and
+unrelated driver settings do not affect compatibility. For example, changing the
+default workload image does not invalidate a template with an explicit image.
+On OpenShift, increase the revision when a namespace annotation changes the
+UID or GID used by its warm workloads.
+Image references are compared without querying registries. Changing the contents
+behind an unchanged tag does not trigger replacement.
+
+If effective configuration changes without a revision increase, the gateway logs
+`warm provisioning suspended`. That replica stops preparing and selecting
+incompatible spares, while recorded expiry and retirement work continues. Deploy
+a higher revision with consistent settings across replicas to resume provisioning.
+[Gateway metrics](/observability/gateway-metrics#warm-pool-metrics) report
+spare counts, suspended pools, and warm and cold creates.
+
+Deleting a template drains its unclaimed capacity automatically, including after
+a gateway restart. Recreating the same template name creates a distinct pool.
+When moving a shared workspace to another Kubernetes namespace, retain gateway
+access to the previous namespace until its spares drain. For journals created
+before the gateway recorded physical namespaces, drain before moving.
+In operator mode, removing a workspace from the namespace allowlist cancels
+pending warm claims and drains its spares. Keep the gateway's access to the
+namespace until cleanup finishes.
+Set `warm_pool.enabled = false` with a higher `revision` on all gateway replicas to stop claims and drain
+all pools, even if runtime configuration no longer matches. Disabling is recorded
+in the pool journal so another replica cannot refill it. Set `enabled = true` with
+a higher `revision` to re-enable pooling. Claimed sandboxes continue through their
+normal lifecycle. Disabled gateways still check durable launch ownership so retries
+can recover a warm claim reserved by another replica.
+
+Warm pooling supports managed, operator and shared workspaces without additional
+workspace Secret-read permissions. The gateway persists preparation and claim
+records for recovery. Incomplete unclaimed preparations expire and are replaced;
+claims recover their original identity, including when a gateway restarts before
+the Kubernetes resource is bound to the sandbox. Pool draining leaves runtimes
+reserved by an in-progress create alone. If a reserved runtime is lost, that launch
+fails rather than starting a second workload.
+
+The gateway reserves shared-supervisor capacity, or creates a dedicated supervisor
+Pod, before releasing each runtime Pod. A dedicated spare consumes both Pods.
+Readiness requires an authenticated connection to the assigned supervisor;
+a running Pod or released scheduling gate is insufficient. Runtimes that fail
+to connect within the preparation timeout, lose their supervisor, exceed their
+maximum age, or lack a healthy observation for 60 seconds are retired and replaced.
+Shared supervisors report current parked connections; dedicated supervisors use
+the original Pod's startup and readiness probes. Before claim, readiness requires
+both the parked runtime and an accepted gateway registration.
+Gateway replicas share durable creation intents, so a restart or lost API
+response reuses the pending identity.
+
+Dedicated supervisors require gateway TLS and keep a registration stream open
+until claimed. The response supplies the assigned identity and credentials, so
+claims do not wait for Kubernetes Secret projection. The runtime makes no bootstrap
+request to the gateway. Shared supervisors receive claims through their existing
+assignment stream. Drain warm pools before changing supervisor topology.
+
+A claim keeps the existing Pod and supervisor connection. Policy, credentials,
+and the main process are assigned at claim time. A stopped sandbox starts with
+a fresh runtime generation; claimed runtimes never return to the pool.
+
 In managed workspace mode, the Kubernetes driver copies each explicitly named
 `image_pull_secrets` Secret from `namespace` into the managed workspace
 namespace on sandbox creation. Shared and operator modes require the Secret to
@@ -2287,7 +2434,7 @@ changing it:
 openshell-gateway config preflight --path ~/.config/openshell/gateway.toml
 ```
 
-Without `--path`, the command validates a nonempty `OPENSHELL_GATEWAY_CONFIG`. Otherwise, it validates an existing XDG gateway config when one is discovered. When neither source selects a config, preflight validates the effective daemon arguments. An explicit missing path, a legacy schema-v1 file, invalid TOML, a symlink, or any nonregular file fails. Preflight merges the selected file with the current `OPENSHELL_*` environment and applies the daemon's read-only startup checks. These checks include selector and socket normalization, registered-driver selection and configuration, rate-limit pairs, TLS and mTLS relationships, interceptor registrations, and supervisor middleware registrations. When a selected file omits `compute_driver`, preflight validates each configured table for an auto-detectable driver without running the runtime detection probes, which can connect local sockets or launch discovery commands. It validates configured driver TLS requirements, including the gateway CA, without requiring package-generated certificate files to exist before certificate generation. It does not construct a compute driver or connect to a transport. A failed preflight always preserves the file; it never migrates, replaces, or rewrites configuration.
+`--config` is an alias for `--path`. Without either, the command validates a nonempty `OPENSHELL_GATEWAY_CONFIG`. Otherwise, it validates an existing XDG gateway config when one is discovered. When neither source selects a config, preflight validates the effective daemon arguments, and it still loads a `gateway.d` directory beside the default config path when one holds drop-in configs. An explicit missing path, a legacy schema-v1 file, invalid TOML, a symlink, or any nonregular file fails. Preflight also loads the drop-in configs, prints the files it merged, and fails on the same errors as startup; pass `--config-dir` to select a directory. It merges the selected file with the current `OPENSHELL_*` environment and applies the daemon's read-only startup checks. These checks include selector and socket normalization, registered-driver selection and configuration, rate-limit pairs, TLS and mTLS relationships, interceptor registrations, and supervisor middleware registrations. When a selected file omits `compute_driver`, preflight validates each configured table for an auto-detectable driver without running the runtime detection probes, which can connect local sockets or launch discovery commands. It validates configured driver TLS requirements, including the gateway CA, without requiring package-generated certificate files to exist before certificate generation. It does not construct a compute driver or connect to a transport. A failure found after the configuration loads, such as an invalid driver setting, reports only the base file, or the drop-in directory when there is no base file, and no detail, even when a drop-in config set the key. A failed preflight always preserves the file; it never migrates, replaces, or rewrites configuration.
 
 Config preflight validates configuration without loading launch-signing keys, so a successful result does not confirm that the key files exist or form a usable pair. Gateway startup validates configured or discovered signing bundles. Sandbox creation checks the selected driver's launch-signing requirement before image preparation.
 
@@ -2464,14 +2611,14 @@ TLS endpoint, installation version, and expiry. Preserve the hostname as TLS SNI
 and HTTP authority when routing directly to the endpoint. Remove absent routes
 and expire cached entries even during discovery errors. An API error does not
 mean the workspace has no routes. Watches end after one minute; reconnect and
-relist when they end. Discovery-only machine credentials are separate work.
+relist when they end. Use [discovery reader grants](#discovery-reader-grants) for noninteractive route consumers.
 
 Discovery limits apply per gateway process: 1,000 installation records, 4,096
 routes, and 4 MiB per snapshot, with a ten-second collection timeout. Up to four
 collections and 16 unary requests run concurrently. Collections wait for a free
 slot within the ten-second timeout; unary requests are limited
 to four per principal and eight per workspace. Watches are limited to 32 total,
-four per principal, and 16 per workspace. Capacity and size limits return
+four per principal, and 16 per workspace for explicit single-workspace queries. Finite and all-workspace queries use caller/global capacity independently of tenant-local quotas. Capacity and size limits return
 `RESOURCE_EXHAUSTED`; storage failures, configuration changes during collection,
 and timeouts return `UNAVAILABLE`; corrupt
 records return `INTERNAL`. Disabling the app listener returns `FAILED_PRECONDITION`.
@@ -2507,3 +2654,125 @@ that a supervisor installed the route or ingress is ready.
 Upgrade the CLI alongside the gateway when enabling `base_url`. Older CLI
 versions can replace the public application port with the gateway connection's
 port.
+
+Gateway-mediated service authentication is independently opt-in:
+
+```toml
+[openshell.gateway]
+enable_gateway_service_auth = true
+```
+
+This setting applies only when `enable_gateway_service_routing` is `true`. Disabling
+gateway service routing also disables the application login endpoint.
+
+The default is `false`, preserving existing service routing. Enable it with
+`--enable-gateway-service-auth true`, `OPENSHELL_ENABLE_GATEWAY_SERVICE_AUTH=true`, or Helm
+`gatewayConfig."openshell.gateway".enable_gateway_service_auth`. Precedence is CLI > environment >
+TOML > default, including explicit `false` values. This setting works with the
+app listener enabled or disabled and with any compute driver supporting gateway
+service forwarding. It uses the gateway's configured authentication and workspace
+access controls. See
+[application request authentication](/how-it-works/gateways/authentication#sandbox-service-requests)
+for browser sessions, application credential passthrough, and revocation.
+Direct app-listener authentication belongs to the ingress provider.
+
+Browser login additionally requires `service_auth_login_origins` in
+`[openshell.gateway]`, for example `["https://gateway.example.com:8443"]`.
+This setting is configured through TOML or Helm `gatewayConfig`, with no CLI or environment equivalent.
+Only exact HTTPS control-plane origins are allowed; wildcards, credentials,
+paths, queries, and fragments are invalid. The default empty list disables
+browser login while preserving bearer and mTLS application access. Helm uses
+`gatewayConfig."openshell.gateway".service_auth_login_origins`.
+
+When service authentication is enabled, TLS gateways advertise HTTPS for gateway service access, including
+on loopback, so clients can present an mTLS identity. The separate plaintext
+loopback service listener cannot accept a client-certificate identity or browser
+sessions; use an explicit gateway bearer credential there.
+
+### Discovery reader grants
+
+Configure an administrator-managed JSON file to authorize noninteractive route
+readers without workspace membership or operator access:
+
+```toml
+[openshell.gateway.auth]
+discovery_grants_file = "/run/discovery/grants.json"
+```
+
+This requires gateway TLS and a configured client CA. Issue each reader a
+client-authentication certificate from that CA with `OU=discovery`. This reserved
+OU always restricts the certificate to discovery, including when the grants file
+is unconfigured, removed, or invalid. It never grants user or operator authority,
+even with an additional `OU=operator`. A missing mapping denies access. Map the exact
+lowercase SHA-256 fingerprint of its DER leaf certificate in the grant file:
+
+```json
+{
+  "readers": [
+    {"certificate_sha256": "<64 lowercase hex digits>", "workspaces": ["team-a", "team-b"]},
+    {"certificate_sha256": "<another certificate fingerprint>", "all_workspaces": true}
+  ]
+}
+```
+
+The gateway validates a configured file at startup, including empty/missing paths
+and JSON/schema errors. A valid empty `readers` list denies all reader identities.
+Failed reloads deny access and emit rate-limited diagnostics with the file path
+and error category or JSON line/column; grant contents are not logged.
+
+Each entry selects either a nonempty workspace set or all workspaces. Only
+`GetServiceRouteSnapshot` and `WatchServiceRoutes` accept this identity. It grants
+no user, application, exec, forwarding, provider, or administrative access.
+Combining a discovery certificate with bearer credentials is rejected.
+
+Upgrade every gateway replica to a version supporting discovery-only certificates
+before provisioning reader identities. Mount the same administrator-controlled
+mapping on every replica. Keep
+it writable only by the administrator and update it atomically. The gateway
+reloads it on requests and watch refreshes. Removing a fingerprint revokes its
+authority on existing connections. Grant-file reads have a two-second deadline;
+watches recheck at one-second refreshes and after bounded collection. Allow up
+to sixteen seconds for collection and a backpressured watch to terminate, plus
+file propagation to each replica in the deployment's revocation bound. Missing or invalid files fail
+closed; consumers must independently expire cached routes during errors.
+Certificates are also checked against their handshake-derived expiry.
+
+For rotation, add the replacement fingerprint, project the new certificate/key
+to the consumer, then remove the old fingerprint. The proxy reloads mounted
+identity and trust files on reconnect. No certificate issuance or renewal is
+performed by the gateway.
+
+Snapshot and watch requests reserve caller/global capacity before workspace
+lookups. Setup and each watch refresh have a ten-second deadline covering
+collection and final reauthorization.
+
+Select one workspace per snapshot or watch:
+
+```json
+{"workspaceScope":{"workspace":"team-a"}}
+```
+
+For a finite grant, open one watch per granted workspace and combine the views.
+Each snapshot replaces only that workspace's routes. Keep each workspace's
+replacement and error state separate. Select the whole platform with `workspaceScope.allWorkspaces`;
+all-workspaces discovery has no fixed workspace-count ceiling. It includes future
+active workspaces and omits terminating ones, with a 4-MiB active-workspace metadata
+budget and the collection deadline. A finite grant cannot request whole-platform
+scope. Ordinary workspace users retain their membership checks.
+
+All-workspace requests use principal/global capacity independently of
+per-workspace tenant quotas. Installation-record limits apply per workspace;
+route and response-size limits also apply to the combined view.
+
+Watch admission limits apply per gateway process:
+
+```toml
+[openshell.gateway.auth.discovery]
+max_watches = 128
+max_watches_per_principal = 64
+```
+
+Both values must be positive. Size the budgets for the number of consumer
+replicas multiplied by their workspace subscriptions, allowing for reconnects.
+Identities sharing a certificate share the per-principal budget. Unary snapshot
+requests and per-workspace tenant quotas retain separate admission budgets.

@@ -62,13 +62,21 @@ runs:
         YAML
         echo "path=$config" >> "$GITHUB_OUTPUT"
 
+    # kind comes from mise (pinned in mise.lock) rather than a fresh download.
     - name: Create kind cluster
-      uses: helm/kind-action@ef37e7f390d99f746eb8b610417061a60e82a6cc # v1.14.0
-      with:
-        cluster_name: ${{ inputs.cluster-name }}
+      shell: bash
+      env:
+        CLUSTER_NAME: ${{ inputs.cluster-name }}
         # Nodes cannot become Ready until the following CNI installation.
-        wait: ${{ inputs.enforce-network-policy == 'true' && '0s' || '120s' }}
-        config: ${{ steps.kind-config.outputs.path }}
+        WAIT: ${{ inputs.enforce-network-policy == 'true' && '0s' || '120s' }}
+        CONFIG: ${{ steps.kind-config.outputs.path }}
+      run: |
+        set -euo pipefail
+        args=(create cluster --name "$CLUSTER_NAME" --wait "$WAIT")
+        if [[ -n "$CONFIG" ]]; then
+          args+=(--config "$CONFIG")
+        fi
+        kind "${args[@]}"
 
     - name: Install policy-enforcing CNI
       if: inputs.enforce-network-policy == 'true'

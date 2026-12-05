@@ -15,8 +15,8 @@ use openshell_ocsf::{
 };
 use openshell_supervisor_middleware::{
     ChainHttpHookVersion, HttpBodyInput, HttpBodyOutput, HttpFailureCode, HttpMiddlewareFailure,
-    HttpPipelineFinish, HttpRequestPipeline, HttpRequestPreflightInput, HttpStageDiagnostics,
-    MiddlewareFailureDetail,
+    HttpPipelineFinish, HttpRequestFailureKind, HttpRequestPipeline, HttpRequestPreflightInput,
+    HttpStageDiagnostics, MiddlewareFailureDetail,
 };
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -1261,8 +1261,8 @@ async fn apply_pipeline_middleware_chain<C: AsyncRead + AsyncWrite + Unpin + Sen
         context: ctx.clone(),
         action: req.action.clone(),
         target: req.target.clone(),
-        preflight: std::mem::take(&mut preflight.diagnostics),
-        terminal_reason: None,
+        preflight: Some(std::mem::take(&mut preflight.diagnostics)),
+        terminal_kind: None,
         span: Some(span.clone()),
     };
     if !preflight.allowed {
@@ -1297,6 +1297,7 @@ async fn apply_pipeline_middleware_chain<C: AsyncRead + AsyncWrite + Unpin + Sen
         return Ok(MiddlewareApplyResult::Streamed {
             request,
             body: Box::new(RequestBodyStream {
+                delivery: super::request_delivery::RequestDelivery::default(),
                 reader,
                 session: Some(session),
                 events,
@@ -1349,7 +1350,10 @@ async fn apply_pipeline_middleware_chain<C: AsyncRead + AsyncWrite + Unpin + Sen
                 false,
                 "middleware_failed: request_output_over_capacity",
                 None,
-                HttpStageDiagnostics::default(),
+                HttpStageDiagnostics {
+                    failure_kind: Some(HttpRequestFailureKind::Capacity),
+                    ..Default::default()
+                },
                 correlation,
             );
             return Ok(MiddlewareApplyResult::Denied {
@@ -1434,7 +1438,10 @@ enum BodyRunError {
     /// The sandbox sent no body bytes for [`REQUEST_CLIENT_PROGRESS_TIMEOUT`].
     ClientTimeout,
     /// Reading the client failed, or the policy generation changed.
-    Client(miette::Report),
+    Client {
+        kind: HttpRequestFailureKind,
+        error: miette::Report,
+    },
 }
 
 /// Feed a request body to `session` while it runs. Dropping the future
@@ -1478,7 +1485,14 @@ async fn feed_request_body<C: AsyncRead + Unpin>(
         {
             Ok(unit) => unit,
             Err(_) if client.timed_out => return Err(BodyRunError::ClientTimeout),
-            Err(error) => return Err(BodyRunError::Client(error)),
+            Err(error) => {
+                let kind = if error.is::<crate::policy_types::StalePolicyGeneration>() {
+                    HttpRequestFailureKind::StalePolicyGeneration
+                } else {
+                    HttpRequestFailureKind::Io
+                };
+                return Err(BodyRunError::Client { kind, error });
+            }
         };
         let Some(unit) = unit else {
             break;
@@ -1562,9 +1576,9 @@ struct RequestEvents {
     context: L7EvalContext,
     action: String,
     target: String,
-    preflight: HttpStageDiagnostics,
-    /// Reason the events were emitted with, empty for an allowed request.
-    terminal_reason: Option<String>,
+    /// Consumed when the first terminal outcome is recorded.
+    preflight: Option<HttpStageDiagnostics>,
+    terminal_kind: Option<HttpRequestFailureKind>,
     span: Option<tracing::Span>,
 }
 
@@ -1577,12 +1591,11 @@ impl RequestEvents {
         body: HttpStageDiagnostics,
         correlation: Option<&super::correlation::RequestCorrelation>,
     ) {
-        if self.terminal_reason.is_some() {
+        let Some(mut diagnostics) = self.preflight.take() else {
             return;
-        }
-        self.terminal_reason = Some(reason.to_string());
-        let mut diagnostics = std::mem::take(&mut self.preflight);
+        };
         diagnostics.extend(body);
+        self.terminal_kind = diagnostics.failure_kind;
         let events = request_middleware_events(
             &self.context,
             &self.action,
@@ -1596,6 +1609,20 @@ impl RequestEvents {
         span.in_scope(|| emit_request_events(correlation, events));
     }
 
+    fn middleware_failed(
+        &mut self,
+        failure: &mut HttpMiddlewareFailure,
+        correlation: Option<&super::correlation::RequestCorrelation>,
+    ) {
+        self.emit(
+            false,
+            &failure.reason,
+            failure.denial.as_ref(),
+            std::mem::take(&mut *failure.diagnostics),
+            correlation,
+        );
+    }
+
     /// Record a failed body run and return the result the relay acts on.
     fn body_failed(
         &mut self,
@@ -1603,14 +1630,8 @@ impl RequestEvents {
         correlation: Option<&super::correlation::RequestCorrelation>,
     ) -> Result<MiddlewareApplyResult> {
         match error {
-            BodyRunError::Middleware(failure) => {
-                self.emit(
-                    false,
-                    &failure.reason,
-                    failure.denial.as_ref(),
-                    *failure.diagnostics,
-                    correlation,
-                );
+            BodyRunError::Middleware(mut failure) => {
+                self.middleware_failed(&mut failure, correlation);
                 Ok(MiddlewareApplyResult::Denied {
                     denial: failure.denial,
                     failure: failure.failure.map(|failure| *failure),
@@ -1629,17 +1650,23 @@ impl RequestEvents {
                     false,
                     "middleware_cancelled: client_progress_timeout",
                     None,
-                    HttpStageDiagnostics::default(),
+                    HttpStageDiagnostics {
+                        failure_kind: Some(HttpRequestFailureKind::RequestBodyTimeout),
+                        ..Default::default()
+                    },
                     correlation,
                 );
                 Ok(MiddlewareApplyResult::RequestTimeout)
             }
-            BodyRunError::Client(error) => {
+            BodyRunError::Client { kind, error } => {
                 self.emit(
                     false,
                     "middleware_cancelled: request_body_read_failed",
                     None,
-                    HttpStageDiagnostics::default(),
+                    HttpStageDiagnostics {
+                        failure_kind: Some(kind),
+                        ..Default::default()
+                    },
                     correlation,
                 );
                 Err(error)
@@ -1650,6 +1677,7 @@ impl RequestEvents {
 
 /// A request body that request middleware streams to the upstream.
 pub struct RequestBodyStream {
+    pub(crate) delivery: super::request_delivery::RequestDelivery,
     reader: crate::l7::rest::RequestBodyReader,
     session: Option<HttpRequestPipeline>,
     events: RequestEvents,
@@ -1729,37 +1757,45 @@ impl RequestBodyStream {
             }
             Err(error) => error,
         };
-        let error = match error {
+        let failure = match error {
             BodyRunError::Middleware(failure)
                 if failure.end_reason == MiddlewareSessionEndReason::Cancellation
                     && upstream_failed.load(Ordering::Acquire) =>
             {
+                let mut diagnostics = *failure.diagnostics;
+                diagnostics.failure_kind = Some(HttpRequestFailureKind::Io);
                 self.events.emit(
                     false,
                     "middleware_cancelled: upstream_write_failed",
                     None,
-                    *failure.diagnostics,
+                    diagnostics,
                     correlation,
                 );
                 return Err(miette!("upstream stopped accepting the request body"));
             }
-            error => error,
-        };
-        let failure = match &error {
-            BodyRunError::Middleware(failure) => crate::l7::rest::LiveRequestFailure::Middleware {
-                reason: failure.reason.clone(),
-                denial: failure.denial.clone(),
-                failure: failure.failure.as_deref().cloned(),
-            },
-            BodyRunError::ClientTimeout => crate::l7::rest::LiveRequestFailure::ClientTimeout,
-            BodyRunError::Client(_) => {
+            BodyRunError::Middleware(mut failure) => {
+                self.events.middleware_failed(&mut failure, correlation);
+                crate::l7::rest::LiveRequestFailure::Middleware {
+                    kind: self.events.terminal_kind,
+                    delivery: self.delivery.clone(),
+                    reason: failure.reason,
+                    denial: failure.denial,
+                    failure: failure.failure.map(|failure| *failure),
+                }
+            }
+            BodyRunError::ClientTimeout => {
+                self.events.body_failed(error, correlation)?;
+                crate::l7::rest::LiveRequestFailure::ClientTimeout {
+                    delivery: self.delivery.clone(),
+                }
+            }
+            BodyRunError::Client { .. } => {
                 return self
                     .events
                     .body_failed(error, correlation)
                     .map(|_| unreachable!());
             }
         };
-        self.events.body_failed(error, correlation)?;
         Err(miette::Report::new(failure))
     }
 
@@ -1773,7 +1809,10 @@ impl RequestBodyStream {
             false,
             &format!("middleware_cancelled: {reason}"),
             None,
-            HttpStageDiagnostics::default(),
+            HttpStageDiagnostics {
+                failure_kind: Some(HttpRequestFailureKind::Cancelled),
+                ..Default::default()
+            },
             correlation,
         );
     }
@@ -1790,7 +1829,6 @@ pub(super) fn request_middleware_events(
     denial: Option<&openshell_supervisor_middleware::MiddlewareDenial>,
     diagnostics: &HttpStageDiagnostics,
 ) -> Vec<openshell_ocsf::OcsfEvent> {
-    let applied = diagnostics.applied();
     let req = crate::l7::provider::L7Request {
         action: action.to_string(),
         target: target.to_string(),
@@ -1802,13 +1840,14 @@ pub(super) fn request_middleware_events(
         ctx,
         &req,
         &openshell_supervisor_middleware::ChainOutcome {
+            failure_kind: diagnostics.failure_kind,
             allowed,
             reason: reason.to_string(),
             body: Vec::new(),
             header_mutations: Vec::new(),
             findings: diagnostics.findings.clone(),
             metadata: diagnostics.metadata.clone(),
-            applied,
+            applied: diagnostics.applied(),
             denial: denial.cloned(),
         },
     )
@@ -1857,7 +1896,10 @@ pub(super) fn mixed_protocol_events(
     target: &str,
     chain: &[openshell_supervisor_middleware::DescribedChainEntry],
 ) -> Vec<openshell_ocsf::OcsfEvent> {
-    let mut diagnostics = HttpStageDiagnostics::default();
+    let mut diagnostics = HttpStageDiagnostics {
+        failure_kind: Some(HttpRequestFailureKind::InvalidResult),
+        ..Default::default()
+    };
     if let Some(entry) = chain.iter().find(|entry| {
         entry.http_hook_version() == Some(openshell_supervisor_middleware::HttpHookVersion::Current)
     }) {
@@ -1866,6 +1908,7 @@ pub(super) fn mixed_protocol_events(
             .push(openshell_supervisor_middleware::HttpStageInvocation {
                 config_name: entry.config_name().to_string(),
                 implementation: entry.implementation().to_string(),
+                failure_kind: Some(HttpRequestFailureKind::InvalidResult),
                 outcome: openshell_supervisor_middleware::HttpStageOutcome::FailClosed,
                 input_bytes: 0,
                 output_bytes: None,
@@ -2363,6 +2406,7 @@ mod trace_tests {
         findings: Vec<NamespacedFinding>,
     ) -> ChainOutcome {
         ChainOutcome {
+            failure_kind: None,
             allowed,
             reason: reason.to_string(),
             body: vec![],
@@ -2498,6 +2542,7 @@ mod trace_tests {
                 true,
                 "",
                 vec![MiddlewareInvocation {
+                    failure_kind: None,
                     name: "redact".into(),
                     implementation: "test/redact".into(),
                     decision: openshell_core::proto::Decision::Allow,
@@ -2587,6 +2632,7 @@ mod trace_tests {
         for allowed in [true, false] {
             let (events, received) = exported("warn", || {
                 let invocation = MiddlewareInvocation {
+                    failure_kind: None,
                     name: "guard".to_string(),
                     implementation: "test/guard".to_string(),
                     decision: if allowed {
@@ -2641,6 +2687,67 @@ mod tests {
             raw_header: raw.as_bytes().to_vec(),
             body_length: crate::l7::provider::BodyLength::None,
         }
+    }
+
+    #[test]
+    fn request_body_keeps_its_terminal_cause_after_successful_preflight() {
+        use super::{BodyRunError, MiddlewareApplyResult, RequestBodyStream, RequestEvents};
+        use crate::policy_types::generation_guard_for;
+        use openshell_supervisor_middleware::{
+            HttpRequestFailureKind, HttpStageDiagnostics, HttpStageInvocation, HttpStageOutcome,
+        };
+        use std::sync::{Arc, atomic::AtomicU64};
+
+        let request =
+            forwarded_request("POST /v1/items HTTP/1.1\r\nHost: api.example.test\r\n\r\n");
+        let generation = Arc::new(AtomicU64::new(1));
+        let (tx, _) = tokio::sync::watch::channel(1);
+        let request_events = || RequestEvents {
+            context: L7EvalContext::default(),
+            action: request.action.clone(),
+            target: request.target.clone(),
+            preflight: Some(HttpStageDiagnostics {
+                invocations: vec![HttpStageInvocation {
+                    config_name: "guard".into(),
+                    implementation: "test/guard".into(),
+                    outcome: HttpStageOutcome::Duplex,
+                    input_bytes: 0,
+                    output_bytes: None,
+                    transformed: false,
+                    failed: false,
+                    failure_kind: None,
+                    reason_code: None,
+                    failure_reason: None,
+                }],
+                ..Default::default()
+            }),
+            terminal_kind: None,
+            span: None,
+        };
+        let mut body = RequestBodyStream {
+            delivery: crate::l7::request_delivery::RequestDelivery::default(),
+            reader: crate::l7::rest::RequestBodyReader::None,
+            session: None,
+            events: request_events(),
+            generation_guard: generation_guard_for(1, 1, &generation, &tx).unwrap(),
+            injected_headers: crate::l7::token_grant_injection::InjectedHeaders::default(),
+            forwarded_head: super::ForwardedRequestHead::new(&request),
+        };
+        body.cancelled("upstream_response", None);
+        assert_eq!(
+            body.events.terminal_kind,
+            Some(HttpRequestFailureKind::Cancelled)
+        );
+
+        let mut events = request_events();
+        assert!(matches!(
+            events.body_failed(BodyRunError::ClientTimeout, None),
+            Ok(MiddlewareApplyResult::RequestTimeout)
+        ));
+        assert_eq!(
+            events.terminal_kind,
+            Some(HttpRequestFailureKind::RequestBodyTimeout)
+        );
     }
 
     fn header_pairs(headers: &[openshell_core::proto::HttpHeader]) -> Vec<(&str, &str)> {
@@ -3289,6 +3396,63 @@ mod tests {
             assert!(
                 safe_middleware_headers(headers).is_err(),
                 "middleware must reject malformed header fields"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod failure_cause_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn body_read_preserves_generation_and_client_errors() {
+        use crate::policy_types::{StalePolicyGeneration, generation_guard_for};
+        use std::sync::atomic::AtomicU64;
+
+        let generation = Arc::new(AtomicU64::new(1));
+        let (tx, _) = tokio::sync::watch::channel(1);
+        let guard = generation_guard_for(1, 1, &generation, &tx).unwrap();
+        generation.store(2, Ordering::Release);
+
+        // A successful read reaches the stale-policy check. EOF fails before it.
+        for (mut client, expected_kind, expected_message) in [
+            (
+                b"x".as_slice(),
+                HttpRequestFailureKind::StalePolicyGeneration,
+                "policy generation is stale [captured_generation:1 current_generation:2]",
+            ),
+            (
+                b"".as_slice(),
+                HttpRequestFailureKind::Io,
+                "connection closed before the request body ended",
+            ),
+        ] {
+            let mut reader = crate::l7::rest::RequestBodyReader::Fixed {
+                buffered: Vec::new(),
+                position: 0,
+                remaining: 1,
+            };
+            let (input, _receiver) = mpsc::channel(1);
+            let Err(failure @ BodyRunError::Client { kind, .. }) =
+                feed_request_body(&mut reader, &mut client, &guard, 1, None, input).await
+            else {
+                panic!("expected a body read failure");
+            };
+            assert_eq!(kind, expected_kind);
+            let mut events = RequestEvents {
+                context: L7EvalContext::default(),
+                action: "POST".into(),
+                target: "/".into(),
+                preflight: Some(HttpStageDiagnostics::default()),
+                terminal_kind: None,
+                span: None,
+            };
+            let error = events.body_failed(failure, None).err().unwrap();
+            assert_eq!(error.to_string(), expected_message);
+            assert_eq!(
+                error.is::<StalePolicyGeneration>(),
+                kind == HttpRequestFailureKind::StalePolicyGeneration
             );
         }
     }

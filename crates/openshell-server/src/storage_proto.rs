@@ -744,7 +744,10 @@ mod tests {
             sandbox_protocol_methods,
             BTreeSet::from(["Exchange", "Mediate"])
         );
-        assert_eq!(supervisor_host_methods, BTreeSet::from(["Attach"]));
+        assert_eq!(
+            supervisor_host_methods,
+            BTreeSet::from(["Attach", "RegisterSupervisor"])
+        );
         assert_eq!(
             driver_launch_methods,
             BTreeSet::from(["Configure", "GetLaunchInfo", "Shutdown"])

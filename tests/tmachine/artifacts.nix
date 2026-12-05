@@ -87,27 +87,12 @@ let
   # wrapper-based Podman lane (`mise run e2e:podman:ci`), so they are covered
   # there until tmachine provides what they need.
   podmanE2eFollowUpBinaries = [
-    # Needs the caller driver-config settings (`allow_driver_config`,
-    # `enable_bind_mounts`), which the tmachine gateway does not enable. Wrapper
-    # lane.
-    "driver_config_volume"
-    # The next three self-skip without wrapper-owned gateway metadata (restart
-    # and configuration control), so exclude them rather than report false
-    # passes. Wrapper lane.
+    # Holds only the VM gateway restart test, which skips on Podman.
     "local_driver_token_restart"
-    "podman_corporate_proxy"
+    # Self-skips without wrapper-owned gateway metadata (restart and
+    # configuration control), so exclude it rather than report false passes.
+    # Wrapper lane.
     "podman_gateway_start"
-    # Its move to conformance is deferred until the isolation work in #4120; see
-    # #4246.
-    "provider_auto_create"
-    # Needs the SPIFFE fixtures that the wrapper sets up. Wrapper lane.
-    "provider_token_exchange"
-    # Holds only the on-failure restart test until #5507; the rest moved to
-    # testkit. Nextest archive filters cannot select individual tests, so keep
-    # the complete binary in the follow-up bucket.
-    "sandbox_lifecycle"
-    # Needs a prebuilt musl DNS probe in guest artifact mode; tracked in #3009.
-    "transparent_tcp"
   ];
   podmanE2eArchiveFilter =
     let
@@ -284,9 +269,22 @@ rec {
     name = "build-artifacts-test-archives";
     runtimeInputs = [
       podmanE2eArchive
+      pkgs.coreutils
+      pkgs.git
+      rustToolchain
     ];
+    runtimeEnv = toolchainEnv;
     text = ''
       build-podman-e2e-test-archive
+
+      root=$(git rev-parse --show-toplevel)
+      cd "$root"
+      cargo build --locked --target ${muslToolchain.target} \
+        --target-dir "$root/target" \
+        --manifest-path examples/supervisor-middleware-content-guard/Cargo.toml
+      install -D -m 0755 \
+        target/${muslToolchain.target}/debug/supervisor-middleware-content-guard \
+        artifacts/test-fixtures/${muslToolchain.target}/supervisor-middleware-content-guard
     '';
   };
 
@@ -303,10 +301,10 @@ rec {
 
       docker build \
         --platform linux/${dockerArch} \
-        --file e2e/python/Dockerfile.workload \
+        --file e2e/workload/Dockerfile \
         --build-arg "PYTHON_VERSION=$(cat .python-version)" \
         --tag openshell/e2e-python:dev \
-        e2e/python
+        e2e/workload
 
       mkdir -p artifacts/images
       docker save \

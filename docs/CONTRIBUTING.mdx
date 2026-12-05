@@ -56,11 +56,10 @@ PRs that touch `docs/**` or `fern/**` are validated by `.github/workflows/branch
 
 - Published docs use Fern MDX under `docs/`.
 - Every page starts with YAML frontmatter. Use `title` and `description` on every page, then add page-level metadata like `sidebar-title`, `keywords`, and `position` when the page needs them.
-- Include the SPDX license header as YAML comments inside frontmatter:
+- Include the SPDX license identifier as a YAML comment inside frontmatter:
 
   ```text
   ---
-  # SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
   # SPDX-License-Identifier: Apache-2.0
   title: "Page Title"
   ---
@@ -72,7 +71,6 @@ PRs that touch `docs/**` or `fern/**` are validated by `.github/workflows/branch
 
 ```yaml
 ---
-# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 title: "Page Title"
 sidebar-title: "Short Nav Title"

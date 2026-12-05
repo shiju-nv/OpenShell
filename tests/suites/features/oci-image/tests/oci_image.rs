@@ -199,12 +199,12 @@ USER app
                     ),
                 )
                 .await?;
-            let builder = oci.cx.cli_sandbox(suffix);
-            let name = builder.name().to_string();
-            let create = builder
+            let (create, sandbox) = oci
+                .cx
+                .cli_sandbox(suffix)
                 .image(&image.tag)
                 .command(["sh", "-c", "echo workspace-access-marker"])
-                .run()
+                .run_sandbox()
                 .await?;
             if writable {
                 let create = create
@@ -217,19 +217,16 @@ USER app
                 );
                 continue;
             }
-            let printed = create.stdout.contains("workspace-access-marker")
-                || create.stderr.contains("workspace-access-marker");
+            let output = create.output();
             testkit::ensure!(
-                create.exit_code != 0 && !printed,
-                "sandbox creation did not fail before the command ran: `{}` exited with {}:\n{}{}",
+                create.exit_code != 0 && !output.contains("workspace-access-marker"),
+                "sandbox creation did not fail before the command ran: `{}` exited with {}:\n{output}",
                 create.command,
                 create.exit_code,
-                create.stdout,
-                create.stderr
             );
             // Require the condition reason, so another provisioning failure
             // cannot pass as a workspace rejection.
-            let sandbox = oci.cx.adopt(&name).await?.get_json().await?;
+            let sandbox = sandbox.get_json().await?;
             let reasons: Vec<&str> = sandbox["conditions"]
                 .as_array()
                 .into_iter()
