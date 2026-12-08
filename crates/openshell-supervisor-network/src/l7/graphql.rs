@@ -694,9 +694,10 @@ network_policies:
         let tunnel_engine = engine
             .clone_engine_for_tunnel(engine.current_generation())
             .expect("tunnel engine should clone");
-        let (allowed, reason) =
-            crate::l7::relay::evaluate_l7_request(&tunnel_engine, &ctx, &request_info)
-                .expect("evaluation should complete");
+        let crate::l7::L7Decision {
+            allowed, reason, ..
+        } = crate::l7::relay::evaluate_l7_request(&tunnel_engine, &ctx, &request_info)
+            .expect("evaluation should complete");
 
         assert!(allowed, "expected query to be allowed, got {reason}");
     }

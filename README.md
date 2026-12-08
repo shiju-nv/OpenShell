@@ -72,7 +72,7 @@ SDKs connect applications to an OpenShell gateway. They do not install the CLI. 
 
 | Language | Install | Docs |
 |---|---|---|
-| Python | `uv add openshell` | [README](python/openshell/) |
+| Python | `uv add openshell` | [ai-openshell/sdk-python](https://github.com/ai-openshell/sdk-python) |
 | TypeScript | `npm install @ai-openshell/sdk` | [ai-openshell/sdk-typescript](https://github.com/ai-openshell/sdk-typescript) |
 | Go | `go get github.com/ai-openshell/sdk-go@vX.Y.Z` | [ai-openshell/sdk-go](https://github.com/ai-openshell/sdk-go) |
 | Rust | `cargo add openshell-sdk --git https://github.com/ai-openshell/openshell --tag <release-tag>` | [Installation and usage](docs/sdk/rust.mdx) |

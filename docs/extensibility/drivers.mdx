@@ -68,12 +68,9 @@ for configuration details.
 
 ### Shared Supervision for External Drivers
 
-An external compute driver can place sandboxes on the gateway's shared
-supervisor pool instead of running a supervisor per sandbox. The driver lists
-`openshell.compute.shared-supervision` in its required extension capabilities
-and serves the `SharedSupervisionBridge` service from
-[`compute_shared_supervision.proto`](https://github.com/NVIDIA/OpenShell/blob/main/proto/compute_shared_supervision.proto)
-on the same Unix socket as `ComputeDriver`.
+An external compute driver can place sandboxes on the gateway's shared supervisor pool. The driver lists `openshell.compute.shared-supervision` among its supported or required extension capabilities and serves the `SharedSupervisionBridge` service from [`compute_shared_supervision.proto`](https://github.com/NVIDIA/OpenShell/blob/main/proto/compute_shared_supervision.proto) on the same Unix socket as `ComputeDriver`. A driver that requires shared supervision lists the capability as required so an older gateway refuses it.
+
+Shared supervision is disabled by default for external drivers. Set `enable_external_shared_supervision = true` in `[openshell.gateway]` to advertise the capability. While it is disabled, a driver that requires the capability is refused during negotiation, and a driver that only lists it as supported runs with dedicated supervisors.
 
 The gateway then serves the pool's assignment streams, mints the supervisor
 token, and opens a bridge stream to the driver. The gateway keeps ownership of
@@ -83,6 +80,17 @@ before requesting an assignment, delivers the supervisor token that the
 gateway pushes over the bridge, and runs a recovery pass after every new bridge
 stream. Shared supervision requires gateway TLS and `gateway_jwt` signing
 material. A gateway without the bridge refuses drivers that require it.
+
+The external driver is part of the gateway host's trusted computing base. It
+must persist one generation's launch material to recover the assignment after
+a gateway restart, so treat the driver's storage as sensitive and keep it on
+encrypted media.
+
+Each recovery pass must list the driver's complete inventory for the pool. The gateway may withdraw older assignments omitted from the list. A `KEPT` result can follow partial changes, so the driver must reconcile again rather than assume no records changed.
+
+The gateway stages recovery material in an encrypted anonymous temporary file and removes it when the pass ends. Use a disk-backed temporary directory with enough free space for the inventory. On Unix, the gateway reserves five percent of the filesystem, between 16 MiB and 1 GiB. On Linux, if the temporary directory is memory-backed, the gateway tries the XDG state directory. Configure the driver's bridge service to receive gateway messages up to 256 MiB, and split supervision queries into batches of at most 1,024 instances.
+
+The driver must keep one immutable route and launch material per generation, and reuse them for retries and recovery. Withdrawal requests and stale recovery replies identify the sandbox, route, and generation. A capacity refusal fences that route until the generation is retired.
 
 ## Credential Drivers
 

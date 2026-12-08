@@ -1,0 +1,18 @@
+# SPDX-License-Identifier: Apache-2.0
+
+[package]
+name = "vm-support"
+description = "Access to the VM driver's sandbox state, for test suites"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.95"
+license = "Apache-2.0"
+repository = "https://github.com/ai-openshell/openshell"
+publish = false
+
+[dependencies]
+base64 = "0.22"
+openshell-core = { path = "../../../crates/openshell-core", default-features = false }
+openshell-testkit = { path = "../../testkit/testkit" }
+prost = "0.14"
+serde_json = "1"

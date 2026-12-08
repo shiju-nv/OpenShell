@@ -73,6 +73,7 @@ RUN curl https://mise.run | MISE_VERSION=$MISE_VERSION sh
 # Copy mise.toml and task includes, then install all tools via mise
 COPY mise.toml /opt/mise/mise.toml
 COPY mise.lock /opt/mise/mise.lock
+COPY rust-toolchain.toml /opt/mise/rust-toolchain.toml
 COPY tasks/ /opt/mise/tasks/
 WORKDIR /opt/mise
 RUN --mount=type=secret,id=MISE_GITHUB_TOKEN \

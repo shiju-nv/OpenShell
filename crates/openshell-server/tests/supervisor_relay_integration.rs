@@ -492,6 +492,13 @@ impl OpenShell for RelayGateway {
         Err(Status::unimplemented("unused"))
     }
 
+    async fn set_secret_refresh_use(
+        &self,
+        _: tonic::Request<openshell_core::proto::SetSecretRefreshUseRequest>,
+    ) -> Result<Response<openshell_core::proto::SecretResponse>, Status> {
+        Err(Status::unimplemented("unused"))
+    }
+
     async fn inline_provider_refresh_secrets(
         &self,
         _: tonic::Request<openshell_core::proto::InlineProviderRefreshSecretsRequest>,

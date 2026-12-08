@@ -63,7 +63,7 @@ async fn forward_inspection_selects_only_the_owner_admitting_the_request() {
         assert!(
             crate::l7::relay::evaluate_l7_request(&engine, &ctx, &info)
                 .unwrap()
-                .0
+                .allowed
         );
         let raw = format!(
             "{method} http://api.example.test:8080/v1/projects HTTP/1.1\r\nHost: api.example.test:8080\r\nAuthorization: Bearer stale-token\r\nContent-Length: 0\r\n\r\n"

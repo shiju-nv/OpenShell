@@ -11,13 +11,11 @@
 #![allow(clippy::items_after_statements)] // DB_PORTS const inside function
 
 mod config_inputs;
-mod discovery_inputs;
 mod endpoint_status;
 mod provisioning_clock;
 #[cfg(test)]
 mod token_grant_owners_tests;
 pub use config_inputs::{SandboxConfigInputs, load_sandbox_config_inputs};
-pub(super) use discovery_inputs::DiscoveryConfigInputs;
 pub use provisioning_clock::configuration_change;
 
 pub(super) use endpoint_status::{
@@ -2794,7 +2792,10 @@ async fn resolve_sandbox_by_name_for_principal(
         Principal::User(_) | Principal::Operator(_) => {
             sandbox.ok_or_else(|| Status::not_found("sandbox not found"))
         }
-        Principal::Peer(_) | Principal::Supervisor(_) => Err(Status::permission_denied(
+        Principal::Discovery(_)
+        | Principal::Peer(_)
+        | Principal::Supervisor(_)
+        | Principal::SupervisorRegistration(_) => Err(Status::permission_denied(
             "gateway peer and supervisor principals may not resolve sandbox configuration",
         )),
         Principal::Anonymous => Err(Status::unauthenticated(

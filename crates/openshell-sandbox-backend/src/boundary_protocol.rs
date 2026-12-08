@@ -488,6 +488,7 @@ pub struct GatewayVerificationKey {
 #[serde(deny_unknown_fields)]
 pub struct SandboxRuntimeDescriptor {
     /// Stable identity of the boundary, normally the sandbox ID.
+    /// Empty only while a physical runtime is prepared before assignment.
     pub boundary_id: String,
     /// Immutable driver-owned workload generation.
     pub generation: String,
@@ -545,6 +546,7 @@ impl SandboxRuntimeDescriptor {
 #[serde(deny_unknown_fields)]
 pub struct BoundaryConfig {
     /// Stable identity expected in every authenticated request.
+    /// Empty for a prepared runtime awaiting a physically bound gateway token.
     pub boundary_id: String,
     /// Immutable driver-owned workload generation.
     pub generation: String,
@@ -862,6 +864,11 @@ pub enum Request {
     /// plane.
     OpenMediation,
     AcceptNetwork,
+    ReadProcessEvents {
+        /// `None` resumes after the last sequence a reader acknowledged.
+        after_sequence: Option<u64>,
+        wait: bool,
+    },
 }
 
 impl Request {
@@ -975,6 +982,14 @@ impl fmt::Debug for Request {
                 .finish(),
             Self::OpenMediation => formatter.write_str("OpenMediation"),
             Self::AcceptNetwork => formatter.write_str("AcceptNetwork"),
+            Self::ReadProcessEvents {
+                after_sequence,
+                wait,
+            } => formatter
+                .debug_struct("ReadProcessEvents")
+                .field("after_sequence", after_sequence)
+                .field("wait", wait)
+                .finish(),
         }
     }
 }
@@ -1040,6 +1055,30 @@ pub enum Response {
         kind: BoundaryErrorKind,
         message: String,
     },
+    ProcessEvents {
+        events: Vec<ProcessEventWire>,
+        /// Events after the requested sequence that are no longer retained.
+        lost: u64,
+    },
+}
+
+/// A workload process the runtime started directly, launched or exited.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProcessEventWire {
+    pub sequence: u64,
+    pub process: ProcessInstance,
+    pub executable: String,
+    pub kind: ProcessEventKindWire,
+    /// When the runtime observed the event, in milliseconds since the epoch.
+    pub time_ms: i64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProcessEventKindWire {
+    Launched,
+    Exited(ExitStatusWire),
 }
 
 /// Sandbox-monotonic timing carried across the boundary protocol.

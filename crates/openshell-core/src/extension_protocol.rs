@@ -167,7 +167,6 @@ pub fn gateway_metadata(family: ExtensionFamily) -> PeerMetadata {
             supported_capabilities.push(COMPUTE_LAUNCH_AUTHENTICATION.to_string());
             supported_capabilities.push(COMPUTE_ISOLATION_BACKEND.to_string());
             supported_capabilities.push(COMPUTE_UPDATE_SANDBOX_CONFIGURATION.to_string());
-            supported_capabilities.push(COMPUTE_SHARED_SUPERVISION.to_string());
         }
         ExtensionFamily::SupervisorMiddleware => {
             supported_capabilities.push(SUPERVISOR_MIDDLEWARE_HTTP_HOOKS.to_string());
@@ -184,6 +183,19 @@ pub fn gateway_metadata(family: ExtensionFamily) -> PeerMetadata {
         supported_capabilities,
         required_capabilities: vec![contract],
     }
+}
+
+/// Advertise the shared-supervision bridge to a remote compute driver only
+/// when the gateway operator enables it.
+#[must_use]
+pub fn compute_gateway_metadata(external_shared_supervision: bool) -> PeerMetadata {
+    let mut metadata = gateway_metadata(ExtensionFamily::Compute);
+    if external_shared_supervision {
+        metadata
+            .supported_capabilities
+            .push(COMPUTE_SHARED_SUPERVISION.into());
+    }
+    metadata
 }
 
 #[must_use]
@@ -480,6 +492,51 @@ mod tests {
                 .iter()
                 .any(|c| c == COMPUTE_UPDATE_SANDBOX_CONFIGURATION)
         );
+    }
+
+    #[test]
+    fn gateway_can_withhold_shared_supervision() {
+        let withheld = gateway_metadata(ExtensionFamily::Compute);
+        assert!(
+            !withheld
+                .supported_capabilities
+                .iter()
+                .any(|c| c == COMPUTE_SHARED_SUPERVISION)
+        );
+
+        let advertised = compute_gateway_metadata(true);
+        assert!(
+            advertised
+                .supported_capabilities
+                .iter()
+                .any(|c| c == COMPUTE_SHARED_SUPERVISION)
+        );
+    }
+
+    #[test]
+    fn required_shared_supervision_is_refused_when_gateway_withholds_it() {
+        let gateway = compute_gateway_metadata(false);
+        let mut extension = extension_metadata(
+            ExtensionFamily::Compute,
+            "example/compute",
+            "1.0.0",
+            Vec::<String>::new(),
+        );
+        extension
+            .required_capabilities
+            .push(COMPUTE_SHARED_SUPERVISION.to_string());
+
+        let error = negotiate(
+            ExtensionFamily::Compute,
+            "example",
+            &gateway,
+            Some(extension),
+        )
+        .expect_err("a required capability the gateway withholds must fail negotiation");
+        assert!(matches!(
+            error,
+            NegotiationError::MissingGatewayCapabilities { .. }
+        ));
     }
 
     fn compatible() -> (PeerMetadata, PeerMetadata) {

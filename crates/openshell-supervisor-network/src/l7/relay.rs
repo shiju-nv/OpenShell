@@ -22,7 +22,9 @@ use crate::l7::middleware::{
 };
 use crate::l7::provider::{L7Provider, RelayOutcome};
 use crate::l7::rest::WebSocketExtensionMode;
-use crate::l7::{EndpointObserver, EnforcementMode, L7EndpointConfig, L7Protocol, L7RequestInfo};
+use crate::l7::{
+    EndpointObserver, EnforcementMode, L7Decision, L7EndpointConfig, L7Protocol, L7RequestInfo,
+};
 // Test fixtures in child modules build the engine their tunnels pin to.
 #[cfg(test)]
 use crate::policy_engine::PolicyEngine;
@@ -36,7 +38,8 @@ use openshell_core::endpoint_status::{EndpointObservationSender, EndpointResult}
 use openshell_core::secrets::{self, SecretResolver};
 use openshell_ocsf::{
     ActionId, ActivityId, DetectionFindingBuilder, DispositionId, Endpoint, FindingInfo,
-    HttpActivityBuilder, HttpRequest, NetworkActivityBuilder, SeverityId, StatusId, Url as OcsfUrl,
+    FirewallRule, HttpActivityBuilder, HttpRequest, NetworkActivityBuilder, SeverityId, StatusId,
+    Url as OcsfUrl,
 };
 #[cfg(test)]
 use std::collections::BTreeMap;
@@ -398,9 +401,10 @@ where
                     &request.action,
                     redacted_target,
                     "deny",
-                    "l7-mcp",
+                    l7_rejection_rule(ctx, "l7-mcp"),
                     &reason,
                     summary.as_deref(),
+                    None,
                 );
                 if let Some(correlation) = correlation {
                     correlation.record_rejection(400, HttpOutcome::Denied, None);
@@ -500,9 +504,10 @@ where
         &request.action,
         redacted_target,
         "deny",
-        "l7-mcp",
+        l7_rejection_rule(ctx, "l7-mcp"),
         &reason,
         summary.as_deref(),
+        None,
     );
     if let Some(correlation) = correlation {
         let status = match error {
@@ -1717,8 +1722,18 @@ where
         };
         let Some(config) = select_l7_config_for_path(configs, &route_target) else {
             let reason = "no L7 endpoint path matched request";
+            let no_route = L7Decision::deny(reason, Vec::new());
             correlation.record_rejection(403, HttpOutcome::Denied, None);
-            emit_l7_request_log(ctx, &req.action, &route_target, "deny", "l7", reason, None);
+            emit_l7_request_log(
+                ctx,
+                &req.action,
+                &route_target,
+                "deny",
+                crate::l7::request_rule(&no_route, "l7")
+                    .with_policy_generation(engine.captured_generation()),
+                &no_route,
+                None,
+            );
             crate::l7::rest::RestProvider::default()
                 .deny_with_redacted_target(
                     &req,
@@ -1925,8 +1940,8 @@ where
 
         let hard_deny_reason = l7_request_hard_deny_reason(config.protocol, &request_info);
         let force_deny = hard_deny_reason.is_some();
-        let (allowed, reason) = if let Some(reason) = hard_deny_reason {
-            (false, reason)
+        let decision = if let Some(reason) = hard_deny_reason {
+            L7Decision::deny(reason, Vec::new())
         } else {
             correlation
                 .run_stage_sync(
@@ -1937,6 +1952,7 @@ where
                 )
                 .map_err(&capture_error)?
         };
+        let allowed = decision.allowed;
 
         if close_if_stale(engine.generation_guard(), ctx) {
             return Ok(());
@@ -1956,8 +1972,14 @@ where
             &request_info.action,
             &redacted_target,
             decision_str,
-            engine_type,
-            &reason,
+            // A hard deny rejects the request before policy evaluation.
+            if force_deny {
+                crate::l7::request_rule(&decision, engine_type)
+            } else {
+                crate::l7::request_rule(&decision, engine_type)
+                    .with_policy_generation(engine.captured_generation())
+            },
+            &decision,
             protocol_summary.as_deref(),
         );
 
@@ -2254,7 +2276,7 @@ where
                 .deny_with_redacted_target(
                     &req,
                     &ctx.policy_name,
-                    &reason,
+                    &decision.reason,
                     client,
                     Some(&redacted_target),
                     Some(deny_context),
@@ -2273,13 +2295,20 @@ pub(crate) fn select_l7_config_for_path<'a>(
     openshell_core::endpoint_path::select_most_specific(configs, path, |config| &config.path)
 }
 
+/// Firewall rule naming the connection's policy for an L7 record that no
+/// request decision produced, such as a protocol rejection made before policy
+/// evaluation. It records no generation.
+fn l7_rejection_rule(ctx: &L7EvalContext, rule_type: &str) -> FirewallRule {
+    FirewallRule::new(&ctx.policy_name, rule_type)
+}
+
 fn emit_l7_request_log(
     ctx: &L7EvalContext,
     action: &str,
     redacted_target: &str,
     decision_str: &str,
-    engine_type: &str,
-    reason: &str,
+    rule: FirewallRule,
+    decision: &L7Decision,
     protocol_summary: Option<&str>,
 ) {
     let event = build_l7_request_event(
@@ -2287,22 +2316,28 @@ fn emit_l7_request_log(
         action,
         redacted_target,
         decision_str,
-        engine_type,
-        reason,
+        rule,
+        &decision.reason,
         protocol_summary,
+        Some(decision),
     );
     egress_emit!(event);
     emit_activity(ctx, decision_str == "deny", "l7_policy");
 }
 
+/// `rule` names the policy behind the record and, for a policy decision, the
+/// generation that made it. A rejection made before policy evaluation omits
+/// the generation.
+#[allow(clippy::too_many_arguments)]
 fn build_l7_request_event(
     ctx: &L7EvalContext,
     action: &str,
     redacted_target: &str,
     decision_str: &str,
-    engine_type: &str,
+    rule: FirewallRule,
     reason: &str,
     protocol_summary: Option<&str>,
+    decision: Option<&L7Decision>,
 ) -> openshell_ocsf::OcsfEvent {
     let (action_id, disposition_id, severity) = match decision_str {
         "deny" => (ActionId::Denied, DispositionId::Blocked, SeverityId::Medium),
@@ -2323,16 +2358,19 @@ fn build_l7_request_event(
         "L7_REQUEST {decision_str} {action} {}:{}{}{protocol_suffix} reason={reason}",
         ctx.host, ctx.port, redacted_target,
     );
-    HttpActivityBuilder::new(openshell_ocsf::ctx::ctx())
+    let builder = HttpActivityBuilder::new(openshell_ocsf::ctx::ctx())
         .activity(ActivityId::Other)
         .action(action_id)
         .disposition(disposition_id)
         .severity(severity)
         .http_request(HttpRequest::new(action, ctx.ocsf_url(redacted_target)))
         .dst_endpoint(Endpoint::from_domain(&ctx.host, ctx.port))
-        .firewall_rule(&ctx.policy_name, engine_type)
-        .message(message)
-        .build()
+        .message(message);
+    match decision {
+        Some(decision) => crate::l7::with_request_decision(builder, decision, rule),
+        None => builder.firewall_rule_value(rule),
+    }
+    .build()
 }
 
 fn l7_protocol_log_summary(
@@ -2788,7 +2826,7 @@ where
         }
 
         // Evaluate L7 policy via Rego (using redacted target)
-        let (allowed, reason) = correlation
+        let decision = correlation
             .run_stage_sync(
                 RequestStage::PolicyEvaluate,
                 HttpOutcome::PlatformError,
@@ -2796,6 +2834,11 @@ where
                 || evaluate_l7_request(engine, ctx, &request_info),
             )
             .map_err(&capture_error)?;
+        let L7Decision {
+            allowed,
+            ref reason,
+            ..
+        } = decision;
 
         if close_if_stale(engine.generation_guard(), ctx) {
             return Ok(());
@@ -2837,7 +2880,7 @@ where
                     SeverityId::Informational,
                 ),
             };
-            let event = HttpActivityBuilder::new(openshell_ocsf::ctx::ctx())
+            let builder = HttpActivityBuilder::new(openshell_ocsf::ctx::ctx())
                 .activity(ActivityId::Other)
                 .action(action_id)
                 .disposition(disposition_id)
@@ -2847,12 +2890,17 @@ where
                     ctx.ocsf_url(&redacted_target),
                 ))
                 .dst_endpoint(Endpoint::from_domain(&ctx.host, ctx.port))
-                .firewall_rule(&ctx.policy_name, "l7")
                 .message(format!(
                     "L7_REQUEST {decision_str} {} {}:{}{} reason={}",
                     request_info.action, ctx.host, ctx.port, redacted_target, reason,
-                ))
-                .build();
+                ));
+            let event = crate::l7::with_request_decision(
+                builder,
+                &decision,
+                crate::l7::request_rule(&decision, "l7")
+                    .with_policy_generation(engine.captured_generation()),
+            )
+            .build();
             correlation.emit(event);
         }
 
@@ -3117,7 +3165,7 @@ where
                 .deny_with_redacted_target(
                     &req,
                     &ctx.policy_name,
-                    &reason,
+                    reason,
                     client,
                     Some(&redacted_target),
                     Some(
@@ -3156,7 +3204,7 @@ pub(crate) fn emit_policy_reload(
             .severity(SeverityId::Medium)
             .status(StatusId::Failure)
             .dst_endpoint(Endpoint::from_domain(host, port))
-            .firewall_rule(policy_name, "l7")
+            .firewall_rule_at_generation(policy_name, "l7", guard.captured_generation())
             .message(format!(
                 "L7 tunnel closed after policy reload [host:{} port:{} captured_generation:{} current_generation:{}]",
                 host,
@@ -3368,8 +3416,8 @@ where
 
         let hard_deny_reason = l7_request_hard_deny_reason(config.protocol, &request_info);
         let force_deny = hard_deny_reason.is_some();
-        let (allowed, reason, jsonrpc_log_info) = if let Some(reason) = hard_deny_reason {
-            (false, reason, jsonrpc_info.clone())
+        let (decision, jsonrpc_log_info) = if let Some(reason) = hard_deny_reason {
+            (L7Decision::deny(reason, Vec::new()), jsonrpc_info.clone())
         } else {
             let evaluation = correlation
                 .run_stage_sync(
@@ -3386,8 +3434,13 @@ where
                     },
                 )
                 .map_err(&capture_error)?;
-            (evaluation.allowed, evaluation.reason, evaluation.log_info)
+            (evaluation.decision, evaluation.log_info)
         };
+        let L7Decision {
+            allowed,
+            ref reason,
+            ..
+        } = decision;
 
         if close_if_stale(engine.generation_guard(), ctx) {
             return Ok(());
@@ -3411,7 +3464,7 @@ where
             };
             let endpoint = format!("{}:{}{}", ctx.host, ctx.port, redacted_target);
             let policy_version = engine.captured_generation();
-            let event = HttpActivityBuilder::new(openshell_ocsf::ctx::ctx())
+            let builder = HttpActivityBuilder::new(openshell_ocsf::ctx::ctx())
                 .activity(ActivityId::Other)
                 .action(action_id)
                 .disposition(disposition_id)
@@ -3421,16 +3474,21 @@ where
                     ctx.ocsf_url(&redacted_target),
                 ))
                 .dst_endpoint(Endpoint::from_domain(&ctx.host, ctx.port))
-                .firewall_rule(&ctx.policy_name, jsonrpc_engine_type(config.protocol))
                 .message(jsonrpc_log_message(
                     decision_str,
                     &request_info.action,
                     &endpoint,
                     &jsonrpc_log_info,
                     policy_version,
-                    &reason,
-                ))
-                .build();
+                    reason,
+                ));
+            let event = crate::l7::with_request_decision(
+                builder,
+                &decision,
+                crate::l7::request_rule(&decision, jsonrpc_engine_type(config.protocol))
+                    .with_policy_generation(policy_version),
+            )
+            .build();
             correlation.emit(event);
         }
 
@@ -3585,7 +3643,7 @@ where
                 .deny_with_redacted_target(
                     &req,
                     &ctx.policy_name,
-                    &reason,
+                    reason,
                     client,
                     Some(&redacted_target),
                     Some(
@@ -3754,8 +3812,8 @@ where
         // otherwise in audit mode.
         let hard_deny_reason = l7_request_hard_deny_reason(config.protocol, &request_info);
         let force_deny = hard_deny_reason.is_some();
-        let (allowed, reason) = if let Some(reason) = hard_deny_reason {
-            (false, reason)
+        let decision = if let Some(reason) = hard_deny_reason {
+            L7Decision::deny(reason, Vec::new())
         } else {
             correlation
                 .run_stage_sync(
@@ -3766,6 +3824,11 @@ where
                 )
                 .map_err(&capture_error)?
         };
+        let L7Decision {
+            allowed,
+            ref reason,
+            ..
+        } = decision;
 
         if close_if_stale(engine.generation_guard(), ctx) {
             return Ok(());
@@ -3793,7 +3856,7 @@ where
                 ),
             };
             let gql_summary = crate::l7::graphql::log_summary(&graphql_info);
-            let event = HttpActivityBuilder::new(openshell_ocsf::ctx::ctx())
+            let builder = HttpActivityBuilder::new(openshell_ocsf::ctx::ctx())
                 .activity(ActivityId::Other)
                 .action(action_id)
                 .disposition(disposition_id)
@@ -3803,12 +3866,18 @@ where
                     ctx.ocsf_url(&redacted_target),
                 ))
                 .dst_endpoint(Endpoint::from_domain(&ctx.host, ctx.port))
-                .firewall_rule(&ctx.policy_name, "l7-graphql")
                 .message(format!(
                     "GRAPHQL_L7_REQUEST {decision_str} {} {}:{}{} {gql_summary} reason={}",
                     request_info.action, ctx.host, ctx.port, redacted_target, reason,
-                ))
-                .build();
+                ));
+            let rule = crate::l7::request_rule(&decision, "l7-graphql");
+            // A hard deny rejects the request before policy evaluation.
+            let rule = if force_deny {
+                rule
+            } else {
+                rule.with_policy_generation(engine.captured_generation())
+            };
+            let event = crate::l7::with_request_decision(builder, &decision, rule).build();
             correlation.emit(event);
         }
 
@@ -3969,7 +4038,7 @@ where
                 .deny_with_redacted_target(
                     &req,
                     &ctx.policy_name,
-                    &reason,
+                    reason,
                     client,
                     Some(&redacted_target),
                     Some(
@@ -4032,8 +4101,7 @@ fn sanitize_log_token(value: &str) -> String {
 }
 
 struct JsonRpcEvaluation {
-    allowed: bool,
-    reason: String,
+    decision: L7Decision,
     log_info: crate::l7::jsonrpc::JsonRpcRequestInfo,
 }
 
@@ -4091,36 +4159,79 @@ fn is_benign_connection_error(err: &miette::Report) -> bool {
     BENIGN.iter().any(|pat| msg.contains(pat))
 }
 
-/// Evaluate an L7 request against the OPA engine.
-///
-/// Returns `(allowed, deny_reason)`.
+/// Evaluate an L7 request against the tunnel's policy engine.
 pub fn evaluate_l7_request(
     engine: &TunnelPolicyEngine,
     ctx: &L7EvalContext,
     request: &L7RequestInfo,
-) -> Result<(bool, String)> {
+) -> Result<L7Decision> {
     if let Some(jsonrpc) = &request.jsonrpc
         && jsonrpc.is_batch
         && !jsonrpc.calls.is_empty()
     {
+        let mut allowed = L7Decision::allow(Vec::new());
         if jsonrpc.has_response {
-            let (allowed, reason) = engine.evaluate_request(&ctx.policy_context(), request)?;
-            if !allowed {
-                return Ok((false, reason));
+            let decision = engine.evaluate_request(&ctx.policy_context(), request)?;
+            if !decision.allowed {
+                return Ok(decision);
             }
+            allowed.merge_policies(decision);
         }
-        for call in &jsonrpc.calls {
-            let item_request = jsonrpc_request_for_call(request, call);
-            let (allowed, reason) =
-                engine.evaluate_request(&ctx.policy_context(), &item_request)?;
-            if !allowed {
-                return Ok((false, reason));
-            }
-        }
-        return Ok((true, String::new()));
+        let (decision, _) = evaluate_jsonrpc_calls(
+            request,
+            &jsonrpc.calls,
+            allowed,
+            ErrorAfterDenial::KeepDenial,
+            |item| engine.evaluate_request(&ctx.policy_context(), item),
+        )?;
+        return Ok(decision);
     }
 
     engine.evaluate_request(&ctx.policy_context(), request)
+}
+
+/// What a batch evaluation does when a call fails to evaluate after another
+/// call was denied.
+#[derive(Clone, Copy)]
+enum ErrorAfterDenial {
+    /// Fail the evaluation, as for any other evaluation error.
+    Fail,
+    /// Keep the denial. Callers that otherwise stop at the first denial use
+    /// this so attribution cannot change their outcome.
+    KeepDenial,
+}
+
+/// Evaluates each call of a JSON-RPC batch, merging allowing policies into
+/// `allowed`. A batch with denied calls is denied with the first denial's
+/// reason, naming every policy that denied a call, and returns those calls.
+fn evaluate_jsonrpc_calls(
+    request: &L7RequestInfo,
+    calls: &[crate::l7::jsonrpc::JsonRpcCallInfo],
+    mut allowed: L7Decision,
+    after_denial: ErrorAfterDenial,
+    mut evaluate: impl FnMut(&L7RequestInfo) -> Result<L7Decision>,
+) -> Result<(L7Decision, Vec<crate::l7::jsonrpc::JsonRpcCallInfo>)> {
+    let mut denied: Option<L7Decision> = None;
+    let mut denied_calls = Vec::new();
+    for call in calls {
+        let decision = match evaluate(&jsonrpc_request_for_call(request, call)) {
+            Ok(decision) => decision,
+            Err(_) if denied.is_some() && matches!(after_denial, ErrorAfterDenial::KeepDenial) => {
+                break;
+            }
+            Err(error) => return Err(error),
+        };
+        if decision.allowed {
+            allowed.merge_policies(decision);
+            continue;
+        }
+        match &mut denied {
+            Some(denied) => denied.merge_policies(decision),
+            None => denied = Some(decision),
+        }
+        denied_calls.push(call.clone());
+    }
+    Ok((denied.unwrap_or(allowed), denied_calls))
 }
 
 fn evaluate_jsonrpc_l7_request_for_log(
@@ -4129,43 +4240,35 @@ fn evaluate_jsonrpc_l7_request_for_log(
     request: &L7RequestInfo,
     jsonrpc: &crate::l7::jsonrpc::JsonRpcRequestInfo,
 ) -> Result<JsonRpcEvaluation> {
+    let mut allowed = L7Decision::allow(Vec::new());
     if jsonrpc.has_response {
-        let (allowed, reason) = engine.evaluate_request(&ctx.policy_context(), request)?;
-        if !allowed || !jsonrpc.is_batch || jsonrpc.calls.is_empty() {
+        let decision = engine.evaluate_request(&ctx.policy_context(), request)?;
+        if !decision.allowed || !jsonrpc.is_batch || jsonrpc.calls.is_empty() {
             return Ok(JsonRpcEvaluation {
-                allowed,
-                reason,
+                decision,
                 log_info: jsonrpc.clone(),
             });
         }
+        allowed.merge_policies(decision);
     }
 
     if jsonrpc.is_batch && !jsonrpc.calls.is_empty() {
-        let mut denied_calls = Vec::new();
-        let mut first_denied_reason = None;
-        for call in &jsonrpc.calls {
-            let item_request = jsonrpc_request_for_call(request, call);
-            let (allowed, reason) =
-                engine.evaluate_request(&ctx.policy_context(), &item_request)?;
-            if !allowed {
-                if first_denied_reason.is_none() {
-                    first_denied_reason = Some(reason);
-                }
-                denied_calls.push(call.clone());
-            }
-        }
-
-        if denied_calls.is_empty() {
+        let (decision, denied_calls) = evaluate_jsonrpc_calls(
+            request,
+            &jsonrpc.calls,
+            allowed,
+            ErrorAfterDenial::Fail,
+            |item| engine.evaluate_request(&ctx.policy_context(), item),
+        )?;
+        if decision.allowed {
             return Ok(JsonRpcEvaluation {
-                allowed: true,
-                reason: String::new(),
+                decision,
                 log_info: jsonrpc.clone(),
             });
         }
 
         return Ok(JsonRpcEvaluation {
-            allowed: false,
-            reason: first_denied_reason.unwrap_or_else(|| "request denied by policy".to_string()),
+            decision,
             log_info: crate::l7::jsonrpc::JsonRpcRequestInfo {
                 calls: denied_calls,
                 is_batch: true,
@@ -4178,10 +4281,8 @@ fn evaluate_jsonrpc_l7_request_for_log(
         });
     }
 
-    let (allowed, reason) = engine.evaluate_request(&ctx.policy_context(), request)?;
     Ok(JsonRpcEvaluation {
-        allowed,
-        reason,
+        decision: engine.evaluate_request(&ctx.policy_context(), request)?,
         log_info: jsonrpc.clone(),
     })
 }
@@ -4190,17 +4291,21 @@ fn jsonrpc_request_for_call(
     request: &L7RequestInfo,
     call: &crate::l7::jsonrpc::JsonRpcCallInfo,
 ) -> L7RequestInfo {
-    let mut item_request = request.clone();
-    item_request.jsonrpc = Some(crate::l7::jsonrpc::JsonRpcRequestInfo {
-        calls: vec![call.clone()],
-        is_batch: false,
-        receive_stream: false,
-        has_response: false,
-        mcp_revision: request.jsonrpc.as_ref().and_then(|info| info.mcp_revision),
-        mcp_http_metadata: None,
-        error: None,
-    });
-    item_request
+    L7RequestInfo {
+        action: request.action.clone(),
+        target: request.target.clone(),
+        query_params: request.query_params.clone(),
+        graphql: request.graphql.clone(),
+        jsonrpc: Some(crate::l7::jsonrpc::JsonRpcRequestInfo {
+            calls: vec![call.clone()],
+            is_batch: false,
+            receive_stream: false,
+            has_response: false,
+            mcp_revision: request.jsonrpc.as_ref().and_then(|info| info.mcp_revision),
+            mcp_http_metadata: None,
+            error: None,
+        }),
+    }
 }
 
 /// Re-evaluate body-aware policy against a middleware-transformed body. Policy
@@ -4271,20 +4376,24 @@ fn reevaluate_transformed_body(
     };
 
     if let Some(reason) = l7_request_hard_deny_reason(config.protocol, &transformed_info) {
-        let reason = format!("middleware transformation rejected: {reason}");
+        let decision = L7Decision::deny(
+            format!("middleware transformation rejected: {reason}"),
+            Vec::new(),
+        );
         emit_transformed_body_decision(
             ctx,
             request_info,
             engine_type,
             "deny",
-            &reason,
+            &decision,
             correlation,
+            engine.captured_generation(),
         );
-        return Ok(Some(reason));
+        return Ok(Some(decision.reason));
     }
 
     let evaluate = || evaluate_l7_request(engine, ctx, &transformed_info);
-    let (allowed, reason) = correlation.map_or_else(evaluate, |correlation| {
+    let mut decision = correlation.map_or_else(evaluate, |correlation| {
         correlation.run_stage_sync(
             RequestStage::PolicyEvaluate,
             HttpOutcome::PlatformError,
@@ -4292,23 +4401,35 @@ fn reevaluate_transformed_body(
             evaluate,
         )
     })?;
-    if allowed {
+    if decision.allowed {
         return Ok(None);
     }
-    let reason = format!("middleware transformation denied by policy: {reason}");
+    decision.reason = format!(
+        "middleware transformation denied by policy: {}",
+        decision.reason
+    );
     if config.enforcement == EnforcementMode::Audit {
         emit_transformed_body_decision(
             ctx,
             request_info,
             engine_type,
             "audit",
-            &reason,
+            &decision,
             correlation,
+            engine.captured_generation(),
         );
         return Ok(None);
     }
-    emit_transformed_body_decision(ctx, request_info, engine_type, "deny", &reason, correlation);
-    Ok(Some(reason))
+    emit_transformed_body_decision(
+        ctx,
+        request_info,
+        engine_type,
+        "deny",
+        &decision,
+        correlation,
+        engine.captured_generation(),
+    );
+    Ok(Some(decision.reason))
 }
 
 /// Build the per-stage transformed-body validator the middleware chain calls
@@ -4334,8 +4455,9 @@ fn emit_transformed_body_decision(
     request_info: &L7RequestInfo,
     engine_type: &str,
     decision_str: &str,
-    reason: &str,
+    decision: &L7Decision,
     correlation: Option<&RequestCorrelation>,
+    policy_generation: u64,
 ) {
     let (action_id, disposition_id, severity) = match decision_str {
         "deny" => (ActionId::Denied, DispositionId::Blocked, SeverityId::Medium),
@@ -4345,7 +4467,7 @@ fn emit_transformed_body_decision(
             SeverityId::Informational,
         ),
     };
-    let event = HttpActivityBuilder::new(openshell_ocsf::ctx::ctx())
+    let builder = HttpActivityBuilder::new(openshell_ocsf::ctx::ctx())
         .activity(ActivityId::Other)
         .action(action_id)
         .disposition(disposition_id)
@@ -4355,12 +4477,16 @@ fn emit_transformed_body_decision(
             ctx.ocsf_url(&request_info.target),
         ))
         .dst_endpoint(Endpoint::from_domain(&ctx.host, ctx.port))
-        .firewall_rule(&ctx.policy_name, engine_type)
         .message(format!(
             "L7_REQUEST_TRANSFORMED {decision_str} {} {}:{}{} reason={}",
-            request_info.action, ctx.host, ctx.port, request_info.target, reason
-        ))
-        .build();
+            request_info.action, ctx.host, ctx.port, request_info.target, decision.reason
+        ));
+    let event = crate::l7::with_request_decision(
+        builder,
+        decision,
+        crate::l7::request_rule(decision, engine_type).with_policy_generation(policy_generation),
+    )
+    .build();
     crate::l7::correlation::emit_request_events(correlation, [event]);
 }
 
@@ -4885,7 +5011,14 @@ mod trace_tests {
                 ..Default::default()
             };
             egress_emit!(build_l7_request_event(
-                &ctx, "GET", "/", "deny", "l7-rest", "denied", None
+                &ctx,
+                "GET",
+                "/",
+                "deny",
+                l7_rejection_rule(&ctx, "l7-rest"),
+                "denied",
+                None,
+                None,
             ));
         })
         .await;
@@ -10654,7 +10787,9 @@ network_policies:
             jsonrpc: None,
         };
 
-        let (allowed, reason) = evaluate_l7_request(&tunnel_engine, &ctx, &request).unwrap();
+        let L7Decision {
+            allowed, reason, ..
+        } = evaluate_l7_request(&tunnel_engine, &ctx, &request).unwrap();
 
         assert!(!allowed);
         assert!(reason.contains("WEBSOCKET_TEXT /ws not permitted"));
@@ -10710,6 +10845,184 @@ network_policies:
     }
 
     #[test]
+    fn jsonrpc_batch_names_every_policy_that_allowed_a_call() {
+        let data = r#"
+network_policies:
+  rpc_list:
+    name: rpc_list
+    endpoints:
+      - host: api.example.test
+        port: 443
+        protocol: json-rpc
+        enforcement: enforce
+        rules:
+          - allow: { method: "reports.list" }
+    binaries:
+      - { path: /usr/bin/node }
+  rpc_search:
+    name: rpc_search
+    endpoints:
+      - host: api.example.test
+        port: 443
+        protocol: json-rpc
+        enforcement: enforce
+        rules:
+          - allow: { method: "reports.search" }
+    binaries:
+      - { path: /usr/bin/node }
+"#;
+        let engine = OpaEngine::from_strings(TEST_POLICY, data).unwrap();
+        let tunnel_engine = engine
+            .clone_engine_for_tunnel(engine.current_generation())
+            .unwrap();
+        let ctx = L7EvalContext {
+            host: "api.example.test".into(),
+            port: 443,
+            request_default_port: Some(443),
+            policy_name: "rpc_list".into(),
+            binary_path: "/usr/bin/node".into(),
+            ..Default::default()
+        };
+        let request = L7RequestInfo {
+            action: "POST".into(),
+            target: "/rpc".into(),
+            query_params: std::collections::HashMap::new(),
+            graphql: None,
+            jsonrpc: Some(crate::l7::jsonrpc::parse_jsonrpc_body(
+                br#"[
+                    {"jsonrpc":"2.0","id":1,"method":"reports.list"},
+                    {"jsonrpc":"2.0","id":2,"method":"reports.search"}
+                ]"#,
+                crate::l7::jsonrpc::JsonRpcInspectionMode::JsonRpc,
+            )),
+        };
+
+        let decision = evaluate_l7_request(&tunnel_engine, &ctx, &request).unwrap();
+        assert!(decision.allowed, "{}", decision.reason);
+        assert_eq!(decision.matched_policies, ["rpc_list", "rpc_search"]);
+
+        let jsonrpc = request.jsonrpc.as_ref().expect("jsonrpc request");
+        let evaluation =
+            evaluate_jsonrpc_l7_request_for_log(&tunnel_engine, &ctx, &request, jsonrpc).unwrap();
+        assert_eq!(evaluation.decision, decision);
+    }
+
+    #[test]
+    fn jsonrpc_batch_names_every_policy_that_denied_a_call() {
+        let data = r#"
+network_policies:
+  rpc_list:
+    name: rpc_list
+    endpoints:
+      - host: api.example.test
+        port: 443
+        protocol: json-rpc
+        enforcement: enforce
+        rules:
+          - allow: { method: "reports.list" }
+        deny_rules:
+          - { method: "reports.delete" }
+    binaries:
+      - { path: /usr/bin/node }
+  rpc_search:
+    name: rpc_search
+    endpoints:
+      - host: api.example.test
+        port: 443
+        protocol: json-rpc
+        enforcement: enforce
+        rules:
+          - allow: { method: "reports.search" }
+        deny_rules:
+          - { method: "reports.purge" }
+    binaries:
+      - { path: /usr/bin/node }
+"#;
+        let engine = OpaEngine::from_strings(TEST_POLICY, data).unwrap();
+        let tunnel_engine = engine
+            .clone_engine_for_tunnel(engine.current_generation())
+            .unwrap();
+        let ctx = L7EvalContext {
+            host: "api.example.test".into(),
+            port: 443,
+            request_default_port: Some(443),
+            policy_name: "rpc_list".into(),
+            binary_path: "/usr/bin/node".into(),
+            ..Default::default()
+        };
+        let batch = |body: &[u8]| L7RequestInfo {
+            action: "POST".into(),
+            target: "/rpc".into(),
+            query_params: std::collections::HashMap::new(),
+            graphql: None,
+            jsonrpc: Some(crate::l7::jsonrpc::parse_jsonrpc_body(
+                body,
+                crate::l7::jsonrpc::JsonRpcInspectionMode::JsonRpc,
+            )),
+        };
+        let delete = br#"{"jsonrpc":"2.0","id":1,"method":"reports.delete"}"#.as_slice();
+        let purge = br#"{"jsonrpc":"2.0","id":2,"method":"reports.purge"}"#.as_slice();
+
+        for (first, second) in [(delete, purge), (purge, delete)] {
+            let request = batch(&[b"[", first, b",", second, b"]"].concat());
+            let first_reason = evaluate_l7_request(&tunnel_engine, &ctx, &batch(first))
+                .unwrap()
+                .reason;
+
+            let decision = evaluate_l7_request(&tunnel_engine, &ctx, &request).unwrap();
+            assert!(!decision.allowed);
+            assert_eq!(decision.reason, first_reason);
+            assert_eq!(decision.matched_policies, ["rpc_list", "rpc_search"]);
+
+            let jsonrpc = request.jsonrpc.as_ref().expect("jsonrpc request");
+            let evaluation =
+                evaluate_jsonrpc_l7_request_for_log(&tunnel_engine, &ctx, &request, jsonrpc)
+                    .unwrap();
+            assert_eq!(evaluation.decision, decision);
+        }
+    }
+
+    #[test]
+    fn jsonrpc_batch_error_after_denial_fails_only_where_errors_propagate() {
+        let request = L7RequestInfo {
+            action: "POST".into(),
+            target: "/rpc".into(),
+            query_params: std::collections::HashMap::new(),
+            graphql: None,
+            jsonrpc: Some(crate::l7::jsonrpc::parse_jsonrpc_body(
+                br#"[
+                    {"jsonrpc":"2.0","id":1,"method":"denied"},
+                    {"jsonrpc":"2.0","id":2,"method":"broken"}
+                ]"#,
+                crate::l7::jsonrpc::JsonRpcInspectionMode::JsonRpc,
+            )),
+        };
+        let calls = &request.jsonrpc.as_ref().expect("jsonrpc request").calls;
+        let denial = L7Decision::deny("first denial", vec!["rpc_list".into()]);
+        let evaluate = |item: &L7RequestInfo| match item.jsonrpc.as_ref().expect("call").calls[0]
+            .method
+            .as_str()
+        {
+            "denied" => Ok(denial.clone()),
+            _ => Err(miette::miette!("evaluation failed")),
+        };
+        let evaluate_calls = |after_denial| {
+            evaluate_jsonrpc_calls(
+                &request,
+                calls,
+                L7Decision::allow(Vec::new()),
+                after_denial,
+                evaluate,
+            )
+        };
+
+        assert!(evaluate_calls(ErrorAfterDenial::Fail).is_err());
+        let (decision, denied_calls) = evaluate_calls(ErrorAfterDenial::KeepDenial).unwrap();
+        assert_eq!(decision, denial);
+        assert_eq!(denied_calls, calls[..1]);
+    }
+
+    #[test]
     fn jsonrpc_batch_evaluates_each_call() {
         let data = r#"
 network_policies:
@@ -10759,7 +11072,9 @@ network_policies:
             )),
         };
 
-        let (allowed, reason) = evaluate_l7_request(&tunnel_engine, &ctx, &request).unwrap();
+        let L7Decision {
+            allowed, reason, ..
+        } = evaluate_l7_request(&tunnel_engine, &ctx, &request).unwrap();
         assert!(allowed, "{reason}");
 
         request.jsonrpc = Some(crate::l7::jsonrpc::parse_jsonrpc_body(
@@ -10769,14 +11084,16 @@ network_policies:
             ]"#,
             crate::l7::jsonrpc::JsonRpcInspectionMode::JsonRpc,
         ));
-        let (allowed, reason) = evaluate_l7_request(&tunnel_engine, &ctx, &request).unwrap();
+        let L7Decision {
+            allowed, reason, ..
+        } = evaluate_l7_request(&tunnel_engine, &ctx, &request).unwrap();
         assert!(!allowed);
         assert!(reason.contains("response frames"));
 
         let jsonrpc = request.jsonrpc.as_ref().expect("jsonrpc request");
         let evaluation =
             evaluate_jsonrpc_l7_request_for_log(&tunnel_engine, &ctx, &request, jsonrpc).unwrap();
-        assert!(!evaluation.allowed);
+        assert!(!evaluation.decision.allowed);
         assert!(evaluation.log_info.has_response);
         assert_eq!(
             rule_method_names_for_log(&evaluation.log_info),
@@ -10787,14 +11104,16 @@ network_policies:
             br#"{"jsonrpc":"2.0","id":2,"result":{"ok":true}}"#,
             crate::l7::jsonrpc::JsonRpcInspectionMode::JsonRpc,
         ));
-        let (allowed, reason) = evaluate_l7_request(&tunnel_engine, &ctx, &request).unwrap();
+        let L7Decision {
+            allowed, reason, ..
+        } = evaluate_l7_request(&tunnel_engine, &ctx, &request).unwrap();
         assert!(!allowed);
         assert!(reason.contains("response frames"));
 
         let jsonrpc = request.jsonrpc.as_ref().expect("jsonrpc response");
         let evaluation =
             evaluate_jsonrpc_l7_request_for_log(&tunnel_engine, &ctx, &request, jsonrpc).unwrap();
-        assert!(!evaluation.allowed);
+        assert!(!evaluation.decision.allowed);
         assert!(evaluation.log_info.has_response);
         assert_eq!(rule_method_names_for_log(&evaluation.log_info), "-");
 
@@ -10806,13 +11125,14 @@ network_policies:
             ]"#,
             crate::l7::jsonrpc::JsonRpcInspectionMode::JsonRpc,
         ));
-        let (allowed, _) = evaluate_l7_request(&tunnel_engine, &ctx, &request).unwrap();
+        let L7Decision { allowed, .. } =
+            evaluate_l7_request(&tunnel_engine, &ctx, &request).unwrap();
         assert!(!allowed);
 
         let jsonrpc = request.jsonrpc.as_ref().expect("jsonrpc request");
         let evaluation =
             evaluate_jsonrpc_l7_request_for_log(&tunnel_engine, &ctx, &request, jsonrpc).unwrap();
-        assert!(!evaluation.allowed);
+        assert!(!evaluation.decision.allowed);
         assert!(evaluation.log_info.is_batch);
         assert_eq!(
             rule_method_names_for_log(&evaluation.log_info),
@@ -10825,7 +11145,7 @@ network_policies:
             "api.example.test:443/rpc",
             &evaluation.log_info,
             42,
-            &evaluation.reason,
+            &evaluation.decision.reason,
         );
         assert!(message.contains("rule_methods=reports.delete"));
         assert!(message.contains("policy_version=42"));
@@ -10878,13 +11198,17 @@ network_policies:
             )),
         };
 
-        let (allowed, reason) = evaluate_l7_request(&tunnel_engine, &ctx, &request).unwrap();
+        let L7Decision {
+            allowed, reason, ..
+        } = evaluate_l7_request(&tunnel_engine, &ctx, &request).unwrap();
         assert!(allowed, "{reason}");
         request.jsonrpc = Some(crate::l7::jsonrpc::parse_jsonrpc_body(
             br#"{"jsonrpc":"2.0","id":1,"method":"reports.search","params":["ignored",{"nested":true}]}"#,
             crate::l7::jsonrpc::JsonRpcInspectionMode::JsonRpc,
         ));
-        let (allowed, reason) = evaluate_l7_request(&tunnel_engine, &ctx, &request).unwrap();
+        let L7Decision {
+            allowed, reason, ..
+        } = evaluate_l7_request(&tunnel_engine, &ctx, &request).unwrap();
         assert!(allowed, "{reason}");
     }
 
@@ -10945,7 +11269,9 @@ network_policies:
             )),
         };
 
-        let (allowed, reason) = evaluate_l7_request(&tunnel_engine, &ctx, &request).unwrap();
+        let L7Decision {
+            allowed, reason, ..
+        } = evaluate_l7_request(&tunnel_engine, &ctx, &request).unwrap();
         assert!(allowed, "{reason}");
         let allowed_info = request.jsonrpc.as_ref().expect("parsed MCP request");
         let allowed_message = jsonrpc_log_message(
@@ -10976,7 +11302,9 @@ network_policies:
             Some("delete_resource")
         );
 
-        let (allowed, reason) = evaluate_l7_request(&tunnel_engine, &ctx, &request).unwrap();
+        let L7Decision {
+            allowed, reason, ..
+        } = evaluate_l7_request(&tunnel_engine, &ctx, &request).unwrap();
         assert!(!allowed, "delete_resource must match the MCP deny rule");
         assert!(
             reason.contains("deny rule"),
@@ -11359,22 +11687,142 @@ network_policies:
             ..Default::default()
         };
 
+        let decision = L7Decision::deny("no L7 endpoint path matched request", Vec::new());
         let event = build_l7_request_event(
             &ctx,
             "GET",
             "/other",
             "deny",
-            "l7",
+            crate::l7::request_rule(&decision, "l7").with_policy_generation(6),
             "no L7 endpoint path matched request",
             None,
+            Some(&decision),
         );
 
         assert_eq!(event.class_uid(), 4002);
         assert_eq!(event.base().severity, SeverityId::Medium);
+        // The shorthand projection is unchanged; the generation is carried in
+        // the structured record.
         assert_eq!(
             event.format_shorthand(),
-            "HTTP:GET [MED] DENIED GET https://gateway.example.test/other [policy:route_api engine:l7] [reason:L7_REQUEST deny GET gateway.example.test:443/other reason=no L7 endpoint path matched request]"
+            "HTTP:GET [MED] DENIED GET https://gateway.example.test/other [policy:- engine:l7] [reason:L7_REQUEST deny GET gateway.example.test:443/other reason=no L7 endpoint path matched request]"
         );
+        let json = event.to_json().unwrap();
+        assert_eq!(json["firewall_rule"]["name"], "-");
+        assert_eq!(json["firewall_rule"]["version"], "6");
+    }
+
+    #[test]
+    fn protocol_rejection_before_policy_evaluation_omits_generation() {
+        let ctx = L7EvalContext {
+            host: "gateway.example.test".into(),
+            port: 443,
+            policy_name: "route_api".into(),
+            ..Default::default()
+        };
+
+        let event = build_l7_request_event(
+            &ctx,
+            "POST",
+            "/mcp",
+            "deny",
+            l7_rejection_rule(&ctx, "l7-mcp"),
+            "unsupported MCP protocol version",
+            None,
+            None,
+        );
+
+        let json = event.to_json().unwrap();
+        assert_eq!(json["firewall_rule"]["type"], "l7-mcp");
+        assert!(json["firewall_rule"].get("version").is_none());
+    }
+
+    struct DecisionEventCapture(Arc<std::sync::Mutex<Vec<serde_json::Value>>>);
+
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for DecisionEventCapture {
+        fn on_event(&self, _: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
+            if let Some(event) = openshell_ocsf::tracing_layers::clone_current_event() {
+                self.0
+                    .lock()
+                    .unwrap()
+                    .push(serde_json::to_value(&event).unwrap());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn route_selected_denial_records_the_evaluating_policy_generation() {
+        use tracing_subscriber::layer::SubscriberExt as _;
+
+        const CHILD: &str = "OPENSHELL_TEST_L7_DECISION_GENERATION_CHILD";
+        // Tracing callsite interest is process-wide, so run the capture in an
+        // isolated child process, as the policy DNS event tests do.
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "l7::relay::tests::route_selected_denial_records_the_evaluating_policy_generation",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "{stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        let engine = OpaEngine::from_strings(TEST_POLICY, ENCODED_SLASH_SCOPING_POLICY).unwrap();
+        // Advance past the initial generation so the test cannot pass by
+        // accident on a zero default.
+        engine
+            .reload(TEST_POLICY, ENCODED_SLASH_SCOPING_POLICY)
+            .unwrap();
+        engine
+            .reload(TEST_POLICY, ENCODED_SLASH_SCOPING_POLICY)
+            .unwrap();
+        let generation = engine.current_generation();
+        assert_eq!(generation, 2);
+        let tunnel_engine = engine.clone_engine_for_tunnel(generation).unwrap();
+        let configs = encoded_slash_scoping_configs();
+        let ctx = encoded_slash_scoping_ctx();
+
+        let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let _subscriber = tracing::subscriber::set_default(
+            tracing_subscriber::registry().with(DecisionEventCapture(Arc::clone(&events))),
+        );
+
+        let (mut app, mut relay_client) = tokio::io::duplex(8192);
+        let (mut relay_upstream, _upstream) = tokio::io::duplex(8192);
+        app.write_all(
+            b"GET /other HTTP/1.1\r\nHost: gateway.example.test\r\nConnection: close\r\n\r\n",
+        )
+        .await
+        .unwrap();
+        drop(app);
+        let _ = relay_with_route_selection(
+            &configs,
+            tunnel_engine,
+            &mut relay_client,
+            &mut relay_upstream,
+            &ctx,
+        )
+        .await;
+
+        let events = events.lock().unwrap();
+        let denial = events
+            .iter()
+            .find(|event| {
+                event["class_uid"] == 4002
+                    && event["action"] == "Denied"
+                    && event["firewall_rule"]["name"] == "-"
+            })
+            .unwrap_or_else(|| panic!("expected an L7 denial event, got {events:?}"));
+        assert_eq!(denial["firewall_rule"]["version"], generation.to_string());
     }
 
     #[test]
@@ -11393,7 +11841,16 @@ network_policies:
                 ..Default::default()
             };
 
-            let event = build_l7_request_event(&ctx, "GET", "/v1", "allow", "l7", "ok", None);
+            let event = build_l7_request_event(
+                &ctx,
+                "GET",
+                "/v1",
+                "allow",
+                l7_rejection_rule(&ctx, "l7"),
+                "ok",
+                None,
+                None,
+            );
 
             let json = event.to_json().unwrap();
             assert_eq!(json["http_request"]["url"]["scheme"], scheme);
@@ -13280,6 +13737,138 @@ network_policies:
             }
         }
         Ok((masked, String::from_utf8(payload).expect("text payload")))
+    }
+
+    #[tokio::test]
+    async fn l7_relay_names_each_requests_deciding_policy_on_a_reused_connection() {
+        use tracing::instrument::WithSubscriber as _;
+        use tracing_subscriber::layer::SubscriberExt as _;
+
+        let data = r"
+network_policies:
+  a_read:
+    name: a_read
+    endpoints:
+      - host: api.example.test
+        port: 8080
+        protocol: rest
+        enforcement: enforce
+        rules:
+          - allow: { method: GET, path: /item }
+    binaries:
+      - { path: /usr/bin/curl }
+  b_write:
+    name: b_write
+    endpoints:
+      - host: api.example.test
+        port: 8080
+        protocol: rest
+        enforcement: enforce
+        rules:
+          - allow: { method: PUT, path: /item }
+    binaries:
+      - { path: /usr/bin/curl }
+";
+        let engine = OpaEngine::from_strings(TEST_POLICY, data).unwrap();
+        let input = NetworkInput {
+            host: "api.example.test".into(),
+            port: 8080,
+            binary_path: PathBuf::from("/usr/bin/curl"),
+            binary_sha256: "unused".into(),
+            ancestors: vec![],
+            cmdline_paths: vec![],
+        };
+        let (endpoint_config, generation) = engine
+            .query_endpoint_config_with_generation(&input)
+            .unwrap();
+        let config = crate::l7::parse_l7_config(&endpoint_config.unwrap()).unwrap();
+        let tunnel_engine = engine.clone_engine_for_tunnel(generation).unwrap();
+        let ctx = L7EvalContext {
+            host: "api.example.test".into(),
+            port: 8080,
+            request_default_port: Some(8080),
+            policy_name: "a_read".into(),
+            binary_path: "/usr/bin/curl".into(),
+            ..Default::default()
+        };
+        let capture = openshell_ocsf::test_support::OcsfCapture::default();
+        let subscriber = tracing_subscriber::registry().with(capture.clone());
+        let (mut app, mut relay_client) = tokio::io::duplex(8192);
+        let (mut relay_upstream, mut upstream) = tokio::io::duplex(8192);
+        let relay = tokio::spawn(
+            async move {
+                relay_with_inspection(
+                    &config,
+                    tunnel_engine,
+                    &mut relay_client,
+                    &mut relay_upstream,
+                    &ctx,
+                )
+                .await
+            }
+            .with_subscriber(subscriber),
+        );
+
+        for method in ["GET", "PUT", "POST"] {
+            app.write_all(
+                format!(
+                    "{method} /item HTTP/1.1\r\nHost: api.example.test\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+            if method != "POST" {
+                let mut forwarded = [0u8; 512];
+                let n = tokio::time::timeout(
+                    std::time::Duration::from_secs(1),
+                    upstream.read(&mut forwarded),
+                )
+                .await
+                .expect("allowed request should reach upstream")
+                .unwrap();
+                assert!(String::from_utf8_lossy(&forwarded[..n]).starts_with(method));
+                upstream
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nOK",
+                    )
+                    .await
+                    .unwrap();
+            }
+            let mut response = [0u8; 1024];
+            let n =
+                tokio::time::timeout(std::time::Duration::from_secs(1), app.read(&mut response))
+                    .await
+                    .expect("response should reach client")
+                    .unwrap();
+            assert!(n > 0, "{method}: connection closed");
+        }
+        drop(app);
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(1), relay).await;
+
+        let decisions: Vec<_> = capture
+            .json_events()
+            .into_iter()
+            .filter(|record| {
+                record["message"]
+                    .as_str()
+                    .is_some_and(|message| message.starts_with("L7_REQUEST "))
+            })
+            .map(|record| {
+                (
+                    record["http_request"]["http_method"].clone(),
+                    record["firewall_rule"]["name"].clone(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            decisions,
+            [
+                (serde_json::json!("GET"), serde_json::json!("a_read")),
+                (serde_json::json!("PUT"), serde_json::json!("b_write")),
+                (serde_json::json!("POST"), serde_json::json!("-")),
+            ]
+        );
     }
 
     #[tokio::test]

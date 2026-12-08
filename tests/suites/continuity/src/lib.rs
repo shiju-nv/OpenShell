@@ -11,10 +11,12 @@
 //!
 //! The tests share state through names derived from [`id`], which the runner
 //! sets once per run, so nothing is written to disk. `seed` must not leave
-//! cleanup behind that deletes what `verify` reads: it creates resources
-//! through the CLI, which testkit doesn't track, and `verify` adopts them so
-//! its own cleanup removes them.
+//! cleanup behind that deletes what `verify` reads: it creates sandboxes with
+//! [`scenario::sandbox`], which cleanup keeps, and `verify` adopts them so its
+//! own cleanup removes them.
 
+pub mod probe;
+mod sandbox_intent;
 mod sandbox_workspace;
 mod scenario;
 

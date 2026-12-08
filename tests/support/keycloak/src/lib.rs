@@ -5,7 +5,7 @@
 //!
 //! The environment runs Keycloak and publishes how to reach it in
 //! `OPENSHELL_TEST_KEYCLOAK_*` variables. Under `openshell-test-runner`, the
-//! tmachine `ubuntu-docker-rootful-keycloak` environment does that
+//! tmachine `<base>-keycloak` environments do that
 //! (`tests/tmachine/ansible/playbooks/keycloak.yaml`); against your own
 //! deployment, set them yourself:
 //!

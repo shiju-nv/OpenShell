@@ -9,13 +9,7 @@ use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::Path;
 use std::process::{Command, Output};
 
-fn run_upload(
-    local_path: &Path,
-    config_dir: &Path,
-    path: Option<&OsStr>,
-    git_marker: Option<&Path>,
-    no_git_ignore: bool,
-) -> Output {
+fn upload_command(local_path: &Path, config_dir: &Path) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_openshell"));
     command
         .args([
@@ -32,6 +26,17 @@ fn run_upload(
         .current_dir(config_dir)
         .env("XDG_CONFIG_HOME", config_dir)
         .env("NO_COLOR", "1");
+    command
+}
+
+fn run_upload(
+    local_path: &Path,
+    config_dir: &Path,
+    path: Option<&OsStr>,
+    git_marker: Option<&Path>,
+    no_git_ignore: bool,
+) -> Output {
+    let mut command = upload_command(local_path, config_dir);
 
     if no_git_ignore {
         command.arg("--no-git-ignore");
@@ -48,7 +53,7 @@ fn run_upload(
 }
 
 #[test]
-fn sandbox_upload_command_filters_bare_relative_filenames() {
+fn sandbox_upload_command_filters_relative_paths_with_inherited_git_settings() {
     let repo = tempfile::tempdir().expect("create repository");
     assert!(
         Command::new("git")
@@ -61,14 +66,30 @@ fn sandbox_upload_command_filters_bare_relative_filenames() {
     fs::write(repo.path().join("keep.txt"), "keep").expect("write included file");
     fs::write(repo.path().join("skip.log"), "skip").expect("write ignored file");
     fs::write(repo.path().join(".gitignore"), "*.log\n").expect("write .gitignore");
+    assert!(
+        Command::new("git")
+            .args(["add", "keep.txt"])
+            .current_dir(repo.path())
+            .status()
+            .expect("stage included file")
+            .success()
+    );
 
-    for path in ["keep.txt", "./keep.txt"] {
-        let output = run_upload(Path::new(path), repo.path(), None, None, false);
-        assert_reached_transport(&output);
-    }
-    for path in ["skip.log", "./skip.log"] {
-        let output = run_upload(Path::new(path), repo.path(), None, None, false);
-        assert_filtering_stopped(&output, "filtering selected no files");
+    for setting in ["GIT_GLOB_PATHSPECS", "GIT_ICASE_PATHSPECS"] {
+        for path in ["keep.txt", "./keep.txt"] {
+            let output = upload_command(Path::new(path), repo.path())
+                .env(setting, "1")
+                .output()
+                .expect("run tracked file upload");
+            assert_reached_transport(&output);
+        }
+        for path in ["skip.log", "./skip.log"] {
+            let output = upload_command(Path::new(path), repo.path())
+                .env(setting, "1")
+                .output()
+                .expect("run ignored file upload");
+            assert_filtering_stopped(&output, "filtering selected no files");
+        }
     }
 }
 

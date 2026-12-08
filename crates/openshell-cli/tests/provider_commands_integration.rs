@@ -357,7 +357,7 @@ impl OpenShell for TestOpenShell {
         if self
             .state
             .sandbox_provider_conflicts
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
                 left.checked_sub(1)
             })
             .is_ok()
@@ -431,7 +431,7 @@ impl OpenShell for TestOpenShell {
         if self
             .state
             .sandbox_provider_conflicts
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
                 left.checked_sub(1)
             })
             .is_ok()

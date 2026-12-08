@@ -812,7 +812,7 @@ fn try_reserve_queue_bytes(health: &CaptureHealth, event_bytes: usize) -> bool {
 
     health
         .queued_bytes
-        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |queued| {
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |queued| {
             queued
                 .checked_add(event_bytes)
                 .filter(|total| *total <= EVENT_QUEUE_BYTE_CAPACITY)

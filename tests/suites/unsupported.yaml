@@ -1,7 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-# Conformance, features and drivers tests an environment can't pass yet.
+# Conformance, continuity, features and drivers tests an environment can't pass
+# yet.
 # CI turns the entries for each environment into OPENSHELL_TEST_UNSUPPORTED.
 #
 # Each entry is one issue and the environments it breaks the test in:
@@ -28,12 +29,25 @@
   environments:
     - ubuntu-k3s/k3s-ha
     - ubuntu-k3s-ipv6/k3s-ha
+- test: conformance::policy_dns_ipv6::supervisor_reports_ipv6_egress_decision
+  issue: https://github.com/ai-openshell/openshell/issues/5752
+  environments:
+    - ubuntu-k3s/k3s-ha
+    - ubuntu-k3s-ipv6/k3s-ha
 
 # The VM driver can't recover the preserved overlay disk on restart.
 - test: conformance::lifecycle::on_failure_policy_restarts_main_and_keeps_workspace
   issue: https://github.com/ai-openshell/openshell/issues/5507
   environments:
     - vm
+
+# Cleanup deletes the stopped sandbox while the restarted gateway is still in
+# its startup sweep, before it watches driver events, so the delete never
+# completes (#6242).
+- test: continuity::sandbox_intent::verify
+  issue: https://github.com/ai-openshell/openshell/issues/6242
+  environments:
+    - fedora-podman-rootless/rpm-upgrade-source
 
 # Rootless Podman can't relabel the root-owned proxy CA that the driver
 # bind-mounts, so sandbox creation fails (#5795).

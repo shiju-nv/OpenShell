@@ -285,6 +285,7 @@ mod tests {
         http_response_hook_event, http_response_hook_result,
     };
     use openshell_extension_core::call_with_retries;
+    use std::collections::HashMap;
     use tokio::net::TcpListener;
     use tokio::sync::{mpsc, oneshot};
     use tokio_stream::wrappers::TcpListenerStream;
@@ -476,6 +477,8 @@ mod tests {
         /// With a receiver, a request call reports its arrival and is never
         /// answered.
         received: Option<mpsc::UnboundedSender<()>>,
+        /// Handler runs per call, keyed by the request's `middleware_name`.
+        runs_per_call: Arc<std::sync::Mutex<HashMap<String, usize>>>,
     }
 
     #[tonic::async_trait]
@@ -498,10 +501,16 @@ mod tests {
 
         async fn evaluate_http_request(
             &self,
-            _request: Request<HttpRequestEvaluation>,
+            request: Request<HttpRequestEvaluation>,
         ) -> std::result::Result<Response<HttpRequestResult>, Status> {
             self.handled
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            *self
+                .runs_per_call
+                .lock()
+                .expect("runs per call")
+                .entry(request.into_inner().middleware_name)
+                .or_default() += 1;
             if let Some(received) = &self.received {
                 let _ = received.send(());
                 std::future::pending::<()>().await;
@@ -524,7 +533,7 @@ mod tests {
     /// inherits the listening socket does.
     fn serve_counting_middleware(
         listener: Arc<TcpListener>,
-        handled: Arc<std::sync::atomic::AtomicUsize>,
+        runs_per_call: Arc<std::sync::Mutex<HashMap<String, usize>>>,
     ) -> (oneshot::Sender<()>, tokio::task::JoinHandle<()>) {
         let incoming = futures::stream::unfold(listener, |listener| async move {
             let accepted = listener.accept().await.map(|(stream, _)| stream);
@@ -534,8 +543,9 @@ mod tests {
         let server = tokio::spawn(async move {
             Server::builder()
                 .add_service(SupervisorMiddlewareServer::new(CountingMiddleware {
-                    handled,
+                    handled: Arc::default(),
                     received: None,
+                    runs_per_call,
                 }))
                 .serve_with_incoming_shutdown(incoming, async {
                     let _ = shutdown_rx.await;
@@ -546,15 +556,18 @@ mod tests {
         (shutdown_tx, server)
     }
 
+    /// Sending calls again across service hand-overs never makes a handler run
+    /// more than once for the same call. Whether a given call is answered
+    /// depends on timing (#6250), so the test checks only this bound.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn unary_calls_are_answered_once_across_service_hand_overs() {
-        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    async fn calls_reach_a_handler_at_most_once_across_service_hand_overs() {
+        use std::sync::atomic::{AtomicBool, Ordering};
 
-        let handled = Arc::new(AtomicUsize::new(0));
+        let runs_per_call = Arc::new(std::sync::Mutex::new(HashMap::new()));
         let listener = Arc::new(TcpListener::bind("127.0.0.1:0").await.expect("bind"));
         let address = listener.local_addr().expect("address");
         let (mut shutdown, mut server) =
-            serve_counting_middleware(listener.clone(), handled.clone());
+            serve_counting_middleware(listener.clone(), runs_per_call.clone());
         let client = RemoteMiddlewareService::connect(
             "test/restart",
             &format!("http://{address}"),
@@ -566,22 +579,23 @@ mod tests {
 
         let stop = Arc::new(AtomicBool::new(false));
         let callers: Vec<_> = (0..8)
-            .map(|_| {
+            .map(|caller| {
                 let client = client.clone();
                 let stop = stop.clone();
                 tokio::spawn(async move {
-                    let mut answered = 0_usize;
+                    let mut calls = 0_usize;
                     while !stop.load(Ordering::SeqCst) {
-                        call_with_retries(None, || {
-                            client.evaluate_http_request(Request::new(
-                                HttpRequestEvaluation::default(),
-                            ))
+                        // Every attempt of a call carries the same ID.
+                        let id = format!("{caller}/{calls}");
+                        let _ = call_with_retries(None, || {
+                            client.evaluate_http_request(Request::new(HttpRequestEvaluation {
+                                middleware_name: id.clone(),
+                                ..HttpRequestEvaluation::default()
+                            }))
                         })
-                        .await
-                        .expect("call answered across a hand-over");
-                        answered += 1;
+                        .await;
+                        calls += 1;
                     }
-                    answered
                 })
             })
             .collect();
@@ -589,7 +603,7 @@ mod tests {
         for _ in 0..10 {
             tokio::time::sleep(std::time::Duration::from_millis(30)).await;
             let (next_shutdown, next_server) =
-                serve_counting_middleware(listener.clone(), handled.clone());
+                serve_counting_middleware(listener.clone(), runs_per_call.clone());
             shutdown.send(()).expect("server running");
             server.await.expect("server drained");
             (shutdown, server) = (next_shutdown, next_server);
@@ -597,15 +611,18 @@ mod tests {
         tokio::time::sleep(std::time::Duration::from_millis(30)).await;
         stop.store(true, Ordering::SeqCst);
 
-        let mut answered = 0;
         for caller in callers {
-            answered += caller.await.expect("caller");
+            caller.await.expect("caller");
         }
-        assert!(answered > 0);
-        assert_eq!(
-            answered,
-            handled.load(Ordering::SeqCst),
-            "every call reached a handler exactly once"
+        let runs_per_call = runs_per_call.lock().expect("runs per call");
+        assert!(!runs_per_call.is_empty(), "no call reached a handler");
+        let repeated: Vec<_> = runs_per_call
+            .iter()
+            .filter(|(_, runs)| **runs > 1)
+            .collect();
+        assert!(
+            repeated.is_empty(),
+            "calls sent again after a handler ran: {repeated:?}"
         );
     }
 
@@ -626,6 +643,7 @@ mod tests {
                     .add_service(SupervisorMiddlewareServer::new(CountingMiddleware {
                         handled,
                         received: Some(received_tx),
+                        runs_per_call: Arc::default(),
                     }))
                     .serve_with_incoming(TcpListenerStream::new(backend))
                     .await

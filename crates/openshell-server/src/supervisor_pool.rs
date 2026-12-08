@@ -60,13 +60,21 @@ use openshell_supervisor_control::proto::{
     SandboxInstanceAssignment, SandboxInstancePhase, SandboxInstanceStatus, SandboxInstanceTakeover,
 };
 use openshell_supervisor_control::{
-    ConnectedMember, InstanceOwner, InstancePlacement, MemberReport, MemberView, PlacementFuture,
-    PlacementRequest, PoolView, SupervisorHostController,
+    ActivationRequest, ConnectedMember, InstanceOwner, InstancePlacement, MemberReport, MemberView,
+    PlacementFuture, PlacementRequest, PoolView, PreparationRelease, PreparationRequest,
+    PreparationRetirement, PreparationRevision, PreparedRuntime, PreparedRuntimeOwner,
+    RecordedInstance, RecordedWithdrawal, SupervisorHostController,
 };
 use prost::Message as _;
 use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
 use uuid::Uuid;
+
+mod prepared;
+#[cfg(test)]
+mod prepared_tests;
+mod registration_watch;
+mod warm_pool;
 
 use crate::auth::sandbox_jwt::SandboxSessionJwtAuthority;
 use crate::auth::sandbox_session::{
@@ -75,12 +83,13 @@ use crate::auth::sandbox_session::{
 use crate::credentials::CredentialRuntime;
 use crate::gateway_ring::GatewayRing;
 use crate::persistence::{
-    AtomicWrite, ObjectCursor, ObjectRecord, PersistenceError, Store, WriteCondition,
+    AtomicWrite, ObjectCursor, ObjectRecord, ObjectType, PersistenceError, Store, WriteCondition,
 };
 use crate::supervisor_spread::SupervisorSpread;
 
 const MEMBER_OBJECT_TYPE: &str = "supervisor_pool_member";
 const OWNER_OBJECT_TYPE: &str = "supervisor_instance_owner";
+const RETIREMENT_OBJECT_TYPE: &str = "supervisor_instance_retired";
 const ASSIGNMENT_OBJECT_TYPE: &str = "supervisor_instance_assignment";
 /// Launch material stored for an instance record not yet written; the row
 /// owns the material's handle until the record does, so a cancelled or
@@ -165,6 +174,15 @@ fn report_object_name(route: &str, auth_epoch: u64) -> String {
     format!("{route}:{auth_epoch}")
 }
 
+/// Global records needed to validate one acknowledged application attachment.
+pub fn app_endpoint_authority_names(route: &str, auth_epoch: u64) -> [(&'static str, String); 3] {
+    [
+        (ASSIGNMENT_OBJECT_TYPE, route.to_string()),
+        (OWNER_OBJECT_TYPE, route.to_string()),
+        (REPORT_OBJECT_TYPE, report_object_name(route, auth_epoch)),
+    ]
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct MemberPayload {
     member_id: String,
@@ -222,12 +240,15 @@ struct OwnerPayload {
 #[derive(Debug, Clone)]
 struct OwnerRecord {
     payload: OwnerPayload,
+    stored_payload: Vec<u8>,
     resource_version: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum RecordPhase {
+    /// A warm material candidate has a durable slot with a backend overwrite outstanding.
+    WritingMaterial,
     /// A recording reserved the route; nothing is published.
     Reserved,
     /// A launch recorded the instance and its launch material, and is
@@ -236,8 +257,13 @@ enum RecordPhase {
     /// launch that admits nothing removes it, and one that stalls or dies is
     /// fenced like a reservation; its material candidate stays until then.
     Admitting,
+    /// A capacity refusal prevents a concurrent retry from assigning this route.
+    Refused,
     /// The pool must run the instance, with this launch material.
     Published,
+    /// A permanently retired physical warm runtime. Keep the route reserved so
+    /// delayed preparation cannot recreate capacity after infrastructure cleanup.
+    Retired,
 }
 
 /// A pool instance the gateway must run, or a recording's reservation of its
@@ -245,6 +271,8 @@ enum RecordPhase {
 /// holds its handle. Material candidates have the same shape.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct AssignmentPayload {
+    #[serde(default)]
+    dedicated: bool,
     route: String,
     sandbox_id: String,
     generation: String,
@@ -257,6 +285,29 @@ struct AssignmentPayload {
     /// Credential handle of the launch material (encoded `CredentialHandle`);
     /// empty in a reservation.
     material_handle: Vec<u8>,
+    /// No logical Sandbox has activated; a claim intent may already reserve it.
+    #[serde(default)]
+    prepared: bool,
+    /// Original bootstrap epoch of a warm runtime, retained after activation so
+    /// its physical route remains single-use after the assigned Sandbox stops.
+    #[serde(default)]
+    prepared_epoch: u64,
+    /// Journal identity retained after activation and retirement.
+    #[serde(default)]
+    prepared_session: Option<openshell_core::SandboxSessionId>,
+    /// A material candidate whose version fences an in-flight activation.
+    #[serde(default)]
+    activation_candidate: bool,
+    /// Credential-store handle of the immutable warm claim intent. Kept through
+    /// activation and collected atomically with retirement.
+    #[serde(default)]
+    claim_handle: Vec<u8>,
+    /// Older assignments lack the pool ID and recover through workspace inventory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pool_id: Option<String>,
+    /// Gateway CREATE owning this reservation, captured in the claim CAS.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    claim_operation_id: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -390,6 +441,10 @@ enum Reconciled {
 
 /// One gateway replica's view and maintenance of the pool.
 pub struct SupervisorPool {
+    reconcile_requested: tokio::sync::Notify,
+    dedicated: bool,
+    external_fencing: bool,
+    pub(crate) registrations: Arc<registration_watch::RegistrationWatch>,
     store: Arc<Store>,
     controller: SupervisorHostController,
     authority: Arc<SandboxSessionJwtAuthority>,
@@ -409,8 +464,8 @@ pub struct SupervisorPool {
     owner_gone_since: Mutex<HashMap<String, (u64, tokio::time::Instant)>>,
     /// Takeover credentials minted for terms of members this replica serves.
     minted: Mutex<HashMap<(String, u64), (SandboxInstanceTakeover, tokio::time::Instant)>>,
-    /// Launch material loaded for instances owned by members this replica
-    /// serves, or launched here.
+    /// Launch material of desired generations loaded here. Retained across
+    /// host reconnects; assignments still require their current owner.
     materials: Mutex<HashMap<String, SandboxInstanceAssignment>>,
     /// The last report this replica recorded of each route.
     /// When each owner record of an instance that is no longer desired was
@@ -420,6 +475,8 @@ pub struct SupervisorPool {
     sweep_from: Mutex<usize>,
     /// See [`MATERIAL_CANDIDATE_GRACE`].
     candidate_grace: Duration,
+    candidate_cursor: Mutex<Option<ObjectCursor>>,
+    retirement_cursor: Mutex<Option<(i64, String)>>,
     /// See [`RESERVATION_GRACE`].
     reservation_grace: Duration,
     /// Pauses the next recording once its material is staged.
@@ -454,6 +511,8 @@ type TransitionGate = (
 #[cfg(test)]
 #[derive(Default)]
 struct TestHooks {
+    /// Pauses preparation after reading its journal, before reserving the route.
+    preparation_gate: Mutex<Option<Gate>>,
     /// Pauses the next listing of an object type after its first page.
     listing_gate: Mutex<Option<(String, Gate)>>,
     /// Routes dropped from assignment and owner listings, as a listing that
@@ -504,13 +563,40 @@ pub async fn app_endpoint_current(
     sandbox: &Sandbox,
     endpoint: &openshell_core::proto::compute::v1::SupervisorAppEndpoint,
 ) -> Result<bool, PersistenceError> {
+    app_endpoint_current_from(store, sandbox, endpoint).await
+}
+
+pub async fn app_endpoint_current_from(
+    store: &impl crate::persistence::object_view::ObjectReader,
+    sandbox: &Sandbox,
+    endpoint: &openshell_core::proto::compute::v1::SupervisorAppEndpoint,
+) -> Result<bool, PersistenceError> {
+    app_endpoint_authority_from(store, sandbox, endpoint, true).await
+}
+
+/// An acknowledged attachment survives control-stream and member-heartbeat
+/// interruption. Assignment withdrawal or replacement still fences it.
+pub async fn app_endpoint_attached_from(
+    store: &impl crate::persistence::object_view::ObjectReader,
+    sandbox: &Sandbox,
+    endpoint: &openshell_core::proto::compute::v1::SupervisorAppEndpoint,
+) -> Result<bool, PersistenceError> {
+    app_endpoint_authority_from(store, sandbox, endpoint, false).await
+}
+
+async fn app_endpoint_authority_from(
+    store: &impl crate::persistence::object_view::ObjectReader,
+    sandbox: &Sandbox,
+    endpoint: &openshell_core::proto::compute::v1::SupervisorAppEndpoint,
+    require_live_member: bool,
+) -> Result<bool, PersistenceError> {
     let Some(metadata) = &sandbox.metadata else {
         return Ok(false);
     };
     let identity = PersistedSandboxIdentity::read(&metadata.annotations)
         .map_err(|error| PersistenceError::Decode(error.to_string()))?;
     let Some(assignment_row) = store
-        .get_by_name(ASSIGNMENT_OBJECT_TYPE, "", &endpoint.pool_route)
+        .named_record(ASSIGNMENT_OBJECT_TYPE, "", &endpoint.pool_route)
         .await?
     else {
         return Ok(false);
@@ -525,7 +611,7 @@ pub async fn app_endpoint_current(
         return Ok(false);
     }
     let Some(row) = store
-        .get(OWNER_OBJECT_TYPE, &owner_object_id(&endpoint.pool_route))
+        .record(OWNER_OBJECT_TYPE, &owner_object_id(&endpoint.pool_route))
         .await?
     else {
         return Ok(false);
@@ -541,33 +627,35 @@ pub async fn app_endpoint_current(
     {
         return Ok(false);
     }
-    let Some(member_row) = store
-        .get(MEMBER_OBJECT_TYPE, &member_object_id(&owner.member_id))
-        .await?
-    else {
-        return Ok(false);
-    };
-    if now_ms().saturating_sub(member_row.updated_at_ms)
-        >= i64::try_from(MEMBER_TTL.as_millis()).expect("bounded member TTL")
-    {
-        return Ok(false);
-    }
-    let member: MemberPayload = serde_json::from_slice(&member_row.payload)
-        .map_err(|error| PersistenceError::Decode(error.to_string()))?;
-    if member.member_id != owner.member_id
-        || member.process_id != owner.process_id
-        || member.leaving
-        || member
-            .runtime_address
-            .parse::<std::net::SocketAddr>()
-            .ok()
-            .map(|a| a.ip())
-            != endpoint.host.parse::<std::net::IpAddr>().ok()
-    {
-        return Ok(false);
+    if require_live_member {
+        let Some(member_row) = store
+            .record(MEMBER_OBJECT_TYPE, &member_object_id(&owner.member_id))
+            .await?
+        else {
+            return Ok(false);
+        };
+        if now_ms().saturating_sub(member_row.updated_at_ms)
+            >= i64::try_from(MEMBER_TTL.as_millis()).expect("bounded member TTL")
+        {
+            return Ok(false);
+        }
+        let member: MemberPayload = serde_json::from_slice(&member_row.payload)
+            .map_err(|error| PersistenceError::Decode(error.to_string()))?;
+        if member.member_id != owner.member_id
+            || member.process_id != owner.process_id
+            || member.leaving
+            || member
+                .runtime_address
+                .parse::<std::net::SocketAddr>()
+                .ok()
+                .map(|a| a.ip())
+                != endpoint.host.parse::<std::net::IpAddr>().ok()
+        {
+            return Ok(false);
+        }
     }
     let Some(report_row) = store
-        .get(
+        .record(
             REPORT_OBJECT_TYPE,
             &report_object_id(&owner.route, owner.auth_epoch),
         )
@@ -582,7 +670,10 @@ pub async fn app_endpoint_current(
         && report.member_id == owner.member_id
         && report.process_id == owner.process_id
         && report.auth_epoch == owner.auth_epoch
-        && report.ready
+        // Readiness tracks the gateway control session. A previously accepted
+        // attachment still serves while that session reconnects; only new
+        // admission needs a currently accepted control session.
+        && (!require_live_member || report.ready)
         && report.phase == SandboxInstancePhase::Supervising as i32)
 }
 
@@ -701,6 +792,7 @@ fn decode_owner(record: &ObjectRecord) -> Option<OwnerRecord> {
     let payload = serde_json::from_slice::<OwnerPayload>(&record.payload).ok()?;
     (record.id == owner_object_id(&payload.route)).then_some(OwnerRecord {
         payload,
+        stored_payload: record.payload.clone(),
         resource_version: record.resource_version,
     })
 }
@@ -724,7 +816,8 @@ fn reports_of_owners(
                 owner.payload.auth_epoch,
             ))?;
             (report.member_id == owner.payload.member_id
-                && report.process_id == owner.payload.process_id)
+                && report.process_id == owner.payload.process_id
+                && report.sandbox_id == owner.payload.sandbox_id)
                 .then(|| {
                     (
                         report.route.clone(),
@@ -760,8 +853,40 @@ fn decode_report(record: &ObjectRecord) -> Option<ReportPayload> {
 }
 
 /// The credential owner of one sandbox assignment's launch material.
+// Tags above the fields in CredentialHandle distinguish sealed warm material
+// from existing handles without changing the format of cold assignments.
+#[derive(prost::Message)]
+struct WarmMaterialHandle {
+    #[prost(message, optional, tag = "10")]
+    handle: Option<CredentialHandle>,
+    #[prost(bytes = "vec", tag = "11")]
+    key: Vec<u8>,
+    #[prost(bytes = "vec", tag = "12")]
+    nonce: Vec<u8>,
+}
+
+fn material_reference(
+    bytes: &[u8],
+) -> Result<(CredentialHandle, Option<WarmMaterialHandle>), String> {
+    let mut warm =
+        WarmMaterialHandle::decode(bytes).map_err(|_| "invalid launch material handle")?;
+    if let Some(handle) = warm.handle.take() {
+        return Ok((handle, Some(warm)));
+    }
+    let handle =
+        CredentialHandle::decode(bytes).map_err(|_| "invalid launch material credential handle")?;
+    Ok((handle, None))
+}
+
 fn material_owner(payload: &AssignmentPayload) -> SecretOwner<'_> {
-    SecretOwner::supervisor_instance(&payload.workspace, &payload.sandbox_id)
+    SecretOwner::supervisor_instance(
+        &payload.workspace,
+        if payload.prepared {
+            &payload.route
+        } else {
+            &payload.sandbox_id
+        },
+    )
 }
 
 /// Whether `generation` of `sandbox` can still run: the sandbox exists,
@@ -780,6 +905,27 @@ fn generation_runs(sandbox: Option<&Sandbox>, generation: &str) -> bool {
 }
 
 impl SupervisorPool {
+    pub fn new_dedicated(
+        store: Arc<Store>,
+        controller: SupervisorHostController,
+        authority: Arc<SandboxSessionJwtAuthority>,
+        credentials: CredentialRuntime,
+        replica_id: String,
+    ) -> Arc<Self> {
+        let mut pool = Self::new(
+            store,
+            controller,
+            authority,
+            credentials,
+            replica_id,
+            Arc::default(),
+        );
+        Arc::get_mut(&mut pool)
+            .expect("new pool is uniquely owned")
+            .dedicated = true;
+        pool
+    }
+
     #[must_use]
     pub fn new(
         store: Arc<Store>,
@@ -790,6 +936,10 @@ impl SupervisorPool {
         spread: Arc<SupervisorSpread>,
     ) -> Arc<Self> {
         Arc::new(Self {
+            reconcile_requested: tokio::sync::Notify::new(),
+            dedicated: false,
+            external_fencing: false,
+            registrations: Arc::default(),
             store,
             controller,
             authority,
@@ -807,12 +957,18 @@ impl SupervisorPool {
             withdrawn_since: Mutex::new(HashMap::new()),
             sweep_from: Mutex::new(0),
             candidate_grace: MATERIAL_CANDIDATE_GRACE,
+            candidate_cursor: Mutex::new(None),
+            retirement_cursor: Mutex::new(None),
             reservation_grace: RESERVATION_GRACE,
             #[cfg(test)]
             staged_gate: Mutex::new(None),
             #[cfg(test)]
             hooks: TestHooks::default(),
         })
+    }
+
+    pub(crate) fn enable_external_fencing(&mut self) {
+        self.external_fencing = true;
     }
 
     /// Pause the next listing of `object_type` after its first page.
@@ -940,7 +1096,12 @@ impl SupervisorPool {
     pub fn start(self: &Arc<Self>, mut shutdown: tokio::sync::watch::Receiver<bool>) {
         self.controller
             .install_placement(Arc::new(PoolPlacement(self.clone())));
-        self.start_membership_heartbeat(shutdown.clone());
+        if self.dedicated {
+            self.registrations
+                .start(self.store.clone(), shutdown.clone());
+        } else {
+            self.start_membership_heartbeat(shutdown.clone());
+        }
         let pool = self.clone();
         tokio::spawn(async move {
             let mut ticker = tokio::time::interval(RECONCILE_INTERVAL);
@@ -948,12 +1109,26 @@ impl SupervisorPool {
             loop {
                 tokio::select! {
                     _ = ticker.tick() => {}
+                    () = pool.reconcile_requested.notified() => {}
                     changed = shutdown.changed() => {
                         if changed.is_err() || *shutdown.borrow() {
                             return;
                         }
                         continue;
                     }
+                }
+                if pool.dedicated {
+                    // Dedicated Pods own their own lifetime; there is no shared
+                    // host membership, placement, or takeover stream.
+                    pool.remove_stale_candidates().await;
+                    if let Ok(records) = pool.all_assignments().await {
+                        pool.cancel_abandoned_warm_claims(&records).await;
+                        pool.fence_stale_reservations(&records).await;
+                        pool.sweep_ended_instances(&records).await;
+                        pool.collect_expired_retirements(now_ms()).await;
+                        pool.remove_withdrawn().await;
+                    }
+                    continue;
                 }
                 if let Err(error) = pool.reconcile_once().await {
                     warn!(%error, "supervisor pool reconciliation failed; retrying");
@@ -1246,6 +1421,35 @@ impl SupervisorPool {
             .collect())
     }
 
+    // A versioned write of the unchanged sandbox serializes publication with
+    // lifecycle commits on every gateway replica.
+    async fn external_intent_fence(
+        &self,
+        sandbox_id: &str,
+        generation: &str,
+    ) -> Result<AtomicWrite, PersistenceError> {
+        let row = self
+            .store
+            .get(Sandbox::object_type(), sandbox_id)
+            .await?
+            .ok_or_else(|| PersistenceError::Database("sandbox no longer exists".into()))?;
+        let sandbox = Sandbox::decode(row.payload.as_slice())
+            .map_err(|error| PersistenceError::Decode(error.to_string()))?;
+        if crate::compute::shared_supervision_bridge::runnable_generation(&sandbox).as_deref()
+            != Some(generation)
+        {
+            return Err(PersistenceError::Database(
+                "sandbox no longer runs this generation".into(),
+            ));
+        }
+        Ok(AtomicWrite::Check {
+            object_type: Sandbox::object_type().into(),
+            id: sandbox_id.into(),
+            expected_payload: row.payload,
+            expected_version: row.resource_version,
+        })
+    }
+
     /// Change `route`'s owner record from `before` (absent when `None`) to
     /// `after` (removed when `None`), and move the route's capacity charge
     /// from `before`'s member to `after`'s, in one atomic write. A target
@@ -1296,6 +1500,17 @@ impl SupervisorPool {
         };
         for _ in 0..TRANSITION_ATTEMPTS {
             let mut writes = Vec::new();
+            if self.external_fencing
+                && let Some(record) = admitting
+            {
+                writes.push(
+                    self.external_intent_fence(
+                        &record.payload.sandbox_id,
+                        &record.payload.generation,
+                    )
+                    .await?,
+                );
+            }
             if let Some(to) = to {
                 let capacity = self.capacity(to).await?;
                 if !capacity.has_room_for(route, self.max_instances_per_member()) {
@@ -1336,6 +1551,19 @@ impl SupervisorPool {
                     "test: the admission write failed".to_string(),
                 ));
             }
+            if self.external_fencing
+                && let Some(record) = before
+            {
+                // Versions restart at one after a route is recreated. Check
+                // the owner contents too so a stale transition cannot mutate
+                // a replacement generation with the same version.
+                writes.push(AtomicWrite::Check {
+                    object_type: OWNER_OBJECT_TYPE.into(),
+                    id: owner_object_id(route),
+                    expected_version: record.resource_version,
+                    expected_payload: record.stored_payload.clone(),
+                });
+            }
             let owner_index = writes.len();
             writes.push(match (before, after) {
                 (None, Some(payload)) => AtomicWrite::Create {
@@ -1363,6 +1591,7 @@ impl SupervisorPool {
                     return Ok(Transition::Applied(after.map(|payload| {
                         Box::new(OwnerRecord {
                             payload: payload.clone(),
+                            stored_payload: encode(payload).expect("owner payload already encoded"),
                             resource_version: results[owner_index]
                                 .as_ref()
                                 .map_or(0, |written| written.resource_version),
@@ -1382,6 +1611,7 @@ impl SupervisorPool {
                         (None, None) => true,
                         (Some(before), Some(current)) => {
                             current.resource_version == before.resource_version
+                                && current.stored_payload == before.stored_payload
                         }
                         _ => false,
                     };
@@ -1437,6 +1667,7 @@ impl SupervisorPool {
             .await?
             .iter()
             .filter_map(decode_assignment)
+            .filter(|record| record.payload.dedicated == self.dedicated)
             .map(|record| (record.payload.route.clone(), record))
             .collect())
     }
@@ -1450,12 +1681,25 @@ impl SupervisorPool {
 
     /// The record or reservation of `route`.
     async fn assignment(&self, route: &str) -> Result<Option<AssignmentRecord>, PersistenceError> {
-        Ok(self
+        let live = self
             .store
             .get_by_name(ASSIGNMENT_OBJECT_TYPE, "", route)
-            .await?
-            .as_ref()
-            .and_then(decode_assignment))
+            .await?;
+        let row = match live {
+            Some(row) => Some(row),
+            None => {
+                self.store
+                    .get_by_name(RETIREMENT_OBJECT_TYPE, "", route)
+                    .await?
+            }
+        };
+        row.as_ref()
+            .map(|row| {
+                decode_assignment(row).ok_or_else(|| {
+                    PersistenceError::Decode("invalid supervisor runtime assignment".into())
+                })
+            })
+            .transpose()
     }
 
     /// Keep `material` in the credential store under a fresh path, so a
@@ -1465,15 +1709,30 @@ impl SupervisorPool {
         payload: &AssignmentPayload,
         material: &[u8],
     ) -> Result<CredentialHandle, String> {
+        self.write_material(payload, &Uuid::new_v4().to_string(), material, None)
+            .await
+    }
+
+    async fn write_material(
+        &self,
+        payload: &AssignmentPayload,
+        object_id: &str,
+        material: &[u8],
+        slot: Option<CredentialHandle>,
+    ) -> Result<CredentialHandle, String> {
+        let existing = slot
+            .into_iter()
+            .map(|handle| (LAUNCH_MATERIAL_KEY.to_string(), handle))
+            .collect();
         let value = std::str::from_utf8(material)
             .map_err(|_| "sandbox instance launch material is not UTF-8".to_string())?;
         let handles = self
             .credentials
             .store_secrets_with_object_id(
                 material_owner(payload),
-                &Uuid::new_v4().to_string(),
+                object_id,
                 &HashMap::from([(LAUNCH_MATERIAL_KEY.to_string(), value.to_string())]),
-                &HashMap::new(),
+                &existing,
             )
             .await
             .map_err(|status| {
@@ -1489,8 +1748,8 @@ impl SupervisorPool {
     }
 
     async fn load_material(&self, payload: &AssignmentPayload) -> Result<Vec<u8>, String> {
-        let handle = CredentialHandle::decode(payload.material_handle.as_slice())
-            .map_err(|_| "invalid launch material credential handle".to_string())?;
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+        let (handle, sealed) = material_reference(&payload.material_handle)?;
         let mut resolved = self
             .credentials
             .resolve_secrets(
@@ -1505,11 +1764,31 @@ impl SupervisorPool {
                     status.message()
                 )
             })?;
-        resolved
+        let value = resolved
             .values
             .remove(LAUNCH_MATERIAL_KEY)
-            .map(String::into_bytes)
-            .ok_or_else(|| "sandbox instance launch material is unavailable".to_string())
+            .ok_or("sandbox instance launch material is unavailable")?;
+        let Some(sealed) = sealed else {
+            return Ok(value.into_bytes());
+        };
+        let ciphertext = STANDARD
+            .decode(value)
+            .map_err(|_| "invalid sealed launch material")?;
+        openshell_crypto::aead::open(
+            sealed
+                .key
+                .as_slice()
+                .try_into()
+                .map_err(|_| "invalid launch key")?,
+            payload.route.as_bytes(),
+            sealed
+                .nonce
+                .as_slice()
+                .try_into()
+                .map_err(|_| "invalid launch nonce")?,
+            &ciphertext,
+        )
+        .map_err(|_| "invalid sealed launch material".into())
     }
 
     async fn delete_material(
@@ -1572,11 +1851,25 @@ impl SupervisorPool {
         assignment: &SandboxInstanceAssignment,
         phase: RecordPhase,
     ) -> Result<Recording, String> {
+        self.record_assignment_scoped(assignment, phase, None).await
+    }
+
+    async fn record_assignment_scoped(
+        &self,
+        assignment: &SandboxInstanceAssignment,
+        phase: RecordPhase,
+        preparation: Option<(&str, u64, &str)>,
+    ) -> Result<Recording, String> {
         let read = |error: PersistenceError| format!("read supervisor pool instance: {error}");
         let existing = |record: AssignmentRecord| match record.payload.phase {
             RecordPhase::Published | RecordPhase::Admitting
                 if record.payload.generation == assignment.generation
-                    && record.payload.sandbox_id == assignment.sandbox_id =>
+                    && record.payload.sandbox_id == assignment.sandbox_id
+                    && record.payload.prepared == assignment.prepared
+                    && preparation.is_none_or(|(workspace, epoch, _)| {
+                        record.payload.workspace == workspace
+                            && record.payload.prepared_epoch == epoch
+                    }) =>
             {
                 Ok(Recording {
                     record,
@@ -1586,57 +1879,173 @@ impl SupervisorPool {
             RecordPhase::Published | RecordPhase::Admitting => {
                 Err("the sandbox instance route is recorded for another generation".to_string())
             }
-            RecordPhase::Reserved => {
+            RecordPhase::WritingMaterial | RecordPhase::Reserved => {
                 Err("the sandbox instance is being recorded by another gateway task".to_string())
             }
+            RecordPhase::Retired | RecordPhase::Refused => {
+                Err("the runtime route has been retired or refused".into())
+            }
+        };
+        let validate_existing = async |record: AssignmentRecord| {
+            if record.payload.dedicated != self.dedicated {
+                return Err(
+                    "runtime preparation belongs to a different supervisor topology".into(),
+                );
+            }
+            if record.payload.phase == RecordPhase::Retired {
+                return existing(record);
+            }
+            if self.external_fencing
+                && matches!(
+                    record.payload.phase,
+                    RecordPhase::Published | RecordPhase::Admitting
+                )
+                && self.load_material(&record.payload).await? != assignment.launch_material
+            {
+                return Err("the route is already recorded with different launch material".into());
+            }
+            if record.payload.prepared != assignment.prepared
+                || (assignment.prepared
+                    && (preparation.map(|(workspace, epoch, pool)| (workspace, epoch, Some(pool)))
+                        != Some((
+                            record.payload.workspace.as_str(),
+                            record.payload.prepared_epoch,
+                            record.payload.pool_id.as_deref(),
+                        ))
+                        || self.load_material(&record.payload).await?
+                            != assignment.launch_material))
+            {
+                return Err("the runtime route is already reserved with different material".into());
+            }
+            existing(record)
         };
         if let Some(record) = self.assignment(&assignment.route).await.map_err(read)? {
-            return existing(record);
+            return validate_existing(record).await;
         }
-        let sandbox = self
-            .store
-            .get_message::<Sandbox>(&assignment.sandbox_id)
-            .await
-            .map_err(read)?
-            .ok_or_else(|| "the sandbox of the instance does not exist".to_string())?;
+        let workspace = if let Some((workspace, _, _)) = preparation {
+            workspace.to_string()
+        } else {
+            let sandbox = self
+                .store
+                .get_message::<Sandbox>(&assignment.sandbox_id)
+                .await
+                .map_err(read)?
+                .ok_or_else(|| "the sandbox of the instance does not exist".to_string())?;
+            sandbox.object_workspace().to_string()
+        };
         let mut payload = AssignmentPayload {
+            dedicated: self.dedicated,
             route: assignment.route.clone(),
             sandbox_id: assignment.sandbox_id.clone(),
             generation: assignment.generation.clone(),
-            workspace: sandbox.object_workspace().to_string(),
+            workspace,
             phase: RecordPhase::Reserved,
             writer: Uuid::new_v4().to_string(),
             material_handle: Vec::new(),
+            prepared: assignment.prepared,
+            prepared_epoch: preparation.map_or(0, |(_, epoch, _)| epoch),
+            prepared_session: if preparation.is_some() {
+                Some(
+                    openshell_supervisor_control::PreparedRuntimeRegistration::from_assignment(
+                        assignment,
+                    )
+                    .map_err(|e| e.to_string())?
+                    .runtime_descriptor
+                    .session_id,
+                )
+            } else {
+                None
+            },
+            activation_candidate: false,
+            claim_handle: Vec::new(),
+            pool_id: preparation.map(|(_, _, pool_id)| pool_id.to_string()),
+            claim_operation_id: None,
         };
         let id = assignment_object_id(&payload.route, &payload.writer);
         let encode = |payload: &AssignmentPayload| {
             serde_json::to_vec(payload)
                 .map_err(|error| format!("encode supervisor pool instance: {error}"))
         };
-        let reservation = match self
-            .store
-            .put_if(
-                ASSIGNMENT_OBJECT_TYPE,
-                &id,
-                &payload.route,
-                "",
-                &encode(&payload)?,
-                None,
-                WriteCondition::MustCreate,
-            )
-            .await
-        {
+        let reservation_write = if let Some((workspace, epoch, pool_id)) = preparation {
+            Box::pin(self.reserve_warm_assignment(workspace, pool_id, epoch, assignment, &payload))
+                .await
+        } else if self.external_fencing {
+            let mut result = Err(PersistenceError::Conflict {
+                current_resource_version: None,
+            });
+            for _ in 0..TRANSITION_ATTEMPTS {
+                let fence = match self
+                    .external_intent_fence(&payload.sandbox_id, &payload.generation)
+                    .await
+                {
+                    Ok(fence) => fence,
+                    Err(error) => {
+                        result = Err(error);
+                        break;
+                    }
+                };
+                let writes = [
+                    AtomicWrite::Create {
+                        object_type: ASSIGNMENT_OBJECT_TYPE.into(),
+                        id: id.clone(),
+                        name: payload.route.clone(),
+                        workspace: String::new(),
+                        payload: encode(&payload)?,
+                    },
+                    fence,
+                ];
+                match self.store.write_atomically(&writes).await {
+                    Ok(results) => {
+                        result = Ok(results[0].clone().expect("reservation has a result"));
+                        break;
+                    }
+                    Err(
+                        error @ (PersistenceError::Conflict { .. }
+                        | PersistenceError::UniqueViolation { .. }),
+                    ) => {
+                        if self
+                            .assignment(&payload.route)
+                            .await
+                            .map_err(read)?
+                            .is_some()
+                        {
+                            result = Err(error);
+                            break;
+                        }
+                    }
+                    Err(error) => {
+                        result = Err(error);
+                        break;
+                    }
+                }
+            }
+            result
+        } else {
+            self.store
+                .put_if(
+                    ASSIGNMENT_OBJECT_TYPE,
+                    &id,
+                    &payload.route,
+                    "",
+                    &encode(&payload)?,
+                    None,
+                    WriteCondition::MustCreate,
+                )
+                .await
+        };
+        let reservation = match reservation_write {
             Ok(written) => written.resource_version,
             // Another recording reserved or published the route first.
-            Err(PersistenceError::UniqueViolation { .. }) => {
-                return existing(
+            Err(PersistenceError::UniqueViolation { .. } | PersistenceError::Conflict { .. }) => {
+                return validate_existing(
                     self.assignment(&payload.route)
                         .await
                         .map_err(read)?
                         .ok_or_else(|| {
                             "the sandbox instance record was concurrently removed".to_string()
                         })?,
-                );
+                )
+                .await;
             }
             Err(error) => return Err(format!("reserve supervisor pool instance: {error}")),
         };
@@ -1687,18 +2096,56 @@ impl SupervisorPool {
             }
         }
         payload.phase = phase;
-        let published = self
-            .store
-            .put_if(
-                ASSIGNMENT_OBJECT_TYPE,
-                &id,
-                &payload.route,
-                "",
-                &encode(&payload)?,
-                None,
-                WriteCondition::MatchResourceVersion(reservation),
-            )
-            .await;
+        let published = if self.external_fencing && phase == RecordPhase::Published {
+            let mut result = Err(PersistenceError::Conflict {
+                current_resource_version: None,
+            });
+            for _ in 0..TRANSITION_ATTEMPTS {
+                let fence = match self
+                    .external_intent_fence(&payload.sandbox_id, &payload.generation)
+                    .await
+                {
+                    Ok(fence) => fence,
+                    Err(error) => {
+                        result = Err(error);
+                        break;
+                    }
+                };
+                let writes = [
+                    AtomicWrite::Update {
+                        object_type: ASSIGNMENT_OBJECT_TYPE.into(),
+                        id: id.clone(),
+                        payload: encode(&payload)?,
+                        expected_version: reservation,
+                    },
+                    fence,
+                ];
+                match self.store.write_atomically(&writes).await {
+                    Ok(results) => {
+                        result = Ok(results[0].clone().expect("assignment update has a result"));
+                        break;
+                    }
+                    Err(PersistenceError::Conflict { .. }) => {}
+                    Err(error) => {
+                        result = Err(error);
+                        break;
+                    }
+                }
+            }
+            result
+        } else {
+            self.store
+                .put_if(
+                    ASSIGNMENT_OBJECT_TYPE,
+                    &id,
+                    &payload.route,
+                    "",
+                    &encode(&payload)?,
+                    None,
+                    WriteCondition::MatchResourceVersion(reservation),
+                )
+                .await
+        };
         match published {
             Ok(written) => {
                 let record = AssignmentRecord {
@@ -1719,7 +2166,9 @@ impl SupervisorPool {
                 // outlives this is released by collection.
                 self.release_candidate(&record.payload.route, &candidate)
                     .await;
-                lock(&self.materials).insert(record.payload.route.clone(), assignment.clone());
+                if !self.dedicated {
+                    lock(&self.materials).insert(record.payload.route.clone(), assignment.clone());
+                }
                 Ok(Recording {
                     record,
                     candidate: None,
@@ -1756,8 +2205,8 @@ impl SupervisorPool {
     /// Delete a candidate's material, and then the candidate. A failure
     /// keeps the candidate, so a later pass retries.
     async fn discard_candidate(&self, candidate: &str, payload: &AssignmentPayload) {
-        let deleted = match CredentialHandle::decode(payload.material_handle.as_slice()) {
-            Ok(handle) => self.delete_material(payload, handle).await,
+        let deleted = match material_reference(&payload.material_handle) {
+            Ok((handle, _)) => self.delete_material(payload, handle).await,
             Err(_) => Err("invalid launch material credential handle".to_string()),
         };
         if let Err(error) = deleted {
@@ -1791,6 +2240,14 @@ impl SupervisorPool {
             })
             .take(CLEANUP_PER_PASS);
         for record in stale {
+            if record.payload.prepared {
+                // A physical warm identity is single use even if recording its
+                // material stalled before publication.
+                if let Err(error) = self.retire_assignment(record).await {
+                    warn!(route = %record.payload.route, %error, "could not retire a stalled warm preparation");
+                }
+                continue;
+            }
             info!(
                 route = %record.payload.route,
                 phase = ?record.payload.phase,
@@ -1820,13 +2277,11 @@ impl SupervisorPool {
     /// other recording ever writes and that is never recreated once removed,
     /// so this check cannot race a publication. A bounded number per pass.
     async fn remove_stale_candidates(&self) {
+        let limit = u32::try_from(CLEANUP_PER_PASS).unwrap_or(u32::MAX);
+        let after = lock(&self.candidate_cursor).clone();
         let candidates = match self
             .store
-            .list_by_type(
-                MATERIAL_CANDIDATE_OBJECT_TYPE,
-                u32::try_from(CLEANUP_PER_PASS).unwrap_or(u32::MAX),
-                0,
-            )
+            .list_by_type_after(MATERIAL_CANDIDATE_OBJECT_TYPE, after.as_ref(), limit)
             .await
         {
             Ok(candidates) => candidates,
@@ -1834,6 +2289,11 @@ impl SupervisorPool {
                 warn!(%error, "could not list supervisor pool material candidates");
                 return;
             }
+        };
+        *lock(&self.candidate_cursor) = if candidates.len() == CLEANUP_PER_PASS {
+            candidates.last().map(ObjectCursor::from)
+        } else {
+            None
         };
         let grace_ms = i64::try_from(self.candidate_grace.as_millis()).unwrap_or(i64::MAX);
         for candidate in candidates {
@@ -1848,6 +2308,10 @@ impl SupervisorPool {
                     .await;
                 continue;
             };
+            if payload.activation_candidate {
+                self.collect_activation_candidate(&candidate, payload).await;
+                continue;
+            }
             let record = match self.assignment(&payload.route).await {
                 Ok(record) => record,
                 Err(error) => {
@@ -1878,13 +2342,17 @@ impl SupervisorPool {
     /// Remove an instance record and its launch material, or a reservation or
     /// admitting record, which fences its recording or launch (the material
     /// of those stays with their candidate, which collection deletes). A
-    /// published record's material goes first, so a failure leaves the record
-    /// to retry from.
+    /// published record is atomically replaced by a material cleanup candidate,
+    /// so withdrawal cannot delete material while activation still uses it.
     async fn delete_assignment(&self, record: &AssignmentRecord) -> Result<(), String> {
+        if matches!(
+            record.payload.phase,
+            RecordPhase::Retired | RecordPhase::Refused
+        ) {
+            return Ok(());
+        }
         if record.payload.phase == RecordPhase::Published {
-            let handle = CredentialHandle::decode(record.payload.material_handle.as_slice())
-                .map_err(|_| "invalid launch material credential handle".to_string())?;
-            self.delete_material(&record.payload, handle).await?;
+            return self.retire_assignment(record).await;
         }
         match self
             .store
@@ -1903,17 +2371,268 @@ impl SupervisorPool {
         }
     }
 
+    async fn retire_generation(
+        &self,
+        sandbox_id: &str,
+        generation: &str,
+    ) -> Result<Vec<(String, String)>, String> {
+        self.retire_generation_guarded(sandbox_id, generation, None)
+            .await
+    }
+
+    async fn retirement_guard(
+        &self,
+        sandbox_id: &str,
+        expected: Option<&str>,
+    ) -> Result<Option<AtomicWrite>, String> {
+        let Some(expected) = expected else {
+            return Ok(None);
+        };
+        let row = self
+            .store
+            .get(Sandbox::object_type(), sandbox_id)
+            .await
+            .map_err(|e| e.to_string())?
+            .ok_or("sandbox disappeared during restart cleanup")?;
+        let sandbox = Sandbox::decode(row.payload.as_slice()).map_err(|e| e.to_string())?;
+        let current = sandbox.metadata.as_ref().and_then(|meta| {
+            meta.annotations
+                .get(crate::auth::sandbox_session::RUNTIME_GENERATION_ANNOTATION)
+        });
+        if current.map(String::as_str) != Some(expected) {
+            return Err("sandbox generation changed during restart cleanup".into());
+        }
+        Ok(Some(AtomicWrite::Check {
+            object_type: Sandbox::object_type().into(),
+            id: sandbox_id.into(),
+            expected_version: row.resource_version,
+            expected_payload: row.payload,
+        }))
+    }
+
+    async fn retire_generation_guarded(
+        &self,
+        sandbox_id: &str,
+        generation: &str,
+        expected_current: Option<&str>,
+    ) -> Result<Vec<(String, String)>, String> {
+        let mut retired = BTreeSet::new();
+        for _ in 0..TRANSITION_ATTEMPTS {
+            let records = self.all_assignments().await.map_err(|e| e.to_string())?;
+            let matching = records
+                .into_values()
+                .filter(|record| {
+                    record.payload.sandbox_id == sandbox_id
+                        && record.payload.generation == generation
+                })
+                .collect::<Vec<_>>();
+            if matching.is_empty() {
+                let owners = self.owners().await.map_err(|e| e.to_string())?;
+                let matching_owners = owners
+                    .into_values()
+                    .filter(|owner| {
+                        owner.payload.sandbox_id == sandbox_id
+                            && owner.payload.generation == generation
+                    })
+                    .collect::<Vec<_>>();
+                if matching_owners.is_empty() {
+                    return Ok(retired.into_iter().collect());
+                }
+                for owner in matching_owners {
+                    let route = &owner.payload.route;
+                    retired.insert((route.clone(), generation.to_string()));
+                    let capacity = self
+                        .capacity(&owner.payload.member_id)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    let mut writes = vec![
+                        AtomicWrite::Check {
+                            object_type: OWNER_OBJECT_TYPE.into(),
+                            id: owner_object_id(route),
+                            expected_version: owner.resource_version,
+                            expected_payload: owner.stored_payload.clone(),
+                        },
+                        AtomicWrite::Delete {
+                            object_type: OWNER_OBJECT_TYPE.into(),
+                            id: owner_object_id(route),
+                            expected_version: owner.resource_version,
+                        },
+                    ];
+                    if let Some(guard) = self.retirement_guard(sandbox_id, expected_current).await?
+                    {
+                        writes.push(guard);
+                    }
+                    if capacity.payload.routes.contains(route) {
+                        let mut routes = capacity.payload.routes.clone();
+                        routes.remove(route);
+                        writes.push(capacity.write(routes).map_err(|e| e.to_string())?);
+                    }
+                    match self.store.write_atomically(&writes).await {
+                        Ok(_) | Err(PersistenceError::Conflict { .. }) => {}
+                        Err(error) => {
+                            return Err(format!("retire orphan supervisor owner: {error}"));
+                        }
+                    }
+                }
+                continue;
+            }
+            for record in matching {
+                let route = &record.payload.route;
+                retired.insert((route.clone(), generation.to_string()));
+                let guard = self.retirement_guard(sandbox_id, expected_current).await?;
+                if !self.retire_record_with_owner(&record, guard).await? {
+                    // Retry from durable rows when admission or another cleanup won.
+                    break;
+                }
+            }
+        }
+        Err("supervisor generation retirement kept racing another update".into())
+    }
+
+    // Remove the owner and capacity charge in the same transaction as its
+    // assignment. A route reused by another generation keeps its owner.
+    async fn retire_record_with_owner(
+        &self,
+        record: &AssignmentRecord,
+        guard: Option<AtomicWrite>,
+    ) -> Result<bool, String> {
+        let route = &record.payload.route;
+        let mut writes: Vec<_> = guard.into_iter().collect();
+        let owner = self
+            .store
+            .get(OWNER_OBJECT_TYPE, &owner_object_id(route))
+            .await
+            .map_err(|e| e.to_string())?
+            .map(|row| {
+                decode_owner(&row).ok_or_else(|| "invalid supervisor instance owner".to_string())
+            })
+            .transpose()?;
+        if let Some(owner) = owner.filter(|owner| {
+            owner.payload.sandbox_id == record.payload.sandbox_id
+                && owner.payload.generation == record.payload.generation
+        }) {
+            let capacity = self
+                .capacity(&owner.payload.member_id)
+                .await
+                .map_err(|e| e.to_string())?;
+            if capacity.payload.routes.contains(route) {
+                let mut routes = capacity.payload.routes.clone();
+                routes.remove(route);
+                writes.push(capacity.write(routes).map_err(|e| e.to_string())?);
+            }
+            writes.push(AtomicWrite::Check {
+                object_type: OWNER_OBJECT_TYPE.into(),
+                id: owner_object_id(route),
+                expected_version: owner.resource_version,
+                expected_payload: owner.stored_payload.clone(),
+            });
+            writes.push(AtomicWrite::Delete {
+                object_type: OWNER_OBJECT_TYPE.into(),
+                id: owner_object_id(route),
+                expected_version: owner.resource_version,
+            });
+        }
+        self.commit_retirement(record, writes).await
+    }
+
+    async fn withdraw_recorded(
+        &self,
+        route: &str,
+        condition: &RecordedWithdrawal,
+    ) -> Result<bool, String> {
+        for _ in 0..TRANSITION_ATTEMPTS {
+            let Some(record) = self.assignment(route).await.map_err(|e| e.to_string())? else {
+                // A generation-specific withdraw is idempotent even if another
+                // replica already removed it. Pruning an absent writer is done.
+                return Ok(matches!(condition, RecordedWithdrawal::Generation { .. }));
+            };
+            if matches!(
+                record.payload.phase,
+                RecordPhase::Refused | RecordPhase::Retired
+            ) {
+                return Ok(false);
+            }
+            let matches = match condition {
+                RecordedWithdrawal::Generation {
+                    sandbox_id,
+                    generation,
+                } => {
+                    record.payload.sandbox_id == *sandbox_id
+                        && record.payload.generation == *generation
+                }
+                RecordedWithdrawal::Recovery(observed) => {
+                    record.payload.phase == RecordPhase::Published
+                        && record.payload.writer == observed.writer
+                        && record.updated_at_ms == observed.published_at_ms
+                }
+            };
+            if !matches {
+                return Ok(false);
+            }
+            if self.retire_record_with_owner(&record, None).await? {
+                return Ok(true);
+            }
+        }
+        Err("supervisor assignment kept changing during withdrawal".into())
+    }
+
+    async fn retire_superseded(
+        &self,
+        sandbox_id: &str,
+        current: &str,
+    ) -> Result<Vec<(String, String)>, String> {
+        let records = self.all_assignments().await.map_err(|e| e.to_string())?;
+        let owners = self.owners().await.map_err(|e| e.to_string())?;
+        let mut generations = BTreeSet::new();
+        generations.extend(
+            records
+                .into_values()
+                .filter(|record| {
+                    record.payload.sandbox_id == sandbox_id && record.payload.generation != current
+                })
+                .map(|record| record.payload.generation),
+        );
+        generations.extend(
+            owners
+                .into_values()
+                .filter(|owner| {
+                    owner.payload.sandbox_id == sandbox_id && owner.payload.generation != current
+                })
+                .map(|owner| owner.payload.generation),
+        );
+        let mut retired = Vec::new();
+        for generation in generations {
+            retired.extend(
+                self.retire_generation_guarded(sandbox_id, &generation, Some(current))
+                    .await?,
+            );
+        }
+        Ok(retired)
+    }
+
     /// Routes of the published instances, with when each was published. A
     /// reservation can predate a driver recovery's listing while its
     /// publication races it, so the reservation time would let recovery
     /// prune an instance its listing could not have seen.
-    async fn recorded(&self) -> Result<BTreeMap<String, i64>, String> {
+    async fn recorded(&self) -> Result<BTreeMap<String, RecordedInstance>, String> {
         Ok(self
             .assignments()
             .await
             .map_err(|error| format!("list supervisor pool instances: {error}"))?
             .into_iter()
-            .map(|(route, record)| (route, record.updated_at_ms))
+            // Assigned-generation recovery must not prune warm-pool reservations.
+            .filter(|(_, record)| !record.payload.prepared)
+            .map(|(route, record)| {
+                (
+                    route,
+                    RecordedInstance {
+                        sandbox_id: record.payload.sandbox_id,
+                        generation: record.payload.generation,
+                        writer: record.payload.writer,
+                        published_at_ms: record.updated_at_ms,
+                    },
+                )
+            })
             .collect())
     }
 
@@ -1948,11 +2667,89 @@ impl SupervisorPool {
     /// material is collected with its candidate. A failed write that may have
     /// applied keeps the record, so a retry of the launch admits it.
     async fn place_launch(&self, request: PlacementRequest) -> Result<(), String> {
+        if request.assignment.prepared {
+            return Err("use runtime preparation to reserve an unassigned runtime".into());
+        }
+        self.place_scoped(request, None).await
+    }
+
+    // Reserve a refused route and fence owner creation in the same transaction.
+    // Retries and recovery then cannot assign a generation after CAPACITY.
+    async fn refuse_external_capacity(
+        &self,
+        assignment: &SandboxInstanceAssignment,
+    ) -> Result<(), String> {
+        let sandbox = self
+            .store
+            .get_message::<Sandbox>(&assignment.sandbox_id)
+            .await
+            .map_err(|e| e.to_string())?
+            .ok_or("sandbox no longer exists")?;
+        let reservation_id = Uuid::new_v4().to_string();
+        let payload = AssignmentPayload {
+            dedicated: false,
+            route: assignment.route.clone(),
+            sandbox_id: assignment.sandbox_id.clone(),
+            generation: assignment.generation.clone(),
+            workspace: sandbox.object_workspace().to_string(),
+            phase: RecordPhase::Refused,
+            writer: reservation_id.clone(),
+            material_handle: Vec::new(),
+            prepared: false,
+            prepared_epoch: 0,
+            prepared_session: None,
+            activation_candidate: false,
+            claim_handle: Vec::new(),
+            pool_id: None,
+            claim_operation_id: None,
+        };
+        let fence = self
+            .external_intent_fence(&assignment.sandbox_id, &assignment.generation)
+            .await
+            .map_err(|e| e.to_string())?;
+        let owner_id = owner_object_id(&assignment.route);
+        let writes = [
+            fence,
+            AtomicWrite::Create {
+                object_type: ASSIGNMENT_OBJECT_TYPE.into(),
+                id: assignment_object_id(&assignment.route, &reservation_id),
+                name: assignment.route.clone(),
+                workspace: String::new(),
+                payload: serde_json::to_vec(&payload).map_err(|e| e.to_string())?,
+            },
+            AtomicWrite::Create {
+                object_type: OWNER_OBJECT_TYPE.into(),
+                id: owner_id.clone(),
+                name: assignment.route.clone(),
+                workspace: String::new(),
+                payload: Vec::new(),
+            },
+            AtomicWrite::Delete {
+                object_type: OWNER_OBJECT_TYPE.into(),
+                id: owner_id,
+                expected_version: 1,
+            },
+        ];
+        self.store
+            .write_atomically(&writes)
+            .await
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+
+    async fn place_scoped(
+        &self,
+        request: PlacementRequest,
+        preparation: Option<(&str, &str)>,
+    ) -> Result<(), String> {
         let assignment = &request.assignment;
         let members = self
             .live_members()
             .await
             .map_err(|error| format!("read supervisor pool membership: {error}"))?;
+        if members.iter().all(|member| member.leaving) {
+            return Err("no shared supervisor replica is attached to the gateway".to_string());
+        }
         let owners = self
             .owners()
             .await
@@ -1971,15 +2768,16 @@ impl SupervisorPool {
                 .await
                 .map_err(|error| format!("read supervisor pool capacity: {error}"))?,
         );
-        if members.is_empty() {
-            return Err("no shared supervisor replica is attached to the gateway".to_string());
-        }
         let ring = ring_of(&members);
         let max_instances = self.max_instances_per_member();
         let targets = candidates(
             &ring,
             &members,
-            &assignment.sandbox_id,
+            if assignment.prepared {
+                &assignment.route
+            } else {
+                &assignment.sandbox_id
+            },
             &assignment.route,
             &charges,
             None,
@@ -1992,9 +2790,24 @@ impl SupervisorPool {
         if targets.is_empty() {
             return Err(no_room());
         }
-        let recording = self.record_admitting(assignment).await?;
-        let admitting =
-            (recording.record.payload.phase == RecordPhase::Admitting).then_some(&recording.record);
+        let recording = if preparation.is_some() {
+            self.record_assignment_scoped(
+                assignment,
+                RecordPhase::Admitting,
+                preparation.map(|(workspace, pool)| (workspace, request.auth_epoch, pool)),
+            )
+            .await?
+        } else {
+            self.record_admitting(assignment).await?
+        };
+        if assignment.prepared
+            && self.load_material(&recording.record.payload).await? != assignment.launch_material
+        {
+            return Err("the runtime route is already reserved with different material".into());
+        }
+        let admitting = (self.external_fencing
+            || recording.record.payload.phase == RecordPhase::Admitting)
+            .then_some(&recording.record);
         let mut placed = None;
         for target in targets {
             let payload = OwnerPayload {
@@ -2180,9 +2993,13 @@ impl SupervisorPool {
             .pool_withdrawals()
             .into_iter()
             .collect::<BTreeSet<_>>();
-        let records = self.all_assignments().await?;
+        let mut records = self.all_assignments().await?;
+        if self.cancel_abandoned_warm_claims(&records).await {
+            records = self.all_assignments().await?;
+        }
         self.fence_stale_reservations(&records).await;
         self.remove_stale_candidates().await;
+        self.collect_expired_retirements(now_ms()).await;
         let mut desired = records
             .into_iter()
             .filter(|(route, record)| {
@@ -2202,6 +3019,12 @@ impl SupervisorPool {
         let mut gone = BTreeSet::new();
         for (route, instance) in &desired {
             if stopping.contains(route) {
+                continue;
+            }
+            // Prepared runtimes have no sandbox credential epoch to fence a
+            // takeover. Keep their original reservation; the warm-pool owner
+            // must withdraw and replace a runtime whose process was lost.
+            if instance.payload.prepared {
                 continue;
             }
             let takeovers_allowed = tokio::time::Instant::now() >= self.takeovers_from;
@@ -2362,6 +3185,12 @@ impl SupervisorPool {
     /// of records per pass, so an instance whose withdrawal was lost with a
     /// gateway replica does not stay desired.
     async fn sweep_ended_instances(&self, desired: &BTreeMap<String, AssignmentRecord>) {
+        let desired: Vec<_> = desired
+            .values()
+            .filter(|record| {
+                record.payload.phase == RecordPhase::Published && !record.payload.prepared
+            })
+            .collect();
         if desired.is_empty() {
             return;
         }
@@ -2372,11 +3201,11 @@ impl SupervisorPool {
             start
         };
         let batch = desired
-            .values()
+            .iter()
             .cycle()
             .skip(start)
             .take(CLEANUP_PER_PASS.min(desired.len()))
-            .cloned()
+            .map(|record| (*record).clone())
             .collect::<Vec<_>>();
         for record in batch {
             let sandbox = match self
@@ -2398,7 +3227,19 @@ impl SupervisorPool {
                 route = %record.payload.route,
                 "withdrawing a supervisor pool instance whose generation ended"
             );
-            self.controller.unassign(&record.payload.route);
+            if self.external_fencing {
+                match self.retire_record_with_owner(&record, None).await {
+                    Ok(true) => self.controller.retire_local_record(
+                        &record.payload.route,
+                        &record.payload.sandbox_id,
+                        &record.payload.generation,
+                    ),
+                    Ok(false) => {}
+                    Err(error) => warn!(%error, "could not retire an ended supervisor instance"),
+                }
+            } else {
+                self.controller.unassign(&record.payload.route);
+            }
         }
     }
 
@@ -2451,6 +3292,7 @@ impl SupervisorPool {
                     && owner.payload.member_id == report.member_id
                     && owner.payload.process_id == report.process_id
                     && owner.payload.auth_epoch == report.auth_epoch
+                    && owner.payload.sandbox_id == report.status.sandbox_id
             }) {
                 continue;
             }
@@ -2525,9 +3367,8 @@ impl SupervisorPool {
         }
     }
 
-    /// Launch material of the desired instances owned, or about to be taken
-    /// over, by member processes this replica serves; at most
-    /// [`LOAD_PER_PASS`] new loads per pass.
+    /// Retain loaded material for desired generations across host reconnects.
+    /// Load at most [`LOAD_PER_PASS`] missing assignments for connected hosts.
     async fn load_materials(
         &self,
         owners: &BTreeMap<String, OwnerRecord>,
@@ -2553,9 +3394,11 @@ impl SupervisorPool {
         let missing = {
             let mut materials = lock(&self.materials);
             materials.retain(|route, assignment| {
-                wanted
-                    .get(route)
-                    .is_some_and(|record| record.payload.generation == assignment.generation)
+                desired.get(route).is_some_and(|record| {
+                    record.payload.generation == assignment.generation
+                        && record.payload.sandbox_id == assignment.sandbox_id
+                        && record.payload.prepared == assignment.prepared
+                })
             });
             wanted
                 .iter()
@@ -2575,6 +3418,7 @@ impl SupervisorPool {
                             generation: record.payload.generation,
                             launch_material,
                             takeover: None,
+                            prepared: record.payload.prepared,
                         },
                     );
                 }
@@ -2585,7 +3429,10 @@ impl SupervisorPool {
         }
         lock(&self.materials)
             .iter()
-            .filter(|(route, _)| wanted.contains_key(*route))
+            // A disconnected host may reconnect before the next pass. Keep
+            // its assignments available for that stream's acknowledgement;
+            // the controller checks the current owning process and term.
+            .filter(|(route, _)| desired.contains_key(*route))
             .map(|(route, assignment)| (route.clone(), assignment.clone()))
             .collect()
     }
@@ -2676,7 +3523,23 @@ impl SupervisorPool {
                 phase: OwnerPhase::Granting,
                 previous_member_id: None,
             };
-            match self.transition(route, None, Some(&intent)).await? {
+            // A concurrent stop can retire this record after the pass listed
+            // it. Fence the new owner with the exact published writer.
+            let transition = if self.external_fencing {
+                let Some(record) = self.assignment(route).await? else {
+                    return Ok(Reconciled::Unchanged);
+                };
+                if record.payload.writer != assignment.writer
+                    || record.payload.phase != RecordPhase::Published
+                {
+                    return Ok(Reconciled::Unchanged);
+                }
+                self.transition_admitting(route, None, Some(&intent), Some(&record))
+                    .await?
+            } else {
+                self.transition(route, None, Some(&intent)).await?
+            };
+            match transition {
                 Transition::Applied(Some(record)) => return self.complete_takeover(*record).await,
                 Transition::Full => {}
                 // A launch or another replica recorded it first.
@@ -2855,6 +3718,18 @@ impl SupervisorPool {
         reports: BTreeMap<String, SandboxInstanceStatus>,
         expired: BTreeSet<String>,
     ) -> Option<PoolView> {
+        // Owners and assignments are listed separately. A route can be reused
+        // between those reads; never send a new generation to the old owner.
+        if self.external_fencing
+            && desired.iter().any(|(route, assignment)| {
+                owners.get(route).is_some_and(|owner| {
+                    owner.payload.sandbox_id != assignment.payload.sandbox_id
+                        || owner.payload.generation != assignment.payload.generation
+                })
+            })
+        {
+            return None;
+        }
         let served = self
             .controller
             .connected_members()
@@ -2873,6 +3748,18 @@ impl SupervisorPool {
                 .collect(),
             owners: BTreeMap::new(),
             desired: desired.keys().cloned().collect(),
+            identities: desired
+                .iter()
+                .map(|(route, record)| {
+                    (
+                        route.clone(),
+                        (
+                            record.payload.sandbox_id.clone(),
+                            record.payload.generation.clone(),
+                        ),
+                    )
+                })
+                .collect(),
             assignments,
             reports,
             expired,
@@ -3023,12 +3910,282 @@ async fn detached<T: Send + 'static>(
 }
 
 impl InstancePlacement for PoolPlacement {
+    fn place_external_launch(
+        &self,
+        request: PlacementRequest,
+    ) -> openshell_supervisor_control::ExternalPlacementFuture {
+        use openshell_supervisor_control::ExternalPlacementError;
+        let pool = self.0.clone();
+        Box::pin(async move {
+            let assignment = request.assignment.clone();
+            let placing = pool.clone();
+            let result = detached(async move { placing.place_launch(request).await }).await;
+            let error = match result {
+                Ok(()) => return Ok(()),
+                Err(error) => error,
+            };
+            if let Some(record) = pool
+                .assignment(&assignment.route)
+                .await
+                .map_err(|e| ExternalPlacementError::Unavailable(e.to_string()))?
+                && record.payload.phase == RecordPhase::Refused
+                && record.payload.sandbox_id == assignment.sandbox_id
+                && record.payload.generation == assignment.generation
+            {
+                return Err(ExternalPlacementError::Capacity);
+            }
+            if error == CAPACITY_REACHED && pool.refuse_external_capacity(&assignment).await.is_ok()
+            {
+                return Err(ExternalPlacementError::Capacity);
+            }
+            Err(ExternalPlacementError::Unavailable(error))
+        })
+    }
+    fn retire_generation(
+        &self,
+        sandbox_id: String,
+        generation: String,
+    ) -> PlacementFuture<Vec<(String, String)>> {
+        let pool = self.0.clone();
+        Box::pin(detached(async move {
+            pool.retire_generation(&sandbox_id, &generation).await
+        }))
+    }
+    fn retire_superseded(
+        &self,
+        sandbox_id: String,
+        current_generation: String,
+    ) -> PlacementFuture<Vec<(String, String)>> {
+        let pool = self.0.clone();
+        Box::pin(detached(async move {
+            pool.retire_superseded(&sandbox_id, &current_generation)
+                .await
+        }))
+    }
+    fn reserve_warm_claim(
+        &self,
+        workspace: String,
+        intent: openshell_supervisor_control::WarmClaimIntent,
+    ) -> PlacementFuture<openshell_supervisor_control::WarmClaimReservation> {
+        let pool = self.0.clone();
+        Box::pin(detached(async move {
+            pool.reserve_warm_claim(&workspace, intent).await
+        }))
+    }
+
+    fn choose_cold_launch(
+        &self,
+        lookup: openshell_supervisor_control::WarmClaimLookup,
+    ) -> PlacementFuture<Option<openshell_supervisor_control::WarmClaimIntent>> {
+        let pool = self.0.clone();
+        Box::pin(detached(
+            async move { pool.choose_cold_launch(lookup).await },
+        ))
+    }
+
+    fn retired_warm_routes(&self, routes: Vec<String>) -> PlacementFuture<BTreeSet<String>> {
+        let pool = self.0.clone();
+        Box::pin(async move {
+            Ok(pool
+                .store
+                .object_stamps(RETIREMENT_OBJECT_TYPE, "", &routes)
+                .await
+                .map_err(|error| error.to_string())?
+                .into_keys()
+                .collect())
+        })
+    }
+
+    fn pending_warm_claims(
+        &self,
+        pools: Vec<(String, String)>,
+        route: Option<String>,
+    ) -> PlacementFuture<openshell_supervisor_control::WarmClaimInventories> {
+        let pool = self.0.clone();
+        Box::pin(detached(async move {
+            pool.pending_warm_claims(pools, route).await
+        }))
+    }
+
+    fn dedicated_claim_started(
+        &self,
+        sandbox_id: String,
+        session: openshell_core::SandboxSessionId,
+    ) -> PlacementFuture<bool> {
+        let pool = self.0.clone();
+        Box::pin(async move {
+            let Some(sandbox) = pool
+                .store
+                .get_message::<Sandbox>(&sandbox_id)
+                .await
+                .map_err(|e| e.to_string())?
+            else {
+                return Ok(false);
+            };
+            let annotations = &sandbox
+                .metadata
+                .as_ref()
+                .ok_or("missing sandbox metadata")?
+                .annotations;
+            let identity =
+                PersistedSandboxIdentity::read(annotations).map_err(|e| e.to_string())?;
+            Ok(identity
+                .prepared_runtime
+                .is_some_and(|binding| binding.session_id() == session)
+                && sandbox.status.is_some_and(|status| {
+                    // An admission report can precede main-process startup.
+                    !status.main_process_instance_id.is_empty()
+                        || status
+                            .configuration_admission
+                            .is_some_and(|report| !report.instance_id.is_empty())
+                }))
+        })
+    }
+
+    fn cancel_warm_claim(&self, workspace: String, route: String) -> PlacementFuture<bool> {
+        let pool = self.0.clone();
+        Box::pin(detached(async move {
+            pool.cancel_warm_claim(&workspace, &route).await
+        }))
+    }
+
+    fn warm_claim_for_launch(
+        &self,
+        lookup: openshell_supervisor_control::WarmClaimLookup,
+    ) -> PlacementFuture<Option<openshell_supervisor_control::WarmClaimIntent>> {
+        let pool = self.0.clone();
+        Box::pin(async move { pool.warm_claim_for_launch(lookup).await })
+    }
+
+    fn record_warm_claim(
+        &self,
+        workspace: String,
+        intent: openshell_supervisor_control::WarmClaimIntent,
+    ) -> PlacementFuture<openshell_supervisor_control::WarmClaimIntent> {
+        let pool = self.0.clone();
+        Box::pin(detached(async move {
+            pool.record_warm_claim(&workspace, intent).await
+        }))
+    }
+
+    fn warm_claim(
+        &self,
+        workspace: String,
+        route: String,
+    ) -> PlacementFuture<openshell_supervisor_control::WarmClaimIntent> {
+        let pool = self.0.clone();
+        Box::pin(async move { pool.warm_claim(&workspace, &route).await })
+    }
+
+    fn runtime_assignment(
+        &self,
+        workspace: String,
+        route: String,
+    ) -> PlacementFuture<Option<SandboxInstanceAssignment>> {
+        let pool = self.0.clone();
+        Box::pin(async move { pool.runtime_assignment(&workspace, &route).await })
+    }
+
+    fn warm_runtime_trust(
+        &self,
+    ) -> PlacementFuture<openshell_supervisor_control::warm_pool::WarmRuntimeTrust> {
+        let trust = self.0.authority.warm_runtime_trust();
+        Box::pin(async move { Ok(trust) })
+    }
+
+    fn warm_pool_targets(
+        &self,
+        sandbox_id: Option<String>,
+        recorded_only: bool,
+    ) -> PlacementFuture<Vec<openshell_supervisor_control::warm_pool::WarmPoolTarget>> {
+        let pool = self.0.clone();
+        Box::pin(async move {
+            pool.warm_pool_targets(sandbox_id.as_deref(), recorded_only)
+                .await
+        })
+    }
+
+    fn warm_pool_state(
+        &self,
+        workspace: String,
+        pool_id: String,
+    ) -> PlacementFuture<Option<openshell_supervisor_control::warm_pool::WarmPoolSnapshot>> {
+        let pool = self.0.clone();
+        Box::pin(async move { pool.warm_pool_state(&workspace, &pool_id).await })
+    }
+
+    fn update_warm_pool(
+        &self,
+        update: openshell_supervisor_control::warm_pool::WarmPoolUpdate,
+    ) -> PlacementFuture<bool> {
+        let pool = self.0.clone();
+        Box::pin(detached(async move { pool.update_warm_pool(update).await }))
+    }
+    fn retire_preparation(
+        &self,
+        retirement: PreparationRetirement,
+    ) -> PlacementFuture<PreparationRelease> {
+        let pool = self.0.clone();
+        Box::pin(detached(async move {
+            pool.retire_preparation(retirement).await
+        }))
+    }
+    fn prepare_runtime(&self, request: PreparationRequest) -> PlacementFuture {
+        let pool = self.0.clone();
+        Box::pin(detached(async move { pool.prepare_runtime(request).await }))
+    }
+
+    fn prepared_runtimes(
+        &self,
+        workspace: String,
+        routes: Vec<String>,
+    ) -> PlacementFuture<Vec<PreparedRuntime>> {
+        let pool = self.0.clone();
+        Box::pin(async move { pool.prepared_runtimes(&workspace, routes).await })
+    }
+
+    fn release_preparation(
+        &self,
+        revision: PreparationRevision,
+    ) -> PlacementFuture<PreparationRelease> {
+        let pool = self.0.clone();
+        Box::pin(detached(
+            async move { pool.release_preparation(revision).await },
+        ))
+    }
+
+    fn activate_runtime(
+        &self,
+        request: ActivationRequest,
+    ) -> PlacementFuture<SandboxInstanceAssignment> {
+        let pool = self.0.clone();
+        Box::pin(detached(
+            async move { pool.activate_runtime(request).await },
+        ))
+    }
     fn place_launch(&self, request: PlacementRequest) -> PlacementFuture {
         let pool = self.0.clone();
         Box::pin(detached(async move { pool.place_launch(request).await }))
     }
 
-    fn recorded(&self) -> PlacementFuture<BTreeMap<String, i64>> {
+    fn withdraw_recorded(
+        &self,
+        route: String,
+        condition: RecordedWithdrawal,
+    ) -> PlacementFuture<bool> {
+        let pool = self.0.clone();
+        Box::pin(detached(async move {
+            if !pool.external_fencing {
+                // Native drivers reconcile their host stop through the existing
+                // withdrawal queue. External drivers require a durable reply.
+                pool.controller.unassign(&route);
+                return Ok(false);
+            }
+            pool.withdraw_recorded(&route, &condition).await
+        }))
+    }
+
+    fn recorded(&self) -> PlacementFuture<BTreeMap<String, RecordedInstance>> {
         let pool = self.0.clone();
         Box::pin(async move { pool.recorded().await })
     }
@@ -3043,6 +4200,8 @@ impl InstancePlacement for PoolPlacement {
 
 #[cfg(test)]
 mod tests {
+    mod reconnect_tests;
+
     use super::*;
     use crate::auth::sandbox_session::PersistedSandboxIdentity;
     use crate::persistence::test_postgres::TestSchema;
@@ -3055,19 +4214,19 @@ mod tests {
     /// The per-member cap of every fixture replica's pool.
     const MEMBER_CAP: usize = openshell_supervisor_control::DEFAULT_MAX_INSTANCES_PER_MEMBER;
 
-    struct Fixture {
+    pub(super) struct Fixture {
         store: Arc<Store>,
         authority: Arc<SandboxSessionJwtAuthority>,
         credentials: CredentialRuntime,
     }
 
     impl Fixture {
-        async fn new() -> Self {
+        pub(super) async fn new() -> Self {
             Self::with_store(crate::persistence::test_store().await)
         }
 
         /// A fixture over `store`, such as one connected to `PostgreSQL`.
-        fn with_store(store: Store) -> Self {
+        pub(super) fn with_store(store: Store) -> Self {
             let material = openshell_bootstrap::jwt::generate_jwt_key().expect("jwt key");
             let store = Arc::new(store);
             let config = crate::Config::new(None)
@@ -3091,7 +4250,7 @@ mod tests {
         }
 
         /// A gateway replica's pool over this store, with its own controller.
-        fn replica(&self, replica_id: &str) -> Arc<SupervisorPool> {
+        pub(super) fn replica(&self, replica_id: &str) -> Arc<SupervisorPool> {
             let controller = SupervisorHostController::new();
             let mut pool = SupervisorPool::new(
                 self.store.clone(),
@@ -3136,12 +4295,18 @@ mod tests {
             )
         }
 
-        async fn sandbox(&self, sandbox_id: &str, generation: &str, phase: SandboxPhase) {
+        pub(super) async fn sandbox(
+            &self,
+            sandbox_id: &str,
+            generation: &str,
+            phase: SandboxPhase,
+        ) {
             let identity = PersistedSandboxIdentity {
                 runtime_generation: SandboxGenerationId::parse(generation).unwrap(),
                 auth_epoch: CredentialEpoch::new(1).unwrap(),
                 gateway_token_id: Uuid::new_v4(),
                 refresh_replay: None,
+                prepared_runtime: None,
             };
             let mut metadata = ObjectMeta {
                 id: sandbox_id.to_string(),
@@ -3163,7 +4328,7 @@ mod tests {
                 .expect("persist sandbox");
         }
 
-        async fn identity(&self, sandbox_id: &str) -> PersistedSandboxIdentity {
+        pub(super) async fn identity(&self, sandbox_id: &str) -> PersistedSandboxIdentity {
             let sandbox = self
                 .store
                 .get_message::<Sandbox>(sandbox_id)
@@ -3173,7 +4338,7 @@ mod tests {
             PersistedSandboxIdentity::read(&sandbox.metadata.unwrap().annotations).unwrap()
         }
 
-        async fn set_phase(&self, sandbox_id: &str, phase: SandboxPhase) {
+        pub(super) async fn set_phase(&self, sandbox_id: &str, phase: SandboxPhase) {
             self.store
                 .update_message_cas::<Sandbox, _>(sandbox_id, 0, |sandbox| {
                     sandbox.set_phase(phase as i32);
@@ -3222,7 +4387,7 @@ mod tests {
             assert!(launching.await.unwrap().is_err(), "{route} is refused");
         }
 
-        async fn member(&self, member_id: &str, process_id: &str, leaving: bool) {
+        pub(super) async fn member(&self, member_id: &str, process_id: &str, leaving: bool) {
             let pool = self.replica("membership-writer");
             pool.write_member(&ConnectedMember {
                 member_id: member_id.to_string(),
@@ -3242,14 +4407,14 @@ mod tests {
                 .unwrap();
         }
 
-        async fn remove_member(&self, member_id: &str) {
+        pub(super) async fn remove_member(&self, member_id: &str) {
             self.store
                 .delete(MEMBER_OBJECT_TYPE, &member_object_id(member_id))
                 .await
                 .unwrap();
         }
 
-        async fn owner(&self, route: &str) -> Option<OwnerPayload> {
+        pub(super) async fn owner(&self, route: &str) -> Option<OwnerPayload> {
             self.store
                 .get(OWNER_OBJECT_TYPE, &owner_object_id(route))
                 .await
@@ -3258,7 +4423,7 @@ mod tests {
                 .map(|record| record.payload)
         }
 
-        async fn candidates(&self) -> usize {
+        pub(super) async fn candidates(&self) -> usize {
             self.store
                 .list_by_type(MATERIAL_CANDIDATE_OBJECT_TYPE, 100, 0)
                 .await
@@ -3270,6 +4435,7 @@ mod tests {
         /// would.
         async fn publish(&self, route: &str, sandbox_id: &str, generation: &str) {
             let payload = AssignmentPayload {
+                dedicated: false,
                 route: route.to_string(),
                 sandbox_id: sandbox_id.to_string(),
                 generation: generation.to_string(),
@@ -3277,6 +4443,13 @@ mod tests {
                 phase: RecordPhase::Published,
                 writer: Uuid::new_v4().to_string(),
                 material_handle: b"handle".to_vec(),
+                prepared: false,
+                prepared_epoch: 0,
+                prepared_session: None,
+                activation_candidate: false,
+                claim_handle: Vec::new(),
+                pool_id: None,
+                claim_operation_id: None,
             };
             self.store
                 .put_if(
@@ -3316,7 +4489,7 @@ mod tests {
 
         /// `count` running instances owned by `member`'s `process`, each
         /// with its sandbox and published record.
-        async fn fill(&self, member: &str, process: &str, count: usize) -> Vec<String> {
+        pub(super) async fn fill(&self, member: &str, process: &str, count: usize) -> Vec<String> {
             let mut routes = Vec::with_capacity(count);
             for index in 0..count {
                 let route = format!("rt-{member}-{index:05}");
@@ -3395,6 +4568,7 @@ mod tests {
             generation: generation.to_string(),
             launch_material: format!("{{\"launch\":\"{route}\"}}").into_bytes(),
             takeover: None,
+            prepared: false,
         }
     }
 
@@ -3502,6 +4676,7 @@ mod tests {
         // Every credential of the replaced term is refused by the gateway,
         // and refresh cannot carry it into the new term.
         let stale = AuthenticatedSandboxSession {
+            resource_binding: BTreeMap::new(),
             sandbox_id: SandboxId::parse("sandbox-a").unwrap(),
             runtime_generation: launch_identity.runtime_generation.clone(),
             auth_epoch: launch_identity.auth_epoch,
@@ -4059,7 +5234,7 @@ mod tests {
         publish.send(()).unwrap();
         let record = recording.await.unwrap().unwrap();
         // Recovery sees when it was published, not reserved, so it keeps it.
-        assert!(pool.recorded().await.unwrap()["rt-route-a000"] > listing_began);
+        assert!(pool.recorded().await.unwrap()["rt-route-a000"].published_at_ms > listing_began);
         pool.remove_stale_candidates().await;
         assert_eq!(
             pool.load_material(&record.payload).await.unwrap(),
@@ -4578,6 +5753,295 @@ mod tests {
         // The confirmed withdrawal still stops its instance.
         assert!(!view.desired.contains("rt-route-gone"));
         assert!(pool.controller.stopping_routes().contains("rt-route-gone"));
+    }
+
+    #[tokio::test]
+    async fn external_stop_fences_an_admission_on_another_replica() {
+        let fixture = Fixture::new().await;
+        fixture.member("m1", "p1", false).await;
+        fixture
+            .sandbox("sandbox-a", "generation-1", SandboxPhase::Ready)
+            .await;
+        let mut launching = fixture.replica("gw-a");
+        Arc::get_mut(&mut launching)
+            .unwrap()
+            .enable_external_fencing();
+        let retiring = fixture.replica("gw-b");
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+        let reached = launching.pause_next_transition_reached(barrier.clone());
+        let task = tokio::spawn(async move {
+            launching
+                .place_launch(launch("rt-route-a000", "sandbox-a", "generation-1"))
+                .await
+        });
+        reached.await.unwrap();
+        fixture.set_phase("sandbox-a", SandboxPhase::Stopped).await;
+        retiring
+            .retire_generation("sandbox-a", "generation-1")
+            .await
+            .unwrap();
+        barrier.wait().await;
+        assert!(task.await.unwrap().is_err());
+        assert!(fixture.owner("rt-route-a000").await.is_none());
+        assert!(fixture.instance("rt-route-a000").await.is_none());
+        assert!(!fixture.charged("m1").await.contains("rt-route-a000"));
+    }
+
+    #[tokio::test]
+    async fn external_stop_fences_recovery_publication_on_another_replica() {
+        let fixture = Fixture::new().await;
+        fixture
+            .sandbox("sandbox-a", "generation-1", SandboxPhase::Ready)
+            .await;
+        let mut recovering = fixture.replica("gw-a");
+        Arc::get_mut(&mut recovering)
+            .unwrap()
+            .enable_external_fencing();
+        let retiring = fixture.replica("gw-b");
+        let (staged, publish) = recovering.pause_next_recording_after_staging();
+        let task = tokio::spawn(async move {
+            recovering
+                .record_assignment(&assignment("rt-route-a000", "sandbox-a", "generation-1"))
+                .await
+        });
+        staged.await.unwrap();
+        fixture.set_phase("sandbox-a", SandboxPhase::Stopped).await;
+        retiring
+            .retire_generation("sandbox-a", "generation-1")
+            .await
+            .unwrap();
+        publish.send(()).unwrap();
+        assert!(task.await.unwrap().is_err());
+        assert!(fixture.instance("rt-route-a000").await.is_none());
+        assert!(fixture.owner("rt-route-a000").await.is_none());
+    }
+
+    #[tokio::test]
+    async fn external_view_defers_mismatched_owner_generation() {
+        let fixture = Fixture::new().await;
+        fixture.member("m1", "p1", false).await;
+        fixture.own("rt-route-a000", "sandbox-a", "m1", "p1").await;
+        fixture
+            .publish("rt-route-a000", "sandbox-a", "generation-2")
+            .await;
+        let mut pool = fixture.replica("gw-a");
+        Arc::get_mut(&mut pool).unwrap().enable_external_fencing();
+        let mut owners = pool.owners().await.unwrap();
+        let desired = pool.assignments().await.unwrap();
+        assert!(
+            pool.view(
+                &[],
+                &owners,
+                &desired,
+                BTreeMap::new(),
+                BTreeMap::new(),
+                BTreeSet::new()
+            )
+            .await
+            .is_none()
+        );
+        owners.get_mut("rt-route-a000").unwrap().payload.generation = "generation-2".into();
+        assert!(
+            pool.view(
+                &[],
+                &owners,
+                &desired,
+                BTreeMap::new(),
+                BTreeMap::new(),
+                BTreeSet::new()
+            )
+            .await
+            .is_some()
+        );
+    }
+
+    #[tokio::test]
+    async fn retiring_an_old_generation_keeps_a_replacement_on_the_same_route() {
+        let fixture = Fixture::new().await;
+        fixture.member("m1", "p1", false).await;
+        fixture
+            .sandbox("sandbox-a", "generation-2", SandboxPhase::Ready)
+            .await;
+        fixture
+            .publish("rt-route-a000", "sandbox-a", "generation-2")
+            .await;
+        let pool = fixture.replica("gw-b");
+        pool.retire_generation("sandbox-a", "generation-1")
+            .await
+            .unwrap();
+        let record = fixture.instance("rt-route-a000").await.unwrap();
+        assert_eq!(record.payload.generation, "generation-2");
+    }
+
+    #[tokio::test]
+    async fn external_withdrawal_and_pruning_preserve_a_reused_route() {
+        let fixture = Fixture::new().await;
+        let route = "rt-route-a000";
+        let sandbox = "sandbox-a";
+        let mut pool = fixture.replica("gw-a");
+        Arc::get_mut(&mut pool).unwrap().enable_external_fencing();
+        let placement = PoolPlacement(pool.clone());
+        fixture.publish(route, sandbox, "generation-1").await;
+        fixture.own(route, sandbox, "m1", "p1").await;
+        let original = pool.recorded().await.unwrap().remove(route).unwrap();
+        let withdrawal = RecordedWithdrawal::Generation {
+            sandbox_id: sandbox.into(),
+            generation: original.generation.clone(),
+        };
+        assert!(
+            placement
+                .withdraw_recorded(route.into(), withdrawal.clone())
+                .await
+                .unwrap()
+        );
+        assert!(fixture.owner(route).await.is_none());
+        assert!(!fixture.charged("m1").await.contains(route));
+
+        // The other replica reused the route after the old withdrawal committed.
+        // A delayed driver retry and an inventory that omitted the old writer
+        // must both preserve the new generation's record.
+        fixture.publish(route, sandbox, "generation-2").await;
+        for condition in [withdrawal, RecordedWithdrawal::Recovery(original)] {
+            assert!(
+                !placement
+                    .withdraw_recorded(route.into(), condition)
+                    .await
+                    .unwrap()
+            );
+        }
+        assert_eq!(
+            fixture.instance(route).await.unwrap().payload.generation,
+            "generation-2"
+        );
+    }
+
+    #[tokio::test]
+    async fn stale_owner_cannot_delete_a_replacement_with_the_same_version() {
+        let fixture = Fixture::new().await;
+        fixture.member("m1", "p1", false).await;
+        fixture.own("rt-route-a000", "sandbox-a", "m1", "p1").await;
+        let mut pool = fixture.replica("gw-a");
+        Arc::get_mut(&mut pool).unwrap().enable_external_fencing();
+        let old = pool.reload_owner("rt-route-a000").await;
+        pool.remove_owner(&old).await.unwrap();
+        let replacement = OwnerPayload {
+            generation: "generation-2".into(),
+            ..old.payload.clone()
+        };
+        let current = pool
+            .write_owner(&replacement, WriteCondition::MustCreate)
+            .await
+            .unwrap();
+        assert_eq!(current.resource_version, old.resource_version);
+        pool.remove_owner(&old).await.unwrap();
+        assert_eq!(
+            fixture.owner("rt-route-a000").await.unwrap().generation,
+            "generation-2"
+        );
+        assert!(fixture.charged("m1").await.contains("rt-route-a000"));
+    }
+
+    #[tokio::test]
+    async fn retiring_an_orphan_owner_releases_its_capacity() {
+        let fixture = Fixture::new().await;
+        fixture.member("m1", "p1", false).await;
+        fixture.own("rt-route-a000", "sandbox-a", "m1", "p1").await;
+        let pool = fixture.replica("gw-a");
+        pool.retire_generation("sandbox-a", "generation-1")
+            .await
+            .unwrap();
+        assert!(fixture.owner("rt-route-a000").await.is_none());
+        assert!(!fixture.charged("m1").await.contains("rt-route-a000"));
+    }
+
+    #[tokio::test]
+    async fn retiring_a_recovered_assignment_keeps_an_older_orphan_owner() {
+        let fixture = Fixture::new().await;
+        fixture.member("m1", "p1", false).await;
+        fixture.own("rt-route-a000", "sandbox-a", "m1", "p1").await;
+        fixture
+            .publish("rt-route-a000", "sandbox-a", "generation-2")
+            .await;
+        let pool = fixture.replica("gw-a");
+        pool.retire_generation("sandbox-a", "generation-2")
+            .await
+            .unwrap();
+        assert!(fixture.instance("rt-route-a000").await.is_none());
+        assert_eq!(
+            fixture.owner("rt-route-a000").await.unwrap().generation,
+            "generation-1"
+        );
+        assert!(fixture.charged("m1").await.contains("rt-route-a000"));
+    }
+
+    #[tokio::test]
+    async fn external_capacity_refusal_preserves_retry_with_an_existing_owner() {
+        use openshell_supervisor_control::ExternalPlacementError;
+
+        let fixture = Fixture::new().await;
+        fixture.member("m1", "p1", true).await;
+        fixture.member("m2", "p2", false).await;
+        fixture.fill("m2", "p2", 1).await;
+        fixture
+            .sandbox("sandbox-old", "generation-1", SandboxPhase::Ready)
+            .await;
+        fixture
+            .publish("rt-route-old0", "sandbox-old", "generation-1")
+            .await;
+        fixture
+            .own("rt-route-old0", "sandbox-old", "m1", "p1")
+            .await;
+        fixture
+            .sandbox("sandbox-new", "generation-1", SandboxPhase::Ready)
+            .await;
+        let mut pool = fixture.replica("gw-a");
+        Arc::get_mut(&mut pool).unwrap().enable_external_fencing();
+        pool.controller
+            .set_pool_limits(openshell_supervisor_control::PoolLimits::new(1, 2).unwrap());
+        let placement = PoolPlacement(pool.clone());
+        let old = placement
+            .place_external_launch(launch("rt-route-old0", "sandbox-old", "generation-1"))
+            .await;
+        assert!(matches!(old, Err(ExternalPlacementError::Unavailable(_))));
+        let new = placement
+            .place_external_launch(launch("rt-route-new0", "sandbox-new", "generation-1"))
+            .await;
+        assert!(matches!(new, Err(ExternalPlacementError::Capacity)));
+        let retry = placement
+            .place_external_launch(launch("rt-route-new0", "sandbox-new", "generation-1"))
+            .await;
+        assert!(matches!(retry, Err(ExternalPlacementError::Capacity)));
+        assert_eq!(
+            fixture
+                .instance("rt-route-new0")
+                .await
+                .unwrap()
+                .payload
+                .phase,
+            RecordPhase::Refused
+        );
+        assert!(fixture.owner("rt-route-new0").await.is_none());
+        assert!(fixture.owner("rt-route-old0").await.is_some());
+        let full_owner = pool.reload_owner("rt-m2-00000").await;
+        pool.remove_owner(&full_owner).await.unwrap();
+        let retry_after_room = placement
+            .place_external_launch(launch("rt-route-new0", "sandbox-new", "generation-1"))
+            .await;
+        assert!(matches!(
+            retry_after_room,
+            Err(ExternalPlacementError::Capacity)
+        ));
+        assert!(
+            fixture
+                .replica("gw-b")
+                .record_assignment(&assignment("rt-route-new0", "sandbox-new", "generation-1"))
+                .await
+                .is_err()
+        );
+        pool.retire_generation("sandbox-new", "generation-1")
+            .await
+            .unwrap();
+        assert!(fixture.instance("rt-route-new0").await.is_none());
     }
 
     #[tokio::test]
@@ -5363,7 +6827,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn application_endpoints_require_current_acknowledged_owner_and_live_member() {
+    async fn application_endpoints_distinguish_admission_liveness_from_attachment_ownership() {
         let fixture = Fixture::new().await;
         fixture.member("m1", "p1", false).await;
         let route = fixture.fill("m1", "p1", 1).await.remove(0);
@@ -5398,11 +6862,58 @@ mod tests {
             connected_at_ms: now_ms(),
         };
         fixture.write_report(report.clone()).await;
+        let mut authority = crate::persistence::object_view::ObjectView::default();
+        authority
+            .synchronize_named(
+                &fixture.store,
+                &app_endpoint_authority_names(&endpoint.pool_route, endpoint.ownership_epoch),
+                32 * 1024 * 1024,
+            )
+            .await
+            .unwrap();
+        assert_eq!(authority.records.len(), 3);
+        assert!(
+            app_endpoint_attached_from(&authority, &sandbox, &endpoint)
+                .await
+                .unwrap()
+        );
         assert!(
             app_endpoint_current(&fixture.store, &sandbox, &endpoint)
                 .await
                 .unwrap()
         );
+        fixture
+            .write_report(ReportPayload {
+                ready: false,
+                ..report.clone()
+            })
+            .await;
+        assert!(
+            app_endpoint_attached_from(fixture.store.as_ref(), &sandbox, &endpoint)
+                .await
+                .unwrap(),
+            "an existing attachment survives control-session reconnection"
+        );
+        assert!(
+            !app_endpoint_current(&fixture.store, &sandbox, &endpoint)
+                .await
+                .unwrap(),
+            "new admission still needs an accepted control session"
+        );
+        fixture
+            .write_report(ReportPayload {
+                phase: SandboxInstancePhase::Stopping as i32,
+                ready: false,
+                ..report.clone()
+            })
+            .await;
+        assert!(
+            !app_endpoint_attached_from(fixture.store.as_ref(), &sandbox, &endpoint)
+                .await
+                .unwrap(),
+            "an explicit stop still withdraws the attachment"
+        );
+        fixture.write_report(report.clone()).await;
         endpoint.host = "10.0.0.2".into();
         assert!(
             !app_endpoint_current(&fixture.store, &sandbox, &endpoint)
@@ -5416,6 +6927,29 @@ mod tests {
                 .await
                 .unwrap()
         );
+        assert!(
+            app_endpoint_attached_from(fixture.store.as_ref(), &sandbox, &endpoint)
+                .await
+                .unwrap(),
+            "a leaving member retains its attachment until ownership actually changes"
+        );
+        fixture
+            .store
+            .delete(MEMBER_OBJECT_TYPE, &member_object_id("m1"))
+            .await
+            .unwrap();
+        assert!(
+            app_endpoint_attached_from(fixture.store.as_ref(), &sandbox, &endpoint)
+                .await
+                .unwrap(),
+            "a missing control heartbeat does not revoke installed routes"
+        );
+        assert!(
+            !app_endpoint_current(&fixture.store, &sandbox, &endpoint)
+                .await
+                .unwrap(),
+            "new admission still requires a live member"
+        );
         fixture.member("m1", "p1", false).await;
         // Returning to the same host process is still a new ownership term.
         grant_next_term(&fixture, &route, "m1", "p1").await;
@@ -5428,12 +6962,31 @@ mod tests {
                 .await
                 .unwrap()
         );
+        assert!(
+            !app_endpoint_attached_from(fixture.store.as_ref(), &sandbox, &endpoint)
+                .await
+                .unwrap(),
+            "an actual ownership epoch change fences the old installation"
+        );
         endpoint.ownership_epoch = 2;
         assert!(
             !app_endpoint_current(&fixture.store, &sandbox, &endpoint)
                 .await
                 .unwrap(),
             "old acknowledged report cannot authorize the new term"
+        );
+        authority
+            .synchronize_named(
+                &fixture.store,
+                &app_endpoint_authority_names(&endpoint.pool_route, endpoint.ownership_epoch),
+                32 * 1024 * 1024,
+            )
+            .await
+            .unwrap();
+        assert!(
+            !app_endpoint_attached_from(&authority, &sandbox, &endpoint)
+                .await
+                .unwrap()
         );
         fixture
             .write_report(ReportPayload {
@@ -5446,6 +6999,20 @@ mod tests {
                 .await
                 .unwrap()
         );
+        authority
+            .synchronize_named(
+                &fixture.store,
+                &app_endpoint_authority_names(&endpoint.pool_route, endpoint.ownership_epoch),
+                32 * 1024 * 1024,
+            )
+            .await
+            .unwrap();
+        assert_eq!(authority.records.len(), 3);
+        assert!(
+            app_endpoint_attached_from(&authority, &sandbox, &endpoint)
+                .await
+                .unwrap()
+        );
         fixture.member("m1", "p2", false).await;
         assert!(
             !app_endpoint_current(&fixture.store, &sandbox, &endpoint)
@@ -5453,6 +7020,11 @@ mod tests {
                 .unwrap()
         );
         fixture.remove_owner_record(&route).await;
+        assert!(
+            !app_endpoint_attached_from(fixture.store.as_ref(), &sandbox, &endpoint)
+                .await
+                .unwrap()
+        );
         assert!(
             !app_endpoint_current(&fixture.store, &sandbox, &endpoint)
                 .await

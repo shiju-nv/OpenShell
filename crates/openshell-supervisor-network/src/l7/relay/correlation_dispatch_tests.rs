@@ -175,9 +175,18 @@ struct Exchange {
     forwarded: Vec<u8>,
 }
 
+/// Policy generation the fixtures decide under. Two reloads move it past the
+/// initial generation, so a decision that reports a zero default cannot pass.
+const FIXTURE_GENERATION: &str = "2";
+
 fn fixture(data: &str, host: &str, policy_name: &str) -> Fixture {
     let middleware_engine =
         Arc::new(OpaEngine::from_strings(POLICY, data).expect("valid test policy"));
+    for _ in 0..2 {
+        middleware_engine
+            .reload(POLICY, data)
+            .expect("reload test policy");
+    }
     let input = NetworkInput {
         host: host.into(),
         port: 8000,
@@ -369,13 +378,23 @@ fn assert_control_records<'a>(
     exchange.events[..expected.len()].iter().collect()
 }
 
+/// `generation` is the expected `firewall_rule.version`; `None` for a
+/// rejection made before policy evaluation, which must omit it.
 fn assert_policy_record<'a>(
     exchange: &'a TracedOperation<Exchange>,
     engine_type: &str,
     action: &str,
     path: &str,
+    generation: Option<&str>,
 ) -> &'a serde_json::Value {
     let event = assert_control_records(exchange, &[(engine_type, action)], &[], path)[0];
+    assert_eq!(
+        event["firewall_rule"]
+            .get("version")
+            .and_then(|v| v.as_str()),
+        generation,
+        "{event}"
+    );
     assert_eq!(event["unmapped"]["http_event_kind"], "decision");
     assert!(event.get("status").is_none());
     assert!(
@@ -550,6 +569,7 @@ async fn inspected_allow_creates_only_the_stages_that_run() {
             }
         }
         let records = assert_control_records(&evidence, &[("l7", "Allowed")], &[], "/item");
+        assert_eq!(records[0]["firewall_rule"]["version"], FIXTURE_GENERATION);
         assert!(records[0].get("status").is_none());
         assert!(
             records[0]["message"]
@@ -1184,7 +1204,13 @@ async fn production_single_mcp_allow_correlates_record_and_response_receipt() {
             .starts_with(b"POST /mcp HTTP/1.1\r\n")
     );
     assert!(exchange.output.response.starts_with(b"HTTP/1.1 200 OK\r\n"));
-    assert_policy_record(&exchange, "l7-mcp", "Allowed", "/mcp");
+    assert_policy_record(
+        &exchange,
+        "l7-mcp",
+        "Allowed",
+        "/mcp",
+        Some(FIXTURE_GENERATION),
+    );
 }
 
 #[tokio::test]
@@ -1212,7 +1238,8 @@ async fn production_single_mcp_invalid_version_correlates_denial_and_receipt() {
         String::from_utf8_lossy(&exchange.output.response)
             .contains("unsupported_mcp_protocol_version")
     );
-    assert_policy_record(&exchange, "l7-mcp", "Denied", "/mcp");
+    // A protocol version rejection happens before policy evaluation.
+    assert_policy_record(&exchange, "l7-mcp", "Denied", "/mcp", None);
 }
 
 #[tokio::test]
@@ -1236,7 +1263,13 @@ async fn production_single_mcp_policy_deny_correlates_record_and_receipt() {
             .response
             .starts_with(b"HTTP/1.1 403 Forbidden\r\n")
     );
-    let event = assert_policy_record(&exchange, "l7-mcp", "Denied", "/mcp");
+    let event = assert_policy_record(
+        &exchange,
+        "l7-mcp",
+        "Denied",
+        "/mcp",
+        Some(FIXTURE_GENERATION),
+    );
     assert!(
         event["message"]
             .as_str()
@@ -1282,5 +1315,11 @@ network_policies:
             .starts_with(b"POST /graphql HTTP/1.1\r\n")
     );
     assert!(exchange.output.response.starts_with(b"HTTP/1.1 200 OK\r\n"));
-    assert_policy_record(&exchange, "l7-graphql", "Allowed", "/graphql");
+    assert_policy_record(
+        &exchange,
+        "l7-graphql",
+        "Allowed",
+        "/graphql",
+        Some(FIXTURE_GENERATION),
+    );
 }

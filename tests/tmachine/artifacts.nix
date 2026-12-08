@@ -86,24 +86,15 @@ let
   # entry says what it needs. Entries marked "wrapper lane" still run in the
   # wrapper-based Podman lane (`mise run e2e:podman:ci`), so they are covered
   # there until tmachine provides what they need.
-  podmanE2eFollowUpBinaries = [
-    # Needs the caller driver-config settings (`allow_driver_config`,
-    # `enable_bind_mounts`), which the tmachine gateway does not enable. Wrapper
-    # lane.
-    "driver_config_volume"
-    # The next two self-skip without wrapper-owned gateway metadata (restart
-    # and configuration control), so exclude them rather than report false
-    # passes. Wrapper lane.
-    "local_driver_token_restart"
-    "podman_gateway_start"
-    # Needs a prebuilt musl DNS probe in guest artifact mode; tracked in #3009.
-    "transparent_tcp"
-  ];
+  podmanE2eFollowUpBinaries = [ ];
   podmanE2eArchiveFilter =
     let
       excludedBinaries = map (binary: "binary(=${binary})") podmanE2eFollowUpBinaries;
     in
-    "kind(test) and not (${pkgs.lib.concatStringsSep " or " excludedBinaries})";
+    if excludedBinaries == [ ] then
+      "kind(test)"
+    else
+      "kind(test) and not (${pkgs.lib.concatStringsSep " or " excludedBinaries})";
 
   podmanE2eCiTests = pkgs.writeShellApplication {
     name = "generate-podman-e2e-ci-tests";
@@ -274,9 +265,22 @@ rec {
     name = "build-artifacts-test-archives";
     runtimeInputs = [
       podmanE2eArchive
+      pkgs.coreutils
+      pkgs.git
+      rustToolchain
     ];
+    runtimeEnv = toolchainEnv;
     text = ''
       build-podman-e2e-test-archive
+
+      root=$(git rev-parse --show-toplevel)
+      cd "$root"
+      cargo build --locked --target ${muslToolchain.target} \
+        --target-dir "$root/target" \
+        --manifest-path examples/supervisor-middleware-content-guard/Cargo.toml
+      install -D -m 0755 \
+        target/${muslToolchain.target}/debug/supervisor-middleware-content-guard \
+        artifacts/test-fixtures/${muslToolchain.target}/supervisor-middleware-content-guard
     '';
   };
 
@@ -293,10 +297,10 @@ rec {
 
       docker build \
         --platform linux/${dockerArch} \
-        --file e2e/python/Dockerfile.workload \
+        --file e2e/workload/Dockerfile \
         --build-arg "PYTHON_VERSION=$(cat .python-version)" \
         --tag openshell/e2e-python:dev \
-        e2e/python
+        e2e/workload
 
       mkdir -p artifacts/images
       docker save \

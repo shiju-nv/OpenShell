@@ -351,6 +351,11 @@ struct RunArgs {
     )]
     server_sans: Vec<String>,
 
+    /// Authenticate sandbox application requests using configured gateway auth.
+    /// TLS-enabled loopback service URLs use HTTPS when enabled.
+    #[arg(long, env = "OPENSHELL_ENABLE_GATEWAY_SERVICE_AUTH", default_value_t = false, action = ArgAction::Set)]
+    enable_gateway_service_auth: bool,
+
     /// Hostname format for exposed sandbox services: `readable` (default)
     /// keeps `<workspace>--<sandbox>[--<service>]` hostnames; `hashed` mints
     /// opaque one-label hostnames discriminated by the gateway installation
@@ -393,6 +398,10 @@ struct RunArgs {
     /// Allow `RevealSecret` to return workspace secret values to mTLS operators.
     #[arg(long, env = "OPENSHELL_ENABLE_SECRET_REVEAL", default_value_t = false, action = ArgAction::Set)]
     enable_secret_reveal: bool,
+
+    /// Allow `SetSecretRefreshUse` to change workspace secret token endpoints for mTLS operators.
+    #[arg(long, env = "OPENSHELL_ENABLE_SECRET_ENDPOINT_UPDATES", default_value_t = false, action = ArgAction::Set)]
+    enable_secret_endpoint_updates: bool,
 }
 
 pub fn command() -> Command {
@@ -520,15 +529,7 @@ fn prepare_server_config_with_drivers(
         args.disable_tls,
     )
     .map_err(|error| miette::miette!("invalid gateway guest TLS configuration: {error}"))?;
-    // Explicit signing configuration must not depend on an unrelated, partial
-    // local bundle left by a package-managed installation.
-    let explicit_jwt = file
-        .as_ref()
-        .and_then(|file| file.openshell.gateway.gateway_jwt.clone());
-    let gateway_jwt = match explicit_jwt {
-        Some(jwt) => Some(jwt),
-        None => defaults::complete_local_jwt_config()?,
-    };
+    let gateway_jwt = resolve_gateway_jwt(file.as_ref())?;
 
     let config = assemble_server_config(args, matches, file.as_ref(), gateway_jwt)?;
 
@@ -576,6 +577,14 @@ fn prepare_server_config_with_drivers(
         compute_driver,
         legacy_compute_driver_env_seen,
     })
+}
+
+fn resolve_gateway_jwt(
+    file: Option<&ConfigFile>,
+) -> Result<Option<openshell_core::GatewayJwtConfig>> {
+    // An explicit signer takes precedence even when the local package has a partial bundle.
+    file.and_then(|file| file.openshell.gateway.gateway_jwt.clone())
+        .map_or_else(defaults::complete_local_jwt_config, |jwt| Ok(Some(jwt)))
 }
 
 /// Build the gateway's runtime configuration from the effective arguments and
@@ -759,8 +768,13 @@ fn assemble_server_config(
         .with_server_sans(args.server_sans.clone())
         .with_service_hostname_format(args.service_hostname_format.unwrap_or_default())
         .with_service_routing(args.enable_gateway_service_routing)
+        .with_service_auth(args.enable_gateway_service_auth)
         .with_loopback_service_http(args.enable_loopback_service_http)
         .with_websocket_tunnel(args.enable_websocket_tunnel);
+    config.service_routing.service_auth_login_origins = file
+        .as_ref()
+        .and_then(|file| file.openshell.gateway.service_auth_login_origins.clone())
+        .unwrap_or_default();
     config
         .service_routing
         .validate(&config.name)
@@ -769,6 +783,7 @@ fn assemble_server_config(
     config.enable_sandbox_updates = args.enable_sandbox_updates;
     config.workspace_secrets.enabled = args.enable_workspace_secrets;
     config.workspace_secrets.reveal_enabled = args.enable_secret_reveal;
+    config.workspace_secrets.endpoint_updates_enabled = args.enable_secret_endpoint_updates;
 
     config.supervisor_app_listener = file
         .as_ref()
@@ -951,7 +966,20 @@ fn unauthenticated_users_allowed(file: Option<&ConfigFile>) -> bool {
 
 /// Reject an implicit development gateway before starting any listeners or services.
 fn validate_user_auth(config: &openshell_core::Config) -> Result<()> {
+    if config.auth.discovery_grants_file.is_some()
+        && config
+            .tls
+            .as_ref()
+            .and_then(|tls| tls.client_ca_path.as_ref())
+            .is_none()
+    {
+        return Err(miette::miette!(
+            "discovery grants require TLS and a client CA"
+        ));
+    }
+
     if !config.auth.allow_unauthenticated_users
+        && config.auth.discovery_grants_file.is_none()
         && !config.mtls_auth.enabled
         && !config.mtls_auth.operator_enabled
         && config.oidc.is_none()
@@ -977,6 +1005,11 @@ async fn run_from_args(
 ) -> Result<()> {
     let prepared = prepare_server_config_with_drivers(&mut args, &matches, &compute_drivers)?;
     validate_user_auth(&prepared.config)?;
+    crate::auth::discovery::validate_configured(
+        prepared.config.auth.discovery_grants_file.as_deref(),
+    )
+    .await
+    .map_err(|error| miette::miette!("{error}"))?;
 
     openshell_ocsf::register_trace_correlation_extractor(
         openshell_otel::current_ocsf_trace_correlation,
@@ -1152,6 +1185,21 @@ async fn run_from_args(
 
     if prepared.config.service_routing.enabled {
         info!("Gateway-based service routing enabled");
+        if prepared.config.service_routing.enable_gateway_service_auth {
+            info!("Gateway-mediated service authentication enabled");
+            if prepared
+                .config
+                .service_routing
+                .service_auth_login_origins
+                .is_empty()
+            {
+                info!(
+                    "Browser service login disabled: service_auth_login_origins is empty (configure through gateway TOML or Helm gatewayConfig)"
+                );
+            }
+        } else {
+            info!("Gateway-mediated service authentication disabled");
+        }
     }
 
     info!(bind = %prepared.config.bind_address, "Starting OpenShell server");
@@ -1339,8 +1387,10 @@ fn run_effective_config_preflight(
             endpoint_overrides: &endpoint_overrides,
         };
         let mut selected_driver = None;
+        let mut requires_launch_signing = false;
         if let Some(selection) = selection.as_ref() {
-            validate_preflight_isolation_backend(semantic_file, selection.name())?;
+            requires_launch_signing =
+                preflight_uses_isolation_backend(semantic_file, selection.name())?;
             let driver = crate::validate_compute_driver_config(
                 compute_drivers,
                 selection.name(),
@@ -1350,7 +1400,7 @@ fn run_effective_config_preflight(
                 driver_startup,
                 true,
             )?;
-            crate::validate_supervisor_pool_consumer(
+            requires_launch_signing |= crate::requires_external_supervisor_pool(
                 &driver,
                 run.name.trim(),
                 SocketAddr::new(run.bind_address, run.port),
@@ -1390,7 +1440,8 @@ fn run_effective_config_preflight(
                     network_trust_configured: candidate_trust_configured,
                     ..driver_startup
                 };
-                validate_preflight_isolation_backend(&candidate_file, driver_name)?;
+                requires_launch_signing |=
+                    preflight_uses_isolation_backend(&candidate_file, driver_name)?;
                 crate::validate_compute_driver_config(
                     compute_drivers,
                     driver_name,
@@ -1401,6 +1452,11 @@ fn run_effective_config_preflight(
                     true,
                 )?;
             }
+        }
+        if requires_launch_signing && resolve_gateway_jwt(file.as_ref())?.is_none() {
+            return Err(miette::miette!(
+                "the selected compute configuration requires gateway launch signing; configure openshell.gateway.gateway_jwt or the package-managed local signing keys"
+            ));
         }
         Ok(selected_driver)
     })();
@@ -1470,20 +1526,10 @@ async fn preflight_host_tools(
     }
 }
 
-fn validate_preflight_isolation_backend(file: &ConfigFile, driver_name: &str) -> Result<()> {
-    let gateway = &file.openshell.gateway;
-    if file
-        .isolation_backend(driver_name)
-        .map_err(|error| miette::miette!(error))?
-        .is_some()
-        && gateway.gateway_jwt.is_none()
-        && defaults::complete_local_jwt_config()?.is_none()
-    {
-        return Err(miette::miette!(
-            "external isolation backends require gateway launch signing; configure openshell.gateway.gateway_jwt or the package-managed local signing keys"
-        ));
-    }
-    Ok(())
+fn preflight_uses_isolation_backend(file: &ConfigFile, driver_name: &str) -> Result<bool> {
+    file.isolation_backend(driver_name)
+        .map(|backend| backend.is_some())
+        .map_err(|error| miette::miette!(error))
 }
 
 fn validate_preflight_semantics(
@@ -1896,6 +1942,11 @@ fn merge_file_into_args(args: &mut RunArgs, file: &GatewayFileSection, matches: 
     {
         args.enable_gateway_service_routing = enabled;
     }
+    if let Some(enabled) = file.enable_gateway_service_auth
+        && arg_defaulted(matches, "enable_gateway_service_auth")
+    {
+        args.enable_gateway_service_auth = enabled;
+    }
     if let Some(enabled) = file.enable_loopback_service_http
         && arg_defaulted(matches, "enable_loopback_service_http")
     {
@@ -1920,6 +1971,11 @@ fn merge_file_into_args(args: &mut RunArgs, file: &GatewayFileSection, matches: 
         && arg_defaulted(matches, "enable_secret_reveal")
     {
         args.enable_secret_reveal = enabled;
+    }
+    if let Some(enabled) = file.enable_secret_endpoint_updates
+        && arg_defaulted(matches, "enable_secret_endpoint_updates")
+    {
+        args.enable_secret_endpoint_updates = enabled;
     }
     if let Some(mtls_auth) = &file.mtls_auth
         && arg_defaulted(matches, "enable_mtls_auth")
@@ -2301,8 +2357,8 @@ mod tests {
         fn uses_shared_supervision(
             &self,
             _context: crate::ComputeDriverConfigContext<'_>,
-        ) -> openshell_core::Result<bool> {
-            Ok(true)
+        ) -> openshell_core::Result<Option<bool>> {
+            Ok(Some(true))
         }
 
         async fn build(
@@ -3074,21 +3130,38 @@ mod tests {
     }
 
     #[test]
-    fn config_preflight_rejects_supervisor_pool_without_a_shared_supervision_driver() {
-        let config_home = tempfile::tempdir().unwrap();
+    fn config_preflight_requires_a_pool_consumer_or_an_enabled_external_bridge() {
+        let config_home = crate::test_environment::fixture_dir().unwrap();
         let config = config_home.path().join("gateway.toml");
-        std::fs::write(
-            &config,
-            "[openshell]\nversion = 2\n\n[openshell.gateway.supervisor_pool]\nrecovery_timeout_secs = 60\n",
-        )
-        .unwrap();
-        let preflight = |registry: &crate::ComputeDriverRegistry| {
-            let (run, matches) = parse_with_args(&[
-                "openshell-gateway",
-                "--compute-driver",
-                "local",
-                "--disable-tls",
-            ]);
+        let write_config = |opt_in: &str| {
+            let config_text = format!(
+                r#"
+[openshell]
+version = 2
+[openshell.gateway]
+{opt_in}
+[openshell.gateway.supervisor_pool]
+recovery_timeout_secs = 60
+[openshell.drivers.local]
+socket_path = "/run/openshell/test.sock"
+"#
+            );
+            std::fs::write(&config, config_text).unwrap();
+        };
+        write_config("");
+        let preflight = |registry: &crate::ComputeDriverRegistry, tls: bool| {
+            let mut args = vec!["openshell-gateway", "--compute-driver", "local"];
+            if tls {
+                args.extend([
+                    "--tls-cert",
+                    "/configured/tls.crt",
+                    "--tls-key",
+                    "/configured/tls.key",
+                ]);
+            } else {
+                args.push("--disable-tls");
+            }
+            let (run, matches) = parse_with_args(&args);
             super::run_config_preflight_with_drivers(
                 super::ConfigPreflightArgs {
                     path: Some(config.clone()),
@@ -3101,12 +3174,16 @@ mod tests {
         };
 
         Environment::new()
+            .set("OPENSHELL_LOCAL_TLS_DIR", config_home.path())
             .remove("OPENSHELL_GATEWAY_CONFIG")
             .remove("OPENSHELL_COMPUTE_DRIVER")
             .remove("OPENSHELL_DRIVERS")
             .run(|| {
-                preflight(&test_registry("local"))
-                    .expect_err("a pool table without a shared supervision driver must fail");
+                let remote = crate::ComputeDriverRegistry::new();
+                for registry in [&remote, &test_registry("local")] {
+                    preflight(registry, true)
+                        .expect_err("a disabled bridge cannot consume the pool table");
+                }
 
                 let mut registry = crate::ComputeDriverRegistry::new();
                 registry
@@ -3120,7 +3197,19 @@ mod tests {
                         .unwrap(),
                     )
                     .unwrap();
-                preflight(&registry).expect("a shared supervision driver consumes the pool table");
+                preflight(&registry, true)
+                    .expect("a shared supervision driver consumes the pool table");
+
+                write_config("enable_external_shared_supervision = true");
+                preflight(&remote, true).expect_err("the external pool requires a signer");
+                let jwt = config_home.path().join("jwt");
+                std::fs::create_dir(&jwt).unwrap();
+                for filename in ["signing.pem", "public.pem", "kid"] {
+                    std::fs::write(jwt.join(filename), "fixture").unwrap();
+                }
+                preflight(&remote, false).expect_err("shared supervision requires TLS");
+                preflight(&remote, true)
+                    .expect("TLS and package-managed signing allow remote capability negotiation");
 
                 let (run, matches) = parse_with_args(&["openshell-gateway", "--disable-tls"]);
                 super::run_config_preflight_with_drivers(
@@ -4850,6 +4939,79 @@ enabled = false
                     &matches,
                     Some(&file)
                 ));
+            });
+    }
+
+    #[test]
+    fn browser_service_login_origins_load_from_gateway_configuration() {
+        Environment::new().run(|| {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("gateway.toml");
+            std::fs::write(
+                &path,
+                r#"
+[openshell]
+version = 2
+[openshell.gateway]
+service_auth_login_origins = ["https://gateway.example.com:8443"]
+"#,
+            )
+            .unwrap();
+            let (mut args, matches) = parse_with_args(&[
+                "openshell-gateway",
+                "--config",
+                path.to_str().unwrap(),
+                "--db-url",
+                "sqlite::memory:",
+                "--compute-driver",
+                "podman",
+                "--disable-tls",
+            ]);
+            let prepared = super::prepare_server_config(&mut args, &matches).unwrap();
+            assert_eq!(
+                prepared.config.service_routing.service_auth_login_origins,
+                ["https://gateway.example.com:8443"]
+            );
+        });
+    }
+
+    #[test]
+    fn service_auth_is_opt_in_with_explicit_cli_environment_and_file_precedence() {
+        Environment::new()
+            .remove("OPENSHELL_ENABLE_GATEWAY_SERVICE_AUTH")
+            .run(|| {
+                let file = toml::from_str::<ConfigFile>(
+                    "[openshell.gateway]\nenable_gateway_service_auth = true\n",
+                )
+                .unwrap();
+                let (mut args, matches) = parse_with_args(&["openshell-gateway"]);
+                assert!(!args.enable_gateway_service_auth);
+                merge_file_into_args(&mut args, &file.openshell.gateway, &matches);
+                assert!(args.enable_gateway_service_auth);
+                let (mut args, matches) = parse_with_args(&[
+                    "openshell-gateway",
+                    "--enable-gateway-service-auth",
+                    "false",
+                ]);
+                merge_file_into_args(&mut args, &file.openshell.gateway, &matches);
+                assert!(!args.enable_gateway_service_auth);
+            });
+        Environment::new()
+            .set("OPENSHELL_ENABLE_GATEWAY_SERVICE_AUTH", "false")
+            .run(|| {
+                let file = toml::from_str::<ConfigFile>(
+                    "[openshell.gateway]\nenable_gateway_service_auth = true\n",
+                )
+                .unwrap();
+                let (mut args, matches) = parse_with_args(&["openshell-gateway"]);
+                merge_file_into_args(&mut args, &file.openshell.gateway, &matches);
+                assert!(!args.enable_gateway_service_auth);
+                let (args, _) = parse_with_args(&[
+                    "openshell-gateway",
+                    "--enable-gateway-service-auth",
+                    "true",
+                ]);
+                assert!(args.enable_gateway_service_auth);
             });
     }
 

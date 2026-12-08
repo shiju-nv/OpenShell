@@ -1,4 +1,3 @@
-// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
 use std::collections::{BTreeMap, HashMap};
@@ -10,8 +9,7 @@ use openshell_core::proto::compute::v1::shared_supervision_bridge_server::{
     SharedSupervisionBridge, SharedSupervisionBridgeServer,
 };
 use openshell_core::proto::compute::v1::{
-    SharedInstanceSupervisionQuery, SharedInstanceWithdraw, SharedRecoveryBegin,
-    SharedSupervisionDriverMessage,
+    SharedInstanceSupervisionQuery, SharedRecoveryBegin, SharedSupervisionDriverMessage,
 };
 use openshell_isolation_interface::contract::{ProvisioningEvidence, ResolvedWorkloadIdentity};
 use openshell_sandbox_backend::boundary_protocol::{
@@ -19,8 +17,8 @@ use openshell_sandbox_backend::boundary_protocol::{
     generate_sandbox_tls_material,
 };
 use openshell_supervisor_control::{
-    InstancePlacement, PlacementFuture, PlacementRequest, ProxyCaMaterial, SecretPem,
-    SupervisorCredential,
+    InstancePlacement, PlacementFuture, PlacementRequest, ProxyCaMaterial, RecordedInstance,
+    RecordedWithdrawal, SecretPem, SupervisorCredential,
 };
 use tokio::net::UnixListener;
 use tokio_stream::wrappers::UnixListenerStream;
@@ -168,38 +166,114 @@ impl TestLaunch {
 /// The gateway's durable pool records, kept in memory.
 #[derive(Debug, Default)]
 struct InMemoryPlacement {
-    created_at_ms: StdMutex<BTreeMap<String, i64>>,
+    records: StdMutex<BTreeMap<String, RecordedInstance>>,
 }
 
 impl InstancePlacement for InMemoryPlacement {
+    fn retire_generation(
+        &self,
+        sandbox_id: String,
+        generation: String,
+    ) -> PlacementFuture<Vec<(String, String)>> {
+        let mut retired = Vec::new();
+        self.records.lock().unwrap().retain(|route, record| {
+            if record.sandbox_id == sandbox_id && record.generation == generation {
+                retired.push((route.clone(), generation.clone()));
+                false
+            } else {
+                true
+            }
+        });
+        Box::pin(async move { Ok(retired) })
+    }
+    fn prepare_runtime(
+        &self,
+        _: openshell_supervisor_control::PreparationRequest,
+    ) -> PlacementFuture {
+        Box::pin(async { Err("preparation is not supported by this fixture".into()) })
+    }
+
+    fn prepared_runtimes(
+        &self,
+        _: String,
+        _: Vec<String>,
+    ) -> PlacementFuture<Vec<openshell_supervisor_control::PreparedRuntime>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    fn release_preparation(
+        &self,
+        _: openshell_supervisor_control::PreparationRevision,
+    ) -> PlacementFuture<openshell_supervisor_control::PreparationRelease> {
+        Box::pin(async { Err("preparation is not supported by this fixture".into()) })
+    }
+
+    fn retire_preparation(
+        &self,
+        _: openshell_supervisor_control::PreparationRetirement,
+    ) -> PlacementFuture<openshell_supervisor_control::PreparationRelease> {
+        Box::pin(async { Err("preparation is not supported by this fixture".into()) })
+    }
+
+    fn activate_runtime(
+        &self,
+        _: openshell_supervisor_control::ActivationRequest,
+    ) -> PlacementFuture<openshell_supervisor_control::proto::SandboxInstanceAssignment> {
+        Box::pin(async { Err("activation is not supported by this fixture".into()) })
+    }
+
     fn place_launch(&self, request: PlacementRequest) -> PlacementFuture {
-        self.record(request.assignment.route);
+        self.record(request.assignment);
         Box::pin(async { Ok(()) })
     }
 
-    fn recorded(&self) -> PlacementFuture<BTreeMap<String, i64>> {
-        let recorded = self.created_at_ms.lock().unwrap().clone();
+    fn recorded(&self) -> PlacementFuture<BTreeMap<String, RecordedInstance>> {
+        let recorded = self.records.lock().unwrap().clone();
         Box::pin(async move { Ok(recorded) })
+    }
+
+    fn withdraw_recorded(
+        &self,
+        route: String,
+        condition: RecordedWithdrawal,
+    ) -> PlacementFuture<bool> {
+        let mut records = self.records.lock().unwrap();
+        let matches = records.get(&route).is_none_or(|record| match &condition {
+            RecordedWithdrawal::Generation {
+                sandbox_id,
+                generation,
+            } => record.sandbox_id == *sandbox_id && record.generation == *generation,
+            RecordedWithdrawal::Recovery(observed) => record == observed,
+        });
+        if matches {
+            records.remove(&route);
+        }
+        Box::pin(async move { Ok(matches) })
     }
 
     fn record_recovered(
         &self,
         assignment: openshell_supervisor_control::proto::SandboxInstanceAssignment,
     ) -> PlacementFuture {
-        self.record(assignment.route);
+        self.record(assignment);
         Box::pin(async { Ok(()) })
     }
 }
 
 impl InMemoryPlacement {
-    fn record(&self, route: String) {
+    fn record(&self, assignment: openshell_supervisor_control::proto::SandboxInstanceAssignment) {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap();
-        self.created_at_ms
-            .lock()
-            .unwrap()
-            .insert(route, i64::try_from(now.as_millis()).unwrap());
+        self.records.lock().unwrap().insert(
+            assignment.route,
+            RecordedInstance {
+                sandbox_id: assignment.sandbox_id,
+                generation: assignment.generation,
+                writer: uuid::Uuid::new_v4().to_string(),
+                published_at_ms: i64::try_from(now.as_millis()).unwrap(),
+            },
+        );
     }
 }
 
@@ -207,9 +281,8 @@ impl InMemoryPlacement {
 /// before any instance launches.
 fn pooled_supervision() -> SharedSupervision {
     let supervision = SharedSupervision::new();
-    supervision
-        .controller()
-        .install_placement(Arc::new(InMemoryPlacement::default()));
+    let placement = Arc::new(InMemoryPlacement::default());
+    supervision.controller().install_placement(placement);
     supervision
 }
 
@@ -239,7 +312,7 @@ async fn recover(
     for candidate in candidates {
         let mut candidate = candidate.clone();
         candidate.recovery_id = recovery_id;
-        bridge.add_candidate(state, candidate).unwrap();
+        Bridge::add_candidate(state, candidate).await.unwrap();
     }
     bridge
         .complete_recovery(
@@ -315,8 +388,10 @@ async fn launch_assigns_only_the_generation_the_gateway_runs() {
             SharedSupervisionRequest {
                 request_id: 7,
                 operation: Some(shared_supervision_request::Operation::Withdraw(
-                    SharedInstanceWithdraw {
+                    SharedInstanceGeneration {
                         route: launch.route.clone(),
+                        sandbox_id: launch.sandbox_id.clone(),
+                        generation: launch.generation.clone(),
                     },
                 )),
             },
@@ -331,7 +406,85 @@ async fn launch_assigns_only_the_generation_the_gateway_runs() {
 }
 
 #[tokio::test]
-async fn capacity_is_refused_before_anything_is_assigned() {
+async fn a_withdrawal_from_a_superseded_stream_cannot_remove_an_assignment() {
+    let (bridge, supervision, authority) = bridge();
+    let state = Mutex::new(StreamState::default());
+    let old = bridge.begin_stream().await;
+    recover(&old, &state, &[]).await;
+    let launch = TestLaunch::new("sandbox-a");
+    authority.set("sandbox-a", &launch.generation);
+    old.launch(launch.request()).await.unwrap();
+    let current = bridge.begin_stream().await;
+
+    let reply = old
+        .handle(
+            &state,
+            SharedSupervisionRequest {
+                request_id: 1,
+                operation: Some(shared_supervision_request::Operation::Withdraw(
+                    SharedInstanceGeneration {
+                        route: launch.route.clone(),
+                        sandbox_id: launch.sandbox_id.clone(),
+                        generation: launch.generation.clone(),
+                    },
+                )),
+            },
+        )
+        .await;
+    assert!(matches!(
+        reply.result,
+        Some(shared_supervision_reply::Result::Error(error))
+            if error_code(&error) == SharedSupervisionErrorCode::Unavailable
+    ));
+    assert!(supervision.controller().assignment(&launch.route).is_some());
+
+    // A delayed withdrawal on the current stream can still name the previous
+    // generation that owned this route. The live generation keeps its slot.
+    let previous_generation_reply = current
+        .handle(
+            &state,
+            SharedSupervisionRequest {
+                request_id: 2,
+                operation: Some(shared_supervision_request::Operation::Withdraw(
+                    SharedInstanceGeneration {
+                        route: launch.route.clone(),
+                        sandbox_id: launch.sandbox_id.clone(),
+                        generation: "previous-generation".into(),
+                    },
+                )),
+            },
+        )
+        .await;
+    assert!(matches!(
+        previous_generation_reply.result,
+        Some(shared_supervision_reply::Result::Withdrawn(_))
+    ));
+    assert!(supervision.controller().assignment(&launch.route).is_some());
+
+    let reply = current
+        .handle(
+            &state,
+            SharedSupervisionRequest {
+                request_id: 3,
+                operation: Some(shared_supervision_request::Operation::Withdraw(
+                    SharedInstanceGeneration {
+                        route: launch.route.clone(),
+                        sandbox_id: launch.sandbox_id.clone(),
+                        generation: launch.generation.clone(),
+                    },
+                )),
+            },
+        )
+        .await;
+    assert!(matches!(
+        reply.result,
+        Some(shared_supervision_reply::Result::Withdrawn(_))
+    ));
+    assert!(supervision.controller().assignment(&launch.route).is_none());
+}
+
+#[tokio::test]
+async fn local_capacity_after_durable_placement_is_retryable() {
     let (bridge, supervision, authority) = bridge();
     let state = Mutex::new(StreamState::default());
     supervision.set_pool_limits(openshell_supervisor_control::PoolLimits::new(4, 1).unwrap());
@@ -353,8 +506,222 @@ async fn capacity_is_refused_before_anything_is_assigned() {
     let launch = TestLaunch::new("sandbox-over");
     authority.set("sandbox-over", &launch.generation);
     let error = bridge.launch(launch.request()).await.unwrap_err();
-    assert_eq!(error_code(&error), SharedSupervisionErrorCode::Capacity);
+    assert_eq!(error_code(&error), SharedSupervisionErrorCode::Unavailable);
     assert!(supervision.controller().assignment(&launch.route).is_none());
+    assert!(
+        !supervision
+            .controller()
+            .pool_withdrawals()
+            .contains(&launch.route)
+    );
+}
+
+#[tokio::test]
+async fn a_large_stale_inventory_fits_the_gateway_reply() {
+    use prost::Message as _;
+    let (bridge, supervision, _) = bridge();
+    supervision.set_pool_limits(openshell_supervisor_control::PoolLimits::new(1, 1).unwrap());
+    let state = Mutex::new(StreamState::default());
+    let candidates = (0..5000)
+        .map(|index| SharedRecoveryCandidate {
+            recovery_id: 0,
+            route: format!("rt-route-{index:016}"),
+            sandbox_id: format!("sandbox-{index:064}"),
+            generation: "generation-1".into(),
+            launch_material: Vec::new(),
+        })
+        .collect::<Vec<_>>();
+    let result = recover(&bridge, &state, &candidates).await;
+    assert_eq!(result.stale.len(), candidates.len());
+    assert!(result.encoded_len() > MAX_DRIVER_MESSAGE_BYTES);
+    assert!(result.encoded_len() < MAX_GATEWAY_MESSAGE_BYTES);
+}
+
+#[tokio::test]
+async fn recovery_stages_1050_large_bundles_without_retaining_them_in_memory() {
+    let (bridge, supervision, authority) = bridge();
+    let state = Mutex::new(StreamState::default());
+    let recovery_id = bridge.begin_recovery(&state).unwrap();
+    let current = TestLaunch::new("sandbox-current");
+    authority.set("sandbox-current", &current.generation);
+    for index in 0..1050 {
+        let candidate = if index == 0 {
+            let mut candidate = current.candidate(recovery_id);
+            candidate.launch_material.resize(64 * 1024, b' ');
+            candidate
+        } else {
+            SharedRecoveryCandidate {
+                recovery_id,
+                route: format!("rt-route-{index:016}"),
+                sandbox_id: format!("sandbox-{index:016}"),
+                generation: "generation-1".into(),
+                launch_material: vec![42; 64 * 1024],
+            }
+        };
+        Bridge::add_candidate(&state, candidate).await.unwrap();
+    }
+    let weak_spool = {
+        let state = state.lock().unwrap();
+        let pass = state.recoveries.get(&recovery_id).unwrap();
+        assert_eq!(pass.candidates.len(), 1050);
+        assert!(
+            pass.candidates
+                .iter()
+                .all(|candidate| candidate.material.is_some())
+        );
+        Arc::downgrade(pass.spool.as_ref().unwrap())
+    };
+    let result = bridge
+        .complete_recovery(
+            &state,
+            SharedRecoveryComplete {
+                recovery_id,
+                candidate_count: 1050,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(result.stale.len(), 1049);
+    assert!(
+        supervision
+            .controller()
+            .placement()
+            .unwrap()
+            .recorded()
+            .await
+            .unwrap()
+            .contains_key(&current.route)
+    );
+    assert!(
+        weak_spool.upgrade().is_none(),
+        "completed recovery closes its anonymous spool"
+    );
+}
+
+#[tokio::test]
+async fn corrupted_recovery_spool_does_not_publish_any_assignments() {
+    let (bridge, supervision, authority) = bridge();
+    let state = Mutex::new(StreamState::default());
+    let first = TestLaunch::new("sandbox-a");
+    let second = TestLaunch::new("sandbox-b");
+    authority.set("sandbox-a", &first.generation);
+    authority.set("sandbox-b", &second.generation);
+    let recovery_id = bridge.begin_recovery(&state).unwrap();
+    Bridge::add_candidate(&state, first.candidate(recovery_id))
+        .await
+        .unwrap();
+    Bridge::add_candidate(&state, second.candidate(recovery_id))
+        .await
+        .unwrap();
+    let (spool, offset) = {
+        let state = state.lock().unwrap();
+        let pass = state.recoveries.get(&recovery_id).unwrap();
+        (
+            pass.spool.clone().unwrap(),
+            pass.candidates[1].material.unwrap().offset,
+        )
+    };
+    {
+        let mut file = spool.file.lock().unwrap();
+        file.seek(SeekFrom::Start(offset)).unwrap();
+        let mut first = [0];
+        file.read_exact(&mut first).unwrap();
+        first[0] ^= 1;
+        file.seek(SeekFrom::Start(offset)).unwrap();
+        file.write_all(&first).unwrap();
+    }
+    let error = bridge
+        .complete_recovery(
+            &state,
+            SharedRecoveryComplete {
+                recovery_id,
+                candidate_count: 2,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error_code(&error), SharedSupervisionErrorCode::Unavailable);
+    assert!(supervision.controller().assignments().is_empty());
+    assert!(
+        supervision
+            .controller()
+            .placement()
+            .unwrap()
+            .recorded()
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn recovery_accepts_the_full_pool_of_empty_material_records() {
+    let (bridge, supervision, _) = bridge();
+    supervision.set_pool_limits(openshell_supervisor_control::PoolLimits::new(1024, 128).unwrap());
+    let state = Mutex::new(StreamState::default());
+    let recovery_id = bridge.begin_recovery(&state).unwrap();
+    for index in 0..131_072 {
+        Bridge::add_candidate(
+            &state,
+            SharedRecoveryCandidate {
+                recovery_id,
+                route: format!("rt-route-{index:016}"),
+                sandbox_id: format!("sandbox-{index:016}"),
+                generation: "generation-1".into(),
+                launch_material: Vec::new(),
+            },
+        )
+        .await
+        .unwrap();
+    }
+    let result = bridge
+        .complete_recovery(
+            &state,
+            SharedRecoveryComplete {
+                recovery_id,
+                candidate_count: 131_072,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(result.stale.len(), 131_072);
+}
+
+#[tokio::test]
+async fn dropping_an_incomplete_pass_releases_its_spool_and_global_permit() {
+    let (bridge, _, _) = bridge();
+    let mut states = Vec::new();
+    let mut weak_spool = None;
+    for index in 0..MAX_OPEN_RECOVERIES {
+        let state = Mutex::new(StreamState::default());
+        let id = bridge.begin_recovery(&state).unwrap();
+        if index == 0 {
+            let launch = TestLaunch::new("sandbox-a");
+            Bridge::add_candidate(&state, launch.candidate(id))
+                .await
+                .unwrap();
+            weak_spool = Some(Arc::downgrade(
+                state
+                    .lock()
+                    .unwrap()
+                    .recoveries
+                    .get(&id)
+                    .unwrap()
+                    .spool
+                    .as_ref()
+                    .unwrap(),
+            ));
+        }
+        states.push(state);
+    }
+    let next = Mutex::new(StreamState::default());
+    assert_eq!(
+        error_code(&bridge.begin_recovery(&next).unwrap_err()),
+        SharedSupervisionErrorCode::Unavailable
+    );
+    drop(states.remove(0));
+    assert!(weak_spool.unwrap().upgrade().is_none());
+    bridge.begin_recovery(&next).unwrap();
 }
 
 #[tokio::test]
@@ -392,8 +759,8 @@ async fn recovery_runs_only_current_generations_and_never_publishes_an_incomplet
     // A store failure answers unavailable and assigns nothing.
     *authority.unavailable.lock().unwrap() = true;
     let recovery_id = bridge.begin_recovery(&state).unwrap();
-    bridge
-        .add_candidate(&state, current.candidate(recovery_id))
+    Bridge::add_candidate(&state, current.candidate(recovery_id))
+        .await
         .unwrap();
     let error = bridge
         .complete_recovery(
@@ -425,21 +792,36 @@ async fn recovery_runs_only_current_generations_and_never_publishes_an_incomplet
 
     // A usable pass publishes the current generation and reports the stale
     // one for the driver to retire.
+    // The same sandbox and route can name a replacement generation. A driver
+    // needs the retired generation in its reply to leave the replacement alone.
+    let reused_route = SharedRecoveryCandidate {
+        generation: "previous-generation".into(),
+        launch_material: Vec::new(),
+        ..current.candidate(0)
+    };
     let result = recover(
         &bridge,
         &state,
-        &[current.candidate(0), superseded.candidate(0)],
+        &[current.candidate(0), superseded.candidate(0), reused_route],
     )
     .await;
     assert_eq!(result.outcome, i32::from(SharedRecoveryOutcome::Published));
     assert_eq!(
         result.stale,
-        vec![SharedInstanceRef {
-            route: superseded.route.clone(),
-            sandbox_id: superseded.sandbox_id.clone(),
-        }]
+        vec![
+            SharedInstanceGeneration {
+                route: superseded.route.clone(),
+                sandbox_id: superseded.sandbox_id.clone(),
+                generation: superseded.generation.clone(),
+            },
+            SharedInstanceGeneration {
+                route: current.route.clone(),
+                sandbox_id: current.sandbox_id.clone(),
+                generation: "previous-generation".into(),
+            }
+        ]
     );
-    let recorded = placement.created_at_ms.lock().unwrap().clone();
+    let recorded = placement.records.lock().unwrap().clone();
     assert!(recorded.contains_key(&current.route));
     assert!(!recorded.contains_key(&superseded.route));
 }
@@ -832,6 +1214,44 @@ fn gated(launch: &TestLaunch) -> Arc<GatedAuthority> {
 }
 
 #[tokio::test]
+async fn superseded_recovery_releases_its_pass_before_blocked_authority_finishes() {
+    let launch = TestLaunch::new("sandbox-a");
+    let authority = gated(&launch);
+    let supervision = pooled_supervision();
+    let base = Bridge::new(SupervisionFence::new(supervision), authority.clone());
+    let old = base.begin_stream().await;
+    let state = Arc::new(Mutex::new(StreamState::default()));
+    let id = old.begin_recovery(&state).unwrap();
+    Bridge::add_candidate(&state, launch.candidate(id))
+        .await
+        .unwrap();
+    let pending = tokio::spawn({
+        let old = old.clone();
+        let state = state.clone();
+        async move {
+            old.complete_recovery(
+                &state,
+                SharedRecoveryComplete {
+                    recovery_id: id,
+                    candidate_count: 1,
+                },
+            )
+            .await
+        }
+    });
+    authority.entered.notified().await;
+    let current = base.begin_stream().await;
+    let error = tokio::time::timeout(Duration::from_secs(5), pending)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(error_code(&error), SharedSupervisionErrorCode::Unavailable);
+    let next = Mutex::new(StreamState::default());
+    current.begin_recovery(&next).unwrap();
+}
+
+#[tokio::test]
 async fn a_delayed_launch_from_a_superseded_stream_is_refused() {
     let launch = TestLaunch::new("sandbox-a");
     let authority = gated(&launch);
@@ -902,12 +1322,13 @@ async fn a_stop_racing_an_in_flight_launch_leaves_nothing_assigned() {
     // waits for the in-flight launch instead of running before it.
     let retire = tokio::spawn({
         let fence = fence.clone();
-        async move { fence.retire_sandbox("sandbox-a").await }
+        let generation = launch.generation.clone();
+        async move { fence.retire_generation("sandbox-a", &generation).await }
     });
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert!(!retire.is_finished(), "the fence must wait for the launch");
     authority.release.add_permits(1);
     pending.await.unwrap().unwrap();
-    assert_eq!(retire.await.unwrap(), 1);
+    retire.await.unwrap().unwrap();
     assert!(supervision.controller().assignment(&launch.route).is_none());
 }

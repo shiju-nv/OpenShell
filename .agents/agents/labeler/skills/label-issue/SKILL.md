@@ -40,7 +40,7 @@ Choose exactly one area and the topics supported by this rubric from the canonic
 
 Choose the best-supported set despite ordinary uncertainty. Record meaningful alternatives and medium/low confidence in `ambiguity`; use null for high-confidence choices. Ambiguity requires no escalation or extra approval.
 
-Choose legacy replacements contextually from content using the helper's [migration policy](../../bin/policy.py). Documentation work gets its content-derived area and documentation topic. Malformed removals require the prepared allowlist and association plus content evidence. Preserve unrelated labels and human dispositions.
+Choose legacy replacements contextually from content using the helper's [migration policy](../../bin/policy.py). Documentation work gets its content-derived area and the documentation topic only when it falls within that topic’s defined scope. Malformed removals require the prepared allowlist and association plus content evidence. Preserve unrelated labels and human dispositions.
 
 ## Quick reference
 

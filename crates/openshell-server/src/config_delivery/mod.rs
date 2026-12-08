@@ -158,6 +158,7 @@ enum PeerNotifyTarget {
     Sandbox(String),
     /// Scope notification for every peer gateway.
     Peers(FanoutScope),
+    Discovery(Option<String>),
 }
 
 impl ConfigDelivery {
@@ -229,6 +230,21 @@ pub fn publish_sandbox(state: &Arc<ServerState>, sandbox_id: &str) {
     // session that is still connecting.
     if !state.config_delivery.publish_sandbox(sandbox_id) && !state.store.is_single_replica() {
         notify_peer(state, PeerNotifyTarget::Sandbox(sandbox_id.to_string()));
+    }
+}
+
+/// Invalidate local discovery views and coalesce authenticated notifications to
+/// every peer, including peers that own no configuration-push sessions.
+pub fn discovery_changed(state: &Arc<ServerState>, workspace: Option<&str>) {
+    if !state.config.supervisor_app_listener.enabled {
+        return;
+    }
+    state.discovery.invalidate(workspace);
+    if !state.store.is_single_replica() {
+        notify_peer(
+            state,
+            PeerNotifyTarget::Discovery(workspace.map(str::to_string)),
+        );
     }
 }
 
@@ -606,7 +622,23 @@ async fn run_peer_notifies(state: Arc<ServerState>, target: PeerNotifyTarget) {
                     state.config_delivery.publish_sandbox(sandbox_id);
                 }
             }
-            PeerNotifyTarget::Peers(scope) => notify_peers(&state, scope).await,
+            PeerNotifyTarget::Peers(scope) => notify_peers(&state, peer_scope(scope)).await,
+            PeerNotifyTarget::Discovery(workspace) => {
+                // A short coalescing window bounds fanout during bulk reports.
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                notify_peers(
+                    &state,
+                    peer_notify_config_update_request::Scope::Discovery(
+                        openshell_core::proto::WorkspaceSelector {
+                            selection: Some(workspace.as_ref().map_or_else(
+                                || openshell_core::proto::workspace_selector::Selection::AllWorkspaces(openshell_core::proto::AllWorkspaces::default()),
+                                |workspace| openshell_core::proto::workspace_selector::Selection::Workspace(workspace.clone()),
+                            )),
+                        },
+                    ),
+                )
+                .await;
+            }
         }
     }
 }
@@ -681,7 +713,7 @@ fn peer_endpoints(members: Vec<GatewayMember>, local_replica_id: &str) -> Vec<St
         .collect()
 }
 
-async fn notify_peers(state: &Arc<ServerState>, scope: &FanoutScope) {
+async fn notify_peers(state: &Arc<ServerState>, scope: peer_notify_config_update_request::Scope) {
     let members = GatewayMemberIndex::new(Arc::clone(&state.store), MEMBER_TTL);
     let endpoints = match members.live_members().await {
         Ok(members) => peer_endpoints(members, &state.replica_id),
@@ -690,7 +722,6 @@ async fn notify_peers(state: &Arc<ServerState>, scope: &FanoutScope) {
             return;
         }
     };
-    let scope = peer_scope(scope);
     futures::stream::iter(endpoints)
         .for_each_concurrent(PEER_FANOUT_CONCURRENCY, |endpoint| {
             let request = PeerNotifyConfigUpdateRequest {
@@ -768,6 +799,25 @@ pub fn handle_peer_notify_config_update(
         Some(Principal::Peer(_))
     ) {
         return Err(Status::permission_denied("gateway peer principal required"));
+    }
+    if let Some(peer_notify_config_update_request::Scope::Discovery(selector)) =
+        &request.get_ref().scope
+    {
+        use openshell_core::proto::workspace_selector::Selection;
+        let workspace = match selector.selection.as_ref() {
+            Some(Selection::Workspace(workspace)) if !workspace.is_empty() => {
+                Some(workspace.as_str())
+            }
+            Some(Selection::AllWorkspaces(_)) => None,
+            _ => {
+                return Err(Status::invalid_argument(
+                    "discovery workspace scope is required",
+                ));
+            }
+        };
+        // Peer notifications never fan out again. Discovery works in poll mode.
+        state.discovery.invalidate(workspace);
+        return Ok(Response::new(PeerNotifyConfigUpdateResponse::default()));
     }
     if !push_enabled(state) {
         return Err(Status::failed_precondition(

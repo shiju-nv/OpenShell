@@ -12,7 +12,8 @@ use crate::tls::{TlsOptions, grpc_client};
 use miette::{IntoDiagnostic, Result, WrapErr, miette};
 use openshell_core::proto::{
     CreateSecretRequest, DeleteSecretRequest, GetSecretRequest, ListSecretsRequest, Secret,
-    SecretLabels, SecretRefreshUse, UpdateSecretRequest, workspace_selector,
+    SecretLabels, SecretRefreshUse, SetSecretRefreshUseRequest, UpdateSecretRequest,
+    workspace_selector,
 };
 use std::path::Path;
 
@@ -150,6 +151,109 @@ pub async fn secret_update(
         "{} Updated secret {}",
         "✓".green().bold(),
         secret_name(&secret)
+    );
+    Ok(())
+}
+
+pub struct SecretEndpointsInput<'a> {
+    pub name: &'a str,
+    pub add: &'a [String],
+    pub remove: &'a [String],
+    pub clear: bool,
+}
+
+/// Apply `--add`, `--remove`, and `--clear` to the endpoints a secret allows.
+/// `--remove` must name a listed endpoint exactly as `secret get` shows it.
+fn edit_endpoints(current: &[String], input: &SecretEndpointsInput<'_>) -> Result<Vec<String>> {
+    if input.clear {
+        return Ok(Vec::new());
+    }
+    if input.add.is_empty() && input.remove.is_empty() {
+        return Err(miette!(
+            "nothing to update; pass --add, --remove, or --clear"
+        ));
+    }
+    if let Some(missing) = input
+        .remove
+        .iter()
+        .find(|endpoint| !current.contains(endpoint))
+    {
+        return Err(miette!(
+            "secret '{}' does not allow {missing}; allowed endpoints: {}",
+            input.name,
+            if current.is_empty() {
+                "none".to_string()
+            } else {
+                current.join(", ")
+            }
+        ));
+    }
+    let mut endpoints: Vec<String> = current
+        .iter()
+        .filter(|endpoint| !input.remove.contains(endpoint))
+        .cloned()
+        .collect();
+    for endpoint in input.add {
+        if !endpoints.contains(endpoint) {
+            endpoints.push(endpoint.clone());
+        }
+    }
+    Ok(endpoints)
+}
+
+pub async fn secret_update_endpoints(
+    server: &str,
+    input: SecretEndpointsInput<'_>,
+    output: &str,
+    workspace: &str,
+    tls: &TlsOptions,
+) -> Result<()> {
+    let mut client = grpc_client(server, tls).await?;
+    let current = client
+        .get_secret(GetSecretRequest {
+            workspace_scope: Some(workspace_selector(workspace.to_string())),
+            name: input.name.to_string(),
+        })
+        .await
+        .into_diagnostic()?
+        .into_inner()
+        .secret
+        .ok_or_else(|| miette!("secret missing from response"))?;
+    let metadata = current
+        .metadata
+        .as_ref()
+        .ok_or_else(|| miette!("secret metadata missing from response"))?;
+    let allowed_endpoints = edit_endpoints(
+        current
+            .refresh_use
+            .as_ref()
+            .map_or(&[], |refresh_use| refresh_use.allowed_endpoints.as_slice()),
+        &input,
+    )?;
+    // The ID and version from the read above make the gateway reject the edit
+    // if the secret changed or was replaced in between.
+    let secret = client
+        .set_secret_refresh_use(SetSecretRefreshUseRequest {
+            workspace_scope: Some(workspace_selector(workspace.to_string())),
+            name: input.name.to_string(),
+            expected_id: metadata.id.clone(),
+            expected_resource_version: metadata.resource_version,
+            refresh_use: Some(SecretRefreshUse { allowed_endpoints }),
+            request_id: String::new(),
+        })
+        .await
+        .into_diagnostic()?
+        .into_inner()
+        .secret
+        .ok_or_else(|| miette!("secret missing from response"))?;
+    if crate::output::print_output_single(output, &secret, secret_to_json)? {
+        return Ok(());
+    }
+    println!(
+        "{} Updated allowed endpoints for secret {}: {}",
+        "✓".green().bold(),
+        secret_name(&secret),
+        refresh_endpoints(&secret)
     );
     Ok(())
 }
@@ -404,5 +508,62 @@ mod tests {
         };
         assert_eq!(status(&secret), "deleting");
         assert_eq!(secret_to_json(&secret)["status"], "deleting");
+    }
+
+    fn endpoints_input<'a>(
+        add: &'a [String],
+        remove: &'a [String],
+        clear: bool,
+    ) -> SecretEndpointsInput<'a> {
+        SecretEndpointsInput {
+            name: "app-key",
+            add,
+            remove,
+            clear,
+        }
+    }
+
+    #[test]
+    fn endpoint_edits_add_remove_and_clear() {
+        let a = "https://api.example.com/a".to_string();
+        let b = "https://api.example.com/b".to_string();
+        let current = [a.clone()];
+
+        let added = edit_endpoints(
+            &current,
+            &endpoints_input(&[b.clone(), a.clone()], &[], false),
+        )
+        .unwrap();
+        assert_eq!(
+            added,
+            [a.clone(), b.clone()],
+            "adding a listed URL is a no-op"
+        );
+
+        let swapped = edit_endpoints(
+            &current,
+            &endpoints_input(std::slice::from_ref(&b), std::slice::from_ref(&a), false),
+        )
+        .unwrap();
+        assert_eq!(swapped, std::slice::from_ref(&b));
+
+        assert!(
+            edit_endpoints(&current, &endpoints_input(&[], &[], true))
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            edit_endpoints(&current, &endpoints_input(&[], &[], false)).is_err(),
+            "an edit must change something"
+        );
+        let err = edit_endpoints(
+            &current,
+            &endpoints_input(&[], std::slice::from_ref(&b), false),
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("does not allow"),
+            "removing an unlisted URL fails instead of silently doing nothing: {err}"
+        );
     }
 }

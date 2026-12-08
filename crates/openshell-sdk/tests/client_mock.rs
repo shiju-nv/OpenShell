@@ -966,6 +966,13 @@ impl OpenShell for TestOpenShell {
         Err(Status::unimplemented("unused"))
     }
 
+    async fn set_secret_refresh_use(
+        &self,
+        _: tonic::Request<proto::SetSecretRefreshUseRequest>,
+    ) -> Result<Response<proto::SecretResponse>, Status> {
+        Err(Status::unimplemented("unused"))
+    }
+
     async fn inline_provider_refresh_secrets(
         &self,
         _: tonic::Request<proto::InlineProviderRefreshSecretsRequest>,

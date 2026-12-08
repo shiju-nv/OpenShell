@@ -1,7 +1,9 @@
 // SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Driver-backed e2e coverage for the global network-supervisor additional CA.
+//! Kubernetes and VM e2e coverage for the global network-supervisor
+//! additional CA. The trust checks and the Docker and Podman delivery checks
+//! moved to `tests/suites/features/additional-ca` and `tests/suites/drivers`.
 
 use std::io::Write;
 use std::net::TcpListener;
@@ -15,12 +17,7 @@ use serde_json::Value;
 use sha2::Digest as _;
 use tempfile::NamedTempFile;
 
-#[cfg(any(feature = "e2e-docker", feature = "e2e-podman"))]
-use openshell_e2e::harness::container::ContainerEngine;
-
 const ADDITIONAL_CA_MOUNT_PATH: &str = "/etc/openshell/tls/additional/ca-bundle.pem";
-#[cfg(any(feature = "e2e-docker", feature = "e2e-podman"))]
-const GATEWAY_CA_PATH: &str = "/etc/openshell/tls/client/ca.crt";
 const READY_MARKER: &str = "additional-ca-e2e-ready";
 const LIFECYCLE_READY_MARKER: &str = "additional-ca-lifecycle-ready";
 const LIFECYCLE_DURABLE_MARKER: &str = "additional-ca-lifecycle-durable";
@@ -40,8 +37,6 @@ impl Drop for PortForwardGuard {
 
 fn driver() -> Result<&'static str, String> {
     match std::env::var("OPENSHELL_E2E_DRIVER").as_deref() {
-        Ok("docker") => Ok("docker"),
-        Ok("podman") => Ok("podman"),
         Ok("kubernetes") => Ok("kubernetes"),
         Ok("vm") => Ok("vm"),
         Ok(other) => Err(format!("unsupported additional CA e2e driver: {other}")),
@@ -124,149 +119,6 @@ fn run_json(mut command: Command, description: &str) -> Result<Value, String> {
         .map_err(|error| format!("parse {description} JSON: {error}; output={stdout}"))
 }
 
-#[cfg(any(feature = "e2e-docker", feature = "e2e-podman"))]
-fn engine_command(container_engine: &ContainerEngine) -> Command {
-    let mut command = container_engine.command();
-    if container_engine.name() == "podman"
-        && let Ok(socket) = std::env::var("OPENSHELL_PODMAN_SOCKET")
-    {
-        command.arg("--url").arg(format!("unix://{socket}"));
-    }
-    command
-}
-
-#[cfg(any(feature = "e2e-docker", feature = "e2e-podman"))]
-fn inspect_local_container(driver: &str, sandbox_name: &str) -> Result<(), String> {
-    let container_engine = ContainerEngine::from_env().map_err(|error| error.clone())?;
-    // The supervisor container owns the additional CA mount and command. It is
-    // host-networked (or attached to a runtime bridge), so it cannot be
-    // located through e2e network membership; select it by managed labels.
-    // The sandbox namespace label is not used because the Podman driver
-    // labels containers with the gateway-elided request namespace.
-    let output = engine_command(&container_engine)
-        .args([
-            "ps",
-            "-aq",
-            "--filter",
-            "label=openshell.ai/isolation-role=supervisor",
-            "--filter",
-        ])
-        .arg(format!("label=openshell.ai/sandbox-name={sandbox_name}"))
-        .output()
-        .map_err(|error| format!("run {driver} ps: {error}"))?;
-    if !output.status.success() {
-        return Err(format!(
-            "{driver} ps failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        ));
-    }
-    let ids = String::from_utf8_lossy(&output.stdout)
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .map(ToString::to_string)
-        .collect::<Vec<_>>();
-    let [container_id] = ids.as_slice() else {
-        return Err(format!(
-            "expected one {driver} supervisor container for {sandbox_name}, found {ids:?}"
-        ));
-    };
-
-    let mut mounts_command = engine_command(&container_engine);
-    mounts_command.args(["inspect", "--format", "{{json .Mounts}}", container_id]);
-    let mounts = run_json(mounts_command, &format!("{driver} mount inspection"))?;
-    let mounts = mounts.as_array().ok_or("mounts must be an array")?;
-    let destination_mounts = mounts
-        .iter()
-        .filter(|mount| mount["Destination"] == ADDITIONAL_CA_MOUNT_PATH)
-        .collect::<Vec<_>>();
-    if destination_mounts.len() != 1 || destination_mounts[0]["RW"] != false {
-        return Err(format!("unexpected destination CA mounts: {mounts:#?}"));
-    }
-    // Podman bind-mounts the gateway mTLS CA only when user namespaces are
-    // not remapping UIDs; otherwise it is delivered as a container secret
-    // (`openshell-tls-ca-*`), which does not appear in `.Mounts`. Docker never
-    // bind-mounts it: the gateway CA is staged inside the read-only supervisor
-    // state volume as `tls/ca.pem` and the supervisor is pointed at it through
-    // the `OPENSHELL_TLS_CA` environment variable.
-    let gateway_ca_mount = mounts
-        .iter()
-        .find(|mount| mount["Destination"] == GATEWAY_CA_PATH);
-    let gateway_ca_secret = gateway_ca_mount.is_none()
-        && driver == "podman"
-        && podman_gateway_ca_secret(&container_engine, driver, container_id)?;
-    let gateway_ca_staged = gateway_ca_mount.is_none()
-        && driver == "docker"
-        && docker_gateway_ca_staged(&container_engine, container_id, mounts)?;
-    if gateway_ca_mount.is_none() && !gateway_ca_secret && !gateway_ca_staged {
-        return Err("gateway mTLS CA delivery must remain present".to_string());
-    }
-    let gateway_ca_source = gateway_ca_mount.map(|mount| mount["Source"].clone());
-    if let Some(gateway_ca_source) = gateway_ca_source
-        && destination_mounts[0]["Source"] == gateway_ca_source
-    {
-        return Err("destination and gateway CA mounts must be distinct".to_string());
-    }
-
-    let mut command_inspect = engine_command(&container_engine);
-    command_inspect.args(["inspect", "--format", "{{json .Config.Cmd}}", container_id]);
-    let command = run_json(command_inspect, &format!("{driver} command inspection"))?;
-    assert_network_ca_command(command.as_array().ok_or("command must be an array")?)
-}
-
-/// Check whether the supervisor received the gateway mTLS CA as a Podman
-/// container secret (the delivery path used when user namespaces remap UIDs).
-#[cfg(any(feature = "e2e-docker", feature = "e2e-podman"))]
-fn podman_gateway_ca_secret(
-    container_engine: &ContainerEngine,
-    driver: &str,
-    container_id: &str,
-) -> Result<bool, String> {
-    let mut secrets_command = engine_command(container_engine);
-    secrets_command.args([
-        "inspect",
-        "--format",
-        "{{json .Config.Secrets}}",
-        container_id,
-    ]);
-    let secrets = run_json(secrets_command, &format!("{driver} secret inspection"))?;
-    let secrets = secrets
-        .as_array()
-        .ok_or("supervisor secrets must be an array")?;
-    Ok(secrets.iter().any(|secret| {
-        secret["Name"]
-            .as_str()
-            .is_some_and(|name| name.starts_with("openshell-tls-ca-"))
-    }))
-}
-
-/// Check whether the Docker supervisor received the gateway mTLS CA through
-/// its staged delivery path: the read-only supervisor state volume plus the
-/// `OPENSHELL_TLS_CA` environment pointer.
-#[cfg(any(feature = "e2e-docker", feature = "e2e-podman"))]
-fn docker_gateway_ca_staged(
-    container_engine: &ContainerEngine,
-    container_id: &str,
-    mounts: &[Value],
-) -> Result<bool, String> {
-    const SUPERVISOR_STATE_MOUNT_PATH: &str = "/.openshell/supervisor";
-    let supervisor_volume = mounts
-        .iter()
-        .find(|mount| mount["Destination"] == SUPERVISOR_STATE_MOUNT_PATH);
-    if supervisor_volume.is_none_or(|mount| mount["RW"] != false) {
-        return Ok(false);
-    }
-    let mut env_command = engine_command(container_engine);
-    env_command.args(["inspect", "--format", "{{json .Config.Env}}", container_id]);
-    let envs = run_json(env_command, "docker environment inspection")?;
-    let envs = envs
-        .as_array()
-        .ok_or("supervisor environment must be an array")?;
-    Ok(envs
-        .iter()
-        .any(|env| env.as_str() == Some("OPENSHELL_TLS_CA=/.openshell/supervisor/tls/ca.pem")))
-}
-
 fn assert_additional_ca_command(command: &[Value]) -> Result<(), String> {
     let bundle_pairs = command
         .windows(2)
@@ -278,11 +130,6 @@ fn assert_additional_ca_command(command: &[Value]) -> Result<(), String> {
         ));
     }
     Ok(())
-}
-
-#[cfg(any(feature = "e2e-docker", feature = "e2e-podman"))]
-fn assert_network_ca_command(command: &[Value]) -> Result<(), String> {
-    assert_additional_ca_command(command)
 }
 
 fn kubectl_json(args: &[&str]) -> Result<Value, String> {
@@ -681,43 +528,6 @@ async fn assert_kubernetes_invalid_staged_material_fails_closed(
     Ok(())
 }
 
-async fn assert_invalid_staged_material_fails_closed(policy_path: &str) {
-    let startup_error = match SandboxGuard::create(&["--policy", policy_path, "--", "true"]).await {
-        Ok(mut unexpected) => {
-            unexpected.cleanup().await;
-            panic!("a new sandbox accepted invalid staged destination trust");
-        }
-        Err(error) => error,
-    };
-    assert!(
-        startup_error.contains("error phase") || startup_error.contains("failed"),
-        "invalid staged trust did not fail sandbox startup: {startup_error}"
-    );
-    // Miette wraps long CLI diagnostics and prefixes continuation lines with a
-    // box-drawing marker. Normalize that presentation before matching the
-    // driver's stable error text.
-    let normalized_startup_error = startup_error
-        .lines()
-        .map(|line| line.trim().trim_start_matches('│').trim())
-        .collect::<Vec<_>>()
-        .join(" ");
-    assert!(
-        normalized_startup_error.contains("--additional-ca-bundle")
-            || normalized_startup_error.contains("additional destination CA bundle")
-            || normalized_startup_error.contains("invalid staged destination CA bundle")
-            || normalized_startup_error
-                .contains("network additional CA artifact verification failed")
-            || normalized_startup_error
-                .contains("does not match the gateway startup trust generation"),
-        "invalid staged trust lacked stable supervisor additional-CA validation evidence: {startup_error}"
-    );
-    assert!(
-        !startup_error.contains("-----BEGIN CERTIFICATE-----")
-            && !startup_error.contains("-----BEGIN PRIVATE KEY-----"),
-        "invalid staged trust failure disclosed certificate or key material"
-    );
-}
-
 fn remove_additional_ca_section(config: &str) -> Result<String, String> {
     const SECTION: &str = "[openshell.supervisor.network]";
     let mut found = false;
@@ -962,14 +772,10 @@ fn python_fetch_argv(driver: &str, url: &str) -> Vec<String> {
     ]
 }
 
-fn python_binary_for_driver(driver: &str) -> &'static str {
-    match driver {
-        // The container-engine lanes run the Noble fixture image.
-        "docker" | "podman" => "/usr/bin/python3",
-        // The Kubernetes and VM lanes run the uv-based workload image, where
-        // python3 lives under /usr/local/bin and curl is not present.
-        _ => "/usr/local/bin/python3",
-    }
+// The Kubernetes and VM lanes run the uv-based workload image, where python3
+// lives under /usr/local/bin and curl is not present.
+fn python_binary_for_driver(_driver: &str) -> &'static str {
+    "/usr/local/bin/python3"
 }
 
 fn hostname_validation_script(matching_host: &str, port: u16) -> String {
@@ -1064,21 +870,12 @@ async fn additional_ca_trusts_matching_and_public_hosts_and_rejects_mismatch() {
             panic!("VM driver feature missing");
         }
     } else {
-        #[cfg(any(feature = "e2e-docker", feature = "e2e-podman"))]
-        {
-            inspect_local_container(driver, &sandbox.name)
-                .expect("inspect local container delivery");
-            None
-        }
-        #[cfg(not(any(feature = "e2e-docker", feature = "e2e-podman")))]
-        {
-            panic!("local-container driver feature missing");
-        }
+        panic!("unsupported additional CA e2e driver: {driver}");
     };
 
     replace_staged_material(driver, kubernetes_identity.as_deref())
         .expect("replace staged destination trust with invalid material");
-    if driver == "kubernetes" || driver == "vm" {
+    {
         let fetch_argv = python_fetch_argv(driver, &matching_url);
         let fetch_argv = fetch_argv.iter().map(String::as_str).collect::<Vec<_>>();
         let output = sandbox
@@ -1095,7 +892,7 @@ async fn additional_ca_trusts_matching_and_public_hosts_and_rejects_mismatch() {
         assert_kubernetes_invalid_staged_material_fails_closed(&sandbox.name)
             .await
             .expect("stopped Kubernetes sandbox rejects invalid staged trust on start");
-    } else if driver == "vm" {
+    } else {
         let mut retained_snapshot_sandbox = SandboxGuard::create_keep_with_args(
             &["--policy", policy_path],
             &[python_binary_for_driver(driver), "-c", script.as_str()],
@@ -1109,8 +906,6 @@ async fn additional_ca_trusts_matching_and_public_hosts_and_rejects_mismatch() {
                 .contains("matching-host-trusted")
         );
         retained_snapshot_sandbox.cleanup().await;
-    } else {
-        assert_invalid_staged_material_fails_closed(policy_path).await;
     }
 
     // Remove the sandbox whose startup trust and staged material were mutated

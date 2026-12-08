@@ -30,7 +30,10 @@ use tonic::Status;
 pub fn ensure_sandbox_scope(principal: &Principal, claimed_sandbox_id: &str) -> Result<(), Status> {
     match principal {
         Principal::User(_) | Principal::Operator(_) => Ok(()),
-        Principal::Peer(_) | Principal::Supervisor(_) => Err(deny(
+        Principal::Discovery(_)
+        | Principal::Peer(_)
+        | Principal::Supervisor(_)
+        | Principal::SupervisorRegistration(_) => Err(deny(
             principal,
             AuthzDenial::MethodNotPermitted,
             "gateway peer and supervisor principals may not call sandbox-scoped methods",
@@ -88,10 +91,12 @@ pub fn ensure_sandbox_principal_scope(
             ensure_sandbox_scope(principal, claimed_sandbox_id)?;
             Ok(p.clone())
         }
-        Principal::User(_)
+        Principal::Discovery(_)
+        | Principal::User(_)
         | Principal::Operator(_)
         | Principal::Peer(_)
-        | Principal::Supervisor(_) => Err(deny(
+        | Principal::Supervisor(_)
+        | Principal::SupervisorRegistration(_) => Err(deny(
             principal,
             AuthzDenial::MethodNotPermitted,
             "supervisor RPCs require a sandbox principal",
@@ -107,7 +112,15 @@ pub fn ensure_sandbox_principal_scope(
 pub fn require_operator<T>(
     request: &tonic::Request<T>,
 ) -> Result<&super::principal::OperatorPrincipal, Status> {
-    match request.extensions().get::<Principal>() {
+    require_operator_principal(request.extensions().get::<Principal>())
+}
+
+/// [`require_operator`] for a principal already read from the request.
+#[allow(clippy::result_large_err)]
+pub fn require_operator_principal(
+    principal: Option<&Principal>,
+) -> Result<&super::principal::OperatorPrincipal, Status> {
+    match principal {
         Some(Principal::Operator(operator))
             if operator.identity.provider == super::identity::IdentityProvider::Mtls
                 && operator

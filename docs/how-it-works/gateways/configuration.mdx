@@ -144,6 +144,10 @@ variables override TOML values.
 | `sandbox_attach_request_timeout_seconds` | `[openshell.drivers.kubernetes]`: dedicated supervisor startup | `OPENSHELL_ATTACH_REQUEST_TIMEOUT_SECONDS` |
 
 For a 15-minute Kubernetes startup window, set both driver settings to `900`.
+`runtime_bootstrap_grace_seconds` also sets how long the Kubernetes driver
+waits before it reclaims a start abandoned by a failed gateway replica. Until
+then, the workload stays gated, and the driver checks the namespace workload
+fence but defers runtime drift checks.
 On shared supervisor deployments, set `OPENSHELL_ATTACH_REQUEST_TIMEOUT_SECONDS=900`
 directly; the driver setting does not configure shared hosts. Directly launched
 supervisors also accept `--attach-request-timeout-seconds`.
@@ -335,6 +339,8 @@ enable_sandbox_updates = false
 enable_workspace_secrets = false
 # Let mTLS operators read workspace secret values.
 enable_secret_reveal = false
+# Let mTLS operators change the token endpoints a workspace secret may reach.
+enable_secret_endpoint_updates = false
 
 # Connection ceiling for the gateway's database pool. Omit to use the backend
 # default: 10 for Postgres, 5 for on-disk SQLite.
@@ -790,10 +796,17 @@ flag attests that they are retired.
 
 Before rolling back to a release without workspace secrets:
 
-1. Set `enable_workspace_secrets = false`.
+1. Set `enable_workspace_secrets = false` and
+   `enable_secret_endpoint_updates = false`.
 2. For each row of `openshell provider refresh status` with a value in the
-   `MATERIAL_SECRETS` column, run `openshell provider refresh inline-secrets`
-   for that provider and credential key. Retry it if a mint is in progress.
+   `MATERIAL_SECRETS` column, run `openshell provider refresh rotate` for that
+   provider and credential key. Run `openshell provider refresh inline-secrets`
+   for it only after the rotation succeeds: only a successful mint shows that
+   every referenced secret still allows the grant's endpoint, which the older
+   gateway does not check. If the rotation fails and you cannot fix the cause,
+   delete the grant with `openshell provider refresh delete`. Inlining also
+   refuses a grant whose endpoint a referenced secret no longer allows. Retry a
+   command that fails because a mint is in progress.
 3. Run `openshell secret list` in each workspace and find every secret another
    service reads directly through `RevealSecret`. These include all secrets
    whose `REFRESH ENDPOINTS` column shows `reveal-only`, and any
@@ -802,17 +815,19 @@ Before rolling back to a release without workspace secrets:
    Move each value that is still needed to storage the target release
    supports, and confirm its readers no longer use `RevealSecret`.
 4. Delete every workspace secret.
-5. Remove `enable_workspace_secrets` and `enable_secret_reveal` from the gateway
-   configuration, including any Helm `gatewayConfig` values, and remove the
-   `--enable-workspace-secrets` and `--enable-secret-reveal` process flags and
-   their environment variables. Older gateways reject unknown configuration
+5. Remove `enable_workspace_secrets`, `enable_secret_reveal`, and
+   `enable_secret_endpoint_updates` from the gateway configuration, including
+   any Helm `gatewayConfig` values, and remove the
+   `--enable-workspace-secrets`, `--enable-secret-reveal`, and
+   `--enable-secret-endpoint-updates` process flags and their environment
+   variables. Older gateways reject unknown configuration
    keys even when they are set to `false`, so do this before starting the
    older release.
 
 After the downgrade, the older gateway mints copied values without the
 allowed-endpoint and redirect checks. It still sends them only to the token
-endpoint fixed when refresh was configured, but it follows redirects from that
-endpoint.
+endpoint fixed when refresh was configured, which step 2 confirmed is still
+allowed, but it follows redirects from that endpoint.
 
 `[openshell.gateway] enable_secret_reveal` defaults to `false`. When `true`,
 the `RevealSecret` RPC returns secret values to operators authenticated with
@@ -822,6 +837,24 @@ reveal command. Every reveal is audited.
 Enable it only for a control-plane service that performs its own OAuth
 authorization-code exchange. The equivalent flag and environment variable are
 `--enable-secret-reveal true` and `OPENSHELL_ENABLE_SECRET_REVEAL=true`.
+
+`[openshell.gateway] enable_secret_endpoint_updates` defaults to `false`. When
+`true`, operators authenticated with an operator mTLS certificate can replace
+the token endpoints a workspace secret may be sent to with
+`openshell secret update-endpoints`, without reading or re-uploading the value.
+It does not depend on `enable_secret_reveal`. No user identity can call it,
+whatever its roles or scopes, and every attempt is audited. Approving an
+endpoint lets provider refresh send the value there, so enable it only if you
+trust every operator certificate holder as you would for reveal. Removing an
+endpoint rejects new bindings to it, refuses to inline grants that use it, and
+stops the next mint that would call it;
+tokens already issued stay valid until they expire. An edit does not reach
+grants whose references were already copied with
+`openshell provider refresh inline-secrets`: they keep their own copy of the
+value and the endpoints allowed when they were inlined. To revoke one of them,
+delete or reconfigure the grant. The equivalent flag and
+environment variable are `--enable-secret-endpoint-updates true` and
+`OPENSHELL_ENABLE_SECRET_ENDPOINT_UPDATES=true`.
 
 ## Azure PostgreSQL workload identity
 
@@ -905,7 +938,7 @@ On SQLite, writers are serialized regardless of pool size, so a larger ceiling b
 
 ## Shared Supervisor Pool
 
-`[openshell.gateway.supervisor_pool]` tunes the shared supervisor pool used with the Kubernetes driver's `supervisor_topology = "gateway"`. The Helm chart renders this table from `supervisor.*` values and rejects a hand-written one.
+`[openshell.gateway.supervisor_pool]` tunes the shared supervisor pool used by the Kubernetes driver's `supervisor_topology = "gateway"` and external drivers that use the shared-supervision bridge. The Helm chart renders this table from `supervisor.*` values and rejects a hand-written one.
 
 ```toml
 [openshell.gateway.supervisor_pool]
@@ -921,6 +954,8 @@ max_members_per_gateway = 32
 | `max_members_per_gateway` | `32` | `1` or more | `supervisor.pool.maxMembersPerGateway` |
 
 The gateway never places more than `max_instances_per_member` sandboxes on one supervisor and refuses a create when every supervisor is full. The pool runs at most live gateway replicas × `max_members_per_gateway` × `max_instances_per_member` sandboxes, never more than 131,072. Start each supervisor with the same cap through `--pool-max-instances` or `OPENSHELL_SUPERVISOR_POOL_MAX_INSTANCES`; the chart sets it. Values outside the ranges fail at startup.
+
+External compute drivers must also opt in with `enable_external_shared_supervision = true` in `[openshell.gateway]`; it defaults to false. While it is disabled, the gateway withholds the `openshell.compute.shared-supervision` capability and refuses a driver that requires it.
 
 ## OCSF JSONL Output
 
@@ -1772,6 +1807,116 @@ releasing a sandbox Pod. Your cluster CNI must enforce ingress and egress
 `NetworkPolicy` in every sandbox namespace; the Kubernetes API does not verify
 enforcement.
 
+#### Experimental warm capacity
+
+Warm pooling is disabled by default. Set `warm_pool.enabled = true` on every
+gateway replica to use it for Kubernetes in `managed`, `shared` or `operator`
+workspace mode, with dedicated or shared supervisors. It requires gateway TLS and
+JWT signing. Dedicated warm supervisors reserve port 5501 for readiness. Choose a
+different `sandbox_runtime.boundary_port`. No capacity is created until a sandbox template sets both
+`desired_service_level.startup.ready_within` and a positive `max_burst`.
+See [Sandbox Templates](/how-it-works/sandboxes/templates) for the CLI configuration.
+A create from that template claims a ready spare with matching Pod configuration
+and environment, or uses cold creation when none is available. Temporary pool
+discovery failures also allow cold creation after the gateway confirms that no
+warm claim owns the launch. Permission and claim recovery errors still fail the
+request. Creates without a
+template do not consume template pools. `ready_within` is a requested service level,
+not a guaranteed startup deadline.
+
+The following driver settings enable pooling and control operator limits, not
+pool definitions. The example increments the default revision from 1 to 2 for
+first enablement; the size and timing values show their defaults:
+
+```toml
+[openshell.drivers.kubernetes.warm_pool]
+enabled = true
+revision = 2
+max_size = 16
+max_age_secs = 3600
+preparation_timeout_secs = 300
+refill_per_pass = 4
+```
+
+The target count is the template's `max_burst`, capped by `max_size`. Pending and
+deleting spares count against this per-template maximum (1–256).
+Each replica reconciles every pool about every 5 seconds. `refill_per_pass`
+(1–64) limits how many spares one pass creates, resumes or retires per
+template, and how many of those Kubernetes requests run at once. It paces work
+on each replica and does not need a `revision` increase.
+Each gateway replica accepts up to 4096 pending dedicated supervisor registrations
+across templates and workspaces. Supervisors retry with backoff when that limit is
+reached.
+`max_age_secs` accepts 60–86400 seconds; `preparation_timeout_secs` accepts
+30–3600 seconds and must not exceed the maximum age. Increase `revision` when
+enabling or disabling pooling, changing these limits, or changing the effective runtime configuration, including runtime
+images and gateway verification keys. Gateway upgrades can change the default
+OpenShell runtime images, so include a revision increase in those deployments.
+Use a higher revision for rollbacks too; older replicas cannot overwrite a newer
+plan.
+
+A revision increase retains compatible spares and applies the new capacity and
+expiry limits. It replaces unclaimed spares only when their effective workload,
+supervisor, bootstrap, or trust configuration changes. Unused defaults and
+unrelated driver settings do not affect compatibility. For example, changing the
+default workload image does not invalidate a template with an explicit image.
+On OpenShift, increase the revision when a namespace annotation changes the
+UID or GID used by its warm workloads.
+Image references are compared without querying registries. Changing the contents
+behind an unchanged tag does not trigger replacement.
+
+If effective configuration changes without a revision increase, the gateway logs
+`warm provisioning suspended`. That replica stops preparing and selecting
+incompatible spares, while recorded expiry and retirement work continues. Deploy
+a higher revision with consistent settings across replicas to resume provisioning.
+[Gateway metrics](/observability/gateway-metrics#warm-pool-metrics) report
+spare counts, suspended pools, and warm and cold creates.
+
+Deleting a template drains its unclaimed capacity automatically, including after
+a gateway restart. Recreating the same template name creates a distinct pool.
+When moving a shared workspace to another Kubernetes namespace, retain gateway
+access to the previous namespace until its spares drain. For journals created
+before the gateway recorded physical namespaces, drain before moving.
+In operator mode, removing a workspace from the namespace allowlist cancels
+pending warm claims and drains its spares. Keep the gateway's access to the
+namespace until cleanup finishes.
+Set `warm_pool.enabled = false` with a higher `revision` on all gateway replicas to stop claims and drain
+all pools, even if runtime configuration no longer matches. Disabling is recorded
+in the pool journal so another replica cannot refill it. Set `enabled = true` with
+a higher `revision` to re-enable pooling. Claimed sandboxes continue through their
+normal lifecycle. Disabled gateways still check durable launch ownership so retries
+can recover a warm claim reserved by another replica.
+
+Warm pooling supports managed, operator and shared workspaces without additional
+workspace Secret-read permissions. The gateway persists preparation and claim
+records for recovery. Incomplete unclaimed preparations expire and are replaced;
+claims recover their original identity, including when a gateway restarts before
+the Kubernetes resource is bound to the sandbox. Pool draining leaves runtimes
+reserved by an in-progress create alone. If a reserved runtime is lost, that launch
+fails rather than starting a second workload.
+
+The gateway reserves shared-supervisor capacity, or creates a dedicated supervisor
+Pod, before releasing each runtime Pod. A dedicated spare consumes both Pods.
+Readiness requires an authenticated connection to the assigned supervisor;
+a running Pod or released scheduling gate is insufficient. Runtimes that fail
+to connect within the preparation timeout, lose their supervisor, exceed their
+maximum age, or lack a healthy observation for 60 seconds are retired and replaced.
+Shared supervisors report current parked connections; dedicated supervisors use
+the original Pod's startup and readiness probes. Before claim, readiness requires
+both the parked runtime and an accepted gateway registration.
+Gateway replicas share durable creation intents, so a restart or lost API
+response reuses the pending identity.
+
+Dedicated supervisors require gateway TLS and keep a registration stream open
+until claimed. The response supplies the assigned identity and credentials, so
+claims do not wait for Kubernetes Secret projection. The runtime makes no bootstrap
+request to the gateway. Shared supervisors receive claims through their existing
+assignment stream. Drain warm pools before changing supervisor topology.
+
+A claim keeps the existing Pod and supervisor connection. Policy, credentials,
+and the main process are assigned at claim time. A stopped sandbox starts with
+a fresh runtime generation; claimed runtimes never return to the pool.
+
 In managed workspace mode, the Kubernetes driver copies each explicitly named
 `image_pull_secrets` Secret from `namespace` into the managed workspace
 namespace on sandbox creation. Shared and operator modes require the Secret to
@@ -2379,6 +2524,12 @@ Other drivers do not require these VM tools. A VM configuration table alone does
 
 ## Supervisor application listener
 
+Application ingress, service discovery, and installation reports are Experimental.
+The installation-report protocol replaces serving leases; upgrade gateways,
+supervisors, and discovery consumers together. Mixed lease/report versions and
+rollback to lease-based installations are unsupported. JWT and session
+credentials retain their existing validity and authorization requirements.
+
 Enable a separate application TLS listener for declared sandbox HTTP and
 WebSocket services. Application traffic reaches the supervisor directly and uses
 authentication supplied by your application or ingress edge. Gateway service
@@ -2394,10 +2545,20 @@ sandbox connection. [Expose long-running services](/how-it-works/sandboxes/overv
 enabled = true
 port = 9443
 base_url = "https://services.example.com"
+max_connections = 1024
+max_connections_per_sandbox = 64
 
 [openshell.drivers.kubernetes.sandbox_runtime.app_listener]
 tls_secret_name = "openshell-app-tls"
 ```
+
+`max_connections` bounds concurrent accepted TLS connections per supervisor
+listener and defaults to 1024. `max_connections_per_sandbox` bounds connections
+and concurrent backend relays for each sandbox and defaults to 64. Both must be
+positive, and the per-sandbox budget cannot exceed the listener budget. Size
+these budgets with CPU, memory, and socket capacity when increasing shared
+supervisor load. The Helm chart and Kubernetes driver pass them to supervisors.
+An explicit zero is rejected at startup; Helm does not replace it with a default.
 
 `base_url = "https://<domain>"` replaces `domain`. Remove the old key when
 updating an existing app-listener configuration.
@@ -2416,10 +2577,12 @@ The listener defaults to disabled, with port `8443` and no base URL. Port,
 the supervisor runtime and health ports. The common `port` controls both the
 listener and its Kubernetes endpoint.
 
-With the listener enabled, supervisors cap configuration polling delays at five
-seconds so healthy routes retain their 30-second freshness lease. Failed polls
-do not renew the lease; expiry closes affected application connections. Disabling
-the listener preserves the configured polling interval.
+Installed routes remain available while the supervisor owns the sandbox
+attachment. Gateway disconnects and failed configuration polls do not expire
+routes or close their application streams. Explicit route removal, sandbox
+stop/detach, rejected configuration, or an ownership change removes the affected
+routes. During an outage, the supervisor retains its last accepted configuration;
+a revocation it has not received takes effect after reconnection.
 
 If services disappear from discovery after a configuration change, check
 supervisor OCSF events named `App listener service routes rejected` for the
@@ -2465,25 +2628,18 @@ hostnames; older supervisors cannot serve the new hashed routes.
 The discovery API supplies accepted supervisor endpoints. Configure `base_url`
 to publish the application origin; otherwise CLI URLs retain the gateway path.
 
-Enabled supervisors report installed service routes through their authenticated
-gateway sessions. The gateway accepts only current configuration and ownership,
-resolves the supervisor endpoint through the compute driver, and expires
-installation evidence unless renewed. Reports do not establish application
-health or confirm that external ingress is ready. No additional reporting port
-or application credentials are required. Shared Kubernetes discovery selects the
-acknowledged pool owner's Pod IP and app port. The gateway revalidates the
-ownership term and live membership against shared storage. During takeover,
-old installations are withdrawn and the new endpoint appears only after the
-replacement installs the configuration. Application connections may need to
-reconnect; the sandbox workload and public URL remain unchanged.
+Enabled supervisors report installed service routes on change and reconnect, and
+retry until acknowledged. The gateway checks declarations and ownership and
+resolves the endpoint through the compute driver. Acknowledged routes have no
+serving-lease deadline. Reports do not establish application health or external
+ingress readiness, and require no additional reporting port or credentials.
 
-Shared listeners require both current configuration and a gateway-issued serving
-lease of at most fifteen seconds. Lease deadlines include queueing time; keep
-supervisor and gateway clocks synchronized. Loss of serving authority closes
-application streams even if configuration continues renewing. Under a partition,
-allow for pool membership failure detection before the last serving lease expires.
-Storage errors prevent lease renewal. Discovery expiry and serving expiry are
-separate from external ingress readiness.
+Shared Kubernetes discovery selects the acknowledged owner's Pod IP and app port.
+Publication checks the assignment, ownership epoch, runtime identity and ready
+acknowledgement. A missing control heartbeat does not itself remove that location.
+A confirmed ownership transition fences the old attachment at the sandbox
+boundary. Existing application connections may close during takeover, while the
+workload and public URL remain unchanged.
 
 Both discovery RPCs require `supervisor_app_listener.enabled = true`. When the
 listener is disabled, they return `FAILED_PRECONDITION` without collecting routes
@@ -2495,25 +2651,42 @@ one explicit workspace selector, `sandbox:read`, and workspace user access. Each
 response replaces the workspace route view and includes the hostname, supervisor
 TLS endpoint, installation version, and expiry. Preserve the hostname as TLS SNI
 and HTTP authority when routing directly to the endpoint. Remove absent routes
-and expire cached entries even during discovery errors. An API error does not
-mean the workspace has no routes. Watches end after one minute; reconnect and
-relist when they end. Discovery-only machine credentials are separate work.
+from successful replacements. `expires_at` is a refresh hint, not a supervisor
+serving deadline. Consumers choose cache retention during API errors; an error
+does not mean the workspace has no routes. Watches end after one minute; reconnect and
+relist when they end. Use [discovery reader grants](#discovery-reader-grants) for noninteractive route consumers.
 
-Discovery limits apply per gateway process: 1,000 installation records, 4,096
-routes, and 4 MiB per snapshot, with a ten-second collection timeout. Up to four
-collections and 16 unary requests run concurrently. Collections wait for a free
-slot within the ten-second timeout; unary requests are limited
-to four per principal and eight per workspace. Watches are limited to 32 total,
-four per principal, and 16 per workspace. Capacity and size limits return
+Discovery limits apply per gateway process: 4 MiB of installation payloads per
+workspace and 4 MiB per combined snapshot, with a ten-second request deadline.
+Installation and route counts have no fixed ceiling within these size bounds. Up to four
+background index refreshes and 16 unary requests run concurrently. Requests wait
+for a fresh index frame within that deadline; unary requests are limited
+to four per principal and eight per workspace. Watches default to 128 total,
+64 per principal, and 16 per workspace for explicit single-workspace queries. Finite and all-workspace queries use caller/global capacity independently of tenant-local quotas. Capacity and size limits return
 `RESOURCE_EXHAUSTED`; storage failures, configuration changes during collection,
 and timeouts return `UNAVAILABLE`; corrupt
 records return `INTERNAL`. Disabling the app listener returns `FAILED_PRECONDITION`.
 
-Consumers share a one-second collection cache, bounded to 16 workspaces. Cache reuse adds at most one refresh interval to collection freshness;
-cached routes never outlive their advertised expiry. Collections publish the
-latest accepted renewal for an unchanged, revalidated installation; the gateway
-does not create a new lease when serving discovery. Watches recheck bearer
-credentials and workspace access every second and terminate if either is lost.
+Discovery reads a maintained route index that joins declarations with installed
+attachment state without rebuilding policy or provider configuration. Committed
+routing changes invalidate only the affected workspace's view locally and on
+peer gateways. Policy/provider-only configuration pushes do not trigger discovery
+refreshes. Transient storage errors retain synchronized inputs for incremental
+retry, while failed reads still return errors rather than partial snapshots. A
+30-second recovery synchronization handles missed notifications. Refresh hints
+are generated in memory; supervisor serving does not depend on those hints or
+control-plane availability.
+
+Each gateway caches at most 16 workspace indexes. Each index accounts for up to
+`auth.discovery.max_workspace_cache_bytes` (64 MiB by default) across payloads,
+labels, and indexes, including undeployed declarations and referenced supervisor
+authority. Overflow returns `RESOURCE_EXHAUSTED`; increase the budget for larger
+workspaces while allowing memory for concurrent refreshes. Unused workers stop
+after five seconds. Initial hydration continues if a caller times out. Retry
+`UNAVAILABLE` while the index becomes ready; a request waits for invalidations
+known when it started, without waiting for later writes to stop.
+Watches recheck
+bearer credentials and workspace access every second and terminate if either is lost.
 OIDC token revocation follows the configured verifier's semantics; offline JWT
 verification cannot detect issuer-side revocation before token expiry.
 
@@ -2540,3 +2713,126 @@ that a supervisor installed the route or ingress is ready.
 Upgrade the CLI alongside the gateway when enabling `base_url`. Older CLI
 versions can replace the public application port with the gateway connection's
 port.
+
+Gateway-mediated service authentication is independently opt-in:
+
+```toml
+[openshell.gateway]
+enable_gateway_service_auth = true
+```
+
+This setting applies only when `enable_gateway_service_routing` is `true`. Disabling
+gateway service routing also disables the application login endpoint.
+
+The default is `false`, preserving existing service routing. Enable it with
+`--enable-gateway-service-auth true`, `OPENSHELL_ENABLE_GATEWAY_SERVICE_AUTH=true`, or Helm
+`gatewayConfig."openshell.gateway".enable_gateway_service_auth`. Precedence is CLI > environment >
+TOML > default, including explicit `false` values. This setting works with the
+app listener enabled or disabled and with any compute driver supporting gateway
+service forwarding. It uses the gateway's configured authentication and workspace
+access controls. See
+[application request authentication](/how-it-works/gateways/authentication#sandbox-service-requests)
+for browser sessions, application credential passthrough, and revocation.
+Direct app-listener authentication belongs to the ingress provider.
+
+Browser login additionally requires `service_auth_login_origins` in
+`[openshell.gateway]`, for example `["https://gateway.example.com:8443"]`.
+This setting is configured through TOML or Helm `gatewayConfig`, with no CLI or environment equivalent.
+Only exact HTTPS control-plane origins are allowed; wildcards, credentials,
+paths, queries, and fragments are invalid. The default empty list disables
+browser login while preserving bearer and mTLS application access. Helm uses
+`gatewayConfig."openshell.gateway".service_auth_login_origins`.
+
+When service authentication is enabled, TLS gateways advertise HTTPS for gateway service access, including
+on loopback, so clients can present an mTLS identity. The separate plaintext
+loopback service listener cannot accept a client-certificate identity or browser
+sessions; use an explicit gateway bearer credential there.
+
+### Discovery reader grants
+
+Configure an administrator-managed JSON file to authorize noninteractive route
+readers without workspace membership or operator access:
+
+```toml
+[openshell.gateway.auth]
+discovery_grants_file = "/run/discovery/grants.json"
+```
+
+This requires gateway TLS and a configured client CA. Issue each reader a
+client-authentication certificate from that CA with `OU=discovery`. This reserved
+OU always restricts the certificate to discovery, including when the grants file
+is unconfigured, removed, or invalid. It never grants user or operator authority,
+even with an additional `OU=operator`. A missing mapping denies access. Map the exact
+lowercase SHA-256 fingerprint of its DER leaf certificate in the grant file:
+
+```json
+{
+  "readers": [
+    {"certificate_sha256": "<64 lowercase hex digits>", "workspaces": ["team-a", "team-b"]},
+    {"certificate_sha256": "<another certificate fingerprint>", "all_workspaces": true}
+  ]
+}
+```
+
+The gateway validates a configured file at startup, including empty/missing paths
+and JSON/schema errors. A valid empty `readers` list denies all reader identities.
+Failed reloads deny access and emit rate-limited diagnostics with the file path
+and error category or JSON line/column; grant contents are not logged.
+
+Each entry selects either a nonempty workspace set or all workspaces. Only
+`GetServiceRouteSnapshot` and `WatchServiceRoutes` accept this identity. It grants
+no user, application, exec, forwarding, provider, or administrative access.
+Combining a discovery certificate with bearer credentials is rejected.
+
+Upgrade every gateway replica to a version supporting discovery-only certificates
+before provisioning reader identities. Mount the same administrator-controlled
+mapping on every replica. Keep
+it writable only by the administrator and update it atomically. The gateway
+reloads it on requests and watch refreshes. Removing a fingerprint revokes its
+authority on existing connections. Grant-file reads have a two-second deadline;
+watches recheck at one-second refreshes and after bounded collection. Allow up
+to sixteen seconds for collection and a backpressured watch to terminate, plus
+file propagation to each replica in the deployment's revocation bound. Missing or invalid files fail
+closed; consumers choose cache retention during discovery errors.
+Certificates are also checked against their handshake-derived expiry.
+
+For rotation, add the replacement fingerprint, project the new certificate/key
+to the consumer, then remove the old fingerprint. The proxy reloads mounted
+identity and trust files on reconnect. No certificate issuance or renewal is
+performed by the gateway.
+
+Snapshot and watch requests reserve caller/global capacity before workspace
+lookups. Setup and each watch refresh have a ten-second deadline covering
+collection and final reauthorization.
+
+Select one workspace per snapshot or watch:
+
+```json
+{"workspaceScope":{"workspace":"team-a"}}
+```
+
+For a finite grant, open one watch per granted workspace and combine the views.
+Each snapshot replaces only that workspace's routes. Keep each workspace's
+replacement and error state separate. Select the whole platform with `workspaceScope.allWorkspaces`;
+all-workspaces discovery has no fixed workspace-count ceiling. It includes future
+active workspaces and omits terminating ones, with a 4-MiB active-workspace metadata
+budget and the collection deadline. A finite grant cannot request whole-platform
+scope. Ordinary workspace users retain their membership checks.
+
+All-workspace requests use principal/global capacity independently of
+per-workspace tenant quotas. Installation-record limits apply per workspace;
+route and response-size limits also apply to the combined view.
+
+Discovery limits apply per gateway process:
+
+```toml
+[openshell.gateway.auth.discovery]
+max_watches = 128
+max_watches_per_principal = 64
+max_workspace_cache_bytes = 67108864
+```
+
+All three values must be positive. Size the watch budgets for the number of consumer
+replicas multiplied by their workspace subscriptions, allowing for reconnects.
+Identities sharing a certificate share the per-principal budget. Unary snapshot
+requests and per-workspace tenant quotas retain separate admission budgets.

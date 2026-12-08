@@ -30,7 +30,7 @@ differs from the repository's mise environment.
 `OPENSHELL_E2E_APP_TOPOLOGY` accepts `dedicated` (default) or `shared`;
 `OPENSHELL_E2E_APP_DELIVERY` accepts `push` (default) or `poll`;
 `OPENSHELL_E2E_APP_TAKEOVER` accepts `graceful` (default) or `abrupt` for shared
-supervisors. Dedicated runs include gateway-outage expiry. Every run also
+supervisors. Dedicated runs include gateway-outage retention. Every run also
 disables the listener, explicitly enables gateway routing for the fallback
 check, and verifies absent app sockets/TLS mounts/Services and continued gateway
 application ingress. Logs, events, and resource summaries
@@ -89,13 +89,13 @@ container, preventing a graceful leave; it requires access to that Docker engine
 These options deliberately interrupt test resources in the supplied namespace.
 
 For dedicated topology, omit `--takeover`. Add
-`--expire-gateway statefulset/listener-review` (using the actual workload name)
-to scale the isolated gateway to zero, verify route/stream expiry, restore its
+`--outage-gateway statefulset/listener-review` (using the actual workload name)
+to scale the isolated gateway to zero, verify routes and streams survive a 90-second outage, restore its
 original replica count, and check application survival. Repeat with gateway
 `config_delivery_mode` set to `push` and `poll`.
 
 The lower-level runner leaves the Helm release and TLS Secret in place. Use
-`--disabled --gateway-service <service>` instead of takeover/expiry flags to
+`--disabled --gateway-service <service>` instead of takeover/outage flags to
 check an already disabled release. Configuration rejection and the additional
 deployment cleanup scenarios remain in the manual checklist below.
 
@@ -155,8 +155,9 @@ connection survives. Recreate the sandbox and confirm old streams cannot revive.
 Exercise configuration polling and push modes. In push mode, leave configuration
 unchanged for longer than 30 seconds and confirm ingress remains usable while
 the session is healthy. Reject configuration and confirm ingress closes. Stop
-configuration/session refresh and require routes and streams to expire after
-the remaining freshness lease once session loss is detected.
+configuration/session refresh for at least 90 seconds and require existing
+streams and fresh requests to keep working. Resume the gateway and verify
+configuration reconciliation, including an explicit route withdrawal.
 
 Run with listener configuration omitted, explicitly disabled despite complete
 TLS/port options, and explicitly enabled. Disabled deployments have no app port,
@@ -192,15 +193,14 @@ HA harness's node-runtime SIGKILL procedure. A force-delete alone may still allo
 an orderly Leave and does not establish expiry-based recovery. Require unchanged
 workload identity/memory, stable public URLs, replacement endpoint/version, and
 successful HTTP/WebSocket reconnection. Keep another owner's WebSocket open to
-check sibling isolation. A stale installation must disappear even if a consumer
-retains it; shared listeners require an independent serving lease capped at
-fifteen seconds from issuance. Queued challenges cannot restart that deadline.
-Configuration renewal alone cannot extend serving authority.
+check sibling isolation. Confirm that the sandbox boundary fences the previous
+owner's connections when the replacement ownership epoch is confirmed. A gateway
+connection loss alone must not revoke an unchanged attachment or its routes.
 
 Also exercise gateway reconnection, discovery-reader revocation/regrant, route
-withdrawal, and discovery outage. Measure serving and discovery expiry separately;
-include membership failure detection and grant-file projection in the applicable
-bounds. These checks do not establish physical node or network-partition behavior
+withdrawal, and discovery outage. Distinguish consumer refresh hints from
+attachment validity. Include failure detection, actual ownership transitions,
+and grant-file projection in the applicable bounds. These checks do not establish physical node or network-partition behavior
 when run on a single local k3d node. Existing sockets may break during takeover.
 
 Hashed multi-gateway hostnames still require the common hostname integration.

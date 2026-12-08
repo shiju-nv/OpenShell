@@ -120,11 +120,55 @@ pub struct L7EndpointConfig {
 }
 
 /// Result of an L7 policy decision for a single request.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct L7Decision {
     pub allowed: bool,
     pub reason: String,
-    pub matched_rule: Option<String>,
+    /// Sorted policies that decided the request: those that allowed it, or
+    /// those whose deny rules matched. Empty when no policy decided it.
+    pub matched_policies: Vec<String>,
+}
+
+impl L7Decision {
+    #[must_use]
+    pub fn allow(matched_policies: Vec<String>) -> Self {
+        Self {
+            allowed: true,
+            reason: String::new(),
+            matched_policies: sorted(matched_policies),
+        }
+    }
+
+    #[must_use]
+    pub fn deny(reason: impl Into<String>, matched_policies: Vec<String>) -> Self {
+        Self {
+            allowed: false,
+            reason: reason.into(),
+            matched_policies: sorted(matched_policies),
+        }
+    }
+
+    /// The policy to record as the request's rule: the sole deciding policy,
+    /// or `-` when none or several decided it.
+    #[must_use]
+    pub fn rule_name(&self) -> &str {
+        match self.matched_policies.as_slice() {
+            [policy] => policy,
+            _ => "-",
+        }
+    }
+
+    /// Adds the policies that decided another part of the same request.
+    pub fn merge_policies(&mut self, other: Self) {
+        self.matched_policies.extend(other.matched_policies);
+        self.matched_policies = sorted(std::mem::take(&mut self.matched_policies));
+    }
+}
+
+fn sorted(mut policies: Vec<String>) -> Vec<String> {
+    policies.sort_unstable();
+    policies.dedup();
+    policies
 }
 
 /// Parsed L7 request metadata used for policy evaluation and logging.

@@ -464,6 +464,13 @@ impl OpenShell for TestOpenShell {
         Err(Status::unimplemented("not implemented in test"))
     }
 
+    async fn set_secret_refresh_use(
+        &self,
+        _request: tonic::Request<openshell_core::proto::SetSecretRefreshUseRequest>,
+    ) -> Result<Response<openshell_core::proto::SecretResponse>, Status> {
+        Err(Status::unimplemented("not implemented in test"))
+    }
+
     async fn inline_provider_refresh_secrets(
         &self,
         _request: tonic::Request<openshell_core::proto::InlineProviderRefreshSecretsRequest>,

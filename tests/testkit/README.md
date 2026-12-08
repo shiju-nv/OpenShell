@@ -71,7 +71,9 @@ fails. A killed test process skips cleanup, so names are unique to the run.
   long-running sandbox is `.command(["sleep", "infinity"])`.
   `cx.python_sandbox(suffix, policy)` builds one from
   `testkit::python_image()` with `policy`, for tests that run Python clients
-  in it. The returned
+  in it. `named(name)` overrides the generated name, and `keep()` leaves the
+  sandbox for a later test, such as a continuity `verify`, that adopts it.
+  The returned
   `Sandbox` can wait for ready or finished, stop, start, exec or
   `poll_exec` until the output matches, read its config and draft policy, set
   a setting, read `sandbox get` JSON with `get_json()`, read its policy
@@ -96,12 +98,14 @@ fails. A killed test process skips cleanup, so names are unique to the run.
 - `cx.expect_compute_driver(name)` to fail unless the gateway runs only that
   compute driver. Driver suites call it first. `cx.compute_driver()` returns
   the driver's name, for setup that depends on it, such as a driver config.
+  `cx.gateway_info()` returns the whole gateway info, such as the resource
+  capabilities the driver reports.
 - `testkit::base_image()` for the image to create sandboxes from or build on:
   `OPENSHELL_TEST_BASE_IMAGE`, or OpenShell's default sandbox image.
 - `testkit::python_image()` for sandboxes that run `python3`, curl, git, or
   openssl: `OPENSHELL_TEST_PYTHON_IMAGE`, or `openshell/e2e-python:dev`
-  (`e2e/python/Dockerfile.workload`). The tmachine installers load it into
-  every environment; `mise run e2e:workload:build` builds it locally. An
+  (`e2e/workload/Dockerfile`). The tmachine installers load it into
+  every environment; `mise run e2e:python-image:build` builds it locally. An
   override image must run `python3` from one of `testkit::PYTHON_BINARIES`.
 - `cx.cli([...])` to run the installed CLI against the same gateway, with
   the same `success()`, `failure()` and `expect_stdout()` as exec output,
@@ -188,7 +192,9 @@ A script only one test uses can stay beside that test, as a `const` or an
 `include_str!`. Move it to `tests/support/sandbox-clients/scripts/`, with a
 constant in its `scripts` module, once a second test or suite needs it, so no
 suite reads another workspace's files. If its result has a fixed shape, add a
-typed probe there too, like `connect` and `http`. `sandbox-clients` holds
+typed probe there too, like `connect` and `http`, and run it through
+`Python`, so a test can run it under another interpreter, such as a copy of
+`python3` a policy names. `sandbox-clients` holds
 network clients; put file-system or system-call probes in a sibling crate.
 
 ## Running against a gateway
@@ -309,8 +315,9 @@ the first directory under the last `suites` directory in the crate's path:
 
 ### Unsupported tests
 
-When a conformance, features or drivers test can't pass in one CI environment,
-keep it in the row and skip it there instead of using `#[ignore]` everywhere:
+When a conformance, continuity, features or drivers test can't pass in one CI
+environment, keep it in the row and skip it there instead of using `#[ignore]`
+everywhere:
 
 1. File an issue for the bug.
 2. Add the test, issue URL and affected environments to the shared
@@ -328,7 +335,7 @@ entries separated by commas or whitespace:
 export OPENSHELL_TEST_UNSUPPORTED="cdi::read_only_file=https://github.com/ai-openshell/openshell/issues/1234"
 ```
 
-`<test>` is the crate name (`conformance` for conformance, the `[[test]]` target
+`<test>` is the crate name (`conformance` or `continuity`, the `[[test]]` target
 name for features and drivers, with `_` for `-`), then `::` and the name listed
 by nextest. Features and drivers integration targets need a unique `[[test]]`
 name, `harness = false`, and a `main` that returns `testkit::main()`.

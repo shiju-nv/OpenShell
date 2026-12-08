@@ -203,14 +203,9 @@ jobs:
         with:
           prepare-shell: "true"
           cachix-auth-token: ${{ secrets.CACHIX_AUTH_TOKEN }}
-      - uses: ./.github/actions/setup-rust
-        with:
-          cache-key: binaries-v2-openshell-conformance-${{ matrix.triple }}
-          save-cache: ${{ github.ref == 'refs/heads/main' }}
       - name: Build openshell-conformance
         shell: nix develop -c bash -euo pipefail {0}
         env:
-          # Build into the root target directory, which setup-rust caches.
           CARGO_TARGET_DIR: ${{ github.workspace }}/target
           TRIPLE: ${{ matrix.triple }}
         run: |
@@ -269,7 +264,7 @@ jobs:
           set -euo pipefail
           # Retry dependency preparation, then build once.
           nix build --no-link .#openshell-test-runner || nix build --no-link .#openshell-test-runner
-          for family in features drivers/podman; do
+          for family in features drivers/docker drivers/podman; do
             nix run .#openshell-test-runner -- build \
               --family "$family" --out "artifacts/e2e-bundles/${family//\//-}"
           done
@@ -277,6 +272,12 @@ jobs:
         with:
           name: openshell-e2e-bundle-features-x86_64-unknown-linux-musl
           path: artifacts/e2e-bundles/features
+          retention-days: 5
+          if-no-files-found: error
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: openshell-e2e-bundle-drivers-docker-x86_64-unknown-linux-musl
+          path: artifacts/e2e-bundles/drivers-docker
           retention-days: 5
           if-no-files-found: error
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
@@ -566,22 +567,6 @@ jobs:
       suite-matrix: >-
         [{"suite":"ci","runner":"ubuntu-26.04","podman_major":"5","podman_package_version":"5.7.0+ds2-3build1","conmon_package_version":"2.1.13+ds1-2","cmd":"mise run --no-deps --skip-deps e2e:podman:ci"}]
 
-  podman-additional-ca-e2e:
-    needs: [pr_metadata, build-binaries-linux, build-conformance, build-images]
-    if: needs.pr_metadata.outputs.should_run == 'true' && needs.pr_metadata.outputs.run_core_e2e == 'true'
-    permissions:
-      actions: read
-      contents: read
-      packages: read
-    uses: ./.github/workflows/e2e-podman-test.yml
-    with:
-      checkout-ref: ${{ needs.pr_metadata.outputs.sha }}
-      prebuilt-conformance: true
-      image-tag: ${{ needs.pr_metadata.outputs.sha }}
-      external-driver-binary: openshell-driver-podman
-      suite-matrix: >-
-        [{"suite":"additional-ca","runner":"ubuntu-26.04","podman_major":"5","podman_package_version":"5.7.0+ds2-3build1","conmon_package_version":"2.1.13+ds1-2","cmd":"OPENSHELL_E2E_PODMAN_TEST=additional_ca mise run --no-deps --skip-deps e2e:podman"}]
-
   vm-e2e:
     needs: [pr_metadata, build-binaries-linux, build-conformance, build-vm-driver-linux]
     if: needs.pr_metadata.outputs.should_run == 'true' && needs.pr_metadata.outputs.run_core_e2e == 'true'
@@ -775,7 +760,7 @@ jobs:
       e2e-task: e2e:kubernetes:tracing
 
   kubernetes-ha-e2e:
-    needs: [pr_metadata, build-binaries-linux, build-conformance, build-images]
+    needs: [pr_metadata, build-binaries-linux, build-images]
     if: needs.pr_metadata.outputs.should_run == 'true' && needs.pr_metadata.outputs.run_kubernetes_ha_e2e == 'true'
     permissions:
       actions: read
@@ -784,9 +769,10 @@ jobs:
     uses: ./.github/workflows/e2e-kubernetes-test.yml
     with:
       checkout-ref: ${{ needs.pr_metadata.outputs.sha }}
-      prebuilt-conformance: true
       image-tag: ${{ needs.pr_metadata.outputs.sha }}
       job-name: Kubernetes HA E2E (Rust smoke)
+      # The ubuntu-k3s/k3s-ha suite row runs conformance on an HA gateway.
+      conformance: false
       extra-helm-values: deploy/helm/openshell/ci/values-high-availability.yaml
       external-postgres-secret: openshell-ha-pg
       test-name: kubernetes_ha_rebalancing
@@ -820,7 +806,6 @@ jobs:
       - podman-e2e-integration
       - docker-e2e
       - podman-e2e
-      - podman-additional-ca-e2e
       - vm-e2e
       - vm-additional-ca-e2e
       - podman-external-driver-e2e

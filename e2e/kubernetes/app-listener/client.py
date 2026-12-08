@@ -154,7 +154,37 @@ def main():
         headers = {k.lower(): v for k, v in body["headers"].items()}
         assert headers["authorization"] == "Bearer application-test-token"
         print("PASS explicitly configured bearer passthrough")
-    elif mode in ("withdraw", "takeover", "expire"):
+    elif mode == "outage":
+        status, baseline = request(ip, port, hostname)
+        assert status == 200
+        with (
+            websocket(ip, port, hostname) as first,
+            websocket(*sys.argv[5:8]) as second,
+        ):
+            echo(first)
+            echo(second)
+            print(
+                "READY: application streams established before gateway outage",
+                flush=True,
+            )
+            deadline = time.monotonic() + 90
+            iteration = 0
+            while time.monotonic() < deadline:
+                echo(first)
+                echo(second)
+                if iteration % 5 == 0:
+                    status, body = request(ip, port, hostname)
+                    assert (
+                        status == 200
+                        and body["boot"] == baseline["boot"]
+                        and body["pid"] == baseline["pid"]
+                    )
+                iteration += 1
+                time.sleep(1)
+            print(
+                "PASS existing streams and fresh HTTP requests survive gateway outage"
+            )
+    elif mode in ("withdraw", "takeover"):
         with (
             websocket(ip, port, hostname) as affected,
             websocket(*sys.argv[5:8]) as unaffected,
@@ -164,18 +194,10 @@ def main():
             time.sleep(35)
             echo(affected)
             echo(unaffected)
-            print(
-                "READY: quiet WebSockets survived beyond freshness window", flush=True
-            )
+            print("READY: quiet WebSockets remain active before withdrawal", flush=True)
             closed(affected)
-            if mode != "expire":
-                echo(unaffected)
-            else:
-                closed(unaffected)
-            print(
-                "PASS affected streams closed"
-                + ("; unrelated stream survived" if mode != "expire" else "")
-            )
+            echo(unaffected)
+            print("PASS affected streams closed; unrelated stream survived")
     else:
         raise ValueError(mode)
 

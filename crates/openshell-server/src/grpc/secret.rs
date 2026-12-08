@@ -14,7 +14,8 @@ use openshell_core::proto::datamodel::v1::{CredentialHandle, ObjectMeta};
 use openshell_core::proto::{
     CreateSecretRequest, DeleteSecretRequest, DeleteSecretResponse, DeletionOutcome,
     GetSecretRequest, ListSecretsRequest, ListSecretsResponse, RevealSecretRequest,
-    RevealSecretResponse, Secret, SecretRefreshUse, SecretResponse, UpdateSecretRequest,
+    RevealSecretResponse, Secret, SecretRefreshUse, SecretResponse, SetSecretRefreshUseRequest,
+    UpdateSecretRequest,
 };
 use openshell_core::{GetResourceVersion, ObjectId, ObjectLabels, ObjectName, ObjectWorkspace};
 use openshell_credential_issuer::endpoint::normalize_token_endpoint;
@@ -159,6 +160,11 @@ fn normalize_allowed_endpoints(endpoints: &[String]) -> Result<Vec<String>, Stat
             "refresh_use.allowed_endpoints must name at least one token endpoint; omit refresh_use for a reveal-only secret",
         ));
     }
+    normalize_endpoint_list(endpoints)
+}
+
+/// Normalize, deduplicate, and sort endpoints, accepting an empty list.
+fn normalize_endpoint_list(endpoints: &[String]) -> Result<Vec<String>, Status> {
     if endpoints.len() > MAX_ALLOWED_ENDPOINTS {
         return Err(Status::invalid_argument(format!(
             "allowed_endpoints exceeds maximum entries ({} > {MAX_ALLOWED_ENDPOINTS})",
@@ -831,6 +837,123 @@ pub(super) async fn handle_reveal_secret(
     }))
 }
 
+pub(super) async fn handle_set_secret_refresh_use(
+    state: &Arc<ServerState>,
+    request: Request<SetSecretRefreshUseRequest>,
+) -> Result<Response<SecretResponse>, Status> {
+    // Approving an endpoint can disclose the value to it, so this has the same
+    // gate as reveal: check the caller before anything else, so other callers
+    // cannot learn whether endpoint updates are enabled.
+    crate::auth::guard::require_operator(&request)?;
+    let principal = super::extract_principal(&request)?;
+    let req = request.into_inner();
+    let workspace = authorized_workspace(
+        state,
+        &principal,
+        req.workspace_scope.as_ref(),
+        MinWorkspaceRole::Admin,
+    )
+    .await?
+    .name;
+    if !state.config.workspace_secrets.endpoint_updates_enabled {
+        return Err(Status::failed_precondition(
+            "secret endpoint updates are not enabled; set enable_secret_endpoint_updates",
+        ));
+    }
+    if req.name.is_empty() {
+        return Err(Status::invalid_argument("name is required"));
+    }
+    if req.expected_id.is_empty() {
+        return Err(Status::invalid_argument(
+            "expected_id is required; read it from GetSecret",
+        ));
+    }
+    if req.expected_resource_version == 0 {
+        return Err(Status::invalid_argument(
+            "expected_resource_version is required; read it from GetSecret",
+        ));
+    }
+    let Some(refresh_use) = req.refresh_use.as_ref() else {
+        return Err(Status::invalid_argument(
+            "refresh_use is required; send an empty refresh_use to clear the allowed endpoints",
+        ));
+    };
+    let allowed_endpoints = normalize_endpoint_list(&refresh_use.allowed_endpoints)?;
+    let refresh_use =
+        (!allowed_endpoints.is_empty()).then_some(StoredSecretRefreshUse { allowed_endpoints });
+
+    // Binding a secret to a provider holds this lock too, so a binding sees
+    // either the old list or the new one.
+    let _mutation_guard = state
+        .compute
+        .mutation_guard(MutationScope::Workspace(&workspace))
+        .await
+        .map_err(|err| super::persistence_error_to_status(err, "acquire secret mutation lock"))?;
+    let current = state
+        .store
+        .get_message_by_name::<StoredWorkspaceSecret>(&workspace, &req.name)
+        .await
+        .map_err(|e| Status::internal(format!("fetch secret failed: {e}")))?
+        .filter(|stored| !is_pending_create(stored))
+        .ok_or_else(|| Status::not_found("secret not found"))?;
+    if is_tombstoned(&current) {
+        return Err(Status::failed_precondition(format!(
+            "secret '{}' is being deleted",
+            req.name
+        )));
+    }
+    if current.object_id() != req.expected_id {
+        return Err(Status::failed_precondition(format!(
+            "secret '{}' has ID {}, not {}; it was replaced, so review it again",
+            req.name,
+            current.object_id(),
+            req.expected_id
+        )));
+    }
+    let current_version = current.get_resource_version();
+    if current_version != req.expected_resource_version {
+        return Err(Status::failed_precondition(format!(
+            "secret resource version is {current_version}, not {}",
+            req.expected_resource_version
+        )));
+    }
+    if current.refresh_use == refresh_use {
+        return Ok(Response::new(SecretResponse {
+            secret: Some(public_secret(&current)),
+        }));
+    }
+
+    // Only the endpoint list changes. The value and its handle are untouched,
+    // and credential storage is never read.
+    let mut updated = current;
+    updated.refresh_use = refresh_use;
+    let labels = labels_json(&updated)?;
+    let write = state
+        .store
+        .put_if(
+            StoredWorkspaceSecret::object_type(),
+            updated.object_id(),
+            updated.object_name(),
+            &workspace,
+            &updated.encode_to_vec(),
+            labels.as_deref(),
+            WriteCondition::MatchResourceVersion(current_version),
+        )
+        .await
+        .map_err(|err| match err {
+            PersistenceError::Conflict { .. } => {
+                Status::aborted("secret was concurrently modified; review it again")
+            }
+            err => Status::internal(format!("persist secret failed: {err}")),
+        })?;
+    if let Some(metadata) = updated.metadata.as_mut() {
+        metadata.resource_version = write.resource_version;
+    }
+    Ok(Response::new(SecretResponse {
+        secret: Some(public_secret(&updated)),
+    }))
+}
+
 /// Live refresh configurations in a workspace that reference a secret, named
 /// `provider/credential_key`. A malformed binding annotation counts as a
 /// reference so deletion fails closed.
@@ -1066,6 +1189,7 @@ mod tests {
     use tonic::Code;
 
     type Mutate = fn(&mut CreateSecretRequest);
+    type MutateEndpoints = fn(&mut SetSecretRefreshUseRequest);
 
     async fn enabled_state() -> Arc<ServerState> {
         let mut state = test_server_state().await;
@@ -1579,6 +1703,227 @@ mod tests {
         // Recreating the name finishes the earlier deletion first.
         let recreated = create(&state, "acme", "fresh").await;
         assert!(recreated.metadata.unwrap().deletion_time.is_none());
+    }
+
+    async fn endpoint_state(updates_enabled: bool) -> Arc<ServerState> {
+        let mut state = enabled_state().await;
+        create(&state, "acme", "the-value").await;
+        let config = &mut Arc::get_mut(&mut state)
+            .expect("test state is not shared yet")
+            .config;
+        config.workspace_secrets.endpoint_updates_enabled = updates_enabled;
+        config.oidc = Some(oidc_config("scope"));
+        state
+    }
+
+    /// A request that targets `acme` as it is stored now.
+    async fn set_endpoints_request(
+        state: &Arc<ServerState>,
+        endpoints: &[&str],
+    ) -> SetSecretRefreshUseRequest {
+        let current = stored(state, "acme").await.expect("secret exists");
+        SetSecretRefreshUseRequest {
+            workspace_scope: Some(workspace_selector("default".to_string())),
+            name: "acme".to_string(),
+            expected_id: current.object_id().to_string(),
+            expected_resource_version: current.get_resource_version(),
+            refresh_use: Some(SecretRefreshUse {
+                allowed_endpoints: endpoints.iter().map(ToString::to_string).collect(),
+            }),
+            request_id: String::new(),
+        }
+    }
+
+    async fn set_endpoints(
+        state: &Arc<ServerState>,
+        principal: Principal,
+        request: SetSecretRefreshUseRequest,
+    ) -> Result<Secret, Status> {
+        let mut request = Request::new(request);
+        request.extensions_mut().insert(principal);
+        handle_set_secret_refresh_use(state, request)
+            .await
+            .map(|response| response.into_inner().secret.expect("secret"))
+    }
+
+    #[tokio::test]
+    async fn endpoint_updates_are_disabled_by_default() {
+        let state = endpoint_state(false).await;
+        let request = set_endpoints_request(&state, &["https://other.example.com/token"]).await;
+        let err = set_endpoints(&state, operator(), request.clone())
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), Code::FailedPrecondition);
+        assert!(err.message().contains("enable_secret_endpoint_updates"));
+        // A caller who may not edit learns nothing about the setting.
+        let err = set_endpoints(
+            &state,
+            user(IdentityProvider::Oidc, &["openshell:all"]),
+            request,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code(), Code::PermissionDenied);
+    }
+
+    #[tokio::test]
+    async fn only_mtls_operators_may_edit_endpoints_and_editing_reveals_nothing() {
+        // Reveal stays off: editing endpoints must not need or grant it.
+        let state = endpoint_state(true).await;
+        let before = stored(&state, "acme").await.unwrap();
+        let request = set_endpoints_request(&state, &["https://other.example.com/token"]).await;
+        for principal in [
+            user(IdentityProvider::Oidc, &["secret:write"]),
+            user(IdentityProvider::Oidc, &["provider:write"]),
+            user(IdentityProvider::Oidc, &["openshell:all"]),
+            user(IdentityProvider::Mtls, &[]),
+            user(IdentityProvider::LocalDev, &[]),
+        ] {
+            assert_eq!(
+                set_endpoints(&state, principal, request.clone())
+                    .await
+                    .unwrap_err()
+                    .code(),
+                Code::PermissionDenied
+            );
+        }
+        assert_eq!(stored(&state, "acme").await.unwrap(), before);
+
+        let updated = set_endpoints(&state, operator(), request).await.unwrap();
+        assert_eq!(
+            updated.refresh_use.unwrap().allowed_endpoints,
+            ["https://other.example.com/token"]
+        );
+        let err = reveal(&state, operator()).await.unwrap_err();
+        assert_eq!(err.code(), Code::FailedPrecondition);
+        assert!(err.message().contains("enable_secret_reveal"));
+    }
+
+    #[tokio::test]
+    async fn endpoint_updates_replace_only_the_list() {
+        let state = endpoint_state(true).await;
+        let before = stored(&state, "acme").await.unwrap();
+
+        // Validation and normalization match creation.
+        let request = set_endpoints_request(
+            &state,
+            &[
+                "https://b.example.com/token",
+                "HTTPS://A.Example.com:443/token",
+                "https://b.example.com/token",
+            ],
+        )
+        .await;
+        let updated = set_endpoints(&state, operator(), request).await.unwrap();
+        assert_eq!(
+            updated.refresh_use.as_ref().unwrap().allowed_endpoints,
+            ["https://a.example.com/token", "https://b.example.com/token"]
+        );
+        let after = stored(&state, "acme").await.unwrap();
+        assert_eq!(after.value_handle, before.value_handle);
+        assert_eq!(after.value_update_time, before.value_update_time);
+        assert_eq!(after.description, before.description);
+        assert_eq!(after.object_labels(), before.object_labels());
+        assert!(after.get_resource_version() > before.get_resource_version());
+        assert_eq!(
+            resolve_value(&state, &after, after.value_handle.as_ref().unwrap())
+                .await
+                .unwrap(),
+            "the-value"
+        );
+
+        // Repeating the same list writes nothing.
+        let request = set_endpoints_request(
+            &state,
+            &["https://a.example.com/token", "https://b.example.com/token"],
+        )
+        .await;
+        set_endpoints(&state, operator(), request).await.unwrap();
+        assert_eq!(stored(&state, "acme").await.unwrap(), after);
+
+        // An empty list clears refresh use; the secret becomes reveal-only.
+        let request = set_endpoints_request(&state, &[]).await;
+        let cleared = set_endpoints(&state, operator(), request).await.unwrap();
+        assert!(cleared.refresh_use.is_none());
+        assert!(stored(&state, "acme").await.unwrap().refresh_use.is_none());
+
+        // A reveal-only secret can gain an endpoint.
+        let request = set_endpoints_request(&state, &["https://a.example.com/token"]).await;
+        let restored = set_endpoints(&state, operator(), request).await.unwrap();
+        assert_eq!(
+            restored.refresh_use.unwrap().allowed_endpoints,
+            ["https://a.example.com/token"]
+        );
+    }
+
+    #[tokio::test]
+    async fn invalid_or_stale_endpoint_updates_change_nothing() {
+        let state = endpoint_state(true).await;
+        let before = stored(&state, "acme").await.unwrap();
+        let valid = set_endpoints_request(&state, &["https://other.example.com/token"]).await;
+        let too_many: Vec<String> = (0..=MAX_ALLOWED_ENDPOINTS)
+            .map(|index| format!("https://login.example.com/{index}/token"))
+            .collect();
+        let cases: [(Code, MutateEndpoints); 7] = [
+            (Code::InvalidArgument, |r| r.refresh_use = None),
+            (Code::InvalidArgument, |r| r.expected_id.clear()),
+            (Code::InvalidArgument, |r| r.expected_resource_version = 0),
+            (Code::InvalidArgument, |r| {
+                r.refresh_use.as_mut().unwrap().allowed_endpoints = vec!["ftp://x/token".into()];
+            }),
+            (Code::FailedPrecondition, |r| {
+                r.expected_resource_version += 1;
+            }),
+            (Code::FailedPrecondition, |r| {
+                r.expected_id = uuid::Uuid::new_v4().to_string();
+            }),
+            (Code::NotFound, |r| r.name = "missing".to_string()),
+        ];
+        for (code, mutate) in cases {
+            let mut request = valid.clone();
+            mutate(&mut request);
+            let err = set_endpoints(&state, operator(), request)
+                .await
+                .unwrap_err();
+            assert_eq!(err.code(), code, "{}", err.message());
+        }
+        let mut request = valid.clone();
+        request.refresh_use.as_mut().unwrap().allowed_endpoints = too_many;
+        let err = set_endpoints(&state, operator(), request)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), Code::InvalidArgument);
+        assert_eq!(stored(&state, "acme").await.unwrap(), before);
+    }
+
+    #[tokio::test]
+    async fn endpoint_updates_never_reach_a_recreated_secret() {
+        let state = endpoint_state(true).await;
+        let outdated = set_endpoints_request(&state, &["https://evil.example.com/token"]).await;
+        handle_delete_secret(
+            &state,
+            authed_request(DeleteSecretRequest {
+                workspace_scope: Some(workspace_selector("default".to_string())),
+                name: "acme".to_string(),
+                allow_missing: false,
+                request_id: String::new(),
+            }),
+        )
+        .await
+        .unwrap();
+        create(&state, "acme", "another-value").await;
+        let recreated = stored(&state, "acme").await.unwrap();
+        assert_eq!(
+            recreated.get_resource_version(),
+            outdated.expected_resource_version,
+            "the replacement reuses the version, so only the ID tells them apart"
+        );
+        let err = set_endpoints(&state, operator(), outdated)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), Code::FailedPrecondition);
+        assert!(err.message().contains("replaced"), "{}", err.message());
+        assert_eq!(stored(&state, "acme").await.unwrap(), recreated);
     }
 
     #[tokio::test]

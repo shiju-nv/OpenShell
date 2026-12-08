@@ -284,6 +284,11 @@ impl EndpointStatusReceiver {
     }
 }
 
+/// The sandbox endpoint status tracker has stopped and accepts no more commands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("endpoint status tracker stopped")]
+pub struct EndpointStatusTrackerStopped;
+
 /// Non-blocking observation sender shared with network enforcement.
 ///
 /// Inventory resets reserve bounded channel capacity and publish their configuration version
@@ -372,20 +377,18 @@ impl EndpointObservationSender {
     ///
     /// # Errors
     ///
-    /// Returns the reset command when the sandbox tracker has stopped.
+    /// Returns [`EndpointStatusTrackerStopped`] when the sandbox tracker has stopped.
     pub async fn reset(
         &self,
         config_version: EndpointConfigVersion,
         endpoints: Vec<EndpointInventoryEntry>,
-    ) -> Result<(), mpsc::error::SendError<EndpointStatusCommand>> {
+    ) -> Result<(), EndpointStatusTrackerStopped> {
         let inventory_generation = EndpointObservationGeneration::new();
-        let permit = self.commands.reserve().await.map_err(|_| {
-            mpsc::error::SendError(EndpointStatusCommand::Reset {
-                config_version: config_version.clone(),
-                endpoints: endpoints.clone(),
-                inventory_generation: inventory_generation.clone(),
-            })
-        })?;
+        let permit = self
+            .commands
+            .reserve()
+            .await
+            .map_err(|_| EndpointStatusTrackerStopped)?;
         // One short write lock orders FIFO insertion and publication across
         // cloned senders. Capacity is reserved before locking, so no await
         // holds the state lock and no new handle precedes its inventory.
@@ -1114,6 +1117,20 @@ mod tests {
 
         assert!(first);
         assert!(second);
+    }
+
+    #[tokio::test]
+    async fn reset_reports_a_stopped_tracker() {
+        let (sender, receiver) = endpoint_status_channel();
+        drop(receiver);
+
+        let error = sender
+            .reset(config_version("policy-a", 1), inventory())
+            .await
+            .expect_err("a stopped tracker accepts no reset");
+
+        assert_eq!(error, EndpointStatusTrackerStopped);
+        assert!(sender.begin("endpoint:public".to_string()).is_none());
     }
 
     #[tokio::test]

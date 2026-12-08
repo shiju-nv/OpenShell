@@ -1,4 +1,3 @@
-// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
 syntax = "proto3";
@@ -78,7 +77,8 @@ message SharedSupervisionRequest {
   uint64 request_id = 1;
   oneof operation {
     SharedInstanceLaunch launch = 2;
-    SharedInstanceWithdraw withdraw = 3;
+    // Withdraw this generation. An absent or replaced generation succeeds.
+    SharedInstanceGeneration withdraw = 3;
     SharedRecoveryBegin begin_recovery = 4;
     SharedRecoveryCandidate recovery_candidate = 5;
     SharedRecoveryComplete complete_recovery = 6;
@@ -93,7 +93,9 @@ message SharedSupervisionRequest {
 // assignment from the generation's own records. The gateway decodes and
 // validates the material, checks that it names the sandbox's current runtime
 // generation, and only then assigns it. A capacity refusal arrives before the
-// workload runs; the driver rolls the generation back.
+// workload runs; the driver rolls the generation back. The driver must keep
+// one immutable route and launch material for a generation and reuse both in
+// every retry and recovery pass.
 message SharedInstanceLaunch {
   string route = 1;
   string sandbox_id = 2;
@@ -103,10 +105,11 @@ message SharedInstanceLaunch {
   bytes launch_material = 4 [(openshell.options.v1.secret) = true];
 }
 
-// Withdraw a generation's sandbox instance so the host stops it. Withdrawing
-// a route that is not assigned succeeds.
-message SharedInstanceWithdraw {
+// Identifies one generation even after its route is reused.
+message SharedInstanceGeneration {
   string route = 1;
+  string sandbox_id = 2;
+  string generation = 3;
 }
 
 // Start a recovery pass. The gateway notes when the pass began before the
@@ -160,7 +163,8 @@ enum SharedSupervisionErrorCode {
   SHARED_SUPERVISION_ERROR_CODE_UNSPECIFIED = 0;
   // The request or its launch material is malformed or inconsistent.
   SHARED_SUPERVISION_ERROR_CODE_INVALID = 1;
-  // The pool is at capacity; nothing was assigned.
+  // This route was refused for capacity and stays unassigned until the
+  // generation is retired, even if capacity later becomes available.
   SHARED_SUPERVISION_ERROR_CODE_CAPACITY = 2;
   // The gateway's sandbox intent does not run this generation (the sandbox
   // is gone or runs a newer generation); nothing was assigned.
@@ -204,7 +208,7 @@ message SharedRecoveryResult {
   uint64 revision = 2;
   // Candidates excluded because the gateway's sandbox intent no longer runs
   // their generation. The driver retires their resources.
-  repeated SharedInstanceRef stale = 3;
+  repeated SharedInstanceGeneration stale = 3;
 }
 
 enum SharedInstanceSupervisionState {

@@ -57,8 +57,8 @@ def main():
         help="Stop a shared owner Pod; abrupt requires Docker access to the k3d/kind node",
     )
     parser.add_argument(
-        "--expire-gateway",
-        help="Scale this isolated gateway workload to zero, verify expiry, then restore it (e.g. statefulset/listener-review)",
+        "--outage-gateway",
+        help="Scale this isolated gateway workload to zero, verify route retention, then restore it (e.g. statefulset/listener-review)",
     )
     parser.add_argument(
         "--network-policy",
@@ -333,7 +333,7 @@ def main():
             import selectors
 
             ready = False
-            end = time.monotonic() + 110
+            end = time.monotonic() + (140 if mode == "outage" else 110)
             assert process.stdout is not None
             with selectors.DefaultSelector() as selector:
                 selector.register(process.stdout, selectors.EVENT_READ)
@@ -613,33 +613,33 @@ def main():
                     f"PASS {args.takeover} owner takeover preserves workload Pod, generation, process and memory; peer unaffected",
                     flush=True,
                 )
-            if args.expire_gateway:
+            if args.outage_gateway:
                 obj = json.loads(
-                    run([*k, "get", args.expire_gateway, "-o", "json"]).stdout
+                    run([*k, "get", args.outage_gateway, "-o", "json"]).stdout
                 )
                 replicas = obj["spec"]["replicas"]
                 assert replicas > 0
-                expiry_pod, _ = owner(name)
-                expiry_ip = expiry_pod["status"]["podIP"]
+                outage_pod, _ = owner(name)
+                outage_ip = outage_pod["status"]["podIP"]
                 try:
                     streams(
-                        "expire",
-                        expiry_ip,
+                        "outage",
+                        outage_ip,
                         host,
-                        expiry_ip,
+                        outage_ip,
                         hostname(name, ""),
-                        lambda: run([*k, "scale", args.expire_gateway, "--replicas=0"]),
+                        lambda: run([*k, "scale", args.outage_gateway, "--replicas=0"]),
                     )
-                    print(probe("reject", expiry_ip, host).stdout, end="", flush=True)
+                    print(probe("http", outage_ip, host).stdout, end="", flush=True)
                 finally:
-                    run([*k, "scale", args.expire_gateway, f"--replicas={replicas}"])
+                    run([*k, "scale", args.outage_gateway, f"--replicas={replicas}"])
                     run(
-                        [*k, "rollout", "status", args.expire_gateway, "--timeout=180s"]
+                        [*k, "rollout", "status", args.outage_gateway, "--timeout=180s"]
                     )
                 _, resumed = owner(name)
                 assert (resumed["boot"], resumed["pid"]) == (body["boot"], body["pid"])
                 print(
-                    "PASS gateway outage expires streams and routes; recovery preserves application",
+                    "PASS gateway outage retains streams and routes; recovery preserves application",
                     flush=True,
                 )
             print("PASS listener Kubernetes e2e", flush=True)

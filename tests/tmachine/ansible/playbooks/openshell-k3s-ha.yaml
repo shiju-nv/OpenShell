@@ -57,6 +57,8 @@
   hosts: all
   become: true
   gather_facts: false
+  vars:
+    openshell_client_gateway_name: openshell
   tasks:
     # The chart's server certificate covers the Service DNS name but not its
     # ClusterIP, and the node resolver cannot reach cluster DNS.
@@ -75,7 +77,7 @@
 
     - name: Create guest mTLS directory
       ansible.builtin.file:
-        path: /home/tmachine/.config/openshell/gateways/tmachine/mtls
+        path: "/home/tmachine/.config/openshell/gateways/{{ openshell_client_gateway_name }}/mtls"
         state: directory
         owner: tmachine
         group: tmachine
@@ -84,7 +86,7 @@
     - name: Write guest client TLS bundle
       ansible.builtin.copy:
         content: "{{ (k3s_client_tls.stdout | from_json).data[item] | b64decode }}"
-        dest: "/home/tmachine/.config/openshell/gateways/tmachine/mtls/{{ item }}"
+        dest: "/home/tmachine/.config/openshell/gateways/{{ openshell_client_gateway_name }}/mtls/{{ item }}"
         owner: tmachine
         group: tmachine
         mode: "0600"
@@ -95,7 +97,7 @@
     - name: Remove baseline guest gateway registration
       become: false
       ansible.builtin.command:
-        argv: [/usr/local/bin/openshell, gateway, remove, tmachine]
+        argv: [/usr/local/bin/openshell, gateway, remove, "{{ openshell_client_gateway_name }}"]
 
     - name: Register guest gateway
       ansible.builtin.include_role:

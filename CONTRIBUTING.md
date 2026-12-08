@@ -61,6 +61,8 @@ Use agents and the repository skills as needed to understand the affected code, 
 
 The `OpenShell / Maintainer Approval` check accepts an approval from someone listed in [MAINTAINERS.md](MAINTAINERS.md). It also accepts a Gator App approval on the current head of a maintainer-authored pull request if every commit is authored by a listed maintainer and verified as signed by a maintainer or by GitHub when made on the web. The commits can come from different maintainers. Reviews from other contributors are welcome and count toward the general approval requirement, but they do not satisfy this check.
 
+On a new head, the required check waits for a review submission or dismissal.
+
 Pull requests that touch the enforcement machinery or reviewer routing — anything under `.github/workflows/`, `.github/actions/`, `MAINTAINERS.md`, `REVIEWERS.md`, `.github/CODEOWNERS`, or the enforcement and reviewer-routing scripts in `tasks/scripts/` — additionally require a code owner's approval, listed in [.github/CODEOWNERS](.github/CODEOWNERS). The status check reads its inputs from `main`, but a workflow triggered by a review runs the pull request's own copy of the workflow file, so GitHub's native code owner requirement is what keeps a change from disabling the gate that would have blocked it.
 
 Once your pull request represents [accepted work](#accepted-work), it needs exactly one `area:` label and any relevant `topic:` labels; see [Labeling and Notifications](#labeling-and-notifications) for guidance. Choose labels from the `area:*` and `topic:*` headings in [REVIEWERS.md](REVIEWERS.md); labels without a matching heading do not route reviewers. The [reviewer routing workflow](.github/workflows/review-readiness.yml) adds reviewers from that file based on these labels. The same workflow fails a ready PR from a personal fork that does not allow edits by maintainers; `gh pr create` enables that setting by default.
@@ -394,6 +396,24 @@ each worktree. Cache reuse therefore depends on the compiler inputs: outputs
 that embed absolute paths, including Rust dependencies in some builds, can
 still miss across worktrees.
 
+### Updating the Rust toolchain
+
+`rust-toolchain.toml` is the only place to set the Rust version by hand. Mise
+reads it, so `mise.toml` carries no separate pin. To update the toolchain:
+
+1. Change `channel` in `rust-toolchain.toml`.
+2. Run `mise lock` to refresh `mise.lock`.
+3. Run `nix flake update rust-overlay` to move `flake.lock` to a revision that
+   provides the release. A new release can take a day or more to appear there.
+4. Run `mise run rust:lint` and fix new diagnostics in the same change. Use the
+   mise toolchain, which CI uses; the Nix shell's clippy can differ.
+5. Keep `rust-version` in `Cargo.toml` at or below the new toolchain, and raise
+   it only when the code needs a newer standard library.
+
+Downstream repositories that pin an OpenShell revision, such as
+[ai-openshell/desktop](https://github.com/ai-openshell/desktop), take the new
+toolchain when they update that pin.
+
 ## Container Image Base Overrides
 
 The gateway and supervisor Dockerfiles accept `GATEWAY_BASE_IMAGE` and
@@ -439,7 +459,6 @@ These are the primary `mise` tasks for day-to-day development:
 | `crates/openshell-policy-cedar-runtime/` | Cedar implementation of the shared runtime contracts, selected by supervisor composition |
 | `crates/openshell-policy-runtime-interface/` | Shared policy decisions, request metadata, snapshots, and staged reload contracts; no engine implementations |
 | `crates/openshell-prover-cli/` | Standalone local policy boundary checker |
-| `python/`       | Python SDK (frozen, moved to ai-openshell/sdk-python) |
 | `proto/`        | Protocol buffer definitions and [public API conventions](proto/README.md) |
 | `tasks/`        | `mise` task definitions and build scripts     |
 | `tests/testkit/` | Support library for SDK-driven end-to-end suites |

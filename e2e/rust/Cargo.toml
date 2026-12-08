@@ -28,8 +28,6 @@ e2e-host-gateway = ["e2e"]
 e2e-local-container-driver = ["e2e"]
 e2e-additional-ca = ["e2e", "e2e-host-gateway"]
 e2e-docker = ["e2e", "e2e-host-gateway", "e2e-local-container-driver"]
-# Selects tests that need a Docker gateway with config_delivery_mode = "push".
-e2e-config-push = ["e2e-docker"]
 e2e-gpu = ["e2e"]
 e2e-docker-gpu = ["e2e-docker", "e2e-gpu"]
 e2e-kubernetes = ["e2e"]
@@ -50,23 +48,12 @@ e2e-kubernetes-shared-supervisor-ha = ["e2e-kubernetes", "e2e-host-gateway"]
 e2e-kubernetes-shared-supervisor-scaling = ["e2e-kubernetes", "e2e-host-gateway"]
 e2e-podman = ["e2e", "e2e-host-gateway", "e2e-local-container-driver"]
 e2e-podman-gpu = ["e2e-podman", "e2e-gpu"]
-e2e-oidc-pkce = []
 e2e-vm = ["e2e", "e2e-host-gateway"]
-
-[[test]]
-name = "config_push"
-path = "tests/config_push.rs"
-required-features = ["e2e-config-push"]
 
 [[test]]
 name = "policy_activation"
 path = "tests/policy_activation.rs"
 required-features = ["e2e-docker"]
-
-[[test]]
-name = "oidc_pkce"
-path = "tests/oidc_pkce.rs"
-required-features = ["e2e-oidc-pkce"]
 
 [[test]]
 name = "vm_overlay"
@@ -89,44 +76,9 @@ path = "tests/additional_ca.rs"
 required-features = ["e2e-additional-ca"]
 
 [[test]]
-name = "driver_config_volume"
-path = "tests/driver_config_volume.rs"
-required-features = ["e2e-local-container-driver"]
-
-[[test]]
-name = "gateway_start"
-path = "tests/gateway_start.rs"
-required-features = ["e2e-docker"]
-
-[[test]]
-name = "local_driver_token_restart"
-path = "tests/local_driver_token_restart.rs"
-required-features = ["e2e"]
-
-[[test]]
 name = "ephemeral_cleanup"
 path = "tests/ephemeral_cleanup.rs"
 required-features = ["e2e"]
-
-[[test]]
-name = "podman_gateway_start"
-path = "tests/podman_gateway_start.rs"
-required-features = ["e2e-podman"]
-
-[[test]]
-name = "podman_host_gateway"
-path = "tests/podman_host_gateway.rs"
-required-features = ["e2e-podman"]
-
-[[test]]
-name = "ocsf_jsonl_conformance"
-path = "tests/ocsf_jsonl_conformance.rs"
-required-features = ["e2e-podman"]
-
-[[test]]
-name = "podman_resource_limits"
-path = "tests/podman_resource_limits.rs"
-required-features = ["e2e-podman"]
 
 [[test]]
 name = "provider_refresh_handles"
@@ -142,11 +94,6 @@ required-features = ["e2e-podman"]
 name = "provider_readiness"
 path = "tests/provider_readiness.rs"
 required-features = ["e2e-docker"]
-
-[[test]]
-name = "vm_gateway_start"
-path = "tests/vm_gateway_start.rs"
-required-features = ["e2e-vm"]
 
 [[test]]
 name = "vm_corporate_proxy"
@@ -184,16 +131,6 @@ path = "tests/user_namespaces.rs"
 required-features = ["e2e-kubernetes"]
 
 [[test]]
-name = "host_gateway_alias"
-path = "tests/host_gateway_alias.rs"
-required-features = ["e2e-host-gateway"]
-
-[[test]]
-name = "supervisor_middleware_http_hooks"
-path = "tests/supervisor_middleware_http_hooks.rs"
-required-features = ["e2e-docker"]
-
-[[test]]
 name = "workspace_namespace_managed"
 path = "tests/workspace_namespace_managed.rs"
 required-features = ["e2e-kubernetes-workspace-managed"]
@@ -212,7 +149,6 @@ required-features = ["e2e-gpu"]
 openshell-core = { path = "../../crates/openshell-core", default-features = false, features = ["jwt"], optional = true }
 openshell-crypto = { path = "../../crates/openshell-crypto" }
 base64 = "0.22"
-bollard = "0.20"
 bytes = "1"
 futures-util = "0.3"
 http-body-util = "0.1"
@@ -236,8 +172,6 @@ tower = "0.5"
 url = "2"
 
 [dev-dependencies]
-flate2 = "1"
-openshell-ocsf-validate = { path = "../../crates/openshell-ocsf-validate" }
 serial_test = "3"
 
 [lints.rust]

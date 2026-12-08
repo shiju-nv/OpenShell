@@ -147,6 +147,13 @@ impl openshell_server::ComputeDriverFactory for MxcFactory {
         true
     }
 
+    fn uses_shared_supervision(
+        &self,
+        _context: openshell_server::ComputeDriverConfigContext<'_>,
+    ) -> openshell_core::Result<Option<bool>> {
+        Ok(Some(false))
+    }
+
     fn validate_config(
         &self,
         context: openshell_server::ComputeDriverConfigContext<'_>,
@@ -241,8 +248,10 @@ impl openshell_server::ComputeDriverFactory for KubernetesFactory {
     fn uses_shared_supervision(
         &self,
         context: openshell_server::ComputeDriverConfigContext<'_>,
-    ) -> openshell_core::Result<bool> {
-        Ok(kubernetes_config(context)?.shared_supervisor.is_some())
+    ) -> openshell_core::Result<Option<bool>> {
+        Ok(Some(
+            kubernetes_config(context)?.shared_supervisor.is_some(),
+        ))
     }
 
     async fn build(
@@ -288,6 +297,14 @@ impl openshell_server::ComputeDriverFactory for KubernetesFactory {
                 context.shared_supervision(),
             )
             .await
+        } else if context.gateway_tls_enabled() && context.gateway_launch_signing_enabled() {
+            openshell_driver_kubernetes::KubernetesComputeDriver::with_dedicated_warm_supervision(
+                config,
+                context.shutdown_receiver(),
+                context.dedicated_warm_supervision(),
+                network_trust,
+            )
+            .await
         } else {
             openshell_driver_kubernetes::KubernetesComputeDriver::new(
                 config,
@@ -314,6 +331,11 @@ fn kubernetes_config(
 ) -> openshell_core::Result<openshell_driver_kubernetes::KubernetesComputeConfig> {
     let mut config: openshell_driver_kubernetes::KubernetesComputeConfig =
         context.driver_config()?;
+    if config.warm_pool.enabled && !context.gateway_tls_enabled() {
+        return Err(openshell_core::Error::config(
+            "warm_pool.enabled requires gateway TLS",
+        ));
+    }
     config.sandbox_runtime.app_listener.common = context.app_listener_config();
     config.sandbox_runtime_image = prefer_environment(
         config.sandbox_runtime_image,

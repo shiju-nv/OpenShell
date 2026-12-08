@@ -166,5 +166,5 @@ fn decoded_query_params_reach_the_cedar_backend() {
         graphql: None,
         jsonrpc: None,
     };
-    assert!(tunnel.evaluate_request(&ctx, &request).unwrap().0);
+    assert!(tunnel.evaluate_request(&ctx, &request).unwrap().allowed);
 }

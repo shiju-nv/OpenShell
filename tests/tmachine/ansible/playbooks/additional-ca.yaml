@@ -1,0 +1,67 @@
+# SPDX-License-Identifier: Apache-2.0
+
+# Create a CA, configure the gateway to trust it for sandbox egress
+# (`additional_ca_bundle`) and publish its certificate and key. Tests sign
+# certificates for the servers they start with it (TestCa::from_env in
+# tests/support/host-server). The settings go to the gateway overrides (the
+# gateway_overrides role), which the binaries, deb and rpm installers apply.
+---
+- name: Additional destination CA for tests
+  hosts: all
+  gather_facts: false
+  vars:
+    additional_ca_dir: /etc/openshell-test/additional-ca
+  tasks:
+    - name: Wait for SSH
+      ansible.builtin.wait_for_connection:
+
+    - name: Install OpenSSL
+      become: true
+      ansible.builtin.package:
+        name: [openssl]
+        state: present
+
+    - name: Create the additional CA directory
+      become: true
+      ansible.builtin.file:
+        path: "{{ additional_ca_dir }}"
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+
+    # The gateway reads the certificate. Only the tests, which run as the
+    # tmachine user, read the key.
+    - name: Create the additional CA
+      become: true
+      ansible.builtin.shell:
+        cmd: |
+          set -eu
+          dir={{ additional_ca_dir }}
+          work=$(mktemp -d)
+          trap 'rm -rf "$work"' EXIT
+          openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out "$work/ca-key.pem"
+          openssl req -x509 -new -key "$work/ca-key.pem" -out "$work/ca.pem" -days 3650 \
+            -subj '/CN=OpenShell test additional CA' \
+            -addext 'basicConstraints=critical,CA:TRUE' \
+            -addext 'keyUsage=critical,keyCertSign,cRLSign'
+          install -m 0600 -o tmachine -g tmachine "$work/ca-key.pem" "$dir/ca-key.pem"
+          install -m 0644 "$work/ca.pem" "$dir/ca.pem"
+        creates: "{{ additional_ca_dir }}/ca.pem"
+
+    - name: Configure the gateway with the additional CA
+      ansible.builtin.include_role:
+        name: gateway_overrides
+      vars:
+        gateway_overrides_name: additional-ca
+        gateway_overrides_content: |
+          [openshell.supervisor.network]
+          additional_ca_bundle = "{{ additional_ca_dir }}/ca.pem"
+
+    - name: Publish additional CA test variables
+      ansible.builtin.include_tasks: test-env.yaml
+      vars:
+        test_env_name: additional-ca
+        test_env_vars:
+          OPENSHELL_TEST_ADDITIONAL_CA_CERT: "{{ additional_ca_dir }}/ca.pem"
+          OPENSHELL_TEST_ADDITIONAL_CA_KEY: "{{ additional_ca_dir }}/ca-key.pem"

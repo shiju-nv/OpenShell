@@ -252,7 +252,7 @@ impl RegoTunnelEvaluator {
         middleware_configs_from_rego(&configs, &input.host)?.select(&input.host)
     }
 
-    /// Evaluates one L7 request and returns `(allowed, deny_reason)`.
+    /// Evaluates one L7 request and the policies that decided it.
     ///
     /// # Errors
     ///
@@ -261,7 +261,7 @@ impl RegoTunnelEvaluator {
         &self,
         ctx: &openshell_policy_runtime_interface::L7PolicyContext,
         request: &crate::l7::L7RequestInfo,
-    ) -> Result<(bool, String)> {
+    ) -> Result<crate::l7::L7Decision> {
         let input = regorus_input(
             openshell_policy_runtime_interface::l7::l7_request_policy_input(ctx, request),
         )?;
@@ -272,22 +272,21 @@ impl RegoTunnelEvaluator {
         let allowed = engine
             .eval_rule("data.openshell.sandbox.allow_request".into())
             .map_err(|e| miette::miette!("{e}"))?;
-        let allowed = allowed == regorus::Value::from(true);
+        if allowed == regorus::Value::from(true) {
+            let policies = eval_policy_names(&mut engine, "request_allowing_policies");
+            return Ok(crate::l7::L7Decision::allow(policies));
+        }
 
-        let reason = if allowed {
-            String::new()
-        } else {
-            let val = engine
-                .eval_rule("data.openshell.sandbox.request_deny_reason".into())
-                .map_err(|e| miette::miette!("{e}"))?;
-            match val {
-                regorus::Value::String(s) => s.to_string(),
-                regorus::Value::Undefined => "request denied by policy".to_string(),
-                other => other.to_string(),
-            }
+        let reason = match engine
+            .eval_rule("data.openshell.sandbox.request_deny_reason".into())
+            .map_err(|e| miette::miette!("{e}"))?
+        {
+            regorus::Value::String(s) => s.to_string(),
+            regorus::Value::Undefined => "request denied by policy".to_string(),
+            other => other.to_string(),
         };
-
-        Ok((allowed, reason))
+        let policies = eval_policy_names(&mut engine, "request_denying_policies");
+        Ok(crate::l7::L7Decision::deny(reason, policies))
     }
 
     /// Returns the token-grant owners whose own endpoint admits one request.
@@ -321,6 +320,40 @@ impl RegoTunnelEvaluator {
             })
             .collect()
     }
+}
+
+/// Reads the policies that decided a request. Attribution only labels the
+/// decision, so a rule the loaded rules file does not define, or one that
+/// fails or returns another shape, names no policy instead of failing it.
+fn eval_policy_names(engine: &mut regorus::Engine, rule: &str) -> Vec<String> {
+    let names = engine
+        .eval_query(format!("data.openshell.sandbox.{rule}"), false)
+        .map_err(|error| error.to_string())
+        .and_then(|results| {
+            let Some(value) = results
+                .result
+                .into_iter()
+                .next()
+                .and_then(|result| result.expressions.into_iter().next())
+                .map(|expression| expression.value)
+            else {
+                return Ok(Vec::new());
+            };
+            let regorus::Value::Array(names) = value else {
+                return Err("not an array".to_string());
+            };
+            names
+                .iter()
+                .map(|name| match name {
+                    regorus::Value::String(name) => Ok(name.to_string()),
+                    _ => Err("non-string entry".to_string()),
+                })
+                .collect()
+        });
+    names.unwrap_or_else(|error| {
+        tracing::debug!(rule, %error, "Request attribution unavailable");
+        Vec::new()
+    })
 }
 
 impl OpaEngine {
@@ -1108,9 +1141,10 @@ impl OpaEngine {
         Ok(Some(operation(current_generation)))
     }
 
-    /// Replace the complete middleware service registry and invalidate
-    /// existing tunnels so subsequent requests use the new service set.
-    pub fn replace_middleware_registry(&self, registry: MiddlewareRegistry) -> Result<()> {
+    /// Replace the complete middleware service registry, invalidate existing
+    /// tunnels so subsequent requests use the new service set, and return the
+    /// policy generation the replacement activated.
+    pub fn replace_middleware_registry(&self, registry: MiddlewareRegistry) -> Result<u64> {
         // Generation changes serialize through the engine lock so guarded
         // publication cannot overlap any runtime generation transition.
         let engine = self
@@ -1126,7 +1160,7 @@ impl OpaEngine {
             .fetch_add(1, Ordering::AcqRel);
         let generation = self.advance_generation();
         self.record_generation(generation, &engine, self.fail_closed_reason());
-        Ok(())
+        Ok(generation)
     }
 
     /// Publish a new generation of the unchanged policy, so pinned relays wake
@@ -5416,6 +5450,41 @@ process:
     }
 
     #[test]
+    fn l7_graphql_denials_name_only_policies_whose_deny_rules_matched() {
+        let engine = l7_engine();
+        let denial = |operation: serde_json::Value| {
+            let mut eng = engine.engine.lock().unwrap();
+            set_regorus_input(
+                &mut eng,
+                l7_graphql_input("api.graphql.com", serde_json::json!([operation])),
+            )
+            .unwrap();
+            let denied = eng
+                .eval_rule("data.openshell.sandbox.deny_request".into())
+                .unwrap();
+            (
+                denied == regorus::Value::from(true),
+                eval_policy_names(&mut eng, "request_denying_policies"),
+            )
+        };
+
+        let unlisted = denial(serde_json::json!({
+            "operation_type": "query",
+            "fields": ["viewer", "adminAuditLog"],
+            "persisted_query": false
+        }));
+        assert_eq!(unlisted, (true, Vec::new()));
+
+        let deny_rule = denial(serde_json::json!({
+            "operation_type": "mutation",
+            "operation_name": "IssueDelete",
+            "fields": ["deleteRepository"],
+            "persisted_query": false
+        }));
+        assert_eq!(deny_rule, (true, vec!["graphql_api".to_string()]));
+    }
+
+    #[test]
     fn l7_graphql_deny_rule_takes_precedence() {
         let engine = l7_engine();
         let input = l7_graphql_input(
@@ -8253,6 +8322,54 @@ network_policies:
     }
 
     #[test]
+    fn attribution_failures_keep_the_decision() {
+        let renamed = TEST_POLICY
+            .replace("request_allowing_policies", "legacy_allowing_policies")
+            .replace("request_denying_policies", "legacy_denying_policies");
+        let malformed = format!(
+            "{renamed}\nrequest_allowing_policies := \"a\"\nrequest_denying_policies := [1]\n"
+        );
+        let tunnel = |rules: &str| {
+            let engine = OpaEngine::from_strings(rules, L7_TEST_DATA).unwrap();
+            engine
+                .clone_engine_for_tunnel(engine.current_generation())
+                .unwrap()
+        };
+        let context = openshell_policy_runtime_interface::L7PolicyContext {
+            host: "api.example.com".into(),
+            port: 8080,
+            binary_path: "/usr/bin/curl".into(),
+            ..Default::default()
+        };
+        let request = |action: &str, target: &str| crate::l7::L7RequestInfo {
+            action: action.into(),
+            target: target.into(),
+            query_params: std::collections::HashMap::default(),
+            graphql: None,
+            jsonrpc: None,
+        };
+        let expected_denial = tunnel(TEST_POLICY)
+            .evaluate_request(&context, &request("DELETE", "/repos/myorg/foo"))
+            .unwrap();
+
+        for rules in [renamed.as_str(), malformed.as_str()] {
+            let engine = tunnel(rules);
+            let allowed = engine
+                .evaluate_request(&context, &request("GET", "/repos/myorg/foo"))
+                .unwrap();
+            assert_eq!(allowed, crate::l7::L7Decision::allow(Vec::new()));
+
+            let denied = engine
+                .evaluate_request(&context, &request("DELETE", "/repos/myorg/foo"))
+                .unwrap();
+            assert_eq!(
+                denied,
+                crate::l7::L7Decision::deny(expected_denial.reason.clone(), Vec::new())
+            );
+        }
+    }
+
+    #[test]
     fn l7_clone_engine_for_tunnel() {
         let engine = l7_engine();
         let cloned = engine
@@ -8272,7 +8389,18 @@ network_policies:
             graphql: None,
             jsonrpc: None,
         };
-        assert!(cloned.evaluate_request(&context, &request).unwrap().0);
+        assert!(cloned.evaluate_request(&context, &request).unwrap().allowed);
+    }
+
+    #[test]
+    fn replacing_the_middleware_registry_returns_the_activated_generation() {
+        let engine = test_engine();
+        let before = engine.current_generation();
+        let activated = engine
+            .replace_middleware_registry(MiddlewareRegistry::default())
+            .unwrap();
+        assert_eq!(activated, before + 1);
+        assert_eq!(engine.current_generation(), activated);
     }
 
     #[test]
@@ -8321,7 +8449,7 @@ network_policies:
             graphql: None,
             jsonrpc: None,
         };
-        assert!(cloned.evaluate_request(&context, &request).unwrap().0);
+        assert!(cloned.evaluate_request(&context, &request).unwrap().allowed);
     }
 
     #[test]
