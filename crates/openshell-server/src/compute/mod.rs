@@ -30,8 +30,10 @@ use futures::{Stream, StreamExt};
 #[cfg(unix)]
 use hyper_util::rt::TokioIo;
 use openshell_core::extension_protocol::{
-    ExtensionFamily, NegotiatedExtension, gateway_metadata, negotiate,
+    ExtensionFamily, NegotiatedExtension, gateway_metadata_with_shared_supervision, negotiate,
 };
+#[cfg(any(test, feature = "test-support"))]
+use openshell_core::extension_protocol::gateway_metadata;
 #[cfg(test)]
 use openshell_core::proto::ServiceAuthorizationMode;
 use openshell_core::proto::compute::v1::{
@@ -1118,6 +1120,9 @@ struct RemoteComputeDriver {
     app_endpoints_client: openshell_core::proto::compute::v1::compute_driver_app_endpoints_client::ComputeDriverAppEndpointsClient<tonic::service::interceptor::InterceptedService<Channel, TraceContextInterceptor>>,
     configuration_updates_client: openshell_core::proto::compute::v1::compute_driver_configuration_updates_client::ComputeDriverConfigurationUpdatesClient<tonic::service::interceptor::InterceptedService<Channel, TraceContextInterceptor>>,
     admission_acknowledgement: Arc<StdMutex<Option<String>>>,
+    /// Whether gateway metadata advertises the external shared-supervision
+    /// bridge to this driver.
+    advertise_shared_supervision: bool,
 }
 
 type RemoteComputeDriverClient = ComputeDriverClient<
@@ -1126,11 +1131,19 @@ type RemoteComputeDriverClient = ComputeDriverClient<
 
 impl RemoteComputeDriver {
     fn new(channel: Channel) -> Self {
+        Self::new_with_shared_supervision(channel, true)
+    }
+
+    fn new_with_shared_supervision(
+        channel: Channel,
+        advertise_shared_supervision: bool,
+    ) -> Self {
         Self {
             client: ComputeDriverClient::with_interceptor(channel.clone(), TraceContextInterceptor),
             app_endpoints_client: openshell_core::proto::compute::v1::compute_driver_app_endpoints_client::ComputeDriverAppEndpointsClient::with_interceptor(channel.clone(), TraceContextInterceptor),
             configuration_updates_client: openshell_core::proto::compute::v1::compute_driver_configuration_updates_client::ComputeDriverConfigurationUpdatesClient::with_interceptor(channel, TraceContextInterceptor),
             admission_acknowledgement: Arc::new(StdMutex::new(None)),
+            advertise_shared_supervision,
         }
     }
 
@@ -1148,7 +1161,10 @@ impl RemoteComputeDriver {
         let current = self
             .client()
             .get_capabilities(GetCapabilitiesRequest {
-                gateway: Some(gateway_metadata(ExtensionFamily::Compute)),
+                gateway: Some(gateway_metadata_with_shared_supervision(
+                    ExtensionFamily::Compute,
+                    self.advertise_shared_supervision,
+                )),
             })
             .await?
             .into_inner();
@@ -1419,15 +1435,6 @@ enum SupervisorSessionStateUpdate<'a> {
 
 impl ComputeRuntime {
     #[allow(clippy::too_many_arguments)]
-    #[tracing::instrument(
-        name = "driver.initialize",
-        skip_all,
-        fields(
-            otel.name = "driver.initialize",
-            otel.status_code = tracing::field::Empty,
-            driver.name = %driver_name,
-        )
-    )]
     pub(crate) async fn from_driver(
         driver_name: String,
         driver: SharedComputeDriver,
@@ -1438,7 +1445,45 @@ impl ComputeRuntime {
         tracing_log_bus: TracingLogBus,
         supervisor_sessions: Arc<SupervisorSessionRegistry>,
     ) -> Result<Self, ComputeError> {
-        let gateway = gateway_metadata(ExtensionFamily::Compute);
+        Self::from_driver_with_shared_supervision(
+            driver_name,
+            driver,
+            driver_process,
+            store,
+            sandbox_index,
+            sandbox_watch_bus,
+            tracing_log_bus,
+            supervisor_sessions,
+            true,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[tracing::instrument(
+        name = "driver.initialize",
+        skip_all,
+        fields(
+            otel.name = "driver.initialize",
+            otel.status_code = tracing::field::Empty,
+            driver.name = %driver_name,
+        )
+    )]
+    pub(crate) async fn from_driver_with_shared_supervision(
+        driver_name: String,
+        driver: SharedComputeDriver,
+        driver_process: Option<Arc<ManagedDriverProcess>>,
+        store: Arc<Store>,
+        sandbox_index: SandboxIndex,
+        sandbox_watch_bus: SandboxWatchBus,
+        tracing_log_bus: TracingLogBus,
+        supervisor_sessions: Arc<SupervisorSessionRegistry>,
+        advertise_shared_supervision: bool,
+    ) -> Result<Self, ComputeError> {
+        let gateway = gateway_metadata_with_shared_supervision(
+            ExtensionFamily::Compute,
+            advertise_shared_supervision,
+        );
         let capabilities = driver
             .get_capabilities(Request::new(GetCapabilitiesRequest {
                 gateway: Some(gateway.clone()),
@@ -1737,8 +1782,32 @@ impl ComputeRuntime {
         tracing_log_bus: TracingLogBus,
         supervisor_sessions: Arc<SupervisorSessionRegistry>,
     ) -> Result<Self, ComputeError> {
-        let driver = Arc::new(RemoteComputeDriver::new(endpoint.channel));
-        Self::from_driver(
+        Self::new_remote_driver_with_shared_supervision(
+            endpoint,
+            store,
+            sandbox_index,
+            sandbox_watch_bus,
+            tracing_log_bus,
+            supervisor_sessions,
+            true,
+        )
+        .await
+    }
+
+    pub(crate) async fn new_remote_driver_with_shared_supervision(
+        endpoint: AcquiredRemoteDriverEndpoint,
+        store: Arc<Store>,
+        sandbox_index: SandboxIndex,
+        sandbox_watch_bus: SandboxWatchBus,
+        tracing_log_bus: TracingLogBus,
+        supervisor_sessions: Arc<SupervisorSessionRegistry>,
+        advertise_shared_supervision: bool,
+    ) -> Result<Self, ComputeError> {
+        let driver = Arc::new(RemoteComputeDriver::new_with_shared_supervision(
+            endpoint.channel,
+            advertise_shared_supervision,
+        ));
+        Self::from_driver_with_shared_supervision(
             endpoint.name,
             driver.clone(),
             endpoint.driver_process,
@@ -1747,6 +1816,7 @@ impl ComputeRuntime {
             sandbox_watch_bus,
             tracing_log_bus,
             supervisor_sessions,
+            advertise_shared_supervision,
         )
         .await
         .map(|runtime| {

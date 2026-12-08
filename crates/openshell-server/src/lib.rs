@@ -2648,6 +2648,10 @@ async fn build_compute_runtime(
         .unwrap_or_default();
     let supervisor_recovery_timeout_secs =
         supervisor_pool.and_then(|pool| pool.recovery_timeout_secs);
+    let enable_external_shared_supervision = driver_startup
+        .file
+        .and_then(|file| file.openshell.gateway.enable_external_shared_supervision)
+        .unwrap_or(false);
     let runtime = match driver {
         ConfiguredComputeDriver::Registered(registration) => {
             let shared_supervision = OnceLock::new();
@@ -2682,24 +2686,27 @@ async fn build_compute_runtime(
                 .into_inner()
                 .map(|supervision| supervision.controller().clone());
             match instance {
-                ComputeDriverInstance::InProcess(driver) => ComputeRuntime::from_driver(
-                    registration.name,
-                    driver,
-                    None,
-                    store,
-                    sandbox_index,
-                    sandbox_watch_bus,
-                    tracing_log_bus,
-                    supervisor_sessions,
-                )
-                .await
-                .map_err(|error| {
-                    Error::execution(format!("failed to create compute runtime: {error}"))
-                })?
-                .with_dedicated_warm_supervision(dedicated_warm_supervision.into_inner())
-                .with_supervisor_host(supervisor_host)
-                .with_image_update_driver(image_updates)
-                .with_app_endpoint_resolver(app_endpoint_resolver.into_inner()),
+                ComputeDriverInstance::InProcess(driver) => {
+                    ComputeRuntime::from_driver_with_shared_supervision(
+                        registration.name,
+                        driver,
+                        None,
+                        store,
+                        sandbox_index,
+                        sandbox_watch_bus,
+                        tracing_log_bus,
+                        supervisor_sessions,
+                        enable_external_shared_supervision,
+                    )
+                    .await
+                    .map_err(|error| {
+                        Error::execution(format!("failed to create compute runtime: {error}"))
+                    })?
+                    .with_dedicated_warm_supervision(dedicated_warm_supervision.into_inner())
+                    .with_supervisor_host(supervisor_host)
+                    .with_image_update_driver(image_updates)
+                    .with_app_endpoint_resolver(app_endpoint_resolver.into_inner())
+                }
                 ComputeDriverInstance::ManagedRemote(_) if supervisor_host.is_some() => {
                     return Err(Error::config(
                         "only an in-process compute driver can use the gateway's shared supervision",
@@ -2708,13 +2715,14 @@ async fn build_compute_runtime(
                 ComputeDriverInstance::ManagedRemote(mut endpoint) => {
                     endpoint.name = registration.name;
                     let bridge_channel = endpoint.channel.clone();
-                    ComputeRuntime::new_remote_driver(
+                    ComputeRuntime::new_remote_driver_with_shared_supervision(
                         endpoint,
                         store,
                         sandbox_index,
                         sandbox_watch_bus,
                         tracing_log_bus,
                         supervisor_sessions,
+                        enable_external_shared_supervision,
                     )
                     .await
                     .map_err(|error| {
@@ -2741,13 +2749,14 @@ async fn build_compute_runtime(
                 .await
                 .map_err(|e| Error::execution(format!("failed to create compute runtime: {e}")))?;
             let bridge_channel = endpoint.channel.clone();
-            ComputeRuntime::new_remote_driver(
+            ComputeRuntime::new_remote_driver_with_shared_supervision(
                 endpoint,
                 store,
                 sandbox_index,
                 sandbox_watch_bus,
                 tracing_log_bus,
                 supervisor_sessions,
+                enable_external_shared_supervision,
             )
             .await
             .map_err(|e| Error::execution(format!("failed to create compute runtime: {e}")))?
@@ -2854,7 +2863,9 @@ fn validate_compute_driver_config(
 
 const SUPERVISOR_POOL_WITHOUT_HOST: &str = "openshell.gateway.supervisor_pool tunes the shared \
      supervisor pool, but no compute driver hosts sandboxes on it; set the Kubernetes driver's \
-     supervisor_topology = \"gateway\" or remove the table";
+     supervisor_topology = \"gateway\", enable \
+     openshell.gateway.enable_external_shared_supervision for an external driver, or remove the \
+     table";
 
 fn validate_supervisor_pool_consumer(
     driver: &ConfiguredComputeDriver,

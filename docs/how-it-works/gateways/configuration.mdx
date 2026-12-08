@@ -955,6 +955,8 @@ max_members_per_gateway = 32
 
 The gateway never places more than `max_instances_per_member` sandboxes on one supervisor and refuses a create when every supervisor is full. The pool runs at most live gateway replicas × `max_members_per_gateway` × `max_instances_per_member` sandboxes, never more than 131,072. Start each supervisor with the same cap through `--pool-max-instances` or `OPENSHELL_SUPERVISOR_POOL_MAX_INSTANCES`; the chart sets it. Values outside the ranges fail at startup.
 
+External compute drivers must also opt in with `enable_external_shared_supervision = true` in `[openshell.gateway]`; it defaults to false. While it is disabled, the gateway withholds the `openshell.compute.shared-supervision` capability and refuses a driver that requires it.
+
 ## OCSF JSONL Output
 
 `[openshell.gateway.ocsf_log]` enables a gateway-local file containing native OCSF events emitted by the gateway, including events without a sandbox association. Omit the table to disable it. Restart the gateway after changing this configuration.

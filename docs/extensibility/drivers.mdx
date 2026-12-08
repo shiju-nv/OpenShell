@@ -70,6 +70,8 @@ for configuration details.
 
 An external compute driver can place sandboxes on the gateway's shared supervisor pool. The driver lists `openshell.compute.shared-supervision` among its supported or required extension capabilities and serves the `SharedSupervisionBridge` service from [`compute_shared_supervision.proto`](https://github.com/NVIDIA/OpenShell/blob/main/proto/compute_shared_supervision.proto) on the same Unix socket as `ComputeDriver`. A driver that requires shared supervision lists the capability as required so an older gateway refuses it.
 
+Shared supervision is disabled by default for external drivers. Set `enable_external_shared_supervision = true` in `[openshell.gateway]` to advertise the capability. While it is disabled, a driver that requires the capability is refused during negotiation, and a driver that only lists it as supported runs with dedicated supervisors.
+
 The gateway then serves the pool's assignment streams, mints the supervisor
 token, and opens a bridge stream to the driver. The gateway keeps ownership of
 the assignment set, validates launch material, and accepts only the runtime
