@@ -8,12 +8,14 @@ set -euo pipefail
 usage() {
     cat >&2 <<'EOF'
 Usage:
-  review-feedback-ledger OWNER REPO PR_NUMBER
+  review-feedback-ledger [--skip-patch-identity] OWNER REPO PR_NUMBER
   review-feedback-ledger --input RAW_LEDGER_INPUT.json
 EOF
 }
 
 collect_live_input() {
+    local skip_patch_identity="$1"
+    shift
     [[ "$#" -eq 3 ]] || {
         usage
         return 2
@@ -34,6 +36,14 @@ collect_live_input() {
         echo "invalid PR number" >&2
         return 2
     }
+
+    local operator_id=null
+    if [[ "${OPENSHELL_AGENT_OPTION_GITHUB:-user}" == user ]]; then
+        operator_id="$(gh api user | jq -er '.id | numbers | select(. > 0)')" || {
+            echo "could not verify the GitHub user running Gator" >&2
+            return 1
+        }
+    fi
 
     local tmp cleanup_cmd
     tmp="$(mktemp -d)"
@@ -58,11 +68,13 @@ query(
       }
       headRefOid
       baseRefOid
+      reviewDecision
       reviewThreads(first: 100, after: $endCursor) {
         nodes {
           id
           isResolved
           isOutdated
+          viewerCanResolve
           path
           line
           resolvedBy {
@@ -73,6 +85,12 @@ query(
               databaseId
               author {
                 login
+                ... on Bot {
+                  databaseId
+                }
+                ... on User {
+                  databaseId
+                }
               }
               authorAssociation
               body
@@ -116,30 +134,33 @@ query(
         echo "pull request tree identity missing from GitHub response" >&2
         return 1
     }
-    merge_base_sha="$(gh api \
-        "repos/$owner/$repo/compare/$base_sha...$head_sha" \
-        --jq '.merge_base_commit.sha')"
     # GitHub's full-diff endpoint rejects large PRs. Fetch only the two
     # immutable trees needed for patch identity; never check out PR code.
     # Patch identity is optional: failure disables equivalence shortcuts,
     # not the mandatory feedback ledger or its exact-SHA review history.
+    merge_base_sha=""
     patch_id=""
-    if [[ "$merge_base_sha" =~ ^[0-9a-f]{40}$ && "$head_sha" =~ ^[0-9a-f]{40}$ ]] &&
-        git init --bare --quiet "$tmp/trees.git" &&
-        GIT_TERMINAL_PROMPT=0 git -C "$tmp/trees.git" \
-            -c credential.helper='!gh auth git-credential' \
-            fetch --quiet --no-tags --no-recurse-submodules --depth=1 \
-            "https://github.com/$owner/$repo.git" "$merge_base_sha" "$head_sha" &&
-        patch_id="$(
-            git -C "$tmp/trees.git" diff --no-ext-diff --no-textconv \
-                --no-renames "$merge_base_sha" "$head_sha" -- |
-                git patch-id --stable |
-                awk 'NR == 1 { print $1 }'
-        )"; then
-        :
-    else
-        patch_id=""
-        echo "patch identity unavailable; rebase equivalence disabled" >&2
+    if [[ "$skip_patch_identity" == false ]]; then
+        merge_base_sha="$(gh api \
+            "repos/$owner/$repo/compare/$base_sha...$head_sha" \
+            --jq '.merge_base_commit.sha')"
+        if [[ "$merge_base_sha" =~ ^[0-9a-f]{40}$ && "$head_sha" =~ ^[0-9a-f]{40}$ ]] &&
+            git init --bare --quiet "$tmp/trees.git" &&
+            GIT_TERMINAL_PROMPT=0 git -C "$tmp/trees.git" \
+                -c credential.helper='!gh auth git-credential' \
+                fetch --quiet --no-tags --no-recurse-submodules --depth=1 \
+                "https://github.com/$owner/$repo.git" "$merge_base_sha" "$head_sha" &&
+            patch_id="$(
+                git -C "$tmp/trees.git" diff --no-ext-diff --no-textconv \
+                    --no-renames "$merge_base_sha" "$head_sha" -- |
+                    git patch-id --stable |
+                    awk 'NR == 1 { print $1 }'
+            )"; then
+            :
+        else
+            patch_id=""
+            echo "patch identity unavailable; rebase equivalence disabled" >&2
+        fi
     fi
 
     jq -n \
@@ -150,16 +171,18 @@ query(
         '{
             head_sha: $head_sha,
             base_sha: $base_sha,
-            merge_base_sha: $merge_base_sha,
+            merge_base_sha: (if $merge_base_sha == "" then null else $merge_base_sha end),
             patch_id: (if $patch_id == "" then null else $patch_id end)
         }' > "$tmp/current-tree.json"
 
     jq -n \
+        --argjson operator_id "$operator_id" \
         --slurpfile thread_pages "$tmp/thread-pages.json" \
         --slurpfile review_pages "$tmp/review-pages.json" \
         --slurpfile issue_comment_pages "$tmp/issue-comment-pages.json" \
         --slurpfile current_tree "$tmp/current-tree.json" \
         '{
+            operator_id: $operator_id,
             thread_pages: $thread_pages,
             review_pages: $review_pages,
             issue_comment_pages: $issue_comment_pages,
@@ -177,7 +200,12 @@ read_input() {
         return
     fi
 
-    collect_live_input "$@"
+    local skip_patch_identity=false
+    if [[ "${1:-}" == "--skip-patch-identity" ]]; then
+        skip_patch_identity=true
+        shift
+    fi
+    collect_live_input "$skip_patch_identity" "$@"
 }
 
 read_input "$@" | jq '
@@ -185,6 +213,8 @@ read_input "$@" | jq '
         .data.repository.pullRequest;
     def is_gator_body:
         startswith("> **gator-agent**");
+    def gator_app_id:
+        363243726;
     def explicit_finding_ids:
         [scan("GATOR-[0-9A-Fa-f]{8}-[0-9]{2}")] | unique;
     def marked_head_sha:
@@ -195,6 +225,9 @@ read_input "$@" | jq '
         ([capture("Patch ID: `?(?<id>[0-9A-Fa-f]{40})`?").id][0] // null);
     def marked_payload_version:
         ([capture("Gator payload: `?(?<version>[0-9]+)`?").version | tonumber][0] // null);
+    def marked_specialist_consults:
+        ([capture("(?m)^- Specialist consults: (?<members>none|review-[a-z]+(?:, review-[a-z]+)*)\\r?$").members][0] // null)
+        | if . == "none" then [] elif . == null then null else split(", ") end;
     def is_code_review_body:
         contains("## PR Review Status") or contains("## Re-check After");
 
@@ -208,13 +241,17 @@ read_input "$@" | jq '
             current_tree: null
         }
     end
+    | (.operator_id // gator_app_id) as $reviewer_id
+    | ([.thread_pages[] | thread_pull_request.headRefOid] | map(select(. != null)) | first // null) as $head
     | {
-        schema_version: 4,
+        schema_version: 5,
         pr_author: ([.thread_pages[] | thread_pull_request.author.login][0] // null),
-        current_head_sha: (
-            [.thread_pages[] | thread_pull_request.headRefOid]
-            | map(select(. != null))
-            | .[0] // null
+        current_head_sha: $head,
+        review_decision: ([.thread_pages[] | thread_pull_request.reviewDecision][0] // null),
+        app_has_decisive_review: (
+            any(.review_pages[]?[]?;
+                .user.id == gator_app_id and .commit_id == $head and
+                (.state | IN("APPROVED", "DISMISSED", "CHANGES_REQUESTED")))
         ),
         current_base_sha: (
             .current_tree.base_sha //
@@ -227,7 +264,7 @@ read_input "$@" | jq '
         reviews: (
             [
                 .review_pages[]?[]?
-                | select((.body // "") | is_gator_body)
+                | select(.user.id == $reviewer_id and ((.body // "") | is_gator_body))
                 | {
                     disposition_id: ("review:" + (.id | tostring)),
                     review_id: (.id | tostring),
@@ -238,6 +275,8 @@ read_input "$@" | jq '
                     merge_base_sha: ((.body // "") | marked_sha("Merge base SHA")),
                     patch_id: ((.body // "") | marked_patch_id),
                     payload_version: ((.body // "") | marked_payload_version),
+                    specialist_consults: ((.body // "") | marked_specialist_consults),
+                    author_id: (.user.id // null),
                     author: (.user.login // null),
                     author_association: (.author_association // null),
                     state: (.state // null),
@@ -252,7 +291,7 @@ read_input "$@" | jq '
         issue_comments: (
             [
                 .issue_comment_pages[]?[]?
-                | select((.body // "") | is_gator_body)
+                | select(.user.id == $reviewer_id and ((.body // "") | is_gator_body))
                 | {
                     disposition_id: ("issue-comment:" + (.id | tostring)),
                     comment_id: (.id | tostring),
@@ -263,6 +302,8 @@ read_input "$@" | jq '
                     merge_base_sha: ((.body // "") | marked_sha("Merge base SHA")),
                     patch_id: ((.body // "") | marked_patch_id),
                     payload_version: ((.body // "") | marked_payload_version),
+                    specialist_consults: ((.body // "") | marked_specialist_consults),
+                    author_id: (.user.id // null),
                     author: (.user.login // null),
                     author_association: (.author_association // null),
                     submitted_at: (.created_at // null),
@@ -280,7 +321,9 @@ read_input "$@" | jq '
                 .thread_pages[]
                 | thread_pull_request.reviewThreads.nodes[]?
                 | select((.comments.nodes | length) > 0)
-                | select((.comments.nodes[0].body // "") | is_gator_body)
+                | .comments.nodes[0] as $first
+                | select($first.replyTo == null and (($first.body // "") | is_gator_body))
+                | select($first.author.databaseId == $reviewer_id)
                 | {
                     thread_id: .id,
                     finding_id: (
@@ -289,6 +332,7 @@ read_input "$@" | jq '
                     ),
                     is_resolved: .isResolved,
                     is_outdated: .isOutdated,
+                    viewer_can_resolve: .viewerCanResolve,
                     path,
                     line,
                     resolved_by: (.resolvedBy.login // null),

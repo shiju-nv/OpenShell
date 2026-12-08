@@ -6,8 +6,8 @@ name: Maintainer Approval
 on:
   merge_group:
     types: [checks_requested]
-  pull_request:
-    types: [opened, reopened, synchronize, ready_for_review]
+  # Reviews supply the result for the current head. Until then, GitHub waits
+  # for the ruleset's required check without a separate push-triggered run.
   pull_request_review:
     types: [submitted, dismissed]
 

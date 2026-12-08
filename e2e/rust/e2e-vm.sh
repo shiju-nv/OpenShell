@@ -44,6 +44,8 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 source "${ROOT}/e2e/support/gateway-common.sh"
 # shellcheck source=e2e/support/conformance.sh
 source "${ROOT}/e2e/support/conformance.sh"
+# shellcheck source=e2e/support/continuity.sh
+source "${ROOT}/e2e/support/continuity.sh"
 
 COMPRESSED_DIR="${ROOT}/target/vm-runtime-compressed"
 GATEWAY_BIN="${OPENSHELL_GATEWAY_BIN:-${ROOT}/target/debug/openshell-gateway}"
@@ -371,10 +373,13 @@ GATEWAY_ARGS=(
 )
 e2e_write_gateway_args_file "${GATEWAY_ARGS_FILE}" "${GATEWAY_ARGS[@]}"
 
-"${GATEWAY_BIN}" "${GATEWAY_ARGS[@]}" \
-  >"${GATEWAY_LOG}" 2>&1 &
-GATEWAY_PID=$!
-printf '%s\n' "${GATEWAY_PID}" >"${GATEWAY_PID_FILE}"
+start_gateway() {
+  "${GATEWAY_BIN}" "${GATEWAY_ARGS[@]}" \
+    >>"${GATEWAY_LOG}" 2>&1 &
+  GATEWAY_PID=$!
+  printf '%s\n' "${GATEWAY_PID}" >"${GATEWAY_PID_FILE}"
+}
+start_gateway
 
 # Register the gateway before polling so readiness exercises the same mTLS
 # client path as the smoke tests.
@@ -393,25 +398,25 @@ export OPENSHELL_GATEWAY_ENDPOINT="${CLI_GATEWAY_ENDPOINT}"
 # particular gateway log message. The VM driver is spawned eagerly, while
 # sandboxes are created on demand.
 
-echo "==> Waiting for gateway readiness (timeout ${GATEWAY_READY_TIMEOUT}s)"
-elapsed=0
-last_status_output=""
-while [ "${elapsed}" -lt "${GATEWAY_READY_TIMEOUT}" ]; do
-  if ! kill -0 "${GATEWAY_PID}" 2>/dev/null; then
-    echo "ERROR: openshell-gateway exited before becoming ready"
-    exit 1
-  fi
-  if last_status_output="$("${CLI_BIN}" status --output json 2>&1)" &&
-    printf '%s\n' "${last_status_output}" |
-      grep -Eq '"status"[[:space:]]*:[[:space:]]*"connected"'; then
-    echo "==> Gateway ready after ${elapsed}s"
-    break
-  fi
-  sleep 2
-  elapsed=$((elapsed + 2))
-done
+wait_for_gateway() {
+  echo "==> Waiting for gateway readiness (timeout ${GATEWAY_READY_TIMEOUT}s)"
+  local elapsed=0
+  local last_status_output=""
+  while [ "${elapsed}" -lt "${GATEWAY_READY_TIMEOUT}" ]; do
+    if ! kill -0 "${GATEWAY_PID}" 2>/dev/null; then
+      echo "ERROR: openshell-gateway exited before becoming ready"
+      exit 1
+    fi
+    if last_status_output="$("${CLI_BIN}" status --output json 2>&1)" &&
+      printf '%s\n' "${last_status_output}" |
+        grep -Eq '"status"[[:space:]]*:[[:space:]]*"connected"'; then
+      echo "==> Gateway ready after ${elapsed}s"
+      return
+    fi
+    sleep 2
+    elapsed=$((elapsed + 2))
+  done
 
-if [ "${elapsed}" -ge "${GATEWAY_READY_TIMEOUT}" ]; then
   echo "ERROR: openshell-gateway did not become ready after ${GATEWAY_READY_TIMEOUT}s"
   echo "=== last openshell status output ==="
   if [ -n "${last_status_output}" ]; then
@@ -421,7 +426,8 @@ if [ "${elapsed}" -ge "${GATEWAY_READY_TIMEOUT}" ]; then
   fi
   echo "=== end openshell status output ==="
   exit 1
-fi
+}
+wait_for_gateway
 
 # ── Run the smoke test ───────────────────────────────────────────────
 #
@@ -465,6 +471,19 @@ export OPENSHELL_PROVISION_TIMEOUT="${SANDBOX_PROVISION_TIMEOUT}"
 
 OPENSHELL_TEST_PYTHON_IMAGE="${OPENSHELL_TEST_PYTHON_IMAGE:-${E2E_PULLABLE_PYTHON_IMAGE}}" \
   e2e_run_openshell_conformance "VM"
+if [ "${ADDITIONAL_CA_MODE}" = "1" ]; then
+  # The additional-ca feature suite signs its server's certificate with the
+  # fixture's CA, which the gateway trusts.
+  echo "==> Running the additional-ca feature suite"
+  OPENSHELL_TEST_PYTHON_IMAGE="${OPENSHELL_TEST_PYTHON_IMAGE:-${E2E_PULLABLE_PYTHON_IMAGE}}" \
+    OPENSHELL_TEST_ADDITIONAL_CA_CERT="${ADDITIONAL_CA_DIR}/ca.crt" \
+    OPENSHELL_TEST_ADDITIONAL_CA_KEY="${ADDITIONAL_CA_DIR}/ca.key" \
+    cargo-nextest nextest run --locked \
+    --manifest-path "${ROOT}/tests/suites/features/Cargo.toml" \
+    --package additional-ca \
+    --config-file "${ROOT}/tests/runner/src/program-nextest.toml" \
+    --profile openshell --no-tests fail
+fi
 if [ "${E2E_FEATURES}" = "e2e-conformance-only" ]; then
   echo "::notice::Skipping Rust e2e tests (e2e-conformance-only)"
   exit 0
@@ -494,9 +513,19 @@ if [ -n "${E2E_TEST_OVERRIDE}" ]; then
   run_e2e_test "${E2E_TEST_OVERRIDE}"
 else
   run_e2e_test ephemeral_cleanup
-  run_e2e_test host_gateway_alias
   run_e2e_test vm_overlay
   run_e2e_test vm_bind_mount
-  run_e2e_test vm_gateway_start
   run_e2e_test vm_corporate_proxy
+
+  # The continuity suite's seed and verify tests, with a gateway restart
+  # between them, as tmachine's gateway-restart disruption does (#5918).
+  CONTINUITY_RUN_ID="$(printf '%x' "$(date +%s)")"
+  export CONTINUITY_RUN_ID
+  export OPENSHELL_TEST_VM_STATE_DIR="${RUN_STATE_DIR}"
+  e2e_run_continuity_phase seed
+  echo "==> Restarting openshell-gateway"
+  e2e_stop_gateway "${GATEWAY_PID}" "${GATEWAY_PID_FILE}"
+  start_gateway
+  wait_for_gateway
+  e2e_run_continuity_phase verify
 fi

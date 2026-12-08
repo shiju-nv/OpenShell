@@ -28,6 +28,7 @@ pub(crate) use request_body::{
 
 use crate::l7::EndpointObserver;
 use crate::l7::correlation::{HttpOutcome, RequestCorrelation, RequestStage};
+use crate::l7::credential_preparation::{CredentialPreparation, CredentialStage};
 use crate::l7::http::{parse_chunk_size_line, validate_chunk_trailer_line};
 use crate::l7::provider::{BodyLength, L7Provider, L7Request, RelayOutcome};
 use crate::policy_types::PolicyGenerationGuard;
@@ -40,8 +41,8 @@ use openshell_core::proto::{
     header_mutation,
 };
 use openshell_core::secrets::{
-    SecretResolver, contains_reserved_credential_marker, contains_reserved_credential_marker_bytes,
-    rewrite_http_header_block,
+    RewriteResult, SecretResolver, UnresolvedPlaceholderError, contains_reserved_credential_marker,
+    contains_reserved_credential_marker_bytes, rewrite_http_header_block,
 };
 use openshell_ocsf::ctx::ctx as ocsf_ctx;
 use sha1::{Digest, Sha1};
@@ -951,6 +952,122 @@ impl<'a> CredentialGenerationGuard<'a> {
     }
 }
 
+struct SigV4Material<'a> {
+    access_key: &'a str,
+    secret_key: &'a str,
+    session_token: Option<&'a str>,
+    region: String,
+}
+
+/// Why `SigV4` credentials or signing scope could not be obtained.
+enum SigV4MaterialError {
+    Unavailable(&'static str),
+    Unresolved(UnresolvedPlaceholderError),
+    Scope(miette::Report),
+}
+
+impl SigV4MaterialError {
+    fn preparation(&self) -> CredentialPreparation {
+        match self {
+            Self::Unavailable(_) => CredentialPreparation::Failed("credential_unavailable"),
+            Self::Unresolved(error) => CredentialPreparation::from_static_rewrite(Err(error)),
+            Self::Scope(_) => CredentialPreparation::Failed("credential_signing_failed"),
+        }
+    }
+}
+
+impl From<SigV4MaterialError> for miette::Report {
+    fn from(error: SigV4MaterialError) -> Self {
+        match error {
+            SigV4MaterialError::Unavailable(reason) => {
+                Self::new(CredentialUnavailableError::new(reason))
+            }
+            SigV4MaterialError::Unresolved(error) => Self::new(error),
+            SigV4MaterialError::Scope(error) => error,
+        }
+    }
+}
+
+/// Resolve the AWS credentials and signing scope before any body is read.
+fn sigv4_material(
+    options: RelayRequestOptions<'_>,
+) -> std::result::Result<SigV4Material<'_>, SigV4MaterialError> {
+    let Some(resolver) = options.resolver else {
+        return Err(SigV4MaterialError::Unavailable(
+            "SigV4 signing configured but no secret resolver available",
+        ));
+    };
+    let resolve = |key| {
+        resolver
+            .resolve_current_env_key_checked(key, "sigv4")
+            .map_err(SigV4MaterialError::Unresolved)
+    };
+    let access_key = resolve("AWS_ACCESS_KEY_ID")?;
+    let secret_key = resolve("AWS_SECRET_ACCESS_KEY")?;
+    let session_token = resolve("AWS_SESSION_TOKEN")?;
+    let (Some(access_key), Some(secret_key)) = (access_key, secret_key) else {
+        return Err(SigV4MaterialError::Unavailable(
+            "SigV4 signing configured but AWS credentials not found in provider",
+        ));
+    };
+    // Use explicit signing_region from policy if set, otherwise extract from hostname.
+    let region = if options.signing_region.is_empty() {
+        crate::sigv4::extract_aws_region(options.host).ok_or_else(|| {
+            SigV4MaterialError::Scope(miette!(
+                "SigV4 signing: cannot extract AWS region from \
+                 hostname '{host}'; set signing_region in the \
+                 policy endpoint",
+                host = options.host,
+            ))
+        })?
+    } else {
+        options.signing_region.to_string()
+    };
+    if options.signing_service.is_empty() {
+        return Err(SigV4MaterialError::Scope(miette!(
+            "SigV4 signing configured but signing_service not set in policy"
+        )));
+    }
+    Ok(SigV4Material {
+        access_key,
+        secret_key,
+        session_token,
+        region,
+    })
+}
+
+/// Sign inside a `CredentialPrepare` stage, then confirm the credential
+/// generation is still current.
+fn sign_sigv4_staged<T>(
+    options: RelayRequestOptions<'_>,
+    correlation: Option<&RequestCorrelation>,
+    sign: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    let stage = CredentialStage::open(correlation);
+    let signed = match stage.in_scope(sign) {
+        Ok(signed) => signed,
+        Err(error) => {
+            stage.finish(&CredentialPreparation::Failed("credential_signing_failed"));
+            if let Some(correlation) = correlation {
+                correlation.record_failure(HttpOutcome::PlatformError, "credential_signing_failed");
+            }
+            return Err(error);
+        }
+    };
+    if let Err(error) = ensure_credential_generation_current(options) {
+        stage.finish(&CredentialPreparation::Stale);
+        if let Some(correlation) = correlation {
+            correlation.record_failure(HttpOutcome::PlatformError, "credential_generation_stale");
+        }
+        return Err(error);
+    }
+    stage.finish(&CredentialPreparation::Prepared {
+        mechanism: "sigv4",
+        placement: "header",
+    });
+    Ok(signed)
+}
+
 fn ensure_credential_generation_current(options: RelayRequestOptions<'_>) -> Result<()> {
     if let Some(guard) = options.credential_generation {
         guard.ensure_current()?;
@@ -1163,32 +1280,9 @@ where
                 offered_subprotocols: request.subprotocols.clone(),
             });
 
-    let rewrite_span =
-        if options.resolver.is_some() || contains_reserved_credential_marker_bytes(&header_bytes) {
-            correlation.map_or_else(tracing::Span::none, |correlation| {
-                correlation.stage(RequestStage::CredentialPrepare)
-            })
-        } else {
-            tracing::Span::none()
-        };
     let rewrite_result =
-        rewrite_span.in_scope(|| rewrite_http_header_block(&header_bytes, options.resolver));
-    rewrite_span.record(
-        "otel.status_code",
-        if rewrite_result.is_ok() {
-            "OK"
-        } else {
-            "ERROR"
-        },
-    );
-    if rewrite_result.is_err() {
-        rewrite_span.record(
-            "openshell.request.failure_reason",
-            "credential_resolution_refused",
-        );
-    }
-    drop(rewrite_span);
-    let rewrite_result = rewrite_result.map_err(miette::Report::new)?;
+        rewrite_credential_header_block(&header_bytes, options.resolver, correlation)
+            .map_err(miette::Report::new)?;
 
     if let Some(validation) = options.mcp_request_validation {
         // Header credential resolution and hop-by-hop cleanup must finish
@@ -1243,229 +1337,162 @@ where
                 .into_diagnostic()?;
             client.flush().await.into_diagnostic()?;
         }
-        if let Some(resolver) = options.resolver {
-            let access_key = resolver
-                .resolve_current_env_key_checked("AWS_ACCESS_KEY_ID", "sigv4")
-                .map_err(miette::Report::new)?;
-            let secret_key = resolver
-                .resolve_current_env_key_checked("AWS_SECRET_ACCESS_KEY", "sigv4")
-                .map_err(miette::Report::new)?;
-            let session_token = resolver
-                .resolve_current_env_key_checked("AWS_SESSION_TOKEN", "sigv4")
-                .map_err(miette::Report::new)?;
+        let material = match sigv4_material(options) {
+            Ok(material) => material,
+            Err(error) => {
+                CredentialStage::open(correlation).finish(&error.preparation());
+                return Err(error.into());
+            }
+        };
+        let service = &options.signing_service;
+        let payload_mode = match options.credential_signing {
+            crate::l7::CredentialSigning::SigV4Body => SigV4PayloadMode::SignBody,
+            crate::l7::CredentialSigning::SigV4NoBody => SigV4PayloadMode::UnsignedPayload,
+            crate::l7::CredentialSigning::SigV4 => detect_payload_mode(header_str)?,
+            crate::l7::CredentialSigning::None => unreachable!(),
+        };
 
-            match (access_key, secret_key) {
-                (Some(access_key), Some(secret_key)) => {
-                    // Use explicit signing_region from policy if set,
-                    // otherwise extract from hostname.
-                    let region = if options.signing_region.is_empty() {
-                        match crate::sigv4::extract_aws_region(options.host) {
-                            Some(r) => r,
-                            None => {
-                                return Err(miette!(
-                                    "SigV4 signing: cannot extract AWS region from \
-                                     hostname '{host}'; set signing_region in the \
-                                     policy endpoint",
-                                    host = options.host,
-                                ));
-                            }
-                        }
-                    } else {
-                        options.signing_region.to_string()
-                    };
-                    let service = &options.signing_service;
-                    if service.is_empty() {
-                        return Err(miette!(
-                            "SigV4 signing configured but signing_service not set in policy"
-                        ));
-                    }
-
-                    let payload_mode = match options.credential_signing {
-                        crate::l7::CredentialSigning::SigV4Body => SigV4PayloadMode::SignBody,
-                        crate::l7::CredentialSigning::SigV4NoBody => {
-                            SigV4PayloadMode::UnsignedPayload
-                        }
-                        crate::l7::CredentialSigning::SigV4 => detect_payload_mode(header_str)?,
-                        crate::l7::CredentialSigning::None => unreachable!(),
-                    };
-
-                    if payload_mode == SigV4PayloadMode::SignBody {
-                        // Buffer body and include its hash in the signature.
-                        // This requires Content-Length — chunked bodies cannot
-                        // be buffered for signing. detect_payload_mode() should
-                        // route chunked requests to the streaming path, but
-                        // guard here as defense-in-depth.
-                        let body_length = parse_body_length(header_str)?;
-                        match body_length {
-                            BodyLength::ContentLength(_) | BodyLength::None => {
-                                // ContentLength: buffer and sign the body.
-                                // None: no body (e.g. GET/HEAD/DELETE) — sign
-                                // with the empty-body hash. boto3 sends
-                                // x-amz-content-sha256 set to the SHA-256 of
-                                // "" on all requests, which routes here via
-                                // detect_payload_mode's catch-all.
-                            }
-                            BodyLength::Chunked => {
-                                return Err(miette!(
-                                    "SigV4 body signing requires Content-Length; \
-                                     chunked transfer encoding is not supported in this mode"
-                                ));
-                            }
-                        }
-                        // NOTE(defense-in-depth): Build the full request from
-                        // rewritten headers + body. `rewrite_result.rewritten`
-                        // has already had AWS auth headers stripped by
-                        // `strip_aws_headers`; `apply_sigv4_to_request` strips
-                        // them again internally via `parse_request_parts` —
-                        // the redundancy is intentional.
-                        let overflow = &req.raw_header[header_end..];
-                        let mut full_request = rewrite_result.rewritten.clone();
-                        full_request.extend_from_slice(overflow);
-                        if let BodyLength::ContentLength(body_len) = body_length {
-                            if body_len > MAX_SIGV4_BODY_BYTES as u64 {
-                                return Err(miette!(
-                                    "SigV4 body signing buffers at most {MAX_SIGV4_BODY_BYTES} bytes"
-                                ));
-                            }
-                            let already_have = overflow.len() as u64;
-                            if body_len > already_have {
-                                let remaining =
-                                    usize::try_from(body_len - already_have).unwrap_or(usize::MAX);
-                                let mut body_buf = vec![0u8; remaining];
-                                client.read_exact(&mut body_buf).await.into_diagnostic()?;
-                                full_request.extend_from_slice(&body_buf);
-                            }
-                        }
-
-                        // Re-check policy after body buffering — a slow upload
-                        // may have outlived a policy reload.
-                        if let Some(guard) = options.generation_guard {
-                            guard.ensure_current()?;
-                        }
-
-                        let sign = || {
-                            crate::sigv4::apply_sigv4_to_request(
-                                &full_request,
-                                options.host,
-                                &region,
-                                service,
-                                access_key,
-                                secret_key,
-                                session_token,
-                            )
-                        };
-                        let signed = correlation.map_or_else(sign, |correlation| {
-                            correlation.run_stage_sync(
-                                RequestStage::CredentialPrepare,
-                                HttpOutcome::PlatformError,
-                                "credential_signing_failed",
-                                sign,
-                            )
-                        })?;
-                        ensure_credential_generation_current(options)?;
-                        upstream.write_all(&signed).await.into_diagnostic()?;
-                    } else {
-                        // Sign headers only, stream body through.
-                        let sign = || {
-                            let signable_body = match payload_mode {
-                                SigV4PayloadMode::StreamingUnsignedTrailer => {
-                                    SignableBody::StreamingUnsignedPayloadTrailer
-                                }
-                                _ => SignableBody::UnsignedPayload,
-                            };
-                            crate::sigv4::apply_sigv4_headers_only_with_body(
-                                &rewrite_result.rewritten,
-                                options.host,
-                                &region,
-                                service,
-                                access_key,
-                                secret_key,
-                                session_token,
-                                signable_body,
-                            )
-                        };
-                        let signed_headers = correlation.map_or_else(sign, |correlation| {
-                            correlation.run_stage_sync(
-                                RequestStage::CredentialPrepare,
-                                HttpOutcome::PlatformError,
-                                "credential_signing_failed",
-                                sign,
-                            )
-                        })?;
-                        ensure_credential_generation_current(options)?;
-                        upstream
-                            .write_all(&signed_headers)
-                            .await
-                            .into_diagnostic()?;
-
-                        let overflow = &req.raw_header[header_end..];
-                        match req.body_length {
-                            BodyLength::ContentLength(len) => {
-                                if !overflow.is_empty() {
-                                    write_body_bytes(upstream, overflow, options).await?;
-                                }
-                                let overflow_len = overflow.len() as u64;
-                                let remaining = len.saturating_sub(overflow_len);
-                                if remaining > 0 {
-                                    relay_fixed(
-                                        client,
-                                        upstream,
-                                        remaining,
-                                        options.generation_guard,
-                                    )
-                                    .await?;
-                                }
-                            }
-                            BodyLength::Chunked => {
-                                relay_chunked_with_receipt_protection(
-                                    client,
-                                    upstream,
-                                    overflow,
-                                    options.generation_guard,
-                                    correlation.is_some(),
-                                )
-                                .await?;
-                            }
-                            BodyLength::None => {
-                                if !overflow.is_empty() {
-                                    write_body_bytes(upstream, overflow, options).await?;
-                                }
-                            }
-                        }
-                    }
-
-                    // OCSF event after successful signing and upstream write.
-                    let event = openshell_ocsf::NetworkActivityBuilder::new(
-                        ocsf_ctx(),
-                    )
-                    .activity(openshell_ocsf::ActivityId::Traffic)
-                    .action(openshell_ocsf::ActionId::Allowed)
-                    .disposition(openshell_ocsf::DispositionId::Allowed)
-                    .severity(openshell_ocsf::SeverityId::Informational)
-                    .status(openshell_ocsf::StatusId::Success)
-                    .dst_endpoint(openshell_ocsf::Endpoint::from_domain(
-                        options.host,
-                        options.port,
-                    ))
-                    .message(format!(
-                        "SigV4 re-signed {host}:{port} service={service} region={region} mode={payload_mode}",
-                        host = options.host,
-                        port = options.port,
-                    ))
-                    .build();
-                    crate::telemetry::egress_emit!(event);
+        if payload_mode == SigV4PayloadMode::SignBody {
+            // Buffer body and include its hash in the signature.
+            // This requires Content-Length — chunked bodies cannot
+            // be buffered for signing. detect_payload_mode() should
+            // route chunked requests to the streaming path, but
+            // guard here as defense-in-depth.
+            let body_length = parse_body_length(header_str)?;
+            match body_length {
+                BodyLength::ContentLength(_) | BodyLength::None => {
+                    // ContentLength: buffer and sign the body.
+                    // None: no body (e.g. GET/HEAD/DELETE) — sign
+                    // with the empty-body hash. boto3 sends
+                    // x-amz-content-sha256 set to the SHA-256 of
+                    // "" on all requests, which routes here via
+                    // detect_payload_mode's catch-all.
                 }
-                _ => {
-                    return Err(miette::Report::new(CredentialUnavailableError::new(
-                        "SigV4 signing configured but AWS credentials not found in provider",
-                    )));
+                BodyLength::Chunked => {
+                    return Err(miette!(
+                        "SigV4 body signing requires Content-Length; \
+                         chunked transfer encoding is not supported in this mode"
+                    ));
                 }
             }
+            // NOTE(defense-in-depth): Build the full request from
+            // rewritten headers + body. `rewrite_result.rewritten`
+            // has already had AWS auth headers stripped by
+            // `strip_aws_headers`; `apply_sigv4_to_request` strips
+            // them again internally via `parse_request_parts` —
+            // the redundancy is intentional.
+            let overflow = &req.raw_header[header_end..];
+            let mut full_request = rewrite_result.rewritten.clone();
+            full_request.extend_from_slice(overflow);
+            if let BodyLength::ContentLength(body_len) = body_length {
+                if body_len > MAX_SIGV4_BODY_BYTES as u64 {
+                    return Err(miette!(
+                        "SigV4 body signing buffers at most {MAX_SIGV4_BODY_BYTES} bytes"
+                    ));
+                }
+                let already_have = overflow.len() as u64;
+                if body_len > already_have {
+                    let remaining = usize::try_from(body_len - already_have).unwrap_or(usize::MAX);
+                    let mut body_buf = vec![0u8; remaining];
+                    client.read_exact(&mut body_buf).await.into_diagnostic()?;
+                    full_request.extend_from_slice(&body_buf);
+                }
+            }
+
+            // Re-check policy after body buffering — a slow upload
+            // may have outlived a policy reload.
+            if let Some(guard) = options.generation_guard {
+                guard.ensure_current()?;
+            }
+
+            let sign = || {
+                crate::sigv4::apply_sigv4_to_request(
+                    &full_request,
+                    options.host,
+                    &material.region,
+                    service,
+                    material.access_key,
+                    material.secret_key,
+                    material.session_token,
+                )
+            };
+            let signed = sign_sigv4_staged(options, correlation, sign)?;
+            upstream.write_all(&signed).await.into_diagnostic()?;
         } else {
-            return Err(miette::Report::new(CredentialUnavailableError::new(
-                "SigV4 signing configured but no secret resolver available",
-            )));
+            // Sign headers only, stream body through.
+            let sign = || {
+                let signable_body = match payload_mode {
+                    SigV4PayloadMode::StreamingUnsignedTrailer => {
+                        SignableBody::StreamingUnsignedPayloadTrailer
+                    }
+                    _ => SignableBody::UnsignedPayload,
+                };
+                crate::sigv4::apply_sigv4_headers_only_with_body(
+                    &rewrite_result.rewritten,
+                    options.host,
+                    &material.region,
+                    service,
+                    material.access_key,
+                    material.secret_key,
+                    material.session_token,
+                    signable_body,
+                )
+            };
+            let signed_headers = sign_sigv4_staged(options, correlation, sign)?;
+            upstream
+                .write_all(&signed_headers)
+                .await
+                .into_diagnostic()?;
+
+            let overflow = &req.raw_header[header_end..];
+            match req.body_length {
+                BodyLength::ContentLength(len) => {
+                    if !overflow.is_empty() {
+                        write_body_bytes(upstream, overflow, options).await?;
+                    }
+                    let overflow_len = overflow.len() as u64;
+                    let remaining = len.saturating_sub(overflow_len);
+                    if remaining > 0 {
+                        relay_fixed(client, upstream, remaining, options.generation_guard).await?;
+                    }
+                }
+                BodyLength::Chunked => {
+                    relay_chunked_with_receipt_protection(
+                        client,
+                        upstream,
+                        overflow,
+                        options.generation_guard,
+                        correlation.is_some(),
+                    )
+                    .await?;
+                }
+                BodyLength::None => {
+                    if !overflow.is_empty() {
+                        write_body_bytes(upstream, overflow, options).await?;
+                    }
+                }
+            }
         }
+
+        // OCSF event after successful signing and upstream write.
+        let event = openshell_ocsf::NetworkActivityBuilder::new(ocsf_ctx())
+            .activity(openshell_ocsf::ActivityId::Traffic)
+            .action(openshell_ocsf::ActionId::Allowed)
+            .disposition(openshell_ocsf::DispositionId::Allowed)
+            .severity(openshell_ocsf::SeverityId::Informational)
+            .status(openshell_ocsf::StatusId::Success)
+            .dst_endpoint(openshell_ocsf::Endpoint::from_domain(
+                options.host,
+                options.port,
+            ))
+            .message(format!(
+                "SigV4 re-signed {host}:{port} service={service} region={region} mode={payload_mode}",
+                region = material.region,
+                host = options.host,
+                port = options.port,
+            ))
+            .build();
+        crate::telemetry::egress_emit!(event);
     } else if options.request_body_credential_rewrite {
         let body = collect_and_rewrite_request_body(
             req,
@@ -1473,8 +1500,8 @@ where
             &rewrite_result.rewritten,
             header_str,
             &req.raw_header[header_end..],
-            options.resolver,
-            options.generation_guard,
+            &options,
+            correlation,
         )
         .await?;
         ensure_credential_generation_current(options)?;
@@ -2191,12 +2218,16 @@ async fn collect_and_rewrite_request_body<C: AsyncRead + Unpin>(
     rewritten_headers: &[u8],
     original_header_str: &str,
     already_read: &[u8],
-    resolver: Option<&SecretResolver>,
-    generation_guard: Option<&PolicyGenerationGuard>,
+    options: &RelayRequestOptions<'_>,
+    correlation: Option<&RequestCorrelation>,
 ) -> Result<PreparedRequestBody> {
+    let generation_guard = options.generation_guard;
     match req.body_length {
         BodyLength::None => {
             if body_bytes_contain_reserved_marker(already_read) {
+                CredentialStage::open(correlation).finish(&CredentialPreparation::Refused(
+                    "credential_resolution_refused",
+                ));
                 return Err(miette!(
                     "request body credential rewrite cannot resolve placeholders without explicit body framing"
                 ));
@@ -2233,8 +2264,13 @@ async fn collect_and_rewrite_request_body<C: AsyncRead + Unpin>(
                 body.extend_from_slice(&buf[..n]);
                 remaining -= n;
             }
-            let (headers, body) =
-                rewrite_buffered_body(rewritten_headers, original_header_str, body, resolver)?;
+            let (headers, body) = rewrite_buffered_body(
+                rewritten_headers,
+                original_header_str,
+                body,
+                options,
+                correlation,
+            )?;
             Ok(PreparedRequestBody { headers, body })
         }
         BodyLength::Chunked => {
@@ -2246,8 +2282,13 @@ async fn collect_and_rewrite_request_body<C: AsyncRead + Unpin>(
             )
             .await
             .map_err(CollectChunkedError::into_report)?;
-            let (mut headers, body) =
-                rewrite_buffered_body(rewritten_headers, original_header_str, body, resolver)?;
+            let (mut headers, body) = rewrite_buffered_body(
+                rewritten_headers,
+                original_header_str,
+                body,
+                options,
+                correlation,
+            )?;
             headers = set_content_length(&headers, body.len())?;
             headers = strip_header(&headers, "transfer-encoding")?;
             headers = strip_header(&headers, "trailer")?;
@@ -2256,36 +2297,132 @@ async fn collect_and_rewrite_request_body<C: AsyncRead + Unpin>(
     }
 }
 
+/// Resolve credential placeholders in a request head inside a described
+/// `CredentialPrepare` stage.
+fn rewrite_credential_header_block(
+    header: &[u8],
+    resolver: Option<&SecretResolver>,
+    correlation: Option<&RequestCorrelation>,
+) -> std::result::Result<RewriteResult, UnresolvedPlaceholderError> {
+    let needed = resolver.is_some() || contains_reserved_credential_marker_bytes(header);
+    let stage = CredentialStage::open(correlation.filter(|_| needed));
+    let result = stage.in_scope(|| rewrite_http_header_block(header, resolver));
+    stage.finish(&CredentialPreparation::from_static_rewrite(
+        result.as_ref().map(|rewrite| rewrite.substitutions),
+    ));
+    result
+}
+
+/// Why credentials could not be placed in a buffered request body.
+#[derive(Debug)]
+enum BodyRewriteError {
+    /// The body's shape cannot carry a credential placeholder.
+    Refused(&'static str),
+    Unresolved(UnresolvedPlaceholderError),
+    Failed(miette::Report),
+}
+
+impl BodyRewriteError {
+    fn preparation(&self) -> CredentialPreparation {
+        match self {
+            Self::Refused(_) => CredentialPreparation::Refused("credential_resolution_refused"),
+            Self::Unresolved(error) => CredentialPreparation::from_static_rewrite(Err(error)),
+            Self::Failed(_) => CredentialPreparation::Failed("credential_resolution_failed"),
+        }
+    }
+}
+
+impl From<miette::Report> for BodyRewriteError {
+    fn from(error: miette::Report) -> Self {
+        Self::Failed(error)
+    }
+}
+
+impl From<UnresolvedPlaceholderError> for BodyRewriteError {
+    fn from(error: UnresolvedPlaceholderError) -> Self {
+        Self::Unresolved(error)
+    }
+}
+
+impl From<BodyRewriteError> for miette::Report {
+    fn from(error: BodyRewriteError) -> Self {
+        match error {
+            BodyRewriteError::Refused(message) => miette!("{message}"),
+            BodyRewriteError::Unresolved(error) => Self::new(error),
+            BodyRewriteError::Failed(error) => error,
+        }
+    }
+}
+
 fn rewrite_buffered_body(
     headers: &[u8],
     original_header_str: &str,
     body: Vec<u8>,
-    resolver: Option<&SecretResolver>,
+    options: &RelayRequestOptions<'_>,
+    correlation: Option<&RequestCorrelation>,
 ) -> Result<(Vec<u8>, Vec<u8>)> {
+    let resolver = options.resolver;
+    let needed = resolver.is_some() || body_bytes_contain_reserved_marker(&body);
+    let mut stage = CredentialStage::open(correlation.filter(|_| needed));
+    let result = stage
+        .in_scope(|| rewrite_buffered_body_reported(headers, original_header_str, body, resolver));
+    if !needed && result.is_err() {
+        stage = CredentialStage::open(correlation);
+    }
+    if result.is_ok()
+        && let Err(error) = ensure_credential_generation_current(*options)
+    {
+        stage.finish(&CredentialPreparation::Stale);
+        if let Some(correlation) = correlation {
+            correlation.record_failure(HttpOutcome::PlatformError, "credential_generation_stale");
+        }
+        return Err(error);
+    }
+    stage.finish(&match &result {
+        Ok((_, _, true)) => CredentialPreparation::Prepared {
+            mechanism: "static",
+            placement: "body",
+        },
+        Ok(_) => CredentialPreparation::NotNeeded,
+        Err(error) => error.preparation(),
+    });
+    Ok(result.map(|(headers, body, _)| (headers, body))?)
+}
+
+/// Rewrite placeholders in a buffered body, also reporting whether any were
+/// substituted.
+fn rewrite_buffered_body_reported(
+    headers: &[u8],
+    original_header_str: &str,
+    body: Vec<u8>,
+    resolver: Option<&SecretResolver>,
+) -> std::result::Result<(Vec<u8>, Vec<u8>, bool), BodyRewriteError> {
     if body.is_empty() {
-        return Ok((headers.to_vec(), body));
+        return Ok((headers.to_vec(), body, false));
     }
 
     let content_type = content_type(original_header_str);
     if !is_rewritable_content_type(content_type.as_deref()) {
         if body_bytes_contain_reserved_marker(&body) {
-            return Err(miette!(
-                "request body credential rewrite found placeholders in an unsupported content type"
+            return Err(BodyRewriteError::Refused(
+                "request body credential rewrite found placeholders in an unsupported content type",
             ));
         }
-        return Ok((headers.to_vec(), body));
+        return Ok((headers.to_vec(), body, false));
     }
 
-    let mut text = String::from_utf8(body)
-        .map_err(|_| miette!("request body credential rewrite requires UTF-8 text bodies"))?;
+    let mut text = String::from_utf8(body).map_err(|_| {
+        BodyRewriteError::Refused("request body credential rewrite requires UTF-8 text bodies")
+    })?;
     if !contains_reserved_credential_marker(&text) {
-        return Ok((headers.to_vec(), text.into_bytes()));
+        return Ok((headers.to_vec(), text.into_bytes(), false));
     }
 
     let Some(resolver) = resolver else {
         return Err(miette!(
             "request body credential rewrite found placeholders but no resolver is available"
-        ));
+        )
+        .into());
     };
 
     let replacements = if content_type.as_deref() == Some("application/x-www-form-urlencoded") {
@@ -2293,22 +2430,24 @@ fn rewrite_buffered_body(
         text = rewritten;
         replacements
     } else {
-        resolver
-            .rewrite_text_placeholders(&mut text, "request_body")
-            .map_err(miette::Report::new)?
+        resolver.rewrite_text_placeholders(&mut text, "request_body")?
     };
     if replacements == 0 || contains_reserved_credential_marker(&text) {
         return Err(miette!(
             "request body credential rewrite left unresolved credential placeholders"
-        ));
+        )
+        .into());
     }
 
     let body = text.into_bytes();
     let headers = set_content_length(headers, body.len())?;
-    Ok((headers, body))
+    Ok((headers, body, true))
 }
 
-fn rewrite_form_urlencoded_body(body: &str, resolver: &SecretResolver) -> Result<(String, usize)> {
+fn rewrite_form_urlencoded_body(
+    body: &str,
+    resolver: &SecretResolver,
+) -> std::result::Result<(String, usize), BodyRewriteError> {
     let mut rewritten = String::with_capacity(body.len());
     let mut replacements = 0usize;
 
@@ -2322,8 +2461,8 @@ fn rewrite_form_urlencoded_body(body: &str, resolver: &SecretResolver) -> Result
             .map_or((field, None), |(name, value)| (name, Some(value)));
         let decoded_name = form_url_decode(name)?;
         if contains_reserved_credential_marker(&decoded_name) {
-            return Err(miette!(
-                "request body credential rewrite does not support placeholders in form field names"
+            return Err(BodyRewriteError::Refused(
+                "request body credential rewrite does not support placeholders in form field names",
             ));
         }
 
@@ -2340,13 +2479,13 @@ fn rewrite_form_urlencoded_body(body: &str, resolver: &SecretResolver) -> Result
         }
 
         let mut rewritten_value = decoded_value;
-        let field_replacements = resolver
-            .rewrite_text_placeholders(&mut rewritten_value, "request_body")
-            .map_err(miette::Report::new)?;
+        let field_replacements =
+            resolver.rewrite_text_placeholders(&mut rewritten_value, "request_body")?;
         if field_replacements == 0 || contains_reserved_credential_marker(&rewritten_value) {
             return Err(miette!(
                 "request body credential rewrite left unresolved credential placeholders"
-            ));
+            )
+            .into());
         }
         replacements += field_replacements;
         rewritten.push_str(&form_url_encode(&rewritten_value));
@@ -2355,7 +2494,7 @@ fn rewrite_form_urlencoded_body(body: &str, resolver: &SecretResolver) -> Result
     Ok((rewritten, replacements))
 }
 
-fn form_url_decode(input: &str) -> Result<String> {
+fn form_url_decode(input: &str) -> std::result::Result<String, BodyRewriteError> {
     let bytes = input.as_bytes();
     let mut decoded = Vec::with_capacity(bytes.len());
     let mut pos = 0usize;
@@ -2384,7 +2523,9 @@ fn form_url_decode(input: &str) -> Result<String> {
     }
 
     String::from_utf8(decoded).map_err(|_| {
-        miette!("request body credential rewrite requires UTF-8 form-url-encoded fields")
+        BodyRewriteError::Refused(
+            "request body credential rewrite requires UTF-8 form-url-encoded fields",
+        )
     })
 }
 
@@ -6239,7 +6380,7 @@ mod tests {
             headers,
             std::str::from_utf8(headers).expect("headers"),
             &wire,
-            None,
+            &RelayRequestOptions::default(),
             None,
         )
         .await;
@@ -6271,7 +6412,7 @@ mod tests {
             headers,
             std::str::from_utf8(headers).expect("headers"),
             b"1\r\nx\r\n0\r\nDigest: sha-256=:abc123:\r\n\r\n",
-            None,
+            &RelayRequestOptions::default(),
             None,
         )
         .await;
@@ -12268,6 +12409,595 @@ mod tests {
                 }
                 capture.shutdown();
             }
+        }
+    }
+
+    async fn credential_stages(
+        raw_header: String,
+        body_length: BodyLength,
+        options: RelayRequestOptions<'_>,
+    ) -> Vec<opentelemetry_sdk::trace::SpanData> {
+        use crate::test_support::request_tracing::RequestTracing;
+        use opentelemetry_sdk::trace::Sampler;
+        use tracing::instrument::WithSubscriber as _;
+
+        let capture = RequestTracing::new(Some(Sampler::AlwaysOn));
+        let req = L7Request {
+            action: "GET".into(),
+            target: raw_header.split(' ').nth(1).unwrap().into(),
+            query_params: HashMap::new(),
+            raw_header: raw_header.into_bytes(),
+            body_length,
+        };
+        let (mut proxy_to_upstream, mut upstream_side) = tokio::io::duplex(8192);
+        let (mut _app_side, mut proxy_to_client) = tokio::io::duplex(8192);
+        upstream_side
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+            .await
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let ctx = crate::l7::relay::L7EvalContext {
+                host: options.host.into(),
+                port: options.port,
+                ..Default::default()
+            };
+            let correlation = RequestCorrelation::new(&req, &ctx);
+            let _ = relay_http_request_with_response_middleware_guarded_observed(
+                &req,
+                &mut proxy_to_client,
+                &mut proxy_to_upstream,
+                options,
+                None,
+                None,
+                Some(&correlation),
+            )
+            .await;
+        })
+        .with_subscriber(capture.subscriber())
+        .await
+        .expect("relay must not deadlock");
+        let stages = capture
+            .spans()
+            .into_iter()
+            .filter(|span| span.name == "openshell.credential.prepare")
+            .collect::<Vec<_>>();
+        capture.shutdown();
+        stages
+    }
+
+    fn assert_credential_stage(
+        stage: &opentelemetry_sdk::trace::SpanData,
+        preparation: &str,
+        prepared: Option<(&str, &str)>,
+        failure_reason: Option<&str>,
+        context: &str,
+    ) {
+        use crate::test_support::request_tracing::span_attribute;
+
+        let attribute = |name| span_attribute(stage, name).map(|value| value.as_str());
+        assert_eq!(
+            attribute("openshell.credential.preparation"),
+            Some(Cow::Borrowed(preparation)),
+            "{context}"
+        );
+        assert_eq!(
+            attribute("openshell.credential.mechanism"),
+            prepared.map(|(mechanism, _)| Cow::Borrowed(mechanism)),
+            "{context}"
+        );
+        assert_eq!(
+            attribute("openshell.credential.placement"),
+            prepared.map(|(_, placement)| Cow::Borrowed(placement)),
+            "{context}"
+        );
+        assert_eq!(
+            attribute("openshell.request.failure_reason"),
+            failure_reason.map(Cow::Borrowed),
+            "{context}"
+        );
+        assert_eq!(
+            matches!(stage.status, opentelemetry::trace::Status::Error { .. }),
+            failure_reason.is_some(),
+            "{context}"
+        );
+        assert!(!format!("{stage:?}").contains("-secret"), "{stage:?}");
+    }
+
+    #[tokio::test]
+    async fn relay_describes_static_credential_preparation() {
+        let _lock = openshell_otel_test_support::tracing_test_lock().await;
+        let (placed_env, placed) = placed_test_resolver(
+            [
+                ("API_KEY".to_string(), "header-secret".to_string()),
+                ("TOKEN".to_string(), "path-secret".to_string()),
+                ("KEY".to_string(), "query-secret".to_string()),
+            ]
+            .into_iter()
+            .collect(),
+            "api.example.com",
+            &[
+                ("API_KEY", "header", "X-Api-Key"),
+                ("TOKEN", "path", "/bot{credential}/x"),
+                ("KEY", "query", "key"),
+            ],
+        );
+        let placed = placed.expect("placed resolver");
+        let (basic_env, basic) = SecretResolver::from_provider_env(
+            [("PASS".to_string(), "basic-secret".to_string())]
+                .into_iter()
+                .collect(),
+        );
+        let basic = basic.expect("basic resolver");
+        let encoded =
+            base64::engine::general_purpose::STANDARD.encode(format!("user:{}", basic_env["PASS"]));
+
+        let cases = [
+            (
+                format!(
+                    "GET / HTTP/1.1\r\nX-Api-Key: {}\r\n\r\n",
+                    placed_env["API_KEY"]
+                ),
+                Some(&placed),
+                "prepared",
+                Some(("static", "header")),
+            ),
+            (
+                format!("GET / HTTP/1.1\r\nAuthorization: Basic {encoded}\r\n\r\n"),
+                Some(&basic),
+                "prepared",
+                Some(("basic", "header")),
+            ),
+            (
+                format!(
+                    "GET /bot{}/x?key={} HTTP/1.1\r\n\r\n",
+                    placed_env["TOKEN"], placed_env["KEY"]
+                ),
+                Some(&placed),
+                "prepared",
+                Some(("static", "path,query")),
+            ),
+            (
+                "GET / HTTP/1.1\r\nAuthorization: Bearer plain\r\n\r\n".to_string(),
+                Some(&placed),
+                "not_needed",
+                None,
+            ),
+            (
+                format!(
+                    "GET / HTTP/1.1\r\nX-Other: {}\r\n\r\n",
+                    placed_env["API_KEY"]
+                ),
+                Some(&placed),
+                "refused",
+                None,
+            ),
+            (
+                "GET / HTTP/1.1\r\nAuthorization: Bearer openshell:resolve:env:API_KEY\r\n\r\n"
+                    .to_string(),
+                None,
+                "failed",
+                None,
+            ),
+            (
+                "GET / HTTP/1.1\r\nAuthorization: Bearer openshell:resolve:env:MISSING\r\n\r\n"
+                    .to_string(),
+                Some(&basic),
+                "failed",
+                None,
+            ),
+        ];
+        for (raw, resolver, preparation, prepared) in cases {
+            let stages = credential_stages(
+                raw.clone(),
+                BodyLength::None,
+                RelayRequestOptions {
+                    resolver,
+                    host: "api.example.com",
+                    port: 443,
+                    ..Default::default()
+                },
+            )
+            .await;
+            assert_eq!(stages.len(), 1, "{raw}: {stages:?}");
+            let failure_reason = match preparation {
+                "refused" => Some("credential_resolution_refused"),
+                "failed" => Some("credential_resolution_failed"),
+                _ => None,
+            };
+            assert_credential_stage(&stages[0], preparation, prepared, failure_reason, &raw);
+        }
+    }
+
+    #[tokio::test]
+    async fn relay_describes_body_credential_preparation() {
+        let _lock = openshell_otel_test_support::tracing_test_lock().await;
+        let (env, resolver) = SecretResolver::from_provider_env(
+            [("BODY_TOKEN".to_string(), "body-secret".to_string())]
+                .into_iter()
+                .collect(),
+        );
+        let resolver = resolver.expect("resolver");
+        let token = &env["BODY_TOKEN"];
+        let cases = [
+            (
+                "application/x-www-form-urlencoded",
+                format!("token={token}"),
+                true,
+                Some(&resolver),
+                "prepared",
+                Some(("static", "body")),
+                None,
+            ),
+            (
+                "application/json",
+                r#"{"plain":true}"#.to_string(),
+                true,
+                Some(&resolver),
+                "not_needed",
+                None,
+                None,
+            ),
+            (
+                "application/octet-stream",
+                format!("token={token}"),
+                true,
+                Some(&resolver),
+                "refused",
+                None,
+                Some("credential_resolution_refused"),
+            ),
+            (
+                "text/plain",
+                format!("token={token}"),
+                false,
+                Some(&resolver),
+                "refused",
+                None,
+                Some("credential_resolution_refused"),
+            ),
+            (
+                "text/plain",
+                format!("token={token}"),
+                true,
+                None,
+                "failed",
+                None,
+                Some("credential_resolution_failed"),
+            ),
+            (
+                "application/json",
+                r#"{"token":"openshell:resolve:env:MISSING"}"#.to_string(),
+                true,
+                Some(&resolver),
+                "failed",
+                None,
+                Some("credential_resolution_failed"),
+            ),
+        ];
+        for (content_type, body, framed, resolver, preparation, prepared, failure_reason) in cases {
+            let (raw, body_length) = body_request(content_type, &body, framed);
+            let stages = credential_stages(
+                raw.clone(),
+                body_length,
+                RelayRequestOptions {
+                    resolver,
+                    request_body_credential_rewrite: true,
+                    host: "api.example.com",
+                    port: 443,
+                    ..Default::default()
+                },
+            )
+            .await;
+            let body_stage = stages.last().unwrap_or_else(|| panic!("{raw}: no stage"));
+            assert_eq!(
+                stages.len(),
+                if resolver.is_some() { 2 } else { 1 },
+                "{raw}: header and body stages"
+            );
+            assert_credential_stage(body_stage, preparation, prepared, failure_reason, &raw);
+        }
+
+        let (raw, body_length) = body_request("application/json", r#"{"plain":true}"#, true);
+        let stages = credential_stages(
+            raw.clone(),
+            body_length,
+            RelayRequestOptions {
+                request_body_credential_rewrite: true,
+                host: "api.example.com",
+                port: 443,
+                ..Default::default()
+            },
+        )
+        .await;
+        assert!(stages.is_empty(), "{raw}: {stages:?}");
+    }
+
+    fn body_request(content_type: &str, body: &str, framed: bool) -> (String, BodyLength) {
+        if framed {
+            (
+                format!(
+                    "POST /submit HTTP/1.1\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                ),
+                BodyLength::ContentLength(body.len() as u64),
+            )
+        } else {
+            (
+                format!("POST /submit HTTP/1.1\r\nContent-Type: {content_type}\r\n\r\n{body}"),
+                BodyLength::None,
+            )
+        }
+    }
+
+    #[tokio::test]
+    async fn relay_describes_sigv4_credential_preparation() {
+        let _lock = openshell_otel_test_support::tracing_test_lock().await;
+        let aws = |keys: &[&str]| {
+            SecretResolver::from_provider_env(
+                keys.iter()
+                    .map(|key| ((*key).to_string(), format!("{key}-secret")))
+                    .collect(),
+            )
+            .1
+            .expect("resolver")
+        };
+        let signing = aws(&["AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY"]);
+        let missing = aws(&["OTHER_KEY"]);
+        let denied = signing.scoped_to_env_keys(
+            &HashSet::from(["AWS_ACCESS_KEY_ID".to_string()]),
+            &HashSet::new(),
+            HashMap::new(),
+        );
+        let cases = [
+            (
+                Some(&signing),
+                "s3.us-east-1.amazonaws.com",
+                "prepared",
+                Some(("sigv4", "header")),
+                None,
+            ),
+            (
+                Some(&signing),
+                "invalid host",
+                "failed",
+                None,
+                Some("credential_signing_failed"),
+            ),
+            (
+                Some(&missing),
+                "s3.us-east-1.amazonaws.com",
+                "failed",
+                None,
+                Some("credential_unavailable"),
+            ),
+            (
+                None,
+                "s3.us-east-1.amazonaws.com",
+                "failed",
+                None,
+                Some("credential_unavailable"),
+            ),
+            (
+                Some(&denied),
+                "s3.us-east-1.amazonaws.com",
+                "refused",
+                None,
+                Some("credential_resolution_refused"),
+            ),
+        ];
+        for (resolver, host, preparation, prepared, failure_reason) in cases {
+            let raw = "GET /?list-type=2 HTTP/1.1\r\nHost: s3.us-east-1.amazonaws.com\r\n\r\n";
+            let stages = credential_stages(
+                raw.to_string(),
+                BodyLength::None,
+                RelayRequestOptions {
+                    resolver,
+                    credential_signing: crate::l7::CredentialSigning::SigV4NoBody,
+                    signing_service: "s3",
+                    signing_region: "us-east-1",
+                    host,
+                    port: 443,
+                    ..Default::default()
+                },
+            )
+            .await;
+            let context = format!("{host} {preparation} {failure_reason:?}");
+            let signing_stage = stages
+                .last()
+                .unwrap_or_else(|| panic!("{context}: no stage"));
+            assert_credential_stage(
+                signing_stage,
+                preparation,
+                prepared,
+                failure_reason,
+                &context,
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn sigv4_signing_describes_credentials_rotated_while_signing() {
+        use crate::test_support::request_tracing::{RequestTracing, span_attribute};
+        use opentelemetry_sdk::trace::Sampler;
+
+        let _lock = openshell_otel_test_support::tracing_test_lock().await;
+        let capture = RequestTracing::new(Some(Sampler::AlwaysOn));
+        let state = openshell_core::provider_credentials::ProviderCredentialState::from_environment(
+            1,
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+        );
+        let options = RelayRequestOptions {
+            credential_generation: Some(CredentialGenerationGuard::new(&state, 1)),
+            ..Default::default()
+        };
+        tracing::subscriber::with_default(capture.subscriber(), || {
+            let req = L7Request {
+                action: "GET".into(),
+                target: "/".into(),
+                query_params: HashMap::new(),
+                raw_header: b"GET / HTTP/1.1\r\n\r\n".to_vec(),
+                body_length: BodyLength::None,
+            };
+            let correlation =
+                RequestCorrelation::new(&req, &crate::l7::relay::L7EvalContext::default());
+            let signed = sign_sigv4_staged(options, Some(&correlation), || {
+                state.revoke_static_provider_environment(2);
+                Ok(())
+            });
+            assert!(signed.is_err());
+        });
+        let spans = capture.spans();
+        capture.shutdown();
+        let signing = spans
+            .iter()
+            .find(|span| span.name == "openshell.credential.prepare")
+            .expect("credential stage");
+        assert_credential_stage(
+            signing,
+            "stale",
+            None,
+            Some("credential_generation_stale"),
+            "stale",
+        );
+        let root = spans
+            .iter()
+            .find(|span| span.name == "openshell.http.request")
+            .expect("request span");
+        assert_eq!(
+            span_attribute(root, "openshell.request.failure_reason").map(|value| value.as_str()),
+            Some(Cow::Borrowed("credential_generation_stale"))
+        );
+    }
+
+    #[tokio::test]
+    async fn body_rewrite_describes_refusal_without_credentials() {
+        use crate::test_support::request_tracing::RequestTracing;
+        use opentelemetry_sdk::trace::Sampler;
+
+        let _lock = openshell_otel_test_support::tracing_test_lock().await;
+        let capture = RequestTracing::new(Some(Sampler::AlwaysOn));
+        let header = "POST / HTTP/1.1\r\nContent-Type: text/plain\r\nContent-Length: 2\r\n\r\n";
+        tracing::subscriber::with_default(capture.subscriber(), || {
+            let req = L7Request {
+                action: "POST".into(),
+                target: "/".into(),
+                query_params: HashMap::new(),
+                raw_header: header.as_bytes().to_vec(),
+                body_length: BodyLength::ContentLength(2),
+            };
+            let correlation =
+                RequestCorrelation::new(&req, &crate::l7::relay::L7EvalContext::default());
+            let rewritten = rewrite_buffered_body(
+                header.as_bytes(),
+                header,
+                vec![0xff, 0xfe],
+                &RelayRequestOptions::default(),
+                Some(&correlation),
+            );
+            assert!(rewritten.is_err());
+        });
+        let stages = capture
+            .spans()
+            .into_iter()
+            .filter(|span| span.name == "openshell.credential.prepare")
+            .collect::<Vec<_>>();
+        capture.shutdown();
+        assert_eq!(stages.len(), 1, "{stages:?}");
+        assert_credential_stage(
+            &stages[0],
+            "refused",
+            None,
+            Some("credential_resolution_refused"),
+            "invalid UTF-8",
+        );
+    }
+
+    #[tokio::test]
+    async fn body_rewrite_describes_credentials_rotated_while_reading() {
+        use crate::test_support::request_tracing::RequestTracing;
+        use opentelemetry_sdk::trace::Sampler;
+        use tracing::instrument::WithSubscriber as _;
+
+        let _lock = openshell_otel_test_support::tracing_test_lock().await;
+        let (env, resolver) = SecretResolver::from_provider_env(
+            [("BODY_TOKEN".to_string(), "body-secret".to_string())]
+                .into_iter()
+                .collect(),
+        );
+        let resolver = resolver.expect("resolver");
+        let body = format!("token={}", env["BODY_TOKEN"]);
+        let chunked = format!("{:x}\r\n{body}\r\n0\r\n\r\n", body.len());
+        for (header, body_length, already_read) in [
+            (
+                format!(
+                    "POST / HTTP/1.1\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\n\r\n",
+                    body.len()
+                ),
+                BodyLength::ContentLength(body.len() as u64),
+                body.clone(),
+            ),
+            (
+                "POST / HTTP/1.1\r\nContent-Type: application/x-www-form-urlencoded\r\nTransfer-Encoding: chunked\r\n\r\n"
+                    .to_string(),
+                BodyLength::Chunked,
+                chunked.clone(),
+            ),
+        ] {
+            let capture = RequestTracing::new(Some(Sampler::AlwaysOn));
+            let state =
+                openshell_core::provider_credentials::ProviderCredentialState::from_environment(
+                    1,
+                    HashMap::new(),
+                    HashMap::new(),
+                    HashMap::new(),
+                );
+            let options = RelayRequestOptions {
+                resolver: Some(&resolver),
+                credential_generation: Some(CredentialGenerationGuard::new(&state, 1)),
+                request_body_credential_rewrite: true,
+                ..Default::default()
+            };
+            let req = L7Request {
+                action: "POST".into(),
+                target: "/".into(),
+                query_params: HashMap::new(),
+                raw_header: header.as_bytes().to_vec(),
+                body_length,
+            };
+            state.revoke_static_provider_environment(2);
+            let prepared = async {
+                let correlation =
+                    RequestCorrelation::new(&req, &crate::l7::relay::L7EvalContext::default());
+                collect_and_rewrite_request_body(
+                    &req,
+                    &mut tokio::io::empty(),
+                    header.as_bytes(),
+                    &header,
+                    already_read.as_bytes(),
+                    &options,
+                    Some(&correlation),
+                )
+                .await
+            }
+            .with_subscriber(capture.subscriber())
+            .await;
+            assert!(prepared.is_err(), "{header}");
+            let stages = capture
+                .spans()
+                .into_iter()
+                .filter(|span| span.name == "openshell.credential.prepare")
+                .collect::<Vec<_>>();
+            capture.shutdown();
+            assert_eq!(stages.len(), 1, "{header}: {stages:?}");
+            assert_credential_stage(
+                &stages[0],
+                "stale",
+                None,
+                Some("credential_generation_stale"),
+                &header,
+            );
         }
     }
 

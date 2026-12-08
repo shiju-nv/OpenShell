@@ -394,7 +394,7 @@ impl Oci<'_> {
     async fn container_checks(&self, sandbox: &str, image: &Image, identity: &str) -> Result {
         let engine = &self.engine;
         let workload = engine.container_for_role(sandbox, "sandbox").await?;
-        let supervisor = engine.container_for_role(sandbox, "supervisor").await?;
+        let supervisor = engine.supervisor(sandbox).await?;
         testkit::ensure!(
             workload != supervisor,
             "{sandbox} has no separate supervisor container"

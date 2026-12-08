@@ -48,6 +48,8 @@ const MAX_BACKOFF: Duration = Duration::from_secs(30);
 /// gateway replica before dialing another address.
 const GATEWAY_HOME_WAIT: Duration = Duration::from_secs(5);
 const CONFIG_APPLY_TIMEOUT: Duration = Duration::from_mins(1);
+const INSTALLATION_RETRY_INITIAL: Duration = Duration::from_secs(2);
+const INSTALLATION_RETRY_MAX: Duration = Duration::from_secs(30);
 
 /// A stream-delivered configuration update awaiting application by the
 /// supervisor runtime, including a session's bootstrap. The response travels
@@ -460,24 +462,62 @@ struct SessionConfig {
     ready_tx: watch::Sender<bool>,
 }
 
-fn service_route_lease_remaining(
-    lease: &openshell_core::proto::ServiceRouteLease,
-) -> Option<Duration> {
-    let duration = lease
-        .duration
-        .as_ref()
-        .and_then(|d| openshell_core::time::duration_to_std(d).ok())?;
-    if duration.is_zero() || duration > Duration::from_secs(15) {
-        return None;
+/// Only unacknowledged installation snapshots are retried. An acknowledged
+/// snapshot remains valid until attachment or configuration changes.
+struct InstallationReports {
+    source: openshell_core::app_listener::InstallationSource,
+    last_snapshot: Option<openshell_core::proto::SupervisorServiceAdvertisement>,
+    pending: Option<openshell_core::proto::SupervisorServiceAdvertisement>,
+    sequence: u64,
+    retry_at: tokio::time::Instant,
+    retry_delay: Duration,
+}
+
+impl InstallationReports {
+    fn new(source: openshell_core::app_listener::InstallationSource) -> Self {
+        Self {
+            source,
+            last_snapshot: None,
+            pending: None,
+            sequence: 0,
+            retry_at: tokio::time::Instant::now(),
+            retry_delay: INSTALLATION_RETRY_INITIAL,
+        }
     }
-    let expiry = lease
-        .expires_at
-        .as_ref()
-        .and_then(|t| openshell_core::time::timestamp_to_millis(t).ok())?;
-    let remaining = expiry.checked_sub(openshell_core::time::now_ms())?;
-    let remaining = Duration::from_millis(u64::try_from(remaining).ok()?);
-    let duration = duration.min(remaining);
-    (!duration.is_zero() && duration <= Duration::from_secs(15)).then_some(duration)
+
+    fn refresh(&mut self) -> Result<(), &'static str> {
+        let snapshot = self.source.snapshot();
+        if self.last_snapshot.as_ref() != Some(&snapshot) {
+            self.sequence = self
+                .sequence
+                .checked_add(1)
+                .ok_or("installation sequence exhausted")?;
+            let mut report = snapshot.clone();
+            report.lease_sequence = self.sequence;
+            self.pending = Some(report);
+            self.last_snapshot = Some(snapshot);
+            self.retry_at = tokio::time::Instant::now();
+            self.retry_delay = INSTALLATION_RETRY_INITIAL;
+        }
+        Ok(())
+    }
+
+    fn next_report(&mut self) -> Option<openshell_core::proto::SupervisorServiceAdvertisement> {
+        let report = self.pending.clone()?;
+        self.retry_at = tokio::time::Instant::now() + self.retry_delay;
+        self.retry_delay = (self.retry_delay * 2).min(INSTALLATION_RETRY_MAX);
+        Some(report)
+    }
+
+    fn acknowledge(&mut self, sequence: u64) {
+        if self
+            .pending
+            .as_ref()
+            .is_some_and(|report| report.lease_sequence == sequence)
+        {
+            self.pending = None;
+        }
+    }
 }
 
 async fn run_session_loop(config: SessionConfig) {
@@ -816,8 +856,17 @@ async fn run_single_session(
     let mut heartbeat_interval = tokio::time::interval(Duration::from_secs(heartbeat_secs));
     heartbeat_interval.tick().await; // skip immediate tick
     let mut home = config.gateway_home.clone();
-
+    let mut installations = config
+        .app_installations
+        .clone()
+        .map(InstallationReports::new);
+    if let Some(reports) = installations.as_mut() {
+        reports.refresh()?;
+    }
     loop {
+        let retry_at = installations
+            .as_ref()
+            .map_or_else(tokio::time::Instant::now, |r| r.retry_at);
         tokio::select! {
             peer_endpoint = home_moved(home.as_mut(), target.url()) => {
                 return Ok(SessionOutcome::HomeMoved { peer_endpoint });
@@ -842,15 +891,9 @@ async fn run_single_session(
                         owner_replica_id: r.owner_replica_id.clone(),
                     });
                 }
-                if let Some(gateway_message::Payload::ServiceRouteLease(lease)) = &msg.payload {
-                    if let Some(source) = &config.app_installations {
-                        let duration = service_route_lease_remaining(lease);
-                        if let Some(duration) = duration.filter(|d| !d.is_zero() && *d <= Duration::from_secs(15)) {
-                            let mut report = source(duration);
-                            report.lease_sequence = lease.sequence;
-                            tx.send(SupervisorMessage { payload: Some(supervisor_message::Payload::ServiceAdvertisement(report)) })
-                                .await.map_err(|_| "outbound channel closed")?;
-                        }
+                if let Some(gateway_message::Payload::ServiceAdvertisementAck(ack)) = &msg.payload {
+                    if let Some(reports) = installations.as_mut() {
+                        reports.acknowledge(ack.sequence);
                     }
                     continue;
                 }
@@ -865,6 +908,26 @@ async fn run_single_session(
                     config_apply_tx,
                 };
                 handle_gateway_message(&msg, &context);
+            }
+            changed = async {
+                match installations.as_mut() {
+                    Some(reports) => reports.source.changed().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                if changed.is_err() {
+                    installations = None;
+                    continue;
+                }
+                if let Some(reports) = installations.as_mut() {
+                    reports.refresh()?;
+                }
+            }
+            () = tokio::time::sleep_until(retry_at), if installations.as_ref().is_some_and(|r| r.pending.is_some()) => {
+                if let Some(report) = installations.as_mut().and_then(InstallationReports::next_report) {
+                    tx.send(SupervisorMessage { payload: Some(supervisor_message::Payload::ServiceAdvertisement(report)) })
+                        .await.map_err(|_| "outbound channel closed")?;
+                }
             }
             _ = heartbeat_interval.tick() => {
                 let hb = SupervisorMessage {
@@ -2098,25 +2161,81 @@ mod ocsf_event_tests {
 }
 
 #[cfg(test)]
-mod app_lease_tests {
+mod installation_report_tests {
     use super::*;
 
+    #[tokio::test(start_paused = true)]
+    async fn unacknowledged_reports_back_off_and_new_installations_send_immediately() {
+        let snapshot = Arc::new(std::sync::Mutex::new(
+            openshell_core::proto::SupervisorServiceAdvertisement::default(),
+        ));
+        let view = snapshot.clone();
+        let (_updates, changes) = watch::channel(());
+        let source = openshell_core::app_listener::InstallationSource::new(
+            Arc::new(move || view.lock().unwrap().clone()),
+            changes,
+        );
+        let mut reports = InstallationReports::new(source);
+        reports.refresh().unwrap();
+        assert_eq!(reports.retry_at, tokio::time::Instant::now());
+        for seconds in [2, 4, 8, 16, 30, 30] {
+            assert_eq!(reports.next_report().unwrap().lease_sequence, 1);
+            assert_eq!(
+                reports.retry_at - tokio::time::Instant::now(),
+                Duration::from_secs(seconds)
+            );
+            tokio::time::sleep_until(reports.retry_at).await;
+        }
+        let backed_off_until = reports.retry_at;
+        reports.refresh().unwrap();
+        assert_eq!(reports.retry_at, backed_off_until);
+        snapshot.lock().unwrap().config_revision = 2;
+        reports.refresh().unwrap();
+        assert_eq!(reports.retry_at, tokio::time::Instant::now());
+        reports.acknowledge(1);
+        assert_eq!(reports.next_report().unwrap().lease_sequence, 2);
+        assert_eq!(
+            reports.retry_at - tokio::time::Instant::now(),
+            INSTALLATION_RETRY_INITIAL
+        );
+        reports.acknowledge(2);
+        assert!(reports.next_report().is_none());
+    }
+
     #[test]
-    fn queued_or_expired_challenges_never_get_a_new_full_lease() {
-        let mut lease = openshell_core::proto::ServiceRouteLease {
-            sequence: 1,
-            duration: openshell_core::time::duration_from_std(Duration::from_secs(15)).ok(),
-            expires_at: openshell_core::time::timestamp_from_millis(
-                openshell_core::time::now_ms() + 1000,
-            )
-            .ok(),
-        };
-        let remaining = service_route_lease_remaining(&lease).unwrap();
-        assert!(remaining <= Duration::from_secs(1));
-        lease.expires_at =
-            openshell_core::time::timestamp_from_millis(openshell_core::time::now_ms() - 1).ok();
-        assert!(service_route_lease_remaining(&lease).is_none());
-        lease.expires_at = None;
-        assert!(service_route_lease_remaining(&lease).is_none());
+    fn acknowledgement_stops_retries_and_cannot_acknowledge_a_newer_snapshot() {
+        let snapshot = Arc::new(std::sync::Mutex::new(
+            openshell_core::proto::SupervisorServiceAdvertisement::default(),
+        ));
+        let view = snapshot.clone();
+        let (_updates, changes) = watch::channel(());
+        let source = openshell_core::app_listener::InstallationSource::new(
+            Arc::new(move || view.lock().unwrap().clone()),
+            changes,
+        );
+        let mut reports = InstallationReports::new(source.clone());
+        reports.refresh().unwrap();
+        assert_eq!(reports.pending.as_ref().unwrap().lease_sequence, 1);
+        reports.refresh().unwrap();
+        assert_eq!(reports.sequence, 1);
+        reports.acknowledge(1);
+        assert!(reports.pending.is_none());
+        reports.refresh().unwrap();
+        assert!(
+            reports.pending.is_none(),
+            "unchanged snapshots need no renewal"
+        );
+        snapshot.lock().unwrap().config_revision = 2;
+        reports.refresh().unwrap();
+        reports.acknowledge(1);
+        assert_eq!(reports.pending.as_ref().unwrap().lease_sequence, 2);
+        reports.acknowledge(2);
+        assert!(reports.pending.is_none());
+        let mut reconnected = InstallationReports::new(source);
+        reconnected.refresh().unwrap();
+        assert!(
+            reconnected.pending.is_some(),
+            "a new session resynchronizes the attachment"
+        );
     }
 }

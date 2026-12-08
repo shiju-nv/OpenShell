@@ -49,7 +49,7 @@ Each proposed finding uses these fields:
 Run:
 
 ```bash
-validate-review-findings review-findings.raw.json \
+validate-review-findings review-findings.raw.json /tmp/gator-review-feedback-ledger.json \
   > review-findings.json
 ```
 
@@ -58,7 +58,8 @@ Only entries with `blocking: true` may block or become inline comments. A
 Critical or Warning missing any evidence field becomes a non-blocking
 `hypothesis`. A second finding with the same invariant is also downgraded;
 list sibling sites on the first finding instead. Suggestions always remain
-non-blocking.
+non-blocking. In `critical_only` mode, a supported Warning is `held`: it does
+not block and is not posted, and Gator asks a maintainer whether to post it.
 
 These fields are Gator's internal evidence contract, not the public comment
 format. After validation, render blockers using the human-first
@@ -68,3 +69,26 @@ gator-gate skill. Do not expose the schema's evidence labels as prose headings.
 For a finite family, put every known member in `sibling_sites` under one
 invariant and one finding ID. On later rounds, update that finding instead of
 creating a sibling finding.
+
+## Fix checks
+
+In `follow_up` and `critical_only` modes, the envelope includes a `fix_checks`
+entry for every unresolved Gator finding in the ledger:
+
+```json
+{
+  "fix_checks": [
+    {
+      "finding_id": "GATOR-12345678-01",
+      "verdict": "fixed",
+      "checked_at": ["path/to/file.rs:123"],
+      "note": "The authorization check now runs before the lookup on every route."
+    }
+  ]
+}
+```
+
+`verdict` is `fixed`, `not_fixed`, `regressed`, `waived`, or `unclear`. The
+reviewer treats a fix as new code and checks it against the finding's
+invariant for every case the invariant covers. `regressed` means the fix
+introduced a new defect; `new_finding` names that finding in the same envelope.

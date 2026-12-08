@@ -15,12 +15,13 @@ redactions = ["*_TOKEN", "*_PASSWORD"]
 experimental = true
 python.precompiled_flavor = "install_only_stripped"
 
+idiomatic_version_file_enable_tools = ["rust"]
+
 lockfile = true
 lockfile_platforms = ["linux-x64", "linux-arm64", "macos-arm64", "windows-x64", "windows-arm64"]
 
 [tools]
 python = "3.14.5"
-rust = "1.95.0"
 node = "24.15.0"
 kubectl = { version = "1.36.1", version_prefix = "v" }
 uv = "0.10.12"
@@ -71,7 +72,7 @@ DOCKER_BUILDKIT = "1"
 
 [vars]
 # Python paths to include in formatting/linting
-python_paths = "python/ tasks/scripts/*.py e2e/mcp-conformance/*.py e2e/kubernetes/app-listener/*.py deploy/sbom/*.py deploy/rpm/*.py e2e/configs/gateway/*.py"
+python_paths = "tasks/scripts/*.py e2e/mcp-conformance/*.py e2e/kubernetes/app-listener/*.py deploy/sbom/*.py deploy/rpm/*.py e2e/configs/gateway/*.py"
 
 [task_config]
 includes = ["tasks/*.toml"]

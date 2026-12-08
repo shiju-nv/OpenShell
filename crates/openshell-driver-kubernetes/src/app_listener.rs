@@ -25,6 +25,14 @@ pub fn configure_supervisor_pod(mut pod: Pod, config: &KubernetesAppListenerConf
     for (name, value) in [
         ("OPENSHELL_APP_LISTENER_ENABLED", "true".to_string()),
         (
+            "OPENSHELL_APP_MAX_CONNECTIONS",
+            config.common.max_connections.to_string(),
+        ),
+        (
+            "OPENSHELL_APP_MAX_CONNECTIONS_PER_SANDBOX",
+            config.common.max_connections_per_sandbox.to_string(),
+        ),
+        (
             "OPENSHELL_APP_LISTEN_ADDRESS",
             format!("0.0.0.0:{}", config.common.port),
         ),
@@ -107,6 +115,8 @@ mod tests {
                 enabled: true,
                 port: 9443,
                 base_url: Some("https://services.example.com:10443".into()),
+                max_connections: 16384,
+                max_connections_per_sandbox: 256,
             },
             tls_secret_name: "app-tls".into(),
         };
@@ -125,5 +135,10 @@ mod tests {
             Some("https://services.example.com:10443")
         );
         assert_eq!(value("OPENSHELL_APP_LISTEN_ADDRESS"), Some("0.0.0.0:9443"));
+        assert_eq!(value("OPENSHELL_APP_MAX_CONNECTIONS"), Some("16384"));
+        assert_eq!(
+            value("OPENSHELL_APP_MAX_CONNECTIONS_PER_SANDBOX"),
+            Some("256")
+        );
     }
 }

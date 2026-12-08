@@ -4,9 +4,6 @@
 %global crate openshell
 %global openshell_version 0.0.37
 %global openshell_cargo_version %{openshell_version}
-# Python dist-info metadata intentionally follows the RPM Version. Dev build
-# identity is represented by Release for RPM packages.
-%global openshell_python_version %{openshell_version}
 
 # Cargo/Rust builds with vendored deps do not produce debugsource listings
 # in the format redhat-rpm-config expects (especially on EPEL).
@@ -21,7 +18,7 @@ Summary:        Safe, sandboxed runtimes for autonomous AI agents
 # crates; this is the minimal SPDX expression covering every crate linked into
 # openshell, openshell-gateway and openshell-prover (computed from `cargo tree`
 # license metadata, treating "X OR MIT" as satisfied by MIT or Apache-2.0).
-# The docs, man page sources, config templates and Python SDK sources carry
+# The docs, man page sources and config templates carry
 # Apache-2.0 SPDX headers or fall under the repository LICENSE. The unit file is
 # generated from this spec. Re-check when Cargo.lock changes.
 License:        Apache-2.0 AND BSD-3-Clause AND CC0-1.0 AND CDLA-Permissive-2.0 AND ISC AND MIT AND Unicode-3.0 AND Zlib
@@ -39,12 +36,13 @@ BuildRequires:  systemd-rpm-macros
 # Man page generation
 BuildRequires:  pandoc
 
-# Python sub-package build dependencies
-BuildRequires:  python3-devel
-
 # Runtime: container runtime for package-managed gateway sandboxes.
 # The gateway auto-detects Podman when the package-managed service starts.
 Recommends:     podman
+
+# The Python SDK sub-package was dropped when the SDK moved to
+# https://github.com/ai-openshell/sdk-python, which publishes it to PyPI.
+Obsoletes:      python3-%{name} < %{version}-%{release}
 
 %description
 OpenShell provides safe, sandboxed runtimes for autonomous AI agents.
@@ -72,25 +70,6 @@ Summary:        Standalone OpenShell policy boundary prover
 %description prover
 OpenShell policy prover for checking whether a local candidate policy stays
 within an operator-supplied maximum without connecting to a gateway.
-
-# --- Python SDK sub-package ---
-%package -n python3-%{name}
-Summary:        OpenShell Python SDK for agent execution and management
-# Pure Python; links none of the crates covered by the main License tag.
-License:        Apache-2.0
-# Use Recommends instead of Requires because Fedora 43+ ships older
-# versions of grpcio (1.48) and protobuf (3.19) than the SDK needs.
-# Users on distros with older packages can install these via pip/uv.
-Recommends:     python3-cloudpickle >= 3.0
-Recommends:     python3-googleapis-common-protos >= 1.63
-Recommends:     python3-grpcio >= 1.60
-Recommends:     python3-httpx >= 0.27
-Recommends:     python3-protobuf >= 4.25
-Recommends:     %{name}
-
-%description -n python3-%{name}
-Python SDK for OpenShell providing programmatic access to sandbox
-management, agent execution, and provider access via gRPC.
 
 %prep
 %autosetup -n %{name}-%{version}
@@ -213,42 +192,6 @@ install -pm 0644 deploy/rpm/TROUBLESHOOTING.md %{buildroot}%{_docdir}/%{name}-ga
 install -Dpm 0644 openshell.1 %{buildroot}%{_mandir}/man1/openshell.1
 install -Dpm 0644 openshell-gateway.8 %{buildroot}%{_mandir}/man8/openshell-gateway.8
 
-# --- Python SDK ---
-# Install Python SDK modules (test files are intentionally excluded)
-install -d %{buildroot}%{python3_sitelib}/%{name}
-install -d %{buildroot}%{python3_sitelib}/%{name}/_proto
-
-install -pm 0644 python/%{name}/__init__.py %{buildroot}%{python3_sitelib}/%{name}/
-install -pm 0644 python/%{name}/errors.py %{buildroot}%{python3_sitelib}/%{name}/
-install -pm 0644 python/%{name}/mutations.py %{buildroot}%{python3_sitelib}/%{name}/
-install -pm 0644 python/%{name}/providers.py %{buildroot}%{python3_sitelib}/%{name}/
-install -pm 0644 python/%{name}/sandbox.py %{buildroot}%{python3_sitelib}/%{name}/
-install -pm 0644 python/%{name}/py.typed %{buildroot}%{python3_sitelib}/%{name}/
-install -pm 0644 python/%{name}/_proto/__init__.py %{buildroot}%{python3_sitelib}/%{name}/_proto/
-install -pm 0644 python/%{name}/_proto/*.py %{buildroot}%{python3_sitelib}/%{name}/_proto/
-
-# Create dist-info so importlib.metadata can resolve the package version
-install -d %{buildroot}%{python3_sitelib}/%{name}-%{openshell_python_version}.dist-info
-cat > %{buildroot}%{python3_sitelib}/%{name}-%{openshell_python_version}.dist-info/METADATA << EOF
-Metadata-Version: 2.1
-Name: %{name}
-Version: %{openshell_python_version}
-Summary: OpenShell Python SDK for agent execution and management
-License: Apache-2.0
-Requires-Python: >=3.12
-Requires-Dist: cloudpickle>=3.0
-Requires-Dist: googleapis-common-protos>=1.63
-Requires-Dist: grpcio>=1.60
-Requires-Dist: httpx>=0.27
-Requires-Dist: protobuf>=4.25
-EOF
-
-# INSTALLER marker per PEP 376
-echo "rpm" > %{buildroot}%{python3_sitelib}/%{name}-%{openshell_python_version}.dist-info/INSTALLER
-
-# RECORD can be empty for RPM-managed installs
-touch %{buildroot}%{python3_sitelib}/%{name}-%{openshell_python_version}.dist-info/RECORD
-
 %check
 # Smoke-test the CLI binary
 %{buildroot}%{_bindir}/%{name} --version
@@ -258,28 +201,6 @@ touch %{buildroot}%{python3_sitelib}/%{name}-%{openshell_python_version}.dist-in
 
 # Smoke-test the gateway binary
 %{buildroot}%{_bindir}/%{name}-gateway --version
-
-# Smoke-test the Python SDK version metadata via importlib.metadata.
-# We query the dist-info directly rather than importing the package because
-# the full import pulls in grpcio and other runtime deps not present in the
-# build environment.
-PYTHONPATH=%{buildroot}%{python3_sitelib} %{python3} -c "from importlib.metadata import version; v = version('openshell'); print(v); assert v == '%{openshell_python_version}', f'expected %{openshell_python_version}, got {v}'"
-
-# Verify every module the installed SDK pulls in with a relative import was
-# installed. Importing the package needs grpcio, which the build environment
-# does not have, so check the imports statically.
-%{python3} - %{buildroot}%{python3_sitelib}/%{name} <<'PY'
-import ast, pathlib, sys
-pkg = pathlib.Path(sys.argv[1])
-missing = []
-for source in pkg.glob("*.py"):
-    for node in ast.walk(ast.parse(source.read_text())):
-        if isinstance(node, ast.ImportFrom) and node.level == 1 and node.module:
-            base = pkg.joinpath(*node.module.split("."))
-            if not (base.with_suffix(".py").exists() or (base / "__init__.py").exists()):
-                missing.append(f"{source.name}: .{node.module}")
-assert not missing, f"installed SDK imports modules that were not installed: {missing}"
-PY
 
 # Verify the RPM default TOML config template was installed.
 # A missing template means first-start seeding silently falls back to the
@@ -330,11 +251,6 @@ grep -q 'gateway.toml.default.v1' %{buildroot}%{_userunitdir}/%{name}-gateway.se
 %{_datadir}/%{name}-gateway/gateway.toml.default
 %{_datadir}/%{name}-gateway/gateway.toml.default.v1
 %{_mandir}/man8/openshell-gateway.8*
-
-%files -n python3-%{name}
-%license LICENSE
-%{python3_sitelib}/%{name}/
-%{python3_sitelib}/%{name}-%{openshell_python_version}.dist-info/
 
 %changelog
 %autochangelog

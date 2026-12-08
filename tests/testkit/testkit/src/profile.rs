@@ -199,6 +199,12 @@ impl Credential {
         self
     }
 
+    /// `query_param`, for a credential with `auth_style: query`.
+    pub fn query_param(mut self, name: &str) -> Self {
+        self.credential.query_param = name.to_string();
+        self
+    }
+
     /// `refresh`, for a credential the gateway refreshes.
     pub fn refresh(mut self, refresh: proto::ProviderCredentialRefresh) -> Self {
         self.credential.refresh = Some(refresh);
@@ -238,6 +244,12 @@ mod tests {
                     .auth_style("header")
                     .header_name("x-api-key"),
             )
+            .credential(
+                Credential::new("token")
+                    .env_var("TOKEN")
+                    .auth_style("query")
+                    .query_param("api_key"),
+            )
             .discover(["api_key"])
             .endpoint("api.example.test", 443, |ep| {
                 ep.rest(Access::ReadWrite).enforce().path("/v1/**");
@@ -262,6 +274,10 @@ credentials:
     required: true
     auth_style: header
     header_name: x-api-key
+  - name: token
+    env_vars: [TOKEN]
+    auth_style: query
+    query_param: api_key
 discovery:
   credentials: [api_key]
 endpoints:

@@ -549,7 +549,7 @@ impl OpenShell for TestOpenShell {
         if self
             .state
             .ssh_session_failures_remaining
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |remaining| {
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |remaining| {
                 remaining.checked_sub(1)
             })
             .is_ok()

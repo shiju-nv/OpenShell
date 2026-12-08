@@ -126,6 +126,8 @@ in the shared supervisor bootstrap metadata.
 
 ## Console logging
 
+Dedicated warm supervisors log the claim wait and registration retries to stderr and optional log files before assignment. Sandbox log push and OTLP export start after the claim supplies the sandbox identity and credentials. Pre-claim diagnostics are not replayed into sandbox logs.
+
 Diagnostics and OCSF shorthand share a bounded, nonblocking stderr writer. With `ocsf_json_enabled=true`, the same writer also receives timestamped `OCSF-JSON` records. Each formatter submits a complete line in one write so concurrent producers cannot interleave records in the queue. The 1,024-line queue drops new lines when full rather than waiting for stderr.
 
 Console JSON is installed independently of optional file appenders and uses an INFO filter independent of the diagnostic filter. Its runtime enabled flag and target schema version are shared with the existing JSONL file layer. The supervisor retains the writer guards until shutdown. The gateway log push layer continues to emit shorthand only.
@@ -287,13 +289,15 @@ policy state, limits, and OCSF context. Stopping an instance unregisters only it
 routes and closes its streams; it does not stop another instance's ingress.
 
 Gateway configuration snapshots carry the declared-service allowlist. Successful
-poll and push application installs that allowlist; rejected configuration
-suspends it. Polling renews a 30-second freshness lease. In push mode, an accepted
-live supervisor session renews already installed, unexpired routes even when no
-configuration changes. Rejection or a lease lapse cannot revive an old stream.
-With the listener enabled, both polling and push maintenance cap their sleep at
-five seconds, even if the configured polling interval is longer. Failed polls
-do not renew routes. Ending the configuration loop suspends routes.
+poll and push application installs it; rejected configuration suspends it. Routes
+remain installed while the sandbox attachment is owned, including during gateway
+or configuration-channel outages. Polling keeps its configured interval. A route
+edit, explicit stop/detach or ownership fence revokes affected streams; reconnect
+alone does not. A missed control-plane revocation takes effect when the supervisor
+receives the current configuration again.
+Initial gateway connection failures retry with backoff capped at four seconds,
+retaining the configuration-update receiver while the gateway recovers. Each
+connection attempt is bounded to ten seconds; terminal gRPC errors are returned.
 
 Rejected route installations emit an OCSF configuration-change failure with
 the reason, configuration revision, and sandbox/workspace identity when available.
@@ -310,10 +314,18 @@ instance's configuration from process environment. TLS configuration uses
 `openshell-crypto`; certificates are read at process startup. Restart the
 supervisor to reload application certificates.
 
+`OPENSHELL_APP_MAX_CONNECTIONS` bounds accepted connections for the process
+listener (default 1024). `OPENSHELL_APP_MAX_CONNECTIONS_PER_SANDBOX` bounds each
+sandbox's connections and backend relays (default 64). Both must be positive,
+and the per-sandbox limit cannot exceed the process limit. The gateway's
+`supervisor.app_listener` configuration and Kubernetes Helm templates propagate
+these budgets; increase supervisor resources before raising them.
+
 This path uses application or trusted-edge authentication independently from
 gateway authentication. It validates Host against SNI, preserves public
 Host/Origin and application cookies, strips gateway/edge identity material, and
-retains service-specific bearer passthrough. Hop-by-hop headers are removed from
+retains service-specific bearer passthrough. Reserved gateway authentication cookies
+are removed from both requests and responses. Hop-by-hop headers are removed from
 requests and responses, preserving successful WebSocket upgrades. An application
 closing its upstream HTTP connection does not close the client connection.
 It has no discovery API or public
@@ -324,26 +336,19 @@ are not migrated. Runtime ownership fencing must reject stale connectors.
 
 ### Installed-route evidence
 
-An enabled listener offers an installation view to the existing authenticated
-sandbox supervisor session. The gateway issues a single-use lease challenge
-every five seconds. The instance reports the complete installed allowlist only
-when its remaining serving freshness covers the challenge's fifteen-second
-lease. Expiry starts at gateway challenge issuance, so transport delay cannot
-extend publication past confirmed listener freshness. Empty reports withdraw
-installation evidence; suspended, expired, stopped, or not-yet-serving instances
-cannot report live routes.
+An enabled listener exposes its current installed allowlist and change
+notifications to the authenticated sandbox session. The session reports on changes
+and reconnects, and retries until the gateway acknowledges acceptance. Suspended,
+stopped or not-yet-serving instances report no active routes. An acknowledgement
+has no serving-expiry deadline; quiet sessions do not generate route renewals.
 
 Reports contain declaration identities/revisions and configuration identity,
-not backend addresses. The gateway obtains endpoints from the compute driver
-and validates runtime identity, declarations, and session ownership before
-persisting ephemeral records. Shared Kubernetes pools resolve the acknowledged
-owner's Pod IP and app port. Durable pool ownership, credential epoch, membership,
-and acknowledged reports fence installation acceptance and discovery. Shared
-listeners additionally require a gateway-issued serving lease, capped at fifteen
-seconds from issuance, independently of configuration freshness. Expiry closes
-streams; later renewal cannot revive them. Takeover preserves the workload and
-public hostname while replacing the app endpoint. Clients reconnect after an
-interruption; sockets are not migrated.
+not backend addresses. The gateway resolves trusted endpoints through the compute
+driver and checks attachment authority before storing a snapshot. Shared pools
+publish the acknowledged owner's Pod IP and app port. Ownership epochs fence a
+superseded attachment at the Sandbox Protocol boundary: confirming a takeover
+closes the previous owner's connections. Takeover preserves the workload and
+public hostname while replacing the endpoint; sockets are not migrated.
 
 The gateway supplies a canonical `application_hostname` with each installed
 service route. The listener dispatches exact hashed or readable SNI names to

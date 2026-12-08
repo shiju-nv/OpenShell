@@ -9,10 +9,6 @@ inputs:
     description: mise release to install
     required: false
     default: v2026.9.9
-  rust-cache-key:
-    description: Shared key for Rust test artifacts
-    required: false
-    default: e2e-vm-linux-amd64
 
 runs:
   using: composite
@@ -58,9 +54,3 @@ runs:
     - uses: ./.github/actions/setup-mise
       with:
         version: ${{ inputs.mise-version }}
-
-    - name: Cache Rust target and registry
-      uses: Swatinem/rust-cache@6a7bc3ebce750e0a16a430dd57485acfdb38b05f
-      with:
-        shared-key: ${{ inputs.rust-cache-key }}
-        cache-on-failure: "true"

@@ -15,6 +15,7 @@ use openshell_policy_cedar::{CedarEngine, CedarEngineError, Decision, HttpReques
 
 use super::routes::{RequestRoute, UNMATCHED_PATH};
 use super::{LoadedPolicy, PLACEHOLDER_IDENTITY};
+use crate::l7::L7Decision;
 use crate::policy_types::GraphqlPersistedQuery;
 
 /// Per-tunnel L7 decision handle for a Cedar-sourced sandbox.
@@ -32,7 +33,7 @@ pub struct CedarL7TunnelEngine {
 }
 
 impl CedarL7TunnelEngine {
-    /// Evaluates one L7 request and returns `(allowed, deny_reason)`.
+    /// Evaluates one L7 request and the Cedar policies that decided it.
     ///
     /// # Errors
     ///
@@ -42,7 +43,7 @@ impl CedarL7TunnelEngine {
         &self,
         ctx: &crate::L7PolicyContext,
         request: &crate::l7::L7RequestInfo,
-    ) -> Result<(bool, String)> {
+    ) -> Result<L7Decision> {
         let guard = self.read_pinned()?;
         Self::decide(&guard, ctx, request, StagedAudit::Log)
     }
@@ -82,7 +83,9 @@ impl CedarL7TunnelEngine {
         // `evaluate_request` already logged any staged audit decision for
         // this request.
         for l7_request in &requests {
-            if !Self::evaluate_one(&guard.cedar, ctx, request, l7_request, StagedAudit::Skip)?.0 {
+            if !Self::evaluate_one(&guard.cedar, ctx, request, l7_request, StagedAudit::Skip)?
+                .allowed
+            {
                 return Ok(none());
             }
         }
@@ -127,28 +130,46 @@ impl CedarL7TunnelEngine {
         Ok(guard)
     }
 
-    /// Decides one L7 request and returns `(allowed, deny_reason)`.
+    /// Decides one L7 request.
     ///
     /// Same as the YAML path: a GraphQL request is allowed only when every
-    /// operation is allowed.
+    /// operation is allowed, by the policies that allowed any operation.
+    /// Otherwise it is denied with the first denial's reason, naming every
+    /// policy that denied an operation.
     fn decide(
         policy: &LoadedPolicy,
         ctx: &crate::L7PolicyContext,
         request: &crate::l7::L7RequestInfo,
         staged_audit: StagedAudit,
-    ) -> Result<(bool, String)> {
+    ) -> Result<L7Decision> {
         let requests = match Self::prepare(policy, ctx, request)? {
-            Prepared::Denied(reason) => return Ok((false, reason)),
+            Prepared::Denied(reason) => return Ok(L7Decision::deny(reason, Vec::new())),
             Prepared::Evaluate(requests) => requests,
         };
+        let mut allowed = L7Decision::allow(Vec::new());
+        let mut denied: Option<L7Decision> = None;
         for l7_request in &requests {
+            // Operations after a denial only add attribution; the request is
+            // already blocked, so their staged outcomes are not logged.
+            let staged_audit = if denied.is_some() {
+                StagedAudit::Skip
+            } else {
+                staged_audit
+            };
             let decision =
-                Self::evaluate_one(&policy.cedar, ctx, request, l7_request, staged_audit)?;
-            if !decision.0 {
-                return Ok(decision);
+                match Self::evaluate_one(&policy.cedar, ctx, request, l7_request, staged_audit) {
+                    Ok(decision) => decision,
+                    // An error after a denial ends attribution without changing it.
+                    Err(_) if denied.is_some() => break,
+                    Err(error) => return Err(error),
+                };
+            match (&mut denied, decision.allowed) {
+                (_, true) => allowed.merge_policies(decision),
+                (Some(denied), false) => denied.merge_policies(decision),
+                (None, false) => denied = Some(decision),
             }
         }
-        Ok(Self::decision(true))
+        Ok(denied.unwrap_or(allowed))
     }
 
     /// Builds the Cedar evaluations of one L7 request, or the reason it is
@@ -293,8 +314,8 @@ impl CedarL7TunnelEngine {
         ))
     }
 
-    /// Evaluates one Cedar request and returns `(allowed, deny_reason)`,
-    /// logging any staged audit decision when `staged_audit` asks for it.
+    /// Evaluates one Cedar request, logging any staged audit decision when
+    /// `staged_audit` asks for it.
     ///
     /// A query with too many value combinations to evaluate, or a request
     /// field over the engine's length cap, is denied with that reason.
@@ -304,14 +325,14 @@ impl CedarL7TunnelEngine {
         request: &crate::l7::L7RequestInfo,
         l7_request: &HttpRequestInput,
         staged_audit: StagedAudit,
-    ) -> Result<(bool, String)> {
+    ) -> Result<L7Decision> {
         let evaluation = match cedar.evaluate_l7(l7_request) {
             Ok(evaluation) => evaluation,
             Err(
                 error @ (CedarEngineError::TooManyQueryCombinations { .. }
                 | CedarEngineError::RequestFieldTooLong { .. }),
             ) => {
-                return Ok((false, error.to_string()));
+                return Ok(L7Decision::deny(error.to_string(), Vec::new()));
             }
             Err(error) => return Err(miette::miette!("{error}")),
         };
@@ -325,17 +346,12 @@ impl CedarL7TunnelEngine {
                 staged
             ));
         }
-        Ok(Self::decision(evaluation.is_allow()))
-    }
-
-    /// Returns the relay's `(allowed, deny_reason)` pair.
-    fn decision(allowed: bool) -> (bool, String) {
-        let reason = if allowed {
-            String::new()
-        } else {
-            "denied by Cedar HttpRequest policy".to_string()
-        };
-        (allowed, reason)
+        Ok(match evaluation.decision {
+            Decision::Allow { matched_policies } => L7Decision::allow(matched_policies),
+            Decision::Deny { matched_policies } => {
+                L7Decision::deny("denied by Cedar HttpRequest policy", matched_policies)
+            }
+        })
     }
 }
 

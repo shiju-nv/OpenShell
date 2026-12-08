@@ -259,9 +259,10 @@ Discovery returns the acknowledged owner's Pod IP and app port; no headless app
 Service is needed. Exercise HTTP/WebSocket reconnection through graceful downscale
 and abrupt loss, preserving workload generation/PID/in-memory state and the public
 hostname. Verify stale-owner rejection independently of the replacement's success.
-Shared serving leases expire within fifteen seconds of issuance and do not renew
-from configuration alone. Do not claim seamless socket migration or infer external
-ingress readiness from an advertisement.
+Installed routes and application streams survive gateway outages. Verify explicit
+withdrawal and sandbox-attachment ownership changes independently of control-session
+liveness. Do not claim seamless socket migration or infer external ingress readiness
+from an advertisement.
 
 ### 2. Deploy OpenShell
 
@@ -531,7 +532,7 @@ For the opt-in application listener, build/import matching branch images and run
 `mise run e2e:kubernetes:app-listener`; see `e2e/kubernetes/app-listener/README.md`
 for image, topology, delivery-mode and takeover inputs. The task owns an isolated
 Helm release/namespace, temporary TLS material, in-cluster clients, teardown and
-evidence under `results/app-listener/`. It checks policy denial, Pod-IP ingress without app Services, shared-owner takeover, gateway-outage expiry and disabled-listener
+evidence under `results/app-listener/`. It checks policy denial, Pod-IP ingress without app Services, shared-owner takeover, gateway-outage route retention and disabled-listener
 gateway compatibility, without discovery or a proxy. CI runs four cases under
 `test:e2e` and includes them in `Core E2E result`. Its reusable kind setup installs
 pinned Calico only for this lane; other jobs retain kindnet. Local k3s already

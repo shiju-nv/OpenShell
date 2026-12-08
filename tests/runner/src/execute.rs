@@ -12,6 +12,7 @@
 //! [`crate::test_env`]).
 
 use std::fmt;
+use std::io::Write;
 use std::path::Path;
 use std::process::{ExitCode, ExitStatus, Output};
 use std::time::Duration;
@@ -25,6 +26,9 @@ use crate::disruption::Disruption;
 use crate::test_env;
 
 const GUEST_DIR: &str = "/var/tmp/openshell-tests";
+/// The run's nextest config in the guest, outside the bundle so no bundle
+/// entry can take its place.
+const GUEST_CONFIG: &str = "/var/tmp/openshell-tests.nextest.toml";
 /// The test log's name, in the guest directory and in the results.
 const NEXTEST_LOG: &str = "nextest.log";
 /// How long the gateway has to become healthy after the environment is up.
@@ -34,7 +38,7 @@ const READY_TIMEOUT_SECS: u64 = 300;
 /// How long the test run may take in total. Individual tests are bounded by
 /// the nextest profile's slow-timeout; this catches a run that stops making
 /// progress some other way.
-const RUN_TIMEOUT: Duration = Duration::from_mins(45);
+pub const RUN_TIMEOUT: Duration = Duration::from_mins(45);
 /// Slack beyond the readiness check's own timeout for SSH and process start.
 const READY_SLACK: Duration = Duration::from_mins(1);
 /// nextest's exit code when a test failed, as opposed to nextest itself
@@ -125,6 +129,9 @@ pub struct Run<'a> {
     pub filters: &'a [String],
     /// Concurrency override for nextest.
     pub test_threads: Option<std::num::NonZeroUsize>,
+    /// Seconds after which nextest terminates each test, instead of two
+    /// minutes.
+    pub test_timeout: Option<std::num::NonZeroU64>,
     /// Where `junit.xml`, `nextest.log` and, after a failure, the guest's
     /// `diagnostics/` go.
     pub results: &'a Path,
@@ -257,9 +264,14 @@ async fn run_tests(session: &Session, run: &Run<'_>) -> Result<Status> {
     let guest = GUEST_DIR;
     checked(
         "clear guest directory",
-        session.exec(&["rm", "-rf", guest]).await?,
+        session.exec(&["rm", "-rf", guest, GUEST_CONFIG]).await?,
     )?;
     session.copy_in(run.bundle.path(), guest).await?;
+    let mut config = tempfile::NamedTempFile::new().context("create the nextest config")?;
+    config
+        .write_all(run.bundle.nextest_config(run.test_timeout)?.as_bytes())
+        .context("write the nextest config")?;
+    session.copy_in(config.path(), GUEST_CONFIG).await?;
     checked(
         "prepare guest directory",
         session
@@ -389,7 +401,6 @@ async fn run_selected(
     let program = format!("{guest}/{PROGRAM_BINARY}");
     let archive = format!("{guest}/tests.tar.zst");
     let extract = format!("{guest}/extract");
-    let config = format!("{guest}/nextest.toml");
     let test_threads = run
         .test_threads
         .map_or(1, std::num::NonZeroUsize::get)
@@ -398,7 +409,7 @@ async fn run_selected(
     let cargo_metadata = format!("{metadata}/cargo-metadata.json");
     let binaries_metadata = format!("{metadata}/binaries-metadata.json");
     let export = test_env::export_script(test_env::ENV_DIR);
-    let mut args: Vec<&str> = vec!["--config-file", &config, "--profile", PROFILE];
+    let mut args: Vec<&str> = vec!["--config-file", GUEST_CONFIG, "--profile", PROFILE];
     let env_args = std::iter::once("env").chain(env.iter().map(String::as_str));
     let mut tests: Vec<_> = env_args.clone().collect();
     tests.extend([

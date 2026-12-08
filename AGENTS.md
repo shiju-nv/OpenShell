@@ -71,7 +71,6 @@ Do not rely on this file for a full inventory. The detailed public and contribut
 | `crates/openshell-supervisor-network/` | Network supervisor | Proxying, L7 enforcement, policy evaluation, and provider credential injection |
 | `crates/openshell-supervisor-process/` | Process supervisor | Process lifecycle, namespace, and bypass monitoring |
 | `crates/openshell-vfio/` | VFIO support | PCI and GPU passthrough preparation and lifecycle |
-| `python/openshell/` | Python SDK (frozen) | Moved to ai-openshell/sdk-python; kept until removal |
 | `proto/` | Protobuf definitions | gRPC service contracts |
 | `tests/testkit/` | E2E testkit | Support library and `#[testkit::test]` attribute for SDK-driven E2E suites |
 | `tests/suites/` | E2E suites | One directory per test family, such as `conformance` |
@@ -152,7 +151,7 @@ let event = NetworkActivityBuilder::new(crate::ocsf_ctx())
     .status(StatusId::Failure)
     .dst_endpoint(Endpoint::from_domain(&host, port))
     .actor_process(Process::new(&binary, pid))
-    .firewall_rule(&policy_name, &engine_type)
+    .firewall_rule_at_generation(&policy_name, decision.engine, decision.policy_generation)
     .message(format!("CONNECT denied {host}:{port}"))
     .build();
 ocsf_emit!(event);
@@ -160,6 +159,7 @@ ocsf_emit!(event);
 
 ### Key points
 
+- Allow, audit, and deny decision events must record the policy generation that made them (`firewall_rule_at_generation`, or a `FirewallRule` built with `with_policy_generation`), so consumers can join each decision to its policy. Use plain `firewall_rule` only for events that are not policy decisions, such as rejections made before policy evaluation.
 - `crate::ocsf_ctx()` returns the process-wide `EventContext`. It is always available (falls back to defaults in tests).
 - `ocsf_emit!()` is non-blocking and cannot panic. It stores the event in a thread-local and emits via `tracing::info!()`.
 - In `openshell-supervisor-network`, the inspected request scope automatically correlates all OCSF records at emission, including findings, and uses the request span without creating a denial-only span. Emit through `crate::telemetry::egress_emit!` or `crate::telemetry::emit_decision`; Clippy rejects direct `ocsf_emit!` calls there.
@@ -200,6 +200,10 @@ Follow `CONTRIBUTING.md` and `create-github-pr`. Authors without target-reposito
 
 Create PRs with `gh pr create`, which enables "Allow edits by maintainers" by default; never pass `--no-maintainer-edit`. Review Readiness fails a ready PR from a personal fork when that setting is off. Fix a PR that lacks it with `gh api -X PATCH repos/OWNER/REPO/pulls/NUMBER -F maintainer_can_modify=true`.
 
+## License Headers
+
+- Start new source files with only `SPDX-License-Identifier: Apache-2.0`, even when neighboring files also carry an `SPDX-FileCopyrightText` line. Never add a copyright line, and never remove an existing one.
+
 ## Commits
 
 - Always use [Conventional Commits](https://www.conventionalcommits.org/) format for commit messages
@@ -212,10 +216,9 @@ Create PRs with `gh pr create`, which enables "Allow edits by maintainers" by de
 
 - The Go SDK lives in [ai-openshell/sdk-go](https://github.com/ai-openshell/sdk-go) (module `github.com/ai-openshell/sdk-go`). Open SDK changes, including dependency and security updates, there; proto changes here need no Go bindings.
 
-## Python SDK (`python/openshell/`)
+## Python SDK
 
-- The Python SDK moved to [ai-openshell/sdk-python](https://github.com/ai-openshell/sdk-python), which publishes `openshell` to PyPI. Open SDK changes there.
-- `python/` and the SDK build script `tasks/scripts/generate_python_proto.py` are frozen until core removes them; Branch Checks fails PRs that change them. Put tests for core Python scripts next to the scripts, not under `python/`.
+- The Python SDK lives in [ai-openshell/sdk-python](https://github.com/ai-openshell/sdk-python), which publishes `openshell` to PyPI. Open SDK changes there; proto changes here need no Python bindings.
 
 ## Python
 

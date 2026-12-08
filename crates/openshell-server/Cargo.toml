@@ -115,7 +115,8 @@ rand-ssh = { package = "rand", version = "0.10" }
 petname = "2"
 ipnet = "2"
 tempfile = "3"
-rustix = { workspace = true }
+zeroize = { workspace = true }
+rustix = { workspace = true, features = ["fs"] }
 x509-parser = "0.16"
 arc-swap = "1"
 notify = "8"

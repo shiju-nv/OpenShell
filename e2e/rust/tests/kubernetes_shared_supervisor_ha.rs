@@ -29,8 +29,8 @@ use openshell_e2e::harness::sandbox::SandboxGuard;
 use shared_supervisor::{
     EXEC_PROBE_TIMEOUT, GATEWAY_SELECTOR, HostEndpoint, SUPERVISOR_CONTAINER, call_host,
     counts_past, create, gateway_log_lines, generation, is_takeover, kill_abruptly, kubectl,
-    kubectl_command, main_process, owner_of, policy, release_namespace, supervisor_pods,
-    wait_for_owner, wait_until_attached,
+    kubectl_command, kubectl_json, main_process, owner_of, policy, release_namespace,
+    supervisor_pods, wait_for_owner, wait_until_attached,
 };
 use tokio::io::AsyncBufReadExt as _;
 

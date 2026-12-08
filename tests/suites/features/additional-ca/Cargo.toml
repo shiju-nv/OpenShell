@@ -1,0 +1,20 @@
+# SPDX-License-Identifier: Apache-2.0
+
+[package]
+name = "additional-ca"
+description = "Features suite: sandbox egress trusts the gateway's additional destination CA"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.95"
+license = "Apache-2.0"
+repository = "https://github.com/ai-openshell/openshell"
+publish = false
+
+[[test]]
+name = "additional-ca"
+path = "tests/additional_ca.rs"
+harness = false
+
+[dependencies]
+host-server-support = { path = "../../../support/host-server" }
+openshell-testkit = { path = "../../../testkit/testkit" }

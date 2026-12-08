@@ -799,7 +799,7 @@ impl CedarOnlyEngine {
 
         let action = match evaluation.decision.clone() {
             Decision::Allow { matched_policies } => NetworkAction::Allow {
-                matched_policy: matched_policies.into_iter().next(),
+                matched_policy: matched_policies.into_iter().min(),
             },
             Decision::Deny { matched_policies } => NetworkAction::Deny {
                 reason: if matched_policies.is_empty() {

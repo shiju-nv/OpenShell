@@ -149,4 +149,3 @@
     name: openshell_client
   vars:
     openshell_client_gateway_endpoint: https://127.0.0.1:17670
-    openshell_client_gateway_name: openshell

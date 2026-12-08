@@ -3,7 +3,7 @@
 
 //! What a scenario's `seed` and `verify` share.
 
-use testkit::Result;
+use testkit::{Context, Result, SandboxBuilder};
 
 /// The variable the runner sets to the id shared by one run's `seed` and
 /// `verify` tests.
@@ -25,4 +25,14 @@ pub fn id() -> Result<String> {
 /// `verify`. Sandbox names are at most 19 characters.
 pub fn name(suffix: &str) -> Result<String> {
     Ok(format!("cont-{}-{suffix}", id()?))
+}
+
+/// A long-running sandbox named [`name`]`(suffix)` that `seed` creates and
+/// cleanup keeps, so `verify` can adopt it.
+pub fn sandbox(cx: &Context, suffix: &str) -> Result<SandboxBuilder> {
+    Ok(cx
+        .sandbox(suffix)
+        .named(name(suffix)?)
+        .command(["sleep", "infinity"])
+        .keep())
 }

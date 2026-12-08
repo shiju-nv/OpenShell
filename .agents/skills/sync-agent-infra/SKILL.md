@@ -33,6 +33,7 @@ Run after adding, removing, or renaming a skill or crate; changing issue or PR c
 | Native Windows builds, runtime, or release branch guidance | `build-openshell-mxc-windows`; keep Windows implementation links on `windows` even in docs merged to `main` |
 | Gator supervision | `launch-openshell-gator` |
 | SBOM workflow | `sbom` |
+| Rust toolchain pins (`rust-toolchain.toml`, `mise.lock`, `flake.lock`) | Keep "Updating the Rust toolchain" in `CONTRIBUTING.md` current |
 | RFC workflow | `create-rfc` |
 
 Search `skills/`, `.agents/skills/`, and `.agents/agents/` for affected commands, fields, and components; follow discovery aliases to their canonical skill directories.

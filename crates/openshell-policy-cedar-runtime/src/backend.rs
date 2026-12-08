@@ -11,8 +11,8 @@ use openshell_policy_runtime_interface::{
 use openshell_supervisor_middleware::{ChainEntry, ChainRunner, MiddlewareRegistry};
 
 use crate::cedar_only::{CedarL7TunnelEngine, CedarOnlyEngine, StagedCedarPolicy};
-use crate::l7::L7RequestInfo;
 use crate::l7::websocket::WebSocketAssemblyBudget;
+use crate::l7::{L7Decision, L7RequestInfo};
 use crate::network_middleware::{ActiveMiddleware, MiddlewareConfigs};
 use crate::policy_types::{
     EgressAuthorization, EndpointConfig, NetworkInput, PolicyDnsEligibilitySnapshot,
@@ -63,6 +63,11 @@ impl PolicyBackend for CedarOnlyEngine {
         self.middleware()
             .generation_guard(self.middleware().current_generation())
     }
+    fn decision_generation(&self, _guard: &PolicyGenerationGuard) -> u64 {
+        // The configuration guard pins the middleware generation; Cedar
+        // decisions report Cedar's own generation.
+        PolicyBackend::current_generation(self)
+    }
     fn binary_identity_required(&self) -> bool {
         true
     }
@@ -96,8 +101,10 @@ impl PolicyBackend for CedarOnlyEngine {
     fn middleware_runner(&self) -> Result<ChainRunner> {
         self.middleware().runner()
     }
-    fn replace_middleware_registry(&self, registry: MiddlewareRegistry) -> Result<()> {
-        self.middleware().replace_registry(registry)
+    fn replace_middleware_registry(&self, registry: MiddlewareRegistry) -> Result<u64> {
+        // A registry swap advances the middleware generation, not Cedar's.
+        self.middleware().replace_registry(registry)?;
+        Ok(PolicyBackend::current_generation(self))
     }
     fn passthrough_snapshot(&self) -> Result<Option<ActiveMiddleware>> {
         self.middleware().snapshot().map(Some)
@@ -157,7 +164,7 @@ impl RequestPolicy for CedarRequestPolicy {
         &self,
         ctx: &L7PolicyContext,
         request: &L7RequestInfo,
-    ) -> Result<(bool, String)> {
+    ) -> Result<L7Decision> {
         self.l7.evaluate_request(ctx, request)
     }
     fn admitted_token_grant_owners(

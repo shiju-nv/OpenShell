@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use thiserror::Error;
 
-const OWNER_OBJECT_TYPE: &str = "supervisor_session_owner";
+pub const OWNER_OBJECT_TYPE: &str = "supervisor_session_owner";
 
 pub const OWNER_TTL: Duration = Duration::from_secs(45);
 
@@ -310,7 +310,7 @@ impl SupervisorOwnerIndex {
     }
 }
 
-fn decode_owner_record(record: &ObjectRecord) -> Result<(String, OwnerRecord), OwnerError> {
+pub fn decode_owner_record(record: &ObjectRecord) -> Result<(String, OwnerRecord), OwnerError> {
     let payload: OwnerPayload = serde_json::from_slice(&record.payload)
         .map_err(|err| PersistenceError::Decode(err.to_string()))?;
     if payload.sandbox_id != record.name || record.id != owner_object_id(&payload.sandbox_id) {

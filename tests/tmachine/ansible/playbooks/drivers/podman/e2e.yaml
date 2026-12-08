@@ -48,10 +48,10 @@
         HOME: /home/tmachine
         XDG_RUNTIME_DIR: /run/user/1000
 
-    # The binaries installer runs a plain-HTTP gateway named tmachine from a
-    # system service and puts the CLI in /usr/local/bin. The package installers
-    # run the packaged user service, install the CLI in /usr/bin and register
-    # the gateway as openshell, using the package default network and namespace.
+    # The binaries installer runs a plain-HTTP gateway from a system service
+    # and puts the CLI in /usr/local/bin. The package installers run the
+    # packaged user service and install the CLI in /usr/bin. Both register the
+    # gateway as openshell, using the default network and namespace.
     - name: Detect the installer
       ansible.builtin.stat:
         path: /usr/local/bin/openshell
@@ -61,19 +61,7 @@
       ansible.builtin.set_fact:
         podman_e2e_binaries: "{{ podman_e2e_binaries_cli.stat.exists }}"
         podman_e2e_cli: "{{ '/usr/local/bin/openshell' if podman_e2e_binaries_cli.stat.exists else '/usr/bin/openshell' }}"
-        podman_e2e_gateway: "{{ 'tmachine' if podman_e2e_binaries_cli.stat.exists else 'openshell' }}"
-
-    - name: Remove any previous OpenShell gateway registration
-      when: podman_e2e_binaries
-      ansible.builtin.command:
-        argv: [/usr/local/bin/openshell, gateway, remove, tmachine]
-      changed_when: false
-      failed_when: false
-
-    - name: Register the configured OpenShell gateway
-      when: podman_e2e_binaries
-      ansible.builtin.command:
-        argv: [/usr/local/bin/openshell, gateway, add, http://127.0.0.1:17670, --local, --name, tmachine]
+        podman_e2e_gateway: openshell
 
     - name: Run Podman E2E archive tests
       ansible.builtin.command:

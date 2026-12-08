@@ -18,11 +18,6 @@ replicaCount: 2
 workload:
   kind: deployment
 
-# Supply measured gateway requests and limits for the intended workload.
-# Do not inherit the initial-deployment ceiling at this sandbox count.
-resources:
-  limits: null
-
 gatewayConfig:
   openshell.drivers.kubernetes:
     supervisor_topology: gateway
@@ -35,8 +30,6 @@ supervisor:
     requests:
       cpu: 250m
       memory: 768Mi
-    limits:
-      memory: 1.5Gi
   autoscaling:
     enabled: true
     minReplicas: 10

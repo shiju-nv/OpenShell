@@ -5,7 +5,7 @@
 [openshell.drivers.podman]
 socket_path = "{{ openshell_runtime_socket }}"
 image_pull_policy = "if_not_present"
-network_name = "tmachine"
+network_name = "openshell"
 health_check_interval_secs = 10
 stop_timeout_secs = 15
 {% endblock %}

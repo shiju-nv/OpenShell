@@ -381,7 +381,11 @@ with `printf '%s'`. Each provider uses the new value at its next refresh;
 `openshell provider refresh rotate` applies it immediately.
 
 Set the allowed endpoints at creation. A secret without one cannot be used for
-refresh. The gateway does not follow token endpoint redirects when a workspace
+refresh. If the gateway sets `enable_secret_endpoint_updates`, an operator can
+later change them with `openshell secret update-endpoints <name> --add URL`,
+`--remove URL`, or `--clear`. Grants already inlined with
+`openshell provider refresh inline-secrets` keep the endpoints they were
+inlined with. The gateway does not follow token endpoint redirects when a workspace
 secret is in use. Workspace secrets work with the OAuth2, Google service account, and GitHub App
 installation strategies, not `aws_sts_assume_role`.
 
@@ -409,8 +413,9 @@ grant to reach `/a%5Eb`.
    the endpoint. Keep `{installation_id}` in a GitHub Enterprise Server
    template. For a dynamic token grant, update `token_grant.token_endpoint`
    in the profile and verify a new exchange.
-3. For an immutable workspace secret grant, create a replacement secret with a
-   new name, supply the value through `--value-env` or `--value-file`, and set
+3. For a workspace secret grant, an operator can run `openshell secret
+   update-endpoints` if the gateway enables endpoint updates. Otherwise, create
+   a replacement secret with a new name, supply the value through `--value-env` or `--value-file`, and set
    `--allowed-endpoint` to the exact URL the owner approved. A GitHub App
    grant uses the numeric installation ID.
 4. For each affected refresh credential, run `openshell provider refresh

@@ -36,7 +36,7 @@ git log -50 --oneline --no-merges
 Filter to commits that are likely to affect docs. Look for these signals:
 
 1. **Commit type**: `feat`, `fix`, `refactor`, `perf` commits often change behavior. `docs` commits are already doc changes. `chore`, `ci`, `test` commits rarely need doc updates.
-2. **Files changed**: Changes to `crates/openshell-cli/`, `python/`, `proto/`, `deploy/`, gateway config parsing, driver config structs, or policy-related code are high-signal.
+2. **Files changed**: Changes to `crates/openshell-cli/`, `proto/`, `deploy/`, gateway config parsing, driver config structs, or policy-related code are high-signal.
 3. **Ignore**: Changes limited to `tests/`, `e2e/`, `.github/`, `tasks/`, or internal-only modules.
 
 ```bash
@@ -60,7 +60,6 @@ For each relevant commit, determine which doc page(s) it affects. Use this mappi
 | `deploy/helm/openshell/templates/gateway-config.yaml` | `docs/how-it-works/gateways/configuration.mdx`, `docs/how-it-works/sandboxes/runtimes.mdx`, Helm docs if values change |
 | Proxy or policy code | `docs/how-it-works/policies/overview.mdx`, `docs/how-it-works/policies/schema.mdx` |
 | Inference code | `docs/inference/configure.mdx` |
-| `python/` (SDK changes) | `docs/reference/` or `docs/get-started/quickstart.mdx` |
 | `proto/` (API changes) | `docs/reference/` |
 | `deploy/` (Dockerfile, Helm) | `docs/how-it-works/gateways/overview.mdx`, `docs/about/architecture.mdx` |
 | Sandbox image behavior | `docs/how-it-works/sandboxes/overview.mdx` |
@@ -103,7 +102,7 @@ Write the smallest update that tells users exactly what changed and what they ne
 - **No superlatives.** Say what the feature does, not how great it is.
 - **Code examples use `shell` language** for copyable commands, with no `$` prompt prefix.
 - **Use `text` fences** for transcripts, logs, or shell sessions that should not be copied verbatim.
-- **Include the SPDX header as YAML comments in frontmatter** if creating a new page.
+- **Include the SPDX license identifier as a YAML comment in frontmatter** if creating a new page. Do not add an `SPDX-FileCopyrightText` line.
 - **Match existing Fern frontmatter format** if creating a new page, including `sidebar-title`, `keywords`, and `position` when they are relevant. Use frontmatter `slug` only for folder-discovered pages or absolute URL overrides.
 - **Use `sidebar-title` for short nav labels**. For explicit navigation entries, keep relative `slug` values in `docs/index.yml` instead of page frontmatter.
 - **Keep explicit `page:` entries in `docs/index.yml`**. Fern still requires them. If the page defines `sidebar-title`, set `page:` to that value. Otherwise set `page:` to the page frontmatter `title`.

@@ -5,11 +5,10 @@
 //! providers that `sandbox create --provider` creates from local credentials.
 
 use testkit::policy::{self, Access, Endpoint as _};
-use testkit::{Context, Credential, Profile, ResultExt as _, YamlFile};
+use testkit::{Context, Credential, Profile, ResultExt as _, YamlFile, is_placeholder_for};
 
 const AUTO_CREATE_ENV: &str = "E2E_AUTO_PROVIDER_KEY";
 const AUTO_CREATE_SECRET: &str = "sk-e2e-auto-provider-test-key";
-const PLACEHOLDER_PREFIX: &str = "openshell:resolve:env:";
 
 /// A provider profile's file is readable at the path its environment variable
 /// names, with mode 600 and no write access. Updating the provider's config
@@ -144,11 +143,8 @@ async fn auto_created_provider_credential_available_in_sandbox(
 
     let sandbox = cx.adopt(&sandbox_name).await?;
     sandbox.wait_ready().await?;
-    let output = sandbox
-        .exec(["printenv", AUTO_CREATE_ENV])
-        .await?
-        .success()?;
-    let value = output.stdout.trim();
+    let value = sandbox.env_var(AUTO_CREATE_ENV).await?;
+    let value = value.as_str();
     testkit::ensure!(
         !value.contains(AUTO_CREATE_SECRET),
         "the sandbox has the raw credential in {AUTO_CREATE_ENV}"
@@ -196,12 +192,4 @@ fn auto_create_profile(id: &str) -> Profile {
             ep.rest(Access::ReadWrite).enforce();
         })
         .binaries(["/usr/bin/curl"])
-}
-
-/// Whether `value` is the placeholder for the credential in `key`, in the
-/// unversioned or the revisioned form.
-fn is_placeholder_for(value: &str, key: &str) -> bool {
-    value == format!("{PLACEHOLDER_PREFIX}{key}")
-        || (value.starts_with(&format!("{PLACEHOLDER_PREFIX}v"))
-            && value.ends_with(&format!("_{key}")))
 }

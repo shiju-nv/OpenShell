@@ -10,6 +10,38 @@ use crate::context::Context;
 use crate::error::{Result, ResultExt as _};
 use crate::yaml_file::YamlFile;
 
+/// The prefix of the placeholder a sandbox's environment holds for a provider
+/// credential, in place of its value.
+pub const PLACEHOLDER_PREFIX: &str = "openshell:resolve:env:";
+
+/// Whether `value` is a placeholder for the credential in the environment
+/// variable `key`: the plain form, a revisioned one (`v<revision>_<key>`) or
+/// a stable one (`s<64 hex digits>_<key>`).
+pub fn is_placeholder_for(value: &str, key: &str) -> bool {
+    let Some(token) = value.strip_prefix(PLACEHOLDER_PREFIX) else {
+        return false;
+    };
+    if token == key {
+        return true;
+    }
+    let Some((tag, rest)) = token.split_once('_') else {
+        return false;
+    };
+    let tag_ok = match tag.split_at_checked(1) {
+        Some(("v", revision)) => {
+            !revision.is_empty() && revision.bytes().all(|b| b.is_ascii_digit())
+        }
+        Some(("s", handle)) => {
+            handle.len() == 64
+                && handle
+                    .bytes()
+                    .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        }
+        _ => false,
+    };
+    tag_ok && rest == key
+}
+
 /// The `id` of `profile`, a provider profile in YAML: the provider type it
 /// defines.
 pub(crate) fn profile_id(profile: &str) -> Result<String> {
@@ -161,5 +193,32 @@ impl<'a> IntoFuture for ProviderBuilder<'a> {
 
     fn into_future(self) -> Self::IntoFuture {
         Box::pin(self.create())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn placeholder_forms() {
+        for value in [
+            "openshell:resolve:env:KEY",
+            "openshell:resolve:env:v42_KEY",
+            "openshell:resolve:env:s0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef_KEY",
+        ] {
+            assert!(is_placeholder_for(value, "KEY"), "{value}");
+        }
+        for value in [
+            "KEY",
+            "openshell:resolve:env:OTHER",
+            "openshell:resolve:env:v_KEY",
+            "openshell:resolve:env:x42_KEY",
+            "openshell:resolve:env:v42KEY",
+            "openshell:resolve:env:v42_OTHER_KEY",
+            "openshell:resolve:env:s0123abcd_KEY",
+        ] {
+            assert!(!is_placeholder_for(value, "KEY"), "{value}");
+        }
     }
 }

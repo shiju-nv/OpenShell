@@ -66,7 +66,7 @@ pub use openshell_sdk as sdk;
 pub use poll::{Poll, poll_until, with_deadline};
 pub use profile::{Credential, Profile};
 pub use program::main;
-pub use provider::ProviderBuilder;
+pub use provider::{PLACEHOLDER_PREFIX, ProviderBuilder, is_placeholder_for};
 pub use ready::check as check_ready;
 pub use registry::Test;
 pub use run::{TestInfo, run};

@@ -519,8 +519,8 @@ message GetSandboxConfigResponse {
   repeated SandboxServiceRoute service_routes = 18;
 }
 
-// Gateway-declared service installed by a supervisor; this does not grant
-// access to arbitrary workload ports or assert application health.
+// Experimental: gateway-declared service installed by a supervisor; this does
+// not grant access to arbitrary workload ports or assert application health.
 message SandboxServiceRoute {
   string endpoint_id = 1;
   string name = 2;

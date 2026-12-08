@@ -101,7 +101,7 @@ FIPS, regulatory alignment, auditability, and standardization requirements.
 
 ### topic:documentation
 
-Architecture documentation, README maintenance, project website updates, and automated documentation generation.
+Architecture documentation, project-level README maintenance, project website updates, and automated documentation generation tooling and pipeline.
 
 | Name | GitHub ID | Company/Organization |
 | --- | --- | --- |

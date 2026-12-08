@@ -4,14 +4,13 @@
 # Runs testkit suites in tmachine environments on CI. Each row of `ROWS` below
 # names a tmachine environment and installer, the family (the path of a
 # workspace under tests/suites/, such as conformance or drivers/podman) and,
-# optionally, the package in it, the gateway name the installer registers, and
-# the runner label for the environment's architecture. `openshell-test-runner`
-# builds the tests, boots the environment, runs them inside it and checks the
-# results. With `prebuilt`, the rows run what the caller built once for the
+# optionally, the package in it and the runner label for the environment's
+# architecture. `openshell-test-runner` builds the tests, boots the environment,
+# runs them inside it and checks the results. With `prebuilt`, the rows run what the caller built once for the
 # run instead: conformance rows the static `openshell-conformance`, the other
 # rows their family's test bundle. The `family` input selects the rows of one
-# family, including the workspaces under it (drivers selects drivers/podman);
-# leave it empty to run every row.
+# family, including the workspaces under it (drivers selects drivers/docker
+# and drivers/podman); leave it empty to run every row.
 
 name: E2E Suites
 
@@ -87,59 +86,80 @@ jobs:
         run: |
           set -euo pipefail
           # Only amd64 for now: CI has no arm64 runner with KVM for tmachine,
-          # and the caller only builds amd64 inputs. The gateway is the name the
-          # installer registers with the CLI: `openshell` for the packages,
-          # `tmachine` for the k3s and binaries installers. A row without a
+          # and the caller only builds amd64 inputs. A row without a
           # package runs every package in the workspace; each driver suite is a
-          # workspace of its own.
+          # workspace of its own. `test_threads` and `test_timeout_secs`
+          # pass `--test-threads` and `--test-timeout` to the runner.
           rows='[
-            {"environment":"ubuntu-docker-rootful","installer":"deb","family":"conformance","package":"conformance","gateway":"openshell","runner":"ubuntu-24.04","test_threads":4},
-            {"environment":"ubuntu-docker-rootful","installer":"deb-external-docker-driver","family":"conformance","package":"conformance","gateway":"openshell","runner":"ubuntu-24.04","external_driver":true,"test_threads":4},
-            {"environment":"fedora-podman-rootful","installer":"rpm","family":"conformance","package":"conformance","gateway":"openshell","runner":"ubuntu-24.04","test_threads":4},
-            {"environment":"fedora-podman-rootless","installer":"rpm","family":"conformance","package":"conformance","gateway":"openshell","runner":"ubuntu-24.04","test_threads":4},
-            {"environment":"ubuntu-k3s","installer":"k3s","family":"conformance","package":"conformance","gateway":"tmachine","runner":"ubuntu-24.04","test_threads":4},
-            {"environment":"ubuntu-k3s","installer":"k3s-ha","family":"conformance","package":"conformance","gateway":"tmachine","runner":"ubuntu-24.04","test_threads":4},
-            {"environment":"ubuntu-k3s-ipv6","installer":"k3s-ha","family":"conformance","package":"conformance","gateway":"tmachine","runner":"ubuntu-24.04","test_threads":4},
-            {"environment":"ubuntu-docker-rootful-cdi","installer":"deb","family":"features","package":"cdi","gateway":"openshell","runner":"ubuntu-24.04"},
-            {"environment":"fedora-podman-rootful-cdi","installer":"rpm","family":"features","package":"cdi","gateway":"openshell","runner":"ubuntu-24.04"},
-            {"environment":"fedora-podman-rootless-cdi","installer":"rpm","family":"features","package":"cdi","gateway":"openshell","runner":"ubuntu-24.04"},
-            {"environment":"ubuntu-docker-rootful-corporate-proxy","installer":"deb","family":"features","package":"corporate-proxy","gateway":"openshell","runner":"ubuntu-24.04"},
-            {"environment":"fedora-podman-rootful-corporate-proxy","installer":"rpm","family":"features","package":"corporate-proxy","gateway":"openshell","runner":"ubuntu-24.04"},
-            {"environment":"fedora-podman-rootless-corporate-proxy","installer":"rpm","family":"features","package":"corporate-proxy","gateway":"openshell","runner":"ubuntu-24.04"},
-            {"environment":"ubuntu-docker-rootful-keycloak","installer":"deb","family":"features","package":"keycloak-provider-refresh","gateway":"openshell","runner":"ubuntu-24.04"},
-            {"environment":"ubuntu-docker-rootful-oidc","installer":"deb","family":"features","package":"oidc-auth","gateway":"openshell","runner":"ubuntu-24.04"},
-            {"environment":"ubuntu-docker-rootful","installer":"deb","family":"features","package":"oci-image","gateway":"openshell","runner":"ubuntu-24.04"},
-            {"environment":"fedora-podman-rootful","installer":"rpm","family":"features","package":"oci-image","gateway":"openshell","runner":"ubuntu-24.04"},
-            {"environment":"fedora-podman-rootless","installer":"rpm","family":"features","package":"oci-image","gateway":"openshell","runner":"ubuntu-24.04"},
-            {"environment":"ubuntu-docker-rootful","installer":"deb","family":"features","package":"host-gateway","gateway":"openshell","runner":"ubuntu-24.04"},
-            {"environment":"fedora-podman-rootful","installer":"rpm","family":"features","package":"host-gateway","gateway":"openshell","runner":"ubuntu-24.04"},
-            {"environment":"fedora-podman-rootless","installer":"rpm","family":"features","package":"host-gateway","gateway":"openshell","runner":"ubuntu-24.04"},
-            {"environment":"ubuntu-k3s","installer":"k3s","family":"features","package":"host-gateway","gateway":"tmachine","runner":"ubuntu-24.04"},
-            {"environment":"ubuntu-k3s","installer":"k3s-ha","family":"features","package":"host-gateway","gateway":"tmachine","runner":"ubuntu-24.04"},
-            {"environment":"ubuntu-docker-rootful","installer":"deb","family":"features","package":"routable-host-ip","gateway":"openshell","runner":"ubuntu-24.04"},
-            {"environment":"fedora-podman-rootful","installer":"rpm","family":"features","package":"routable-host-ip","gateway":"openshell","runner":"ubuntu-24.04"},
-            {"environment":"ubuntu-k3s","installer":"k3s","family":"features","package":"routable-host-ip","gateway":"tmachine","runner":"ubuntu-24.04"},
-            {"environment":"ubuntu-k3s","installer":"k3s-ha","family":"features","package":"routable-host-ip","gateway":"tmachine","runner":"ubuntu-24.04"},
-            {"environment":"ubuntu-k3s-ipv6","installer":"k3s-ha","family":"features","package":"policy-dns-ipv6","gateway":"tmachine","runner":"ubuntu-24.04"},
-            {"environment":"ubuntu-docker-rootful","installer":"deb","family":"features","package":"connect-ssh-supervision","gateway":"openshell","runner":"ubuntu-24.04"},
-            {"environment":"fedora-podman-rootless-otlp","installer":"rpm","family":"features","package":"otlp-relay","gateway":"openshell","runner":"ubuntu-24.04"},
-            {"environment":"ubuntu-docker-rootful","installer":"deb","family":"features","package":"otlp-relay-inactive","gateway":"openshell","runner":"ubuntu-24.04"},
-            {"environment":"fedora-podman-rootless-spiffe","installer":"rpm","family":"features","package":"provider-token-exchange","gateway":"openshell","runner":"ubuntu-24.04"},
-            {"environment":"ubuntu-docker-rootful","installer":"deb","family":"features","package":"service-exposure","gateway":"openshell","runner":"ubuntu-24.04"},
-            {"environment":"fedora-podman-rootful","installer":"rpm","family":"features","package":"service-exposure","gateway":"openshell","runner":"ubuntu-24.04"},
-            {"environment":"fedora-podman-rootless","installer":"rpm","family":"features","package":"service-exposure","gateway":"openshell","runner":"ubuntu-24.04"},
-            {"environment":"fedora-podman-rootful-keycloak","installer":"rpm","family":"features","package":"keycloak-provider-refresh","gateway":"openshell","runner":"ubuntu-24.04"},
-            {"environment":"fedora-podman-rootless-keycloak","installer":"rpm","family":"features","package":"keycloak-provider-refresh","gateway":"openshell","runner":"ubuntu-24.04"},
-            {"environment":"fedora-podman-rootful-userns-default","installer":"rpm","family":"drivers/podman","gateway":"openshell","runner":"ubuntu-24.04"},
-            {"environment":"fedora-podman-rootful-userns-auto","installer":"rpm","family":"drivers/podman","gateway":"openshell","runner":"ubuntu-24.04"},
-            {"environment":"fedora-podman-rootful-userns-keep-id","installer":"rpm","family":"drivers/podman","gateway":"openshell","runner":"ubuntu-24.04"},
-            {"environment":"fedora-podman-rootful-userns-private","installer":"rpm","family":"drivers/podman","gateway":"openshell","runner":"ubuntu-24.04"},
-            {"environment":"fedora-podman-rootless-userns-default","installer":"rpm","family":"drivers/podman","gateway":"openshell","runner":"ubuntu-24.04"},
-            {"environment":"fedora-podman-rootless-userns-auto","installer":"rpm","family":"drivers/podman","gateway":"openshell","runner":"ubuntu-24.04"},
-            {"environment":"fedora-podman-rootless-userns-keep-id","installer":"rpm","family":"drivers/podman","gateway":"openshell","runner":"ubuntu-24.04"},
-            {"environment":"fedora-podman-rootless-userns-private","installer":"rpm","family":"drivers/podman","gateway":"openshell","runner":"ubuntu-24.04"},
-            {"environment":"ubuntu-docker-rootful","installer":"deb","family":"continuity","disruption":"gateway-restart","gateway":"openshell","runner":"ubuntu-24.04"},
-            {"environment":"ubuntu-docker-rootful","installer":"deb-upgrade-source","family":"continuity","disruption":"upgrade","gateway":"openshell","runner":"ubuntu-24.04","upgrade_source":true,"upgrade_package":"deb"}
+            {"environment":"ubuntu-docker-rootful","installer":"deb","family":"conformance","package":"conformance","runner":"ubuntu-24.04","test_threads":4},
+            {"environment":"ubuntu-docker-rootful","installer":"deb-external-docker-driver","family":"conformance","package":"conformance","runner":"ubuntu-24.04","external_driver":true,"test_threads":4},
+            {"environment":"fedora-podman-rootful","installer":"rpm","family":"conformance","package":"conformance","runner":"ubuntu-24.04","test_threads":4},
+            {"environment":"fedora-podman-rootless","installer":"rpm","family":"conformance","package":"conformance","runner":"ubuntu-24.04","test_threads":4},
+            {"environment":"ubuntu-k3s","installer":"k3s","family":"conformance","package":"conformance","runner":"ubuntu-24.04","test_threads":4},
+            {"environment":"ubuntu-k3s","installer":"k3s-ha","family":"conformance","package":"conformance","runner":"ubuntu-24.04","test_threads":4},
+            {"environment":"ubuntu-docker-rootful-config-push","installer":"deb","family":"conformance","package":"conformance","runner":"ubuntu-24.04","test_threads":4},
+            {"environment":"ubuntu-k3s-ipv6","installer":"k3s-ha","family":"conformance","package":"conformance","runner":"ubuntu-24.04","test_threads":4},
+            {"environment":"ubuntu-docker-rootful-cdi","installer":"deb","family":"features","package":"cdi","runner":"ubuntu-24.04"},
+            {"environment":"fedora-podman-rootful-cdi","installer":"rpm","family":"features","package":"cdi","runner":"ubuntu-24.04"},
+            {"environment":"fedora-podman-rootless-cdi","installer":"rpm","family":"features","package":"cdi","runner":"ubuntu-24.04"},
+            {"environment":"ubuntu-docker-rootful-driver-config","installer":"deb","family":"features","package":"driver-config","runner":"ubuntu-24.04"},
+            {"environment":"fedora-podman-rootful-driver-config","installer":"rpm","family":"features","package":"driver-config","runner":"ubuntu-24.04"},
+            {"environment":"fedora-podman-rootless-driver-config","installer":"rpm","family":"features","package":"driver-config","runner":"ubuntu-24.04"},
+            {"environment":"ubuntu-docker-rootful-corporate-proxy","installer":"deb","family":"features","package":"corporate-proxy","runner":"ubuntu-24.04"},
+            {"environment":"fedora-podman-rootful-corporate-proxy","installer":"rpm","family":"features","package":"corporate-proxy","runner":"ubuntu-24.04"},
+            {"environment":"fedora-podman-rootless-corporate-proxy","installer":"rpm","family":"features","package":"corporate-proxy","runner":"ubuntu-24.04"},
+            {"environment":"ubuntu-docker-rootful-additional-ca","installer":"deb","family":"features","package":"additional-ca","runner":"ubuntu-24.04"},
+            {"environment":"fedora-podman-rootful-additional-ca","installer":"rpm","family":"features","package":"additional-ca","runner":"ubuntu-24.04"},
+            {"environment":"fedora-podman-rootless-additional-ca","installer":"rpm","family":"features","package":"additional-ca","runner":"ubuntu-24.04"},
+            {"environment":"ubuntu-docker-rootful-keycloak","installer":"deb","family":"features","package":"keycloak-provider-refresh","runner":"ubuntu-24.04"},
+            {"environment":"ubuntu-docker-rootful","installer":"deb","family":"features","package":"gateway-mtls","runner":"ubuntu-24.04"},
+            {"environment":"ubuntu-docker-rootful-oidc","installer":"deb","family":"features","package":"oidc-auth","runner":"ubuntu-24.04"},
+            {"environment":"ubuntu-docker-rootful","installer":"deb","family":"features","package":"oci-image","runner":"ubuntu-24.04"},
+            {"environment":"fedora-podman-rootful","installer":"rpm","family":"features","package":"oci-image","runner":"ubuntu-24.04"},
+            {"environment":"fedora-podman-rootless","installer":"rpm","family":"features","package":"oci-image","runner":"ubuntu-24.04"},
+            {"environment":"ubuntu-docker-rootful","installer":"deb","family":"features","package":"host-gateway","runner":"ubuntu-24.04"},
+            {"environment":"fedora-podman-rootful","installer":"rpm","family":"features","package":"host-gateway","runner":"ubuntu-24.04"},
+            {"environment":"fedora-podman-rootless","installer":"rpm","family":"features","package":"host-gateway","runner":"ubuntu-24.04"},
+            {"environment":"ubuntu-k3s","installer":"k3s","family":"features","package":"host-gateway","runner":"ubuntu-24.04"},
+            {"environment":"ubuntu-k3s","installer":"k3s-ha","family":"features","package":"host-gateway","runner":"ubuntu-24.04"},
+            {"environment":"ubuntu-docker-rootful","installer":"deb","family":"features","package":"routable-host-ip","runner":"ubuntu-24.04"},
+            {"environment":"fedora-podman-rootful","installer":"rpm","family":"features","package":"routable-host-ip","runner":"ubuntu-24.04"},
+            {"environment":"ubuntu-k3s","installer":"k3s","family":"features","package":"routable-host-ip","runner":"ubuntu-24.04"},
+            {"environment":"ubuntu-k3s","installer":"k3s-ha","family":"features","package":"routable-host-ip","runner":"ubuntu-24.04"},
+            {"environment":"ubuntu-k3s-ipv6","installer":"k3s-ha","family":"features","package":"policy-dns-ipv6","runner":"ubuntu-24.04"},
+            {"environment":"ubuntu-docker-rootful","installer":"deb","family":"features","package":"connect-ssh-supervision","runner":"ubuntu-24.04"},
+            {"environment":"ubuntu-docker-rootful-middleware-http-hooks","installer":"deb","family":"features","package":"middleware-http-hooks","runner":"ubuntu-24.04"},
+            {"environment":"ubuntu-docker-rootful","installer":"deb","family":"features","package":"resource-limits","runner":"ubuntu-24.04"},
+            {"environment":"fedora-podman-rootful","installer":"rpm","family":"features","package":"resource-limits","runner":"ubuntu-24.04"},
+            {"environment":"fedora-podman-rootless","installer":"rpm","family":"features","package":"resource-limits","runner":"ubuntu-24.04"},
+            {"environment":"ubuntu-docker-rootful","installer":"deb","family":"features","package":"ocsf","runner":"ubuntu-24.04"},
+            {"environment":"fedora-podman-rootful","installer":"rpm","family":"features","package":"ocsf","runner":"ubuntu-24.04"},
+            {"environment":"fedora-podman-rootless","installer":"rpm","family":"features","package":"ocsf","runner":"ubuntu-24.04"},
+            {"environment":"ubuntu-docker-rootful","installer":"deb","family":"features","package":"transparent-tcp","runner":"ubuntu-24.04"},
+            {"environment":"fedora-podman-rootful","installer":"rpm","family":"features","package":"transparent-tcp","runner":"ubuntu-24.04"},
+            {"environment":"fedora-podman-rootless","installer":"rpm","family":"features","package":"transparent-tcp","runner":"ubuntu-24.04"},
+            {"environment":"fedora-podman-rootless-otlp","installer":"rpm","family":"features","package":"otlp-relay","runner":"ubuntu-24.04"},
+            {"environment":"ubuntu-docker-rootful","installer":"deb","family":"features","package":"otlp-relay-inactive","runner":"ubuntu-24.04"},
+            {"environment":"fedora-podman-rootless-spiffe","installer":"rpm","family":"features","package":"provider-token-exchange","runner":"ubuntu-24.04"},
+            {"environment":"ubuntu-docker-rootful","installer":"deb","family":"features","package":"service-exposure","runner":"ubuntu-24.04"},
+            {"environment":"fedora-podman-rootful","installer":"rpm","family":"features","package":"service-exposure","runner":"ubuntu-24.04"},
+            {"environment":"fedora-podman-rootless","installer":"rpm","family":"features","package":"service-exposure","runner":"ubuntu-24.04"},
+            {"environment":"fedora-podman-rootful-keycloak","installer":"rpm","family":"features","package":"keycloak-provider-refresh","runner":"ubuntu-24.04"},
+            {"environment":"fedora-podman-rootless-keycloak","installer":"rpm","family":"features","package":"keycloak-provider-refresh","runner":"ubuntu-24.04"},
+            {"environment":"ubuntu-docker-rootful","installer":"deb","family":"drivers/docker","runner":"ubuntu-24.04"},
+            {"environment":"fedora-podman-rootful-userns-default","installer":"rpm","family":"drivers/podman","runner":"ubuntu-24.04"},
+            {"environment":"fedora-podman-rootful-userns-auto","installer":"rpm","family":"drivers/podman","runner":"ubuntu-24.04"},
+            {"environment":"fedora-podman-rootful-userns-keep-id","installer":"rpm","family":"drivers/podman","runner":"ubuntu-24.04"},
+            {"environment":"fedora-podman-rootful-userns-private","installer":"rpm","family":"drivers/podman","runner":"ubuntu-24.04"},
+            {"environment":"fedora-podman-rootless-userns-default","installer":"rpm","family":"drivers/podman","runner":"ubuntu-24.04"},
+            {"environment":"fedora-podman-rootless-userns-auto","installer":"rpm","family":"drivers/podman","runner":"ubuntu-24.04"},
+            {"environment":"fedora-podman-rootless-userns-keep-id","installer":"rpm","family":"drivers/podman","runner":"ubuntu-24.04"},
+            {"environment":"fedora-podman-rootless-userns-private","installer":"rpm","family":"drivers/podman","runner":"ubuntu-24.04"},
+            {"environment":"ubuntu-docker-rootful","installer":"deb","family":"continuity","disruption":"gateway-restart","runner":"ubuntu-24.04"},
+            {"environment":"ubuntu-docker-rootful","installer":"deb-upgrade-source","family":"continuity","disruption":"upgrade","runner":"ubuntu-24.04","upgrade_source":true,"upgrade_package":"deb"},
+            {"environment":"fedora-podman-rootless","installer":"rpm-upgrade-source","family":"continuity","disruption":"upgrade","runner":"ubuntu-24.04","upgrade_source":true,"upgrade_package":"rpm"},
+            {"environment":"fedora-podman-rootful","installer":"rpm","family":"continuity","disruption":"gateway-restart","runner":"ubuntu-24.04"},
+            {"environment":"fedora-podman-rootful","installer":"rpm-upgrade-source","family":"continuity","disruption":"upgrade","runner":"ubuntu-24.04","upgrade_source":true,"upgrade_package":"rpm"}
           ]'
           # `suite` names the row's tests in the job and artifact names.
           matrix=$(jq -c --arg family "${FAMILY}" --arg external "${EXTERNAL_DRIVERS}" --arg upgrade "${UPGRADE_SOURCE}" '{include: map(
@@ -170,6 +190,8 @@ jobs:
         run: |
           tag=$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName --jq .tagName || true)
           echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+          # The latest release moves, so the run must say which one it used.
+          echo "Upgrade baseline for this run: \`${tag:-none found}\`" >> "$GITHUB_STEP_SUMMARY"
 
   suites:
     name: E2E suites (${{ matrix.suite }}, ${{ matrix.environment }}, ${{ matrix.installer }})
@@ -266,9 +288,9 @@ jobs:
           INSTALLER: ${{ matrix.installer }}
           FAMILY: ${{ matrix.family }}
           PACKAGE: ${{ matrix.package }}
-          GATEWAY: ${{ matrix.gateway }}
           DISRUPTION: ${{ matrix.disruption }}
           TEST_THREADS: ${{ matrix.test_threads }}
+          TEST_TIMEOUT_SECS: ${{ matrix.test_timeout_secs }}
         run: |
           # The tests this environment can't pass yet; the runner passes the
           # variable on to the guest.
@@ -302,6 +324,9 @@ jobs:
           if [ -n "${TEST_THREADS}" ]; then
             selection+=(--test-threads "${TEST_THREADS}")
           fi
+          if [ -n "${TEST_TIMEOUT_SECS}" ]; then
+            selection+=(--test-timeout "${TEST_TIMEOUT_SECS}")
+          fi
           # A continuity row seeds state, applies the disruption, and verifies.
           if [ -n "${DISRUPTION}" ]; then
             selection+=(--disruption "${DISRUPTION}")
@@ -311,7 +336,6 @@ jobs:
             --installer "${INSTALLER}" \
             --family "${FAMILY}" \
             "${selection[@]}" \
-            --gateway "${GATEWAY}" \
             --results artifacts/test-results
 
       # The results directory holds the JUnit report (junit.xml), the nextest

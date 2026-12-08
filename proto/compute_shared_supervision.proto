@@ -1,4 +1,3 @@
-// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
 syntax = "proto3";
@@ -93,7 +92,9 @@ message SharedSupervisionRequest {
 // assignment from the generation's own records. The gateway decodes and
 // validates the material, checks that it names the sandbox's current runtime
 // generation, and only then assigns it. A capacity refusal arrives before the
-// workload runs; the driver rolls the generation back.
+// workload runs; the driver rolls the generation back. The driver must keep
+// one immutable route and launch material for a generation and reuse both in
+// every retry and recovery pass.
 message SharedInstanceLaunch {
   string route = 1;
   string sandbox_id = 2;
@@ -160,7 +161,8 @@ enum SharedSupervisionErrorCode {
   SHARED_SUPERVISION_ERROR_CODE_UNSPECIFIED = 0;
   // The request or its launch material is malformed or inconsistent.
   SHARED_SUPERVISION_ERROR_CODE_INVALID = 1;
-  // The pool is at capacity; nothing was assigned.
+  // This route was refused for capacity and stays unassigned until the
+  // generation is retired, even if capacity later becomes available.
   SHARED_SUPERVISION_ERROR_CODE_CAPACITY = 2;
   // The gateway's sandbox intent does not run this generation (the sandbox
   // is gone or runs a newer generation); nothing was assigned.

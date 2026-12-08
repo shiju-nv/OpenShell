@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Expiring installation evidence. Addresses always cross the trusted driver
+//! Attachment-scoped installation evidence. Addresses always cross the trusted driver
 //! boundary; the authenticated supervisor supplies only installed declarations.
 
 use std::sync::Arc;
@@ -9,96 +9,21 @@ use std::time::Duration;
 
 use openshell_core::proto::{Sandbox, SandboxServiceRoute, SupervisorServiceAdvertisement};
 use openshell_core::{ObjectId, ObjectWorkspace};
+#[cfg(test)]
 use prost::Message as _;
 use serde::{Deserialize, Serialize};
 use tonic::Status;
 
 use crate::ServerState;
 use crate::compute::{COMPUTE_RUNTIME_IDENTITY_ANNOTATION, MutationScope};
-use crate::persistence::{ObjectCursor, ObjectRecord, WriteCondition, current_time_ms};
+use crate::persistence::{ObjectCursor, ObjectRecord, ObjectType, WriteCondition, current_time_ms};
 use crate::supervisor_owner::{OWNER_TTL, OwnerGuard, SupervisorOwnerIndex};
 
 pub const OBJECT_TYPE: &str = "supervisor_service_installation";
-pub const LEASE: Duration = Duration::from_secs(15);
-pub const REPORT_INTERVAL: Duration = Duration::from_secs(5);
 const MAX_ROUTES: usize = 1024;
 
-/// Trusted driver resolution scoped to one session and one lease exchange.
-#[derive(Clone)]
-pub struct LeaseAuthority {
-    sandbox_id: String,
-    session_id: String,
-    supervisor_instance_id: String,
-    connection_epoch: u64,
-    auth_epoch: Option<openshell_core::jwt::CredentialEpoch>,
-    endpoint: openshell_core::proto::compute::v1::SupervisorAppEndpoint,
-}
-
-impl LeaseAuthority {
-    fn matches(&self, owner: &OwnerGuard) -> bool {
-        self.sandbox_id == owner.sandbox_id
-            && self.session_id == owner.session_id
-            && self.supervisor_instance_id == owner.supervisor_instance_id
-            && self.connection_epoch == owner.connection_epoch
-            && self.auth_epoch == owner.auth_epoch
-    }
-}
-
-pub struct ClaimedLease {
-    authority: LeaseAuthority,
-    expires_at_ms: i64,
-}
-
-/// A challenge is session-local and single-use. Its monotonic deadline starts
-/// before transmission, so delayed answers never receive a fresh receipt lease.
-pub struct LeaseWindow {
-    sequence: u64,
-    deadline: tokio::time::Instant,
-    expires_at_ms: i64,
-    authority: Option<LeaseAuthority>,
-}
-
-impl Default for LeaseWindow {
-    fn default() -> Self {
-        Self {
-            sequence: 0,
-            deadline: tokio::time::Instant::now(),
-            expires_at_ms: 0,
-            authority: None,
-        }
-    }
-}
-
-impl LeaseWindow {
-    pub fn issue(
-        &mut self,
-        authority: LeaseAuthority,
-    ) -> Option<openshell_core::proto::ServiceRouteLease> {
-        self.sequence = self.sequence.checked_add(1)?;
-        self.deadline = tokio::time::Instant::now() + LEASE;
-        self.expires_at_ms =
-            current_time_ms() + i64::try_from(LEASE.as_millis()).expect("bounded lease");
-        self.authority = Some(authority);
-        Some(openshell_core::proto::ServiceRouteLease {
-            sequence: self.sequence,
-            duration: openshell_core::time::duration_from_std(LEASE).ok(),
-            expires_at: openshell_core::time::timestamp_from_millis(self.expires_at_ms).ok(),
-        })
-    }
-
-    pub fn claim(&mut self, sequence: u64) -> Option<ClaimedLease> {
-        if sequence != self.sequence || tokio::time::Instant::now() >= self.deadline {
-            return None;
-        }
-        Some(ClaimedLease {
-            authority: self.authority.take()?,
-            expires_at_ms: self.expires_at_ms,
-        })
-    }
-}
-
-/// One record per immutable sandbox identity. These records are ephemeral:
-/// reads revalidate owner, configuration, generation, and expiry.
+/// One acknowledged installation per immutable sandbox identity. Validity follows
+/// its declaration and attachment generation, without timed serving permission.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Installation {
     pub sandbox_id: String,
@@ -116,16 +41,17 @@ pub struct Installation {
     pub sequence: u64,
     pub host: String,
     pub port: u32,
-    pub expires_at_ms: i64,
+    #[serde(default)]
+    pub installed_at_ms: i64,
     pub routes: Vec<Vec<u8>>,
 }
 
 impl Installation {
-    /// Lease-only renewals do not change serving identity or declarations.
+    /// Report ordering and observation time do not change installed configuration.
     pub(super) fn same_identity(&self, other: &Self) -> bool {
         let mut identity = self.clone();
         identity.sequence = other.sequence;
-        identity.expires_at_ms = other.expires_at_ms;
+        identity.installed_at_ms = other.installed_at_ms;
         identity == *other
     }
 }
@@ -140,7 +66,7 @@ fn runtime_identity(sandbox: &Sandbox) -> Result<&str, Status> {
         .ok_or_else(|| Status::failed_precondition("sandbox runtime identity unavailable"))
 }
 
-fn validate_routes(
+pub(super) fn validate_routes(
     report: &SupervisorServiceAdvertisement,
     declared: &[SandboxServiceRoute],
 ) -> Result<(), Status> {
@@ -224,93 +150,11 @@ async fn current_endpoint(
         .then_some(endpoint))
 }
 
-/// A serving lease is issued only while the session still has durable runtime
-/// authority. This check is repeated for every lease, independently of config.
-pub async fn prepare_lease(
-    state: &ServerState,
-    owner: &OwnerGuard,
-) -> Result<Option<LeaseAuthority>, Status> {
-    let Some(sandbox) = state
-        .store
-        .get_message::<Sandbox>(&owner.sandbox_id)
-        .await
-        .map_err(|_| Status::unavailable("sandbox storage unavailable"))?
-    else {
-        return Ok(None);
-    };
-    if sandbox
-        .metadata
-        .as_ref()
-        .is_some_and(|m| m.deletion_time.is_some())
-    {
-        return Ok(None);
-    }
-    let current = SupervisorOwnerIndex::new(state.store.clone(), OWNER_TTL)
-        .read(&owner.sandbox_id)
-        .await
-        .map_err(|_| Status::unavailable("supervisor ownership unavailable"))?;
-    if current.is_none_or(|current| {
-        !current.is_fresh(OWNER_TTL)
-            || current.session_id != owner.session_id
-            || current.auth_epoch != owner.auth_epoch
-            || current.supervisor_instance_id != owner.supervisor_instance_id
-            || current.connection_epoch != owner.connection_epoch
-    }) {
-        return Ok(None);
-    }
-    if !state.config.supervisor_app_listener.enabled {
-        return Ok(None);
-    }
-    Ok(current_endpoint(state, &sandbox, owner)
-        .await?
-        .map(|endpoint| LeaseAuthority {
-            sandbox_id: owner.sandbox_id.clone(),
-            session_id: owner.session_id.clone(),
-            supervisor_instance_id: owner.supervisor_instance_id.clone(),
-            connection_epoch: owner.connection_epoch,
-            auth_epoch: owner.auth_epoch,
-            endpoint,
-        }))
-}
-
-pub async fn accept_lease(
-    state: &Arc<ServerState>,
-    owner: &OwnerGuard,
-    report: &SupervisorServiceAdvertisement,
-    lease: ClaimedLease,
-) -> Result<(), Status> {
-    if !lease.authority.matches(owner) {
-        return Err(Status::failed_precondition(
-            "service lease session replaced",
-        ));
-    }
-    accept_inner(
-        state,
-        owner,
-        report,
-        lease.expires_at_ms,
-        Some(lease.authority.endpoint),
-    )
-    .await
-}
-
-// Tests can install records directly without performing a session exchange.
-#[cfg(test)]
+/// Accept an installation snapshot on the current authenticated session.
 pub async fn accept(
     state: &Arc<ServerState>,
     owner: &OwnerGuard,
     report: &SupervisorServiceAdvertisement,
-    expires_at_ms: i64,
-) -> Result<(), Status> {
-    accept_inner(state, owner, report, expires_at_ms, None).await
-}
-
-async fn accept_inner(
-    state: &Arc<ServerState>,
-    owner: &OwnerGuard,
-    report: &SupervisorServiceAdvertisement,
-    expires_at_ms: i64,
-    resolved_endpoint: Option<openshell_core::proto::compute::v1::SupervisorAppEndpoint>,
 ) -> Result<(), Status> {
     if !state.config.supervisor_app_listener.enabled {
         return Ok(());
@@ -377,7 +221,7 @@ async fn accept_inner(
         sequence: report.lease_sequence,
         host: String::new(),
         port: 0,
-        expires_at_ms,
+        installed_at_ms: current_time_ms(),
         routes: report
             .routes
             .iter()
@@ -390,32 +234,23 @@ async fn accept_inner(
                 "installed listener domain is not current",
             ));
         }
-        let config = super::policy::build_sandbox_config_snapshot(state, &sandbox).await?;
-        if !config.configuration_admitted
-            || config.configuration_instance_id != report.configuration_instance_id
-            || config.config_revision != report.config_revision
-        {
+        let instance_id = sandbox
+            .status
+            .as_ref()
+            .and_then(|status| status.configuration_admission.as_ref())
+            .map_or("", |admission| admission.instance_id.as_str());
+        if instance_id != report.configuration_instance_id {
             return Err(Status::failed_precondition(
-                "installed configuration is not current",
+                "installed configuration instance replaced",
             ));
         }
-        validate_routes(report, &config.service_routes)?;
-        let endpoint = if let Some(endpoint) = resolved_endpoint {
-            // Reuse only the challenge's driver result. Recheck durable pool
-            // authority after configuration validation and before publication.
-            if !endpoint_authority_current(state, &sandbox, owner, &endpoint).await? {
-                return Err(Status::failed_precondition(
-                    "service lease endpoint authority replaced",
-                ));
-            }
-            endpoint
-        } else {
-            current_endpoint(state, &sandbox, owner)
-                .await?
-                .ok_or_else(|| {
-                    Status::failed_precondition("trusted supervisor app endpoint unavailable")
-                })?
-        };
+        let declared = super::service::configured_app_routes(state, &sandbox).await?;
+        validate_routes(report, &declared)?;
+        let endpoint = current_endpoint(state, &sandbox, owner)
+            .await?
+            .ok_or_else(|| {
+                Status::failed_precondition("trusted supervisor app endpoint unavailable")
+            })?;
         record.pool_route = endpoint.pool_route;
         record.host = endpoint.host;
         record.port = endpoint.port;
@@ -435,11 +270,6 @@ async fn accept_inner(
     {
         return Err(Status::failed_precondition("supervisor ownership replaced"));
     }
-    if expires_at_ms <= current_time_ms() {
-        return Err(Status::failed_precondition(
-            "service installation lease expired",
-        ));
-    }
     let installation_id = format!("service-installation:{}", sandbox.object_id());
     let previous = state
         .store
@@ -450,6 +280,9 @@ async fn accept_inner(
         let old: Installation = serde_json::from_slice(&previous.payload)
             .map_err(|_| Status::internal("invalid stored installation"))?;
         if old.session_id == record.session_id && old.sequence >= record.sequence {
+            if old.sequence == record.sequence && old.same_identity(&record) {
+                return Ok(());
+            }
             return Err(Status::failed_precondition(
                 "service installation report replayed",
             ));
@@ -472,20 +305,22 @@ async fn accept_inner(
         )
         .await
         .map_err(|_| Status::unavailable("service installation write failed"))?;
+    crate::config_delivery::discovery_changed(state, Some(sandbox.object_workspace()));
     Ok(())
 }
 
 /// Discovery must call this before publishing each persisted installation.
-/// Freshness failures are absence; storage/decoding failures are errors.
+/// Withdrawn attachments are absence; storage/decoding failures are errors.
 pub async fn is_current(state: &ServerState, record: &Installation) -> Result<bool, Status> {
-    Ok(current_routes(state, record).await?.is_some())
+    Ok(current_sandbox(state, record).await?.is_some())
 }
 
+#[cfg(test)]
 pub(super) async fn current_routes(
     state: &ServerState,
     record: &Installation,
 ) -> Result<Option<Vec<SandboxServiceRoute>>, Status> {
-    Ok(validated_routes(state, record, None)
+    Ok(validated_routes(state, record)
         .await?
         .map(|(_, routes)| routes))
 }
@@ -496,21 +331,45 @@ pub(super) async fn current_sandbox(
     state: &ServerState,
     record: &Installation,
 ) -> Result<Option<Sandbox>, Status> {
+    current_sandbox_from(state, record, state.store.as_ref()).await
+}
+
+pub(super) async fn current_sandbox_from(
+    state: &ServerState,
+    record: &Installation,
+    reader: &impl crate::persistence::object_view::ObjectReader,
+) -> Result<Option<Sandbox>, Status> {
     if !state.config.supervisor_app_listener.enabled
-        || record.expires_at_ms <= current_time_ms()
         || record.service_domain != state.config.supervisor_app_listener.domain()
         || record.routes.is_empty()
     {
         return Ok(None);
     }
-    let Some(sandbox) = state
-        .store
-        .get_message::<Sandbox>(&record.sandbox_id)
+    // A reconnect or missing heartbeat is not a new attachment. A known
+    // replacement process is, even before its first installation arrives.
+    if let Some(owner) = reader
+        .record(
+            crate::supervisor_owner::OWNER_OBJECT_TYPE,
+            &format!("supervisor-owner:{}", record.sandbox_id),
+        )
+        .await
+        .map_err(|_| Status::unavailable("supervisor ownership unavailable"))?
+    {
+        let (_, owner) = crate::supervisor_owner::decode_owner_record(&owner)
+            .map_err(|_| Status::internal("invalid supervisor owner record"))?;
+        if owner.supervisor_instance_id != record.supervisor_instance_id {
+            return Ok(None);
+        }
+    }
+    let Some(sandbox) = reader
+        .record(Sandbox::object_type(), &record.sandbox_id)
         .await
         .map_err(|_| Status::unavailable("sandbox storage unavailable"))?
     else {
         return Ok(None);
     };
+    let sandbox: Sandbox = crate::persistence::decode_record(sandbox)
+        .map_err(|_| Status::internal("invalid sandbox record"))?;
     if sandbox
         .metadata
         .as_ref()
@@ -519,23 +378,22 @@ pub(super) async fn current_sandbox(
     {
         return Ok(None);
     }
-    let Some(owner) = SupervisorOwnerIndex::new(state.store.clone(), OWNER_TTL)
-        .read(&record.sandbox_id)
-        .await
-        .map_err(|_| Status::unavailable("supervisor ownership unavailable"))?
-    else {
-        return Ok(None);
-    };
-    if !owner.is_fresh(OWNER_TTL)
-        || owner.session_id != record.session_id
-        || owner.supervisor_instance_id != record.supervisor_instance_id
-        || owner.connection_epoch != record.connection_epoch
-        || owner
-            .auth_epoch
-            .map_or(0, openshell_core::jwt::CredentialEpoch::get)
-            != record.ownership_epoch
-        || !sandbox_term_matches(&sandbox, owner.auth_epoch)
-    {
+    if sandbox.status.as_ref().is_some_and(|status| {
+        matches!(
+            openshell_core::proto::SandboxPhase::try_from(status.phase).ok(),
+            Some(
+                openshell_core::proto::SandboxPhase::Stopping
+                    | openshell_core::proto::SandboxPhase::Stopped
+                    | openshell_core::proto::SandboxPhase::Deleting
+                    | openshell_core::proto::SandboxPhase::Completed
+                    | openshell_core::proto::SandboxPhase::Suspending
+                    | openshell_core::proto::SandboxPhase::Suspended
+            )
+        )
+    }) || !sandbox_term_matches(
+        &sandbox,
+        openshell_core::jwt::CredentialEpoch::new(record.ownership_epoch).ok(),
+    ) {
         return Ok(None);
     }
     if !record.pool_route.is_empty() {
@@ -546,7 +404,7 @@ pub(super) async fn current_sandbox(
             pool_route: record.pool_route.clone(),
             ownership_epoch: record.ownership_epoch,
         };
-        if !crate::supervisor_pool::app_endpoint_current(&state.store, &sandbox, &endpoint)
+        if !crate::supervisor_pool::app_endpoint_attached_from(reader, &sandbox, &endpoint)
             .await
             .map_err(|_| Status::unavailable("pool application authority unavailable"))?
         {
@@ -556,53 +414,98 @@ pub(super) async fn current_sandbox(
     Ok(Some(sandbox))
 }
 
+#[cfg(test)]
 pub(super) async fn validated_routes(
     state: &ServerState,
     record: &Installation,
-    inputs: Option<&super::policy::DiscoveryConfigInputs>,
 ) -> Result<Option<(Sandbox, Vec<SandboxServiceRoute>)>, Status> {
     let Some(sandbox) = current_sandbox(state, record).await? else {
         return Ok(None);
     };
-    let config = match inputs {
-        Some(inputs) => inputs.build(state, &sandbox).await?,
-        None => super::policy::build_sandbox_config_snapshot(state, &sandbox).await?,
-    };
-    if !config.configuration_admitted
-        || config.configuration_instance_id != record.configuration_instance_id
-        || config.config_revision != record.config_revision
-    {
-        return Ok(None);
-    }
+    let declared = super::service::configured_app_routes(state, &sandbox).await?;
     let routes = record
         .routes
         .iter()
         .map(|bytes| SandboxServiceRoute::decode(bytes.as_slice()))
         .collect::<Result<Vec<_>, _>>()
         .map_err(|_| Status::internal("invalid stored service route"))?;
-    let report = SupervisorServiceAdvertisement {
-        routes,
-        ..Default::default()
-    };
-    Ok(validate_routes(&report, &config.service_routes)
-        .is_ok()
-        .then_some((sandbox, report.routes)))
+    let routes = routes
+        .into_iter()
+        .filter(|route| declared.contains(route))
+        .collect();
+    Ok(Some((sandbox, routes)))
 }
 
 const CLEANUP_PAGE_SIZE: u16 = 128;
 const CLEANUP_RECORD_TIMEOUT: Duration = Duration::from_secs(1);
 
-async fn cleanup_record(state: &ServerState, record: ObjectRecord) -> Result<(), Status> {
+async fn retain_installation(
+    state: &ServerState,
+    installation: &Installation,
+) -> Result<bool, Status> {
+    if !installation.routes.is_empty()
+        && state
+            .store
+            .get_message::<Sandbox>(&installation.sandbox_id)
+            .await
+            .map_err(|_| Status::unavailable("sandbox storage unavailable"))?
+            .and_then(|sandbox| sandbox.status)
+            .is_some_and(|status| {
+                matches!(
+                    openshell_core::proto::SandboxPhase::try_from(status.phase).ok(),
+                    Some(
+                        openshell_core::proto::SandboxPhase::Stopping
+                            | openshell_core::proto::SandboxPhase::Suspending
+                            | openshell_core::proto::SandboxPhase::Deleting
+                    )
+                )
+            })
+    {
+        // Failed lifecycle operations can restore the same attachment without
+        // changing its acknowledged report. Suppress publication, but retain
+        // the evidence until the transition commits or rolls back.
+        return Ok(true);
+    }
+    is_current(state, installation).await
+}
+
+async fn cleanup_record(state: &Arc<ServerState>, record: ObjectRecord) -> Result<(), Status> {
     let installation: Installation = serde_json::from_slice(&record.payload)
         .map_err(|_| Status::internal("invalid stored service installation"))?;
-    if installation.expires_at_ms <= current_time_ms() || !is_current(state, &installation).await? {
-        // Conditional deletion cannot erase a concurrent renewal.
-        state
-            .store
-            .delete_if(OBJECT_TYPE, &record.id, record.resource_version)
-            .await
-            .map_err(|_| Status::unavailable("service installation cleanup failed"))?;
+    if retain_installation(state, &installation).await? {
+        return Ok(());
     }
+
+    // Deleting and recreating a row resets its resource version. Serialize
+    // with reports and other collectors, then recheck the scanned identity.
+    let _guard = state
+        .compute
+        .mutation_guard(MutationScope::sandbox(
+            &record.workspace,
+            &installation.sandbox_id,
+        ))
+        .await
+        .map_err(|_| Status::unavailable("service installation cleanup lock unavailable"))?;
+    let Some(current) = state
+        .store
+        .get(OBJECT_TYPE, &record.id)
+        .await
+        .map_err(|_| Status::unavailable("service installation storage unavailable"))?
+    else {
+        return Ok(());
+    };
+    if current.resource_version != record.resource_version
+        || current.payload != record.payload
+        || retain_installation(state, &installation).await?
+    {
+        return Ok(());
+    }
+    state
+        .store
+        .delete_if(OBJECT_TYPE, &current.id, current.resource_version)
+        .await
+        .map_err(|_| Status::unavailable("service installation cleanup failed"))?;
+    crate::config_delivery::discovery_changed(state, Some(&record.workspace));
     Ok(())
 }
 
@@ -662,212 +565,6 @@ pub fn spawn_cleanup(state: Arc<ServerState>, mut shutdown: tokio::sync::watch::
 mod tests {
     use super::test_support::installed_fixture;
     use super::*;
-
-    fn test_lease_authority() -> LeaseAuthority {
-        LeaseAuthority {
-            sandbox_id: "sandbox".into(),
-            session_id: "session".into(),
-            supervisor_instance_id: "instance".into(),
-            connection_epoch: 1,
-            auth_epoch: None,
-            endpoint: openshell_core::proto::compute::v1::SupervisorAppEndpoint {
-                host: "10.0.0.7".into(),
-                port: 9443,
-                runtime_identity: "runtime-a".into(),
-                ..Default::default()
-            },
-        }
-    }
-
-    struct CountingEndpointResolver {
-        calls: std::sync::atomic::AtomicUsize,
-        fail: std::sync::atomic::AtomicBool,
-    }
-
-    #[tonic::async_trait]
-    impl openshell_core::proto::compute::v1::compute_driver_app_endpoints_server::ComputeDriverAppEndpoints for CountingEndpointResolver {
-        async fn resolve_supervisor_app_endpoint(
-            &self,
-            request: tonic::Request<openshell_core::proto::compute::v1::ResolveSupervisorAppEndpointRequest>,
-        ) -> Result<tonic::Response<openshell_core::proto::compute::v1::ResolveSupervisorAppEndpointResponse>, Status> {
-            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            if self.fail.load(std::sync::atomic::Ordering::SeqCst) {
-                return Err(Status::unavailable("endpoint lookup failed"));
-            }
-            Ok(tonic::Response::new(openshell_core::proto::compute::v1::ResolveSupervisorAppEndpointResponse {
-                sandbox_id: request.into_inner().sandbox_id,
-                supervisor_app_endpoint: Some(test_lease_authority().endpoint),
-            }))
-        }
-    }
-
-    async fn counted_fixture() -> (
-        Arc<ServerState>,
-        OwnerGuard,
-        SupervisorServiceAdvertisement,
-        Arc<CountingEndpointResolver>,
-    ) {
-        let (mut state, owner, report) = installed_fixture().await;
-        let resolver = Arc::new(CountingEndpointResolver {
-            calls: std::sync::atomic::AtomicUsize::new(0),
-            fail: std::sync::atomic::AtomicBool::new(false),
-        });
-        let inner = Arc::get_mut(&mut state).unwrap();
-        inner.compute = inner
-            .compute
-            .clone()
-            .with_app_endpoint_resolver(Some(resolver.clone()));
-        (state, owner, report, resolver)
-    }
-
-    #[tokio::test]
-    async fn lease_exchange_resolves_once_and_withdrawals_do_not_resolve_again() {
-        use std::sync::atomic::Ordering;
-        let (state, owner, mut report, resolver) = counted_fixture().await;
-        let mut window = LeaseWindow::default();
-        for expected_calls in 1..=2 {
-            let authority = prepare_lease(&state, &owner).await.unwrap().unwrap();
-            let lease = window.issue(authority).unwrap();
-            report.lease_sequence = lease.sequence;
-            let claimed = window.claim(lease.sequence).unwrap();
-            let expiry = claimed.expires_at_ms;
-            accept_lease(&state, &owner, &report, claimed)
-                .await
-                .unwrap();
-            assert!(window.claim(lease.sequence).is_none());
-            assert_eq!(resolver.calls.load(Ordering::SeqCst), expected_calls);
-            let row = state
-                .store
-                .get(OBJECT_TYPE, "service-installation:sandbox")
-                .await
-                .unwrap()
-                .unwrap();
-            let record: Installation = serde_json::from_slice(&row.payload).unwrap();
-            assert_eq!(record.expires_at_ms, expiry);
-        }
-        let lease = window
-            .issue(prepare_lease(&state, &owner).await.unwrap().unwrap())
-            .unwrap();
-        resolver.fail.store(true, Ordering::SeqCst);
-        report.lease_sequence = lease.sequence;
-        report.routes.clear();
-        accept_lease(
-            &state,
-            &owner,
-            &report,
-            window.claim(lease.sequence).unwrap(),
-        )
-        .await
-        .unwrap();
-        assert_eq!(resolver.calls.load(Ordering::SeqCst), 3);
-        assert!(prepare_lease(&state, &owner).await.is_err());
-        assert_eq!(resolver.calls.load(Ordering::SeqCst), 4);
-    }
-
-    #[tokio::test]
-    async fn resolved_lease_rejects_identity_changes_and_durable_owner_replacement() {
-        let (state, owner, mut report, _) = counted_fixture().await;
-        let authority = prepare_lease(&state, &owner).await.unwrap().unwrap();
-        // None of these mismatches may reuse another session's resolution.
-        for field in 0..5 {
-            let mut changed = owner.clone();
-            match field {
-                0 => changed.sandbox_id = "another-sandbox".into(),
-                1 => changed.session_id = "another-session".into(),
-                2 => changed.supervisor_instance_id = "another-instance".into(),
-                3 => changed.connection_epoch += 1,
-                _ => changed.auth_epoch = openshell_core::jwt::CredentialEpoch::new(1).ok(),
-            }
-            let mut window = LeaseWindow::default();
-            let lease = window.issue(authority.clone()).unwrap();
-            assert!(
-                accept_lease(
-                    &state,
-                    &changed,
-                    &report,
-                    window.claim(lease.sequence).unwrap()
-                )
-                .await
-                .is_err()
-            );
-        }
-        let mut window = LeaseWindow::default();
-        let lease = window.issue(authority).unwrap();
-        report.lease_sequence = lease.sequence;
-        SupervisorOwnerIndex::new(state.store.clone(), OWNER_TTL)
-            .release_if_current(&owner)
-            .await
-            .unwrap();
-        SupervisorOwnerIndex::new(state.store.clone(), OWNER_TTL)
-            .publish(
-                "sandbox",
-                "replacement-session",
-                "replacement-instance",
-                2,
-                "other-replica",
-                "local://other",
-            )
-            .await
-            .unwrap();
-        // The passed guard still matches the challenge, but storage no longer does.
-        assert!(
-            accept_lease(
-                &state,
-                &owner,
-                &report,
-                window.claim(lease.sequence).unwrap()
-            )
-            .await
-            .is_err()
-        );
-        assert!(prepare_lease(&state, &owner).await.unwrap().is_none());
-    }
-
-    #[tokio::test]
-    async fn resolved_lease_rechecks_runtime_configuration_expiry_and_pool_authority() {
-        for change in 0..4 {
-            let (state, owner, mut report, _) = counted_fixture().await;
-            let mut authority = prepare_lease(&state, &owner).await.unwrap().unwrap();
-            if change == 3 {
-                authority.endpoint.pool_route = "replaced-pool-route".into();
-            }
-            let mut window = LeaseWindow::default();
-            let lease = window.issue(authority).unwrap();
-            report.lease_sequence = lease.sequence;
-            let mut claimed = window.claim(lease.sequence).unwrap();
-            match change {
-                0 => {
-                    let mut sandbox = state
-                        .store
-                        .get_message::<Sandbox>("sandbox")
-                        .await
-                        .unwrap()
-                        .unwrap();
-                    sandbox.metadata.as_mut().unwrap().annotations.insert(
-                        COMPUTE_RUNTIME_IDENTITY_ANNOTATION.into(),
-                        "runtime-b".into(),
-                    );
-                    state.store.put_message(&sandbox).await.unwrap();
-                }
-                1 => report.config_revision += 1,
-                2 => claimed.expires_at_ms = current_time_ms() - 1,
-                _ => {}
-            }
-            assert!(
-                accept_lease(&state, &owner, &report, claimed)
-                    .await
-                    .is_err()
-            );
-            assert!(
-                state
-                    .store
-                    .get(OBJECT_TYPE, "service-installation:sandbox")
-                    .await
-                    .unwrap()
-                    .is_none()
-            );
-        }
-    }
 
     fn cleanup_test_record(index: usize) -> ObjectRecord {
         ObjectRecord {
@@ -951,15 +648,157 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cleanup_preserves_concurrent_renewals_and_rejects_malformed_records() {
+    async fn cleanup_preserves_installation_recreated_after_an_older_scan() {
+        let (state, owner, report) = installed_fixture().await;
+        assert_stale_cleanup_preserves_recreated_installation(&state, &state, &owner, report).await;
+    }
+
+    #[tokio::test]
+    async fn cleanup_retains_reversible_lifecycle_transitions_until_they_commit() {
+        use openshell_core::proto::SandboxPhase;
+
+        for (transition, terminal) in [
+            (SandboxPhase::Stopping, Some(SandboxPhase::Stopped)),
+            (SandboxPhase::Suspending, Some(SandboxPhase::Suspended)),
+            (SandboxPhase::Deleting, None),
+        ] {
+            let (state, owner, report) = installed_fixture().await;
+            let mut sandbox = state
+                .store
+                .get_message::<Sandbox>("sandbox")
+                .await
+                .unwrap()
+                .unwrap();
+            sandbox.status.get_or_insert_with(Default::default).phase = SandboxPhase::Ready.into();
+            state.store.put_message(&sandbox).await.unwrap();
+            accept(&state, &owner, &report).await.unwrap();
+            let id = "service-installation:sandbox";
+            let record = state.store.get(OBJECT_TYPE, id).await.unwrap().unwrap();
+            let installation: Installation = serde_json::from_slice(&record.payload).unwrap();
+
+            sandbox.status.as_mut().unwrap().phase = transition.into();
+            state.store.put_message(&sandbox).await.unwrap();
+            assert!(!is_current(&state, &installation).await.unwrap());
+            cleanup_record(&state, record.clone()).await.unwrap();
+            assert_eq!(
+                state
+                    .store
+                    .get(OBJECT_TYPE, id)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .payload,
+                record.payload
+            );
+
+            // Rollback must recover publication without another supervisor report.
+            sandbox.status.as_mut().unwrap().phase = SandboxPhase::Ready.into();
+            state.store.put_message(&sandbox).await.unwrap();
+            assert_eq!(
+                current_routes(&state, &installation)
+                    .await
+                    .unwrap()
+                    .unwrap(),
+                report.routes
+            );
+            if let Some(terminal) = terminal {
+                sandbox.status.as_mut().unwrap().phase = terminal.into();
+                state.store.put_message(&sandbox).await.unwrap();
+            } else {
+                state.store.delete("sandbox", "sandbox").await.unwrap();
+            }
+            cleanup_record(&state, record).await.unwrap();
+            assert!(state.store.get(OBJECT_TYPE, id).await.unwrap().is_none());
+        }
+    }
+
+    async fn assert_stale_cleanup_preserves_recreated_installation(
+        state: &Arc<ServerState>,
+        collector: &Arc<ServerState>,
+        owner: &OwnerGuard,
+        mut report: SupervisorServiceAdvertisement,
+    ) {
+        let mut empty = report.clone();
+        empty.routes.clear();
+        accept(state, owner, &empty).await.unwrap();
+        let id = "service-installation:sandbox";
+        let scanned = collector.store.get(OBJECT_TYPE, id).await.unwrap().unwrap();
+
+        // Another replica cleans up the initial empty report before the
+        // supervisor installs its services. Recreating the row restarts its
+        // resource version, so a version check alone cannot identify it.
+        cleanup_record(state, scanned.clone()).await.unwrap();
+        report.lease_sequence += 1;
+        accept(state, owner, &report).await.unwrap();
+        let installed = state.store.get(OBJECT_TYPE, id).await.unwrap().unwrap();
+        assert_eq!(installed.resource_version, scanned.resource_version);
+
+        cleanup_record(collector, scanned).await.unwrap();
+        assert!(
+            state.store.get(OBJECT_TYPE, id).await.unwrap().is_some(),
+            "an older cleanup scan must not delete the newly acknowledged installation"
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires OPENSHELL_TEST_POSTGRES_URL; mise run test:rust:postgres"]
+    async fn postgres_installation_cleanup_preserves_recreation_across_replicas() {
+        let (mut writer, owner, report) = installed_fixture().await;
+        let (mut collector, _, _) = installed_fixture().await;
+        let schema =
+            crate::persistence::test_postgres::TestSchema::create("installation_cleanup").await;
+        let store = Arc::new(schema.connect_store().await);
+        for kind in [
+            "workspace",
+            "sandbox",
+            "service_endpoint",
+            "supervisor_session_owner",
+            "provider_profile",
+        ] {
+            for row in writer.store.list_by_type(kind, 1000, 0).await.unwrap() {
+                store
+                    .put_if(
+                        kind,
+                        &row.id,
+                        &row.name,
+                        &row.workspace,
+                        &row.payload,
+                        row.labels.as_deref(),
+                        WriteCondition::MustCreate,
+                    )
+                    .await
+                    .unwrap();
+            }
+        }
+        let other_store = Arc::new(schema.connect_store().await);
+        for (state, store) in [(&mut writer, store), (&mut collector, other_store)] {
+            let driver = Arc::new(crate::compute::NoopTestDriver::with_app_endpoint(
+                openshell_core::proto::compute::v1::SupervisorAppEndpoint {
+                    host: "10.0.0.7".into(),
+                    port: 9443,
+                    runtime_identity: "runtime-a".into(),
+                    ..Default::default()
+                },
+            ));
+            let inner = Arc::get_mut(state).unwrap();
+            inner.compute =
+                crate::compute::new_test_runtime_with_driver(store.clone(), "test", driver.clone())
+                    .with_app_endpoint_resolver(Some(driver));
+            inner.store = store;
+        }
+        assert_stale_cleanup_preserves_recreated_installation(&writer, &collector, &owner, report)
+            .await;
+        schema.drop_schema().await;
+    }
+
+    #[tokio::test]
+    async fn cleanup_preserves_newer_installations_and_rejects_malformed_records() {
         let (state, owner, mut report) = installed_fixture().await;
-        accept(&state, &owner, &report, current_time_ms() + 10_000)
-            .await
-            .unwrap();
+        accept(&state, &owner, &report).await.unwrap();
         let id = "service-installation:sandbox";
         let row = state.store.get(OBJECT_TYPE, id).await.unwrap().unwrap();
-        let mut expired: Installation = serde_json::from_slice(&row.payload).unwrap();
-        expired.expires_at_ms = 0;
+        let mut obsolete: Installation = serde_json::from_slice(&row.payload).unwrap();
+        obsolete.runtime_identity = "old-runtime".into();
         state
             .store
             .put_if(
@@ -967,19 +806,17 @@ mod tests {
                 id,
                 &row.name,
                 &row.workspace,
-                &serde_json::to_vec(&expired).unwrap(),
+                &serde_json::to_vec(&obsolete).unwrap(),
                 None,
                 WriteCondition::MatchResourceVersion(row.resource_version),
             )
             .await
             .unwrap();
-        let expired_record = state.store.get(OBJECT_TYPE, id).await.unwrap().unwrap();
+        let obsolete_record = state.store.get(OBJECT_TYPE, id).await.unwrap().unwrap();
         report.lease_sequence += 1;
-        accept(&state, &owner, &report, current_time_ms() + 10_000)
-            .await
-            .unwrap();
+        accept(&state, &owner, &report).await.unwrap();
         let renewed = state.store.get(OBJECT_TYPE, id).await.unwrap().unwrap();
-        let _ = cleanup_record(&state, expired_record).await;
+        let _ = cleanup_record(&state, obsolete_record).await;
         assert_eq!(
             state
                 .store
@@ -1008,123 +845,78 @@ mod tests {
         }
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn lease_is_single_use_and_delayed_or_superseded_reports_do_not_extend_it() {
-        let mut window = LeaseWindow::default();
-        assert!(window.claim(0).is_none());
-        let first = window.issue(test_lease_authority()).unwrap();
-        let first_expiry = window.expires_at_ms;
-        tokio::time::advance(Duration::from_secs(8)).await;
-        assert_eq!(
-            window
-                .claim(first.sequence)
-                .map(|lease| lease.expires_at_ms),
-            Some(first_expiry)
-        );
-        assert!(window.claim(first.sequence).is_none());
-        let second = window.issue(test_lease_authority()).unwrap();
-        assert!(window.claim(first.sequence).is_none());
-        tokio::time::advance(LEASE).await;
-        assert!(window.claim(second.sequence).is_none());
-    }
-
     #[tokio::test]
-    async fn withdrawals_persist_but_old_sessions_and_replays_are_rejected() {
-        use openshell_core::proto::datamodel::v1::ObjectMeta;
-        let mut state = crate::grpc::test_support::test_server_state().await;
-        Arc::get_mut(&mut state)
-            .unwrap()
-            .config
-            .supervisor_app_listener
-            .enabled = true;
-        let sandbox = Sandbox {
-            metadata: Some(ObjectMeta {
-                id: "sandbox".into(),
-                name: "demo".into(),
-                workspace: "default".into(),
-                annotations: [(
-                    COMPUTE_RUNTIME_IDENTITY_ANNOTATION.into(),
-                    "runtime-a".into(),
-                )]
-                .into(),
-                ..Default::default()
-            }),
-            ..Default::default()
-        };
-        state.store.put_message(&sandbox).await.unwrap();
-        let owners = SupervisorOwnerIndex::new(state.store.clone(), OWNER_TTL);
-        let first = owners
+    async fn reports_are_idempotent_and_old_sessions_or_sequences_are_rejected() {
+        let (state, owner, mut report) = installed_fixture().await;
+        accept(&state, &owner, &report).await.unwrap();
+        let id = "service-installation:sandbox";
+        let first = state.store.get(OBJECT_TYPE, id).await.unwrap().unwrap();
+        accept(&state, &owner, &report).await.unwrap();
+        assert_eq!(
+            state
+                .store
+                .get(OBJECT_TYPE, id)
+                .await
+                .unwrap()
+                .unwrap()
+                .resource_version,
+            first.resource_version
+        );
+        let mut replay = report.clone();
+        replay.lease_sequence = 0;
+        assert!(accept(&state, &owner, &replay).await.is_err());
+        report.lease_sequence += 1;
+        report.routes.clear();
+        accept(&state, &owner, &report).await.unwrap();
+        let row = state.store.get(OBJECT_TYPE, id).await.unwrap().unwrap();
+        let installation: Installation = serde_json::from_slice(&row.payload).unwrap();
+        assert!(installation.routes.is_empty());
+        assert!(!is_current(&state, &installation).await.unwrap());
+        SupervisorOwnerIndex::new(state.store.clone(), OWNER_TTL)
             .publish(
                 "sandbox",
-                "session-a",
+                "new-session",
                 "instance",
-                1,
-                "replica-a",
-                "local://replica-a",
+                2,
+                "other",
+                "local://other",
             )
             .await
             .unwrap();
-        let report = SupervisorServiceAdvertisement {
-            lease_sequence: 1,
-            ..Default::default()
-        };
-        let expires = current_time_ms() + 10_000;
-        accept(&state, &first, &report, expires).await.unwrap();
-        let stored = state
+        assert!(accept(&state, &owner, &report).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_missing_control_session_does_not_revoke_an_attached_installation() {
+        let (state, owner, report) = installed_fixture().await;
+        accept(&state, &owner, &report).await.unwrap();
+        let row = state
             .store
             .get(OBJECT_TYPE, "service-installation:sandbox")
             .await
             .unwrap()
             .unwrap();
-        let installation: Installation = serde_json::from_slice(&stored.payload).unwrap();
-        assert_eq!(installation.session_id, "session-a");
-        assert!(installation.routes.is_empty());
-        assert!(!is_current(&state, &installation).await.unwrap());
-        assert_eq!(
-            accept(&state, &first, &report, expires)
-                .await
-                .unwrap_err()
-                .code(),
-            tonic::Code::FailedPrecondition
-        );
-        let second = owners
-            .publish(
-                "sandbox",
-                "session-b",
-                "instance",
-                2,
-                "replica-b",
-                "local://replica-b",
-            )
+        let mut installation: Installation = serde_json::from_slice(&row.payload).unwrap();
+        installation.installed_at_ms = 1;
+        SupervisorOwnerIndex::new(state.store.clone(), OWNER_TTL)
+            .release_if_current(&owner)
             .await
             .unwrap();
-        let later = SupervisorServiceAdvertisement {
-            lease_sequence: 2,
-            ..Default::default()
-        };
-        assert!(accept(&state, &first, &later, expires).await.is_err());
-        accept(&state, &second, &report, expires).await.unwrap();
+        assert_eq!(
+            current_routes(&state, &installation).await.unwrap(),
+            Some(report.routes)
+        );
         assert!(
-            accept(&state, &second, &later, current_time_ms() - 1)
+            accept(&state, &owner, &SupervisorServiceAdvertisement::default())
                 .await
                 .is_err()
-        );
-        state.store.close().await;
-        assert_eq!(
-            accept(&state, &second, &later, expires)
-                .await
-                .unwrap_err()
-                .code(),
-            tonic::Code::Unavailable
         );
     }
 
     #[tokio::test]
     async fn accepted_installs_use_trusted_endpoints_and_withdraw_on_declaration_or_owner_change() {
         let (state, owner, mut report) = installed_fixture().await;
-        accept(&state, &owner, &report, current_time_ms() + 10_000)
-            .await
-            .unwrap();
+        accept(&state, &owner, &report).await.unwrap();
         let stored = state
             .store
             .get(OBJECT_TYPE, "service-installation:sandbox")
@@ -1137,11 +929,7 @@ mod tests {
         assert!(is_current(&state, &installation).await.unwrap());
         report.lease_sequence += 1;
         report.routes[0].resource_version += 1;
-        assert!(
-            accept(&state, &owner, &report, current_time_ms() + 10_000)
-                .await
-                .is_err()
-        );
+        assert!(accept(&state, &owner, &report).await.is_err());
         let mut endpoint = state
             .store
             .get_message::<openshell_core::proto::ServiceEndpoint>("endpoint")
@@ -1150,7 +938,13 @@ mod tests {
             .unwrap();
         endpoint.target_port = 9090;
         state.store.put_message(&endpoint).await.unwrap();
-        assert!(!is_current(&state, &installation).await.unwrap());
+        assert!(
+            current_routes(&state, &installation)
+                .await
+                .unwrap()
+                .unwrap()
+                .is_empty()
+        );
         let index = SupervisorOwnerIndex::new(state.store.clone(), OWNER_TTL);
         index
             .publish(
@@ -1163,11 +957,7 @@ mod tests {
             )
             .await
             .unwrap();
-        assert!(
-            accept(&state, &owner, &report, current_time_ms() + 10_000)
-                .await
-                .is_err()
-        );
+        assert!(accept(&state, &owner, &report).await.is_err());
     }
 
     #[test]
@@ -1197,7 +987,7 @@ mod tests {
 }
 
 #[cfg(test)]
-pub(super) mod test_support {
+pub mod test_support {
     use super::*;
     pub async fn installed_fixture()
     -> (Arc<ServerState>, OwnerGuard, SupervisorServiceAdvertisement) {
@@ -1240,6 +1030,7 @@ pub(super) mod test_support {
             base_url: Some("https://services.example.com".into()),
             enabled: true,
             port: 9443,
+            ..Default::default()
         };
         let inner = Arc::get_mut(&mut state).unwrap();
         inner.config.name = gateway.into();

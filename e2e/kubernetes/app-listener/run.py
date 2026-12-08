@@ -262,7 +262,7 @@ def main():
             if args.topology == "shared":
                 command += ["--takeover", args.takeover]
             else:
-                command += ["--expire-gateway", "statefulset/listener-e2e"]
+                command += ["--outage-gateway", "statefulset/listener-e2e"]
             with (evidence / "enabled.log").open("w") as output:
                 result = subprocess.run(
                     command,

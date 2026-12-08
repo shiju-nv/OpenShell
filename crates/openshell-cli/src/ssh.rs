@@ -1549,6 +1549,13 @@ pub(crate) async fn sandbox_upload_planned(
 ) -> Result<Option<String>> {
     use crate::run::SandboxUploadPlan;
     let source = match plan {
+        SandboxUploadPlan::GitFilteredFile {
+            local_path,
+            git_basename,
+        } => UploadSource::SinglePath {
+            local_path,
+            tar_name: git_basename.into(),
+        },
         SandboxUploadPlan::GitAware { files, .. } if files.is_empty() => return Ok(None),
         SandboxUploadPlan::GitAware { base_dir, files } => UploadSource::FileList {
             base_dir,

@@ -1,12 +1,21 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Driver-independent application listener configuration.
+//! Experimental driver-independent application listener configuration.
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-/// Explicitly enabled application ingress. Deployment details such as TLS
+pub const DEFAULT_APP_MAX_CONNECTIONS: usize = 1024;
+pub const DEFAULT_APP_MAX_CONNECTIONS_PER_SANDBOX: usize = 64;
+
+/// Gateway browser credentials are reserved on both application access paths.
+pub fn is_gateway_service_auth_cookie(name: &[u8]) -> bool {
+    name.eq_ignore_ascii_case(b"__Host-openshell-service-session")
+        || name.eq_ignore_ascii_case(b"__Host-openshell-service-login")
+}
+
+/// Experimental, explicitly enabled application ingress. Deployment details such as TLS
 /// Secret names belong to the driver, not to this common configuration.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -15,6 +24,10 @@ pub struct AppListenerConfig {
     pub port: u16,
     /// Public HTTPS origin used to derive service hostnames and URLs.
     pub base_url: Option<String>,
+    /// Concurrent accepted TLS connections per supervisor listener.
+    pub max_connections: usize,
+    /// Concurrent connections and backend relays for each sandbox.
+    pub max_connections_per_sandbox: usize,
 }
 
 impl Default for AppListenerConfig {
@@ -23,6 +36,8 @@ impl Default for AppListenerConfig {
             enabled: false,
             port: 8443,
             base_url: None,
+            max_connections: DEFAULT_APP_MAX_CONNECTIONS,
+            max_connections_per_sandbox: DEFAULT_APP_MAX_CONNECTIONS_PER_SANDBOX,
         }
     }
 }
@@ -52,6 +67,13 @@ impl AppListenerConfig {
     pub fn validate(&self) -> Result<(), String> {
         if !self.enabled {
             return Ok(());
+        }
+        if self.max_connections == 0
+            || self.max_connections > tokio::sync::Semaphore::MAX_PERMITS
+            || self.max_connections_per_sandbox == 0
+            || self.max_connections_per_sandbox > self.max_connections
+        {
+            return Err("app listener requires 1 <= max_connections_per_sandbox <= max_connections <= Semaphore::MAX_PERMITS".into());
         }
         let origin = self.parsed_base_url()?;
         validate_listener_endpoint(self.port, origin.host_str().unwrap_or_default())
@@ -193,11 +215,32 @@ fn base32_lower_no_padding(bytes: &[u8]) -> String {
     output
 }
 
-/// A synchronous view of installed ingress, evaluated on the sandbox instance
-/// runtime. The requested lease must fit entirely within serving freshness.
-pub type InstallationSource = std::sync::Arc<
-    dyn Fn(std::time::Duration) -> crate::proto::SupervisorServiceAdvertisement + Send + Sync,
->;
+/// Installed ingress on one sandbox attachment, with change notifications.
+#[derive(Clone)]
+pub struct InstallationSource {
+    snapshot:
+        std::sync::Arc<dyn Fn() -> crate::proto::SupervisorServiceAdvertisement + Send + Sync>,
+    updates: tokio::sync::watch::Receiver<()>,
+}
+
+impl InstallationSource {
+    pub fn new(
+        snapshot: std::sync::Arc<
+            dyn Fn() -> crate::proto::SupervisorServiceAdvertisement + Send + Sync,
+        >,
+        updates: tokio::sync::watch::Receiver<()>,
+    ) -> Self {
+        Self { snapshot, updates }
+    }
+
+    pub fn snapshot(&self) -> crate::proto::SupervisorServiceAdvertisement {
+        (self.snapshot)()
+    }
+
+    pub async fn changed(&mut self) -> Result<(), tokio::sync::watch::error::RecvError> {
+        self.updates.changed().await
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -278,6 +321,26 @@ mod tests {
         config.enabled = false;
         assert!(config.validate().is_ok());
         assert!(config.service_url("default", "demo", "web", None).is_none());
+    }
+
+    #[test]
+    fn listener_connection_budgets_preserve_defaults_and_reject_invalid_bounds() {
+        let mut config = AppListenerConfig {
+            enabled: true,
+            base_url: Some("https://services.example.com".into()),
+            ..Default::default()
+        };
+        assert_eq!(config.max_connections, 1024);
+        assert_eq!(config.max_connections_per_sandbox, 64);
+        assert!(config.validate().is_ok());
+        for (total, per_sandbox) in [(0, 1), (64, 0), (64, 65), (usize::MAX, 1)] {
+            config.max_connections = total;
+            config.max_connections_per_sandbox = per_sandbox;
+            assert!(config.validate().is_err());
+        }
+        config.max_connections = 16384;
+        config.max_connections_per_sandbox = 256;
+        assert!(config.validate().is_ok());
     }
 
     #[test]

@@ -24,6 +24,12 @@
 /tasks/scripts/check_maintainer_approval_test.py @ai-openshell/maintainers
 /tasks/scripts/alert_maintainer_change_test.py @ai-openshell/maintainers
 
+# Frozen path guard for the desktop driver move
+/.github/frozen-paths.toml @ai-openshell/maintainers
+/.github/workflows/frozen-paths.yml @ai-openshell/maintainers
+/tasks/scripts/check_frozen_paths.py @ai-openshell/maintainers
+/tasks/scripts/check_frozen_paths_test.py @ai-openshell/maintainers
+
 # Reviewer routing registry and helper
 /REVIEWERS.md @ai-openshell/maintainers
 /tasks/scripts/check_review_readiness.py @ai-openshell/maintainers

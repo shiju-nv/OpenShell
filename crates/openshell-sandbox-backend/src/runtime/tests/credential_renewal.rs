@@ -23,7 +23,7 @@ impl SandboxProtocol for RenewingGrpcBoundary {
     ) -> Result<tonic::Response<Self::ExchangeStream>, tonic::Status> {
         if self
             .failures
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |remaining| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |remaining| {
                 remaining.checked_sub(1)
             })
             .is_ok()
