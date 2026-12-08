@@ -81,6 +81,11 @@ gateway pushes over the bridge, and runs a recovery pass after every new bridge
 stream. Shared supervision requires gateway TLS and `gateway_jwt` signing
 material. A gateway without the bridge refuses drivers that require it.
 
+The external driver is part of the gateway host's trusted computing base. It
+must persist one generation's launch material to recover the assignment after
+a gateway restart, so treat the driver's storage as sensitive and keep it on
+encrypted media.
+
 Each recovery pass must list the driver's complete inventory for the pool. The gateway may withdraw older assignments omitted from the list. A `KEPT` result can follow partial changes, so the driver must reconcile again rather than assume no records changed.
 
 The gateway stages recovery material in an encrypted anonymous temporary file and removes it when the pass ends. Use a disk-backed temporary directory with enough free space for the inventory; the gateway reserves five percent of the filesystem, between 16 MiB and 1 GiB. On Linux, if the temporary directory is memory-backed, the gateway tries the XDG state directory. Configure the driver's bridge service to receive gateway messages up to 256 MiB, and split supervision queries into batches of at most 1,024 instances.
