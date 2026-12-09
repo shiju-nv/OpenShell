@@ -49,7 +49,9 @@ Make sure the following are in place before you install.
 
 OpenShell uses the [Agent Sandbox](https://agent-sandbox.sigs.k8s.io) Kubernetes SIG project to provision sandbox pods. Install the Agent Sandbox controller and its CRDs on your cluster before installing the OpenShell Helm chart.
 
-Apply the latest release manifest:
+If your cluster already runs Agent Sandbox, check the [controller releases OpenShell tests for your Sandbox API version](/about/support-matrix#agent-sandbox).
+
+For a new installation, apply the latest release manifest.
 
 ```shell
 kubectl apply -f https://github.com/kubernetes-sigs/agent-sandbox/releases/latest/download/sandbox.yaml
