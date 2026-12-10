@@ -1537,18 +1537,21 @@ impl ConfigFileError {
 
 const CONFIG_MIGRATION_URL: &str = "https://docs.nvidia.com/openshell/latest/how-it-works/gateways/configuration#migrate-to-schema-version-2";
 
-/// Stable package-preflight failure with no configuration contents attached.
+/// Stable package-preflight failure that never echoes configuration values.
 #[derive(Debug, thiserror::Error)]
 #[error(
-    "gateway config preflight failed: path='{}' category={} detected_version={}; the file was preserved unchanged; migrate it before restarting the gateway: {CONFIG_MIGRATION_URL}",
+    "gateway config preflight failed: path='{}' category={} detected_version={}{}; the file was preserved unchanged; migrate it before restarting the gateway: {CONFIG_MIGRATION_URL}",
     path.display(),
     category,
-    detected_version
+    detected_version,
+    unknown_field
 )]
 pub struct ConfigPreflightError {
     path: PathBuf,
     category: &'static str,
     detected_version: String,
+    /// Location of an unknown key, never its value.
+    unknown_field: String,
 }
 
 impl ConfigPreflightError {
@@ -1557,6 +1560,7 @@ impl ConfigPreflightError {
             path: path.to_path_buf(),
             category: "malformed",
             detected_version: SCHEMA_VERSION.to_string(),
+            unknown_field: String::new(),
         }
     }
 
@@ -1835,7 +1839,7 @@ pub(crate) fn normalize_legacy_podman_ca_bundle(
 fn preflight_error(
     path: &Path,
     detected_version: String,
-    source: ConfigFileError,
+    source: &ConfigFileError,
 ) -> ConfigPreflightError {
     let category = match source.root() {
         ConfigFileError::NonRegular { .. } => "non_regular_path",
@@ -1867,6 +1871,7 @@ fn preflight_error(
         path: path.to_path_buf(),
         category,
         detected_version,
+        unknown_field: String::new(),
     }
 }
 
@@ -2826,6 +2831,10 @@ service_name = "openshell-gateway-dev"
                 "[openshell.gateway.otlp]\nendpoint = 'http://shared:4317'\nheaders = {headers}\n"
             ));
             let error = load(tmp.path()).expect_err("an invalid headers value");
+            let ConfigFileError::Parse { path, detail } = &error else {
+                panic!("invalid headers must produce a parse error");
+            };
+            assert_eq!(path, tmp.path());
             let mut report = error.to_string();
             let mut source = std::error::Error::source(&error);
             while let Some(error) = source {
@@ -2833,6 +2842,7 @@ service_name = "openshell-gateway-dev"
                 source = error.source();
             }
             for expected in expected {
+                assert!(detail.contains(expected), "{headers}: {detail}");
                 assert!(report.contains(expected), "{headers}: {report}");
             }
             assert!(!report.contains("SECRETVAL"), "{headers}: {report}");
@@ -3816,6 +3826,68 @@ ssh_gateway_port = 8080
     }
 
     #[test]
+    fn preflight_names_unknown_bare_key_without_disclosing_values() {
+        for contents in [
+            "[openshell]\nversion = 2\n\n[openshell.gateway]\nguest_tls_cert = 'secret-value'\n",
+            "[openshell]\r\nversion = 2\r\n# π\r\n[openshell.gateway]\r\nguest_tls_cert = 'secret-value'\r\n",
+        ] {
+            let tmp = write_raw_tmp(contents);
+            let error = preflight(tmp.path()).expect_err("removed key must fail preflight");
+            let diagnostic = error.to_string();
+            assert!(diagnostic.contains("category=malformed"), "{diagnostic}");
+            assert!(
+                diagnostic.contains("unknown_field=guest_tls_cert line=5"),
+                "{diagnostic}"
+            );
+            assert!(!diagnostic.contains("secret-value"), "{diagnostic}");
+            assert!(!format!("{error:?}").contains("secret-value"));
+            assert!(std::error::Error::source(&error).is_none());
+            assert_eq!(std::fs::read_to_string(tmp.path()).unwrap(), contents);
+        }
+
+        // A quoted key can hold arbitrary text, so only its line is reported.
+        for key in [
+            "'secret'",
+            r#""secret""#,
+            "'secret key'",
+            r#""secret\nkey""#,
+            r#""secret\u001bkey""#,
+            r#""secret\"key""#,
+            r#""secret`key""#,
+        ] {
+            let contents =
+                format!("[openshell]\nversion = 2\n[openshell.gateway]\n{key} = 'secret-value'\n");
+            let tmp = write_raw_tmp(&contents);
+            let error = preflight(tmp.path()).expect_err("unknown quoted key must fail preflight");
+            let diagnostic = error.to_string();
+            assert!(diagnostic.contains("unknown_field line=4"), "{diagnostic}");
+            assert!(!diagnostic.contains("secret"), "{diagnostic}");
+            assert!(!diagnostic.contains('\u{1b}'), "{diagnostic}");
+            assert!(!format!("{error:?}").contains("secret"));
+            assert!(std::error::Error::source(&error).is_none());
+            assert_eq!(std::fs::read_to_string(tmp.path()).unwrap(), contents);
+        }
+
+        // Enum deserialization can only locate the enclosing table, not its key.
+        for contents in [
+            "[openshell]\nversion = 2\n\n[[openshell.gateway.provider_profile_sources]]\ntype = 'interceptor'\nname = 'x'\n\ntypo = 'secret-value'\n",
+            "[openshell]\nversion = 2\n\n[[openshell.supervisor.isolation_backends]]\nname = 'test'\n[openshell.supervisor.isolation_backends.endpoint]\nkind = 'unix'\nsocket_path = '/tmp/x'\n\ntypo = 'secret-value'\n",
+        ] {
+            let tmp = write_raw_tmp(contents);
+            let runtime = load(tmp.path()).expect_err("unknown enum field must fail");
+            assert!(runtime.to_string().contains("unknown field `typo`"));
+            let error = preflight(tmp.path()).expect_err("unknown enum field must fail preflight");
+            let diagnostic = error.to_string();
+            assert!(diagnostic.contains("category=malformed"), "{diagnostic}");
+            assert!(!diagnostic.contains("unknown_field"), "{diagnostic}");
+            assert!(!diagnostic.contains("secret-value"), "{diagnostic}");
+            assert!(!format!("{error:?}").contains("secret-value"));
+            assert!(std::error::Error::source(&error).is_none());
+            assert_eq!(std::fs::read_to_string(tmp.path()).unwrap(), contents);
+        }
+    }
+
+    #[test]
     fn preflight_classifies_missing_path() {
         let path = Path::new("/nonexistent/openshell-preflight.toml");
         let error = preflight(path).expect_err("missing explicit path must fail");
@@ -4044,6 +4116,20 @@ ssh_gateway_port = 8080
         );
         let error = load_layered(Some(&base), Some(&frags)).unwrap_err();
         assert!(error.to_string().contains("20-bad.toml"), "{error}");
+
+        // Both dots and backticks are legal inside one quoted key.
+        let path = frags.join("20-bad.toml");
+        let contents =
+            "[openshell]\nversion = 2\n\n[openshell.gateway]\n'CANARY.`key' = 'CANARY-value'\n";
+        std::fs::write(&path, contents).unwrap();
+        let error = preflight_layered(Some(&base), Some(&frags)).unwrap_err();
+        assert_eq!(error.path, path);
+        assert!(
+            error.to_string().contains("unknown_field line=5"),
+            "{error}"
+        );
+        assert!(!format!("{error:?}").contains("CANARY"));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), contents);
     }
 
     #[test]
