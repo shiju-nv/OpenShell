@@ -282,7 +282,7 @@ impl ConfigRuntime {
             ProviderSource::Delivered(provider) => provider.is_some(),
         };
         let policy_changed = result.policy_hash != self.policy_hash;
-        let gateway_supplies_proxy_paths = result.proxy_filesystem_source.is_some();
+        let gateway_supplies_proxy_paths = result.gateway_supplies_proxy_paths;
         let proxy_source_changed =
             self.gateway_supplies_proxy_paths != gateway_supplies_proxy_paths;
         let extension_authentication_changed =
@@ -735,7 +735,7 @@ impl ConfigRuntime {
     ) {
         if origin.allows_gateway_policy_reload() {
             self.applied_revision = Some(sandbox_config_revision(&result));
-            self.gateway_supplies_proxy_paths = result.proxy_filesystem_source.is_some();
+            self.gateway_supplies_proxy_paths = result.gateway_supplies_proxy_paths;
         } else {
             self.policy_hash = result.policy_hash;
         }
@@ -3267,8 +3267,7 @@ mod tests {
                 version,
                 openshell_core::proto::PolicySource::Sandbox,
             );
-            snapshot.proxy_filesystem_source =
-                Some(openshell_core::proto::ProxyFilesystemPolicySource::default());
+            snapshot.gateway_supplies_proxy_paths = true;
             snapshot
         };
         let mut policy = proto_tcp_policy_fixture();

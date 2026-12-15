@@ -2060,8 +2060,8 @@ pub struct CachedOpenShellClient {
 #[derive(Clone, Debug)]
 pub struct SettingsPollResult {
     pub service_routes: Vec<crate::proto::SandboxServiceRoute>,
-    /// Present when the gateway composes the selected backend's proxy filesystem grants.
-    pub proxy_filesystem_source: Option<crate::proto::ProxyFilesystemPolicySource>,
+    /// The gateway composed the backend's proxy grants, even if the source was empty.
+    pub gateway_supplies_proxy_paths: bool,
     pub configuration_instance_id: String,
     pub configuration_admitted: bool,
     pub configuration_error: String,
@@ -2092,7 +2092,7 @@ pub struct SettingsPollResult {
 fn settings_poll_result(inner: crate::proto::GetSandboxConfigResponse) -> SettingsPollResult {
     SettingsPollResult {
         service_routes: inner.service_routes,
-        proxy_filesystem_source: inner.proxy_filesystem_source,
+        gateway_supplies_proxy_paths: inner.proxy_filesystem_source.is_some(),
         configuration_instance_id: inner.configuration_instance_id,
         configuration_admitted: inner.configuration_admitted,
         configuration_error: inner.configuration_error,
@@ -2202,7 +2202,7 @@ mod settings_poll_tests {
             ..Default::default()
         });
         assert_eq!(result.version, 7);
-        assert!(result.proxy_filesystem_source.is_some());
+        assert!(result.gateway_supplies_proxy_paths);
         assert_eq!(result.policy_hash, "hash-7");
         assert_eq!(result.config_revision, 42);
         assert_eq!(result.provider_env_revision, 9);

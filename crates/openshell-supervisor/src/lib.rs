@@ -3176,7 +3176,7 @@ async fn load_policy_with_gateway(
                     }
                 };
                 // The gateway composes declared paths after it receives the image policy.
-                if snapshot.proxy_filesystem_source.is_none() {
+                if !snapshot.gateway_supplies_proxy_paths {
                     enrich_proto_baseline_paths(&mut discovered);
                 }
                 strip_proto_provider_policy_entries(&mut discovered);
@@ -3236,7 +3236,7 @@ async fn load_policy_with_gateway(
             // Legacy YAML policies get Linux proxy paths here. A legacy global
             // policy keeps these local because global policy blocks sandbox writes.
             // Cedar derives its filesystem permissions during startup preparation.
-            let enriched = snapshot.proxy_filesystem_source.is_none()
+            let enriched = !snapshot.gateway_supplies_proxy_paths
                 && !proto_policy.is_cedar()
                 && enrich_proto_baseline_paths(&mut proto_policy);
             let sync_policy = proto_sync_payload_for_enriched_policy(&proto_policy, enriched)
@@ -3546,7 +3546,7 @@ fn prepare_startup_configuration(
     process_policy.filesystem = filesystem.filesystem.map(Into::into).unwrap_or_default();
     // Legacy Cedar policies that permit NetworkConnect get Linux paths after
     // extraction. The gateway includes negotiated grants in the effective policy.
-    if filesystem.needs_proxy_baseline && snapshot.proxy_filesystem_source.is_none() {
+    if filesystem.needs_proxy_baseline && !snapshot.gateway_supplies_proxy_paths {
         enrich_sandbox_baseline_paths(&mut process_policy);
     }
     let credentials = prepare_provider_environment(provider)?;
@@ -3994,7 +3994,7 @@ impl LoadedPolicyRevision {
             policy_source: snapshot.policy_source,
             admission_instance_id: None,
             provider_env_revision: snapshot.provider_env_revision,
-            gateway_supplies_proxy_paths: snapshot.proxy_filesystem_source.is_some(),
+            gateway_supplies_proxy_paths: snapshot.gateway_supplies_proxy_paths,
         }
     }
 }
@@ -4093,7 +4093,7 @@ fn initial_policy_ack_candidate(
     let loaded = loaded?;
     if !canonical.configuration_admitted
         || canonical.provider_env_revision != loaded.provider_env_revision
-        || canonical.proxy_filesystem_source.is_some() != loaded.gateway_supplies_proxy_paths
+        || canonical.gateway_supplies_proxy_paths != loaded.gateway_supplies_proxy_paths
     {
         return None;
     }
@@ -5532,7 +5532,7 @@ network_policies:
     ) -> openshell_core::grpc_client::SettingsPollResult {
         openshell_core::grpc_client::SettingsPollResult {
             service_routes: Vec::new(),
-            proxy_filesystem_source: None,
+            gateway_supplies_proxy_paths: false,
             policy,
             version,
             policy_hash: format!("hash-v{version}"),
@@ -6216,7 +6216,7 @@ network_policies:
             }
             let version = desired.version + 1;
             *desired = openshell_core::grpc_client::SettingsPollResult {
-                proxy_filesystem_source: desired.proxy_filesystem_source.take(),
+                gateway_supplies_proxy_paths: desired.gateway_supplies_proxy_paths,
                 ..settings_poll_result(
                     Some(policy.clone()),
                     version,
@@ -6808,9 +6808,7 @@ network_policies:
         let gateway = WriteRefusingStartupGateway {
             desired: Arc::new(std::sync::Mutex::new(
                 openshell_core::grpc_client::SettingsPollResult {
-                    proxy_filesystem_source: Some(
-                        openshell_core::proto::ProxyFilesystemPolicySource::default(),
-                    ),
+                    gateway_supplies_proxy_paths: true,
                     ..unset_policy_snapshot()
                 },
             )),
@@ -7797,14 +7795,14 @@ permit (principal, action == Sandbox::Action::"NetworkConnect",
         ignore = "the baseline runtime paths are Unix paths that do not exist on a Windows host"
     )]
     fn cedar_baseline_paths_follow_network_permits() {
-        let landlock_paths = |source: &str, proxy_filesystem_source| {
+        let landlock_paths = |source: &str, gateway_supplies_proxy_paths| {
             let policy = cedar_proto_policy(source);
             let mut snapshot = settings_poll_result(
                 Some(policy.clone()),
                 1,
                 openshell_core::proto::PolicySource::Sandbox,
             );
-            snapshot.proxy_filesystem_source = proxy_filesystem_source;
+            snapshot.gateway_supplies_proxy_paths = gateway_supplies_proxy_paths;
             let (_, process_policy, _) =
                 prepare_startup_configuration(&snapshot, &policy, &startup_provider(0))
                     .expect("Cedar startup configuration");
@@ -7817,18 +7815,15 @@ permit (principal, action == Sandbox::Action::"NetworkConnect",
             resource in Sandbox::FilesystemPath::"/srv"
         );"#;
 
-        let filesystem = landlock_paths(file_only, None);
+        let filesystem = landlock_paths(file_only, false);
         assert_eq!(filesystem.read_only, [std::path::PathBuf::from("/srv")]);
         assert!(!filesystem.read_write.contains(&tmp), "{filesystem:?}");
 
         let with_network = format!("{file_only}\n{CEDAR_RELOAD_POLICY}");
-        let filesystem = landlock_paths(&with_network, None);
+        let filesystem = landlock_paths(&with_network, false);
         assert!(filesystem.read_write.contains(&tmp), "{filesystem:?}");
 
-        let filesystem = landlock_paths(
-            &with_network,
-            Some(openshell_core::proto::ProxyFilesystemPolicySource::default()),
-        );
+        let filesystem = landlock_paths(&with_network, true);
         assert_eq!(filesystem.read_only, [std::path::PathBuf::from("/srv")]);
         assert!(filesystem.read_write.is_empty(), "{filesystem:?}");
     }
