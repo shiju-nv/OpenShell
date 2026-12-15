@@ -1,0 +1,13 @@
+# SPDX-License-Identifier: Apache-2.0
+
+# Applied after k3s-values-app-listener.yaml: a two-member shared supervisor
+# pool, so exactly one member must serve each sandbox, with the metrics the
+# suite reads on port 9090.
+gatewayConfig:
+  openshell.drivers.kubernetes:
+    supervisor_topology: gateway
+supervisor:
+  replicas: 2
+  metrics:
+    enabled: true
+    port: 9090

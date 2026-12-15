@@ -6,6 +6,7 @@ dir="$(cd "$(dirname "$0")/../bin" && pwd)"
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 export CALLS="$tmp/calls" HEAD="$(printf 'a%.0s' {1..40})"
+export OPENSHELL_AGENT_OPTION_REPO=ai-openshell/openshell
 cat > "$tmp/gh" <<'SH'
 #!/usr/bin/env bash
 set -euo pipefail
@@ -53,4 +54,5 @@ OPENSHELL_AGENT_OPTION_GITHUB=app check --operator-authorized 42 123
 if grep -Eq '^api user|/permission' "$CALLS"; then echo 'app identity looked up a user' >&2; exit 1; fi
 grep -Fq 'api --method POST repos/ai-openshell/openshell/actions/runs/123/approve' "$CALLS"
 OPENSHELL_AGENT_OPTION_GITHUB=app FILE=.github/workflows/branch-checks.yml reject --operator-authorized 42 123
+OPENSHELL_AGENT_OPTION_REPO= reject --operator-authorized 42 123
 echo 'PASS: workflow approval scope and fail-closed guards'

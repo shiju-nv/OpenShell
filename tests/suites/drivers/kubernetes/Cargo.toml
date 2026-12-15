@@ -1,0 +1,9 @@
+# SPDX-License-Identifier: Apache-2.0
+
+# Each driver suite is its own workspace, with its own lockfile. A package here
+# holds the tests for one way of installing the gateway on Kubernetes, so a CI
+# row selects the package its installer supports.
+[workspace]
+resolver = "2"
+members = ["*"]
+exclude = ["target"]

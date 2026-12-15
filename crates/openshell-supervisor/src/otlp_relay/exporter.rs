@@ -13,15 +13,12 @@ use std::time::Duration;
 use bytes::{BufMut as _, Bytes};
 use http::uri::PathAndQuery;
 use openshell_core::sandbox_env::OtlpProtocol;
-use openshell_otel::{
-    CONNECT_TIMEOUT, OtlpHttpClient, TCP_KEEPALIVE_IDLE, TCP_KEEPALIVE_INTERVAL,
-    TCP_KEEPALIVE_RETRIES,
-};
+use openshell_otel::OtlpHttpClient;
 use opentelemetry_proto::tonic::collector::trace::v1::ExportTraceServiceResponse;
 use prost::Message;
 use tonic::client::Grpc;
 use tonic::codec::{Codec, DecodeBuf, Decoder, EncodeBuf, Encoder};
-use tonic::transport::{Channel, Endpoint};
+use tonic::transport::Channel;
 use tonic::{GrpcMethod, Status};
 
 use super::EXPORT_TIMEOUT;
@@ -71,17 +68,15 @@ impl std::error::Error for ExportError {}
 /// The collector transport could not be set up.
 #[derive(Debug)]
 pub enum EndpointError {
-    Grpc(tonic::transport::Error),
     Http(http::Error),
-    /// The HTTP client could not be built, such as without a runtime or
-    /// trust roots.
+    /// The gRPC channel or HTTP client could not be built, such as without a
+    /// runtime or trust roots.
     Setup(openshell_otel::SetupError),
 }
 
 impl std::fmt::Display for EndpointError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Grpc(error) => error.fmt(f),
             Self::Http(error) => error.fmt(f),
             Self::Setup(error) => error.fmt(f),
         }
@@ -115,9 +110,11 @@ impl Exporter {
         headers: http::HeaderMap,
         tls: Option<&openshell_otel::OtlpTls>,
     ) -> Result<Self, EndpointError> {
+        let tls = tls.cloned().map(openshell_otel::ReloadableTls::fixed);
+        let tls = tls.as_ref();
         let transport = match protocol {
             OtlpProtocol::Grpc => Transport::Grpc(Grpc::new(
-                grpc_channel(endpoint, tls).map_err(EndpointError::Grpc)?,
+                grpc_channel(endpoint, tls).map_err(EndpointError::Setup)?,
             )),
             OtlpProtocol::HttpProtobuf => Transport::Http {
                 client: Box::new(
@@ -159,33 +156,27 @@ impl Exporter {
 
 fn grpc_channel(
     endpoint: &str,
-    tls: Option<&openshell_otel::OtlpTls>,
-) -> Result<Channel, tonic::transport::Error> {
+    tls: Option<&openshell_otel::ReloadableTls>,
+) -> Result<Channel, openshell_otel::SetupError> {
     // Liveness detection for a collector that accepted the TCP connection
     // and then went silent or vanished without a FIN, so the lazy channel
     // redials instead of timing out every batch on a dead connection for
     // the sandbox lifetime. HTTP/2 pings run only while an export is in
-    // flight; TCP keepalive covers idle connections. Detection of a dead
-    // connection during an export is covered by the silent-collector
-    // test; idle detection runs on the TCP keepalive timers and has no
-    // unit test, because those intervals are real-time constants.
+    // flight; the collector connection's TCP keepalive covers idle
+    // connections. Detection of a dead connection during an export is
+    // covered by the silent-collector test; idle detection runs on the TCP
+    // keepalive timers and has no unit test, because those intervals are
+    // real-time constants.
     //
     // Deliberately not built on `openshell_extension_core::transport`:
     // that recipe connects eagerly, pings idle connections, and carries a
     // first-party TLS trust policy, none of which fit a third-party
     // collector that must not gate supervisor startup.
-    let mut channel = Endpoint::from_shared(endpoint.to_string())?;
-    if let Some(tls) = tls {
-        channel = channel.tls_config(tls.grpc_config())?;
-    }
-    Ok(channel
-        .connect_timeout(CONNECT_TIMEOUT)
-        .tcp_keepalive(Some(TCP_KEEPALIVE_IDLE))
-        .tcp_keepalive_interval(Some(TCP_KEEPALIVE_INTERVAL))
-        .tcp_keepalive_retries(Some(TCP_KEEPALIVE_RETRIES))
-        .http2_keep_alive_interval(HTTP2_PING_INTERVAL)
-        .keep_alive_timeout(HTTP2_PING_TIMEOUT)
-        .connect_lazy())
+    openshell_otel::grpc_channel(endpoint, tls, |channel| {
+        channel
+            .http2_keep_alive_interval(HTTP2_PING_INTERVAL)
+            .keep_alive_timeout(HTTP2_PING_TIMEOUT)
+    })
 }
 
 async fn export_grpc(

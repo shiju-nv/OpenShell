@@ -190,7 +190,7 @@ fn expect_attribution(span: &Span, sandbox_id: &str) -> Result {
         "attribution keys of {} were appended, not replaced: {duplicates:?}",
         span.name
     );
-    let attributes = &span.attributes;
+    let attributes = &span.resource_attributes;
     testkit::ensure!(
         !attributes
             .values()

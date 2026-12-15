@@ -6,10 +6,10 @@
 use crate::{configuration_failure, identity_rejected};
 use hyper_util::rt::TokioIo;
 use openshell_core::config::SpiffeBrokerConfig;
+use openshell_core::sandbox_identity::SandboxIdentityAssertion;
 use openshell_core::token_grant_failure::{
     TokenGrantFailure, TokenGrantFailureKind, TokenGrantStage, WORKLOAD_IDENTITY_CALL_TIMEOUT,
 };
-use openshell_spiffe::SandboxJwtSvid;
 use prost::Message;
 use rustls::{
     RootCertStore,
@@ -272,7 +272,7 @@ pub async fn fetch(
     runtime: &str,
     expected: &str,
     audience: &str,
-) -> Result<SandboxJwtSvid, TokenGrantFailure> {
+) -> Result<SandboxIdentityAssertion, TokenGrantFailure> {
     let reference = reference(runtime)?;
     tokio::time::timeout(WORKLOAD_IDENTITY_CALL_TIMEOUT, async {
         let mut grpc = tonic::client::Grpc::new(channel(config, endpoint).await?);
@@ -337,8 +337,8 @@ pub async fn fetch(
         if verified.spiffe_id().to_string() != expected {
             return Err(identity_rejected());
         }
-        Ok(SandboxJwtSvid {
-            spiffe_id: expected.to_string(),
+        Ok(SandboxIdentityAssertion {
+            identity: expected.to_string(),
             token: svid.svid.clone(),
             expires_at: verified.claims().exp(),
         })

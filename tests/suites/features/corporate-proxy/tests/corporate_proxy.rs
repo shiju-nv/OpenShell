@@ -13,9 +13,11 @@
 //! [`TestCa`] that nothing trusts, so only the proxy's re-signed certificate
 //! can satisfy a client that verifies.
 //!
-//! Ported from `e2e/rust/tests/docker_corporate_proxy.rs` and
-//! `podman_corporate_proxy.rs`, which started their own proxy per test and
-//! rewrote the gateway's configuration.
+//! Ported from `e2e/rust/tests/docker_corporate_proxy.rs`,
+//! `podman_corporate_proxy.rs` and `kubernetes_corporate_proxy.rs`, which
+//! started their own proxy per test and rewrote the gateway's configuration.
+//! A Kubernetes driver unit test checks that a missing proxy credential Secret
+//! keeps the supervisor from starting.
 
 use std::time::Duration;
 
@@ -35,7 +37,9 @@ fn main() -> std::process::ExitCode {
 /// `argv[1]` `verify`, the client verifies the server against the image's
 /// trust store, which the driver adds the proxy's CA to; with `insecure`, it
 /// doesn't verify. A failed request is retried, since a policy reload while
-/// the sandbox starts can deny it once.
+/// the sandbox starts can deny it once. Each attempt times out after 8 s, so
+/// a run that hangs on every attempt (6 + 6 + 1) still reports its errors
+/// before the 120 s exec timeout.
 const CLIENT: &str = r#"
 import json, ssl, sys, time, urllib.request
 
@@ -52,7 +56,7 @@ def fetch(port, attempts):
             time.sleep(1)
         try:
             url = f"https://{host}:{port}/"
-            with urllib.request.urlopen(url, timeout=30, context=context) as response:
+            with urllib.request.urlopen(url, timeout=8, context=context) as response:
                 return {"status": response.status, "body": response.read().decode()}
         except Exception as error:
             result = {"status": -1, "error": f"{type(error).__name__}: {error}"}

@@ -9,12 +9,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use openshell_ocsf::OcsfEvent;
+use openshell_supervisor_middleware::HttpRequestFailureKind;
 use tracing::Instrument as _;
 
 use crate::l7::provider::L7Request;
 use crate::l7::relay::L7EvalContext;
 pub use crate::l7::request_trace::RequestStage;
 use crate::l7::request_trace::RequestTrace;
+use crate::metrics::{Outcome, Scope, Stage, Timer};
 
 tokio::task_local! {
     static CURRENT_REQUEST: Arc<Mutex<Option<Arc<RequestScope>>>>;
@@ -77,9 +79,10 @@ fn in_request_scope<T>(scope: &Arc<RequestScope>, operation: impl FnOnce() -> T)
     }
 }
 
-pub fn record_current_failure(outcome: HttpOutcome, reason: &'static str) {
+pub fn record_policy_reload() {
     if let Some(scope) = current_request().filter(|scope| scope.inspected) {
-        scope.record_failure(outcome, reason);
+        scope.finish_inspection(Outcome::Cancelled);
+        scope.record_failure(HttpOutcome::PlatformError, "policy_reloaded");
     }
 }
 
@@ -146,6 +149,18 @@ impl RequestScope {
         {
             trace.record_outcome(outcome);
             trace.record_failure_reason(reason);
+        }
+    }
+
+    fn finish_inspection(&self, outcome: Outcome) {
+        let timer = self
+            .trace
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_mut()
+            .and_then(|trace| trace.inspection.take());
+        if let Some(mut timer) = timer {
+            timer.finish(outcome);
         }
     }
 }
@@ -234,7 +249,27 @@ impl RequestCorrelation {
     }
 
     pub(crate) fn new_http(method: &str, raw_header: &[u8], ctx: &L7EvalContext) -> Self {
-        Self::build(method, raw_header, ctx, uuid::Uuid::new_v4().to_string())
+        Self::build(
+            method,
+            raw_header,
+            ctx,
+            uuid::Uuid::new_v4().to_string(),
+            Timer::new(Stage::Inspection(Scope::Request, "http")),
+        )
+    }
+
+    pub(super) fn with_inspection(
+        request: &L7Request,
+        ctx: &L7EvalContext,
+        inspection: Timer,
+    ) -> Self {
+        Self::build(
+            &request.action,
+            &request.raw_header,
+            ctx,
+            uuid::Uuid::new_v4().to_string(),
+            inspection,
+        )
     }
 
     pub(crate) fn uninspected() -> Self {
@@ -253,11 +288,30 @@ impl RequestCorrelation {
         request_id: String,
     ) -> Self {
         init_request_correlation().expect("request correlation enricher registration");
-        Self::build(&request.action, &request.raw_header, ctx, request_id)
+        Self::build(
+            &request.action,
+            &request.raw_header,
+            ctx,
+            request_id,
+            Timer::new(Stage::Inspection(Scope::Request, "http")),
+        )
     }
 
-    fn build(method: &str, raw_header: &[u8], ctx: &L7EvalContext, request_id: String) -> Self {
-        let trace = RequestTrace::new(&request_id, method, &ctx.host, ctx.port, raw_header);
+    fn build(
+        method: &str,
+        raw_header: &[u8],
+        ctx: &L7EvalContext,
+        request_id: String,
+        inspection: Timer,
+    ) -> Self {
+        let trace = RequestTrace::with_inspection(
+            &request_id,
+            method,
+            &ctx.host,
+            ctx.port,
+            raw_header,
+            inspection,
+        );
         Self::install(RequestScope {
             request_id,
             inspected: true,
@@ -280,6 +334,16 @@ impl RequestCorrelation {
         Self { scope, previous }
     }
 
+    pub(super) fn upstream_trace_headers(&self) -> std::collections::HashMap<String, String> {
+        use opentelemetry::propagation::TextMapPropagator as _;
+        use opentelemetry_sdk::propagation::TraceContextPropagator;
+        use tracing_opentelemetry::OpenTelemetrySpanExt as _;
+
+        let mut headers = std::collections::HashMap::new();
+        TraceContextPropagator::new().inject_context(&self.scope.span().context(), &mut headers);
+        headers
+    }
+
     pub(crate) fn request_id(&self) -> &str {
         &self.scope.request_id
     }
@@ -288,6 +352,11 @@ impl RequestCorrelation {
         if !self.scope.inspected || error.downcast_ref::<CapturedRequestError>().is_some() {
             return error;
         }
+        self.finish_inspection(
+            error
+                .downcast_ref::<std::io::Error>()
+                .map_or(Outcome::Error, Outcome::from_io),
+        );
         if let Some(trace) = self
             .scope
             .trace
@@ -312,6 +381,23 @@ impl RequestCorrelation {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .as_ref()
             .map_or_else(tracing::Span::none, |trace| trace.stage(stage))
+    }
+
+    pub(crate) fn inspection(&self, update: impl FnOnce(&mut Timer)) {
+        if let Some(timer) = self
+            .scope
+            .trace
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_mut()
+            .and_then(|trace| trace.inspection.as_mut())
+        {
+            update(timer);
+        }
+    }
+
+    pub(crate) fn finish_inspection(&self, outcome: Outcome) {
+        self.scope.finish_inspection(outcome);
     }
 
     /// Record a stage's actual result without exporting its potentially
@@ -435,6 +521,46 @@ impl RequestCorrelation {
         if let Some(reason) = reason {
             self.record_failure(outcome, reason);
         }
+    }
+
+    /// Finish an inspection that refused a request before forwarding it.
+    pub(crate) fn reject_inspection(
+        &self,
+        status: u16,
+        outcome: HttpOutcome,
+        reason: Option<&'static str>,
+    ) {
+        let result = match outcome {
+            HttpOutcome::Denied => Outcome::Denied,
+            HttpOutcome::PlatformError if matches!(status, 408 | 504) => Outcome::Timeout,
+            _ => Outcome::Error,
+        };
+        self.finish_inspection(result);
+        self.record_rejection(status, outcome, reason);
+    }
+
+    pub(crate) fn reject_request_middleware(
+        &self,
+        denied: bool,
+        failure_kind: Option<HttpRequestFailureKind>,
+    ) {
+        if denied {
+            self.reject_inspection(403, HttpOutcome::Denied, None);
+            return;
+        }
+        let result = match failure_kind {
+            Some(kind) if kind.deadline_scope().is_some() => Outcome::Timeout,
+            Some(
+                HttpRequestFailureKind::Cancelled | HttpRequestFailureKind::StalePolicyGeneration,
+            ) => Outcome::Cancelled,
+            _ => Outcome::Error,
+        };
+        self.finish_inspection(result);
+        self.record_rejection(
+            403,
+            HttpOutcome::PlatformError,
+            Some("request_middleware_failed"),
+        );
     }
 
     pub(crate) fn record_failure(&self, outcome: HttpOutcome, reason: &'static str) {

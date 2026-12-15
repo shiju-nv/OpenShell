@@ -112,9 +112,10 @@ endpoint already receives the secret in ordinary operation.
 
 A `Secret` is a workspace-scoped resource with standard `ObjectMeta`: name,
 gateway-generated ID, labels, `resource_version`, and immutable workspace. It
-holds one value. An optional, immutable `refresh_use` allows the value to be
-used as provider refresh material and lists the token endpoints it may be sent
-to. A secret without it is reveal-only.
+holds one value. An optional `refresh_use` allows the value to be used as
+provider refresh material and lists the token endpoints it may be sent to. A
+secret without it is reveal-only. Only an mTLS operator can change it after
+creation, through `SetSecretRefreshUse`.
 
 ```protobuf
 message Secret {
@@ -760,4 +761,7 @@ also serves non-OAuth minting material, such as an AWS source key.
   identity, as described under Alternatives?
 - Should a platform admin be able to correct `allowed_endpoints` in place, for
   example after an authorization server migration, given that platform admins
-  are already trusted with operator export?
+  are already trusted with operator export? Resolved by
+  [#6141](https://github.com/ai-openshell/openshell/issues/6141): the
+  operator-only `SetSecretRefreshUse` RPC, off unless the gateway sets
+  `enable_secret_endpoint_updates`, replaces the list in place.

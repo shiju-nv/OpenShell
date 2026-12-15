@@ -37,9 +37,8 @@
 //! leader is a live PID the static `sandbox_tgid` equal-deny refuses, and the
 //! window is a single broker round trip.
 
-use std::io;
-
 use crate::linux::proc_status::thread_group_id;
+use crate::linux::process_mediation_error::ProcessMediationError;
 use crate::linux::seccomp_notify::{Notification, NotificationListener, scalar_int};
 
 /// `setpriority` selectors from the Linux UAPI.
@@ -54,6 +53,8 @@ const PRIO_USER: u32 = 2;
 pub(crate) struct MediatedSyscall {
     /// Native syscall number.
     pub(crate) number: i64,
+    /// Syscall name for audit events.
+    pub(crate) name: &'static str,
     /// Argument that carries the target PID.
     pub(crate) pid_argument: u8,
     /// `(argument, value)` that must also hold before a zero PID names only
@@ -62,9 +63,10 @@ pub(crate) struct MediatedSyscall {
 }
 
 impl MediatedSyscall {
-    const fn new(number: i64, pid_argument: u8) -> Self {
+    const fn new(number: i64, name: &'static str, pid_argument: u8) -> Self {
         Self {
             number,
+            name,
             pid_argument,
             selector: None,
         }
@@ -100,13 +102,14 @@ impl MediatedSyscall {
 /// allows a caller-only call before the broker sees it. A future broker-side
 /// limit on self-directed calls has to drop that path for its entry too.
 pub(crate) const MEDIATED_PROCESS_SCHED_SYSCALLS: &[MediatedSyscall] = &[
-    MediatedSyscall::new(libc::SYS_prlimit64, 0),
-    MediatedSyscall::new(libc::SYS_sched_setaffinity, 0),
-    MediatedSyscall::new(libc::SYS_sched_setattr, 0),
-    MediatedSyscall::new(libc::SYS_sched_setparam, 0),
-    MediatedSyscall::new(libc::SYS_sched_setscheduler, 0),
+    MediatedSyscall::new(libc::SYS_prlimit64, "prlimit64", 0),
+    MediatedSyscall::new(libc::SYS_sched_setaffinity, "sched_setaffinity", 0),
+    MediatedSyscall::new(libc::SYS_sched_setattr, "sched_setattr", 0),
+    MediatedSyscall::new(libc::SYS_sched_setparam, "sched_setparam", 0),
+    MediatedSyscall::new(libc::SYS_sched_setscheduler, "sched_setscheduler", 0),
     MediatedSyscall {
         number: libc::SYS_setpriority,
+        name: "setpriority",
         pid_argument: 1,
         selector: Some((0, PRIO_PROCESS)),
     },
@@ -151,35 +154,33 @@ pub(crate) fn is_mediated(syscall: i64) -> bool {
 pub fn mediate_process_sched(
     listener: &NotificationListener,
     notification: Notification,
-) -> io::Result<()> {
+) -> Result<(), ProcessMediationError> {
     listener.validate_id(notification.id)?;
     let syscall = i64::from(notification.syscall);
     let mediated =
-        mediated_syscall(syscall).ok_or_else(|| io::Error::from_raw_os_error(libc::ENOSYS))?;
+        mediated_syscall(syscall).ok_or_else(|| ProcessMediationError::errno(libc::ENOSYS))?;
     if syscall == libc::SYS_setpriority {
         match scalar_int(notification.args[0]).cast_unsigned() {
             PRIO_PROCESS => {}
-            PRIO_PGRP | PRIO_USER => {
-                return Err(io::Error::from_raw_os_error(libc::EPERM));
-            }
-            _ => return Err(io::Error::from_raw_os_error(libc::EINVAL)),
+            PRIO_PGRP | PRIO_USER => return Err(ProcessMediationError::Denied),
+            _ => return Err(ProcessMediationError::errno(libc::EINVAL)),
         }
     }
     let target = scalar_int(notification.args[usize::from(mediated.pid_argument)]);
     if target == 0 {
         // The caller names itself, so no thread group has to be read.
-        return listener.respond_continue(notification.id);
+        return Ok(listener.respond_continue(notification.id)?);
     }
     if target < 0 {
-        return Err(io::Error::from_raw_os_error(negative_target_errno(syscall)));
+        return Err(ProcessMediationError::errno(negative_target_errno(syscall)));
     }
     let caller_group = resolve_caller_group(notification.tid)?;
     if resolve_target_group(target.cast_unsigned())? != caller_group {
-        return Err(io::Error::from_raw_os_error(libc::EPERM));
+        return Err(ProcessMediationError::Denied);
     }
     // Continuing an inspected numeric target has the reuse window documented
     // in the module documentation.
-    listener.respond_continue(notification.id)
+    Ok(listener.respond_continue(notification.id)?)
 }
 
 /// Return the errno a negative target produces natively for one mediated
@@ -202,17 +203,17 @@ fn negative_target_errno(syscall: i64) -> i32 {
 ///
 /// The caller is blocked in its notification, so a lookup failure never means
 /// "no such target"; it means the comparison cannot be made.
-fn resolve_caller_group(tid: u32) -> io::Result<u32> {
-    thread_group_id(tid).map_err(|_| io::Error::from_raw_os_error(libc::EPERM))
+fn resolve_caller_group(tid: u32) -> Result<u32, ProcessMediationError> {
+    thread_group_id(tid).map_err(|_| ProcessMediationError::Denied)
 }
 
 /// Resolve a named target's thread group, preserving ESRCH and nothing else.
-fn resolve_target_group(tid: u32) -> io::Result<u32> {
+fn resolve_target_group(tid: u32) -> Result<u32, ProcessMediationError> {
     thread_group_id(tid).map_err(|error| {
         if error.raw_os_error() == Some(libc::ESRCH) {
-            error
+            error.into()
         } else {
-            io::Error::from_raw_os_error(libc::EPERM)
+            ProcessMediationError::Denied
         }
     })
 }

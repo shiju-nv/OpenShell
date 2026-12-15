@@ -831,7 +831,9 @@ async fn proxy_to_endpoint(
             err
         })?;
         let upgrade_state = state.clone();
+        let connection = state.gateway_connections.track();
         tokio::spawn(async move {
+            let _connection = connection;
             match (downstream_upgrade.await, upstream_upgrade.await) {
                 (Ok(downstream), Ok(upstream)) => {
                     let mut downstream = TokioIo::new(downstream);
@@ -2326,6 +2328,7 @@ mod tests {
                 enabled: true,
                 port: 9443,
                 base_url: Some("https://apps.example.com".into()),
+                ..Default::default()
             };
             for workspace in ["default", "team-a"] {
                 for service in ["", "web"] {

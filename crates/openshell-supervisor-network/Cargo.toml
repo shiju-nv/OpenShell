@@ -39,7 +39,9 @@ glob = { workspace = true }
 hex = "0.4"
 hickory-proto = "0.26.1"
 ipnet = "2"
+metrics = { workspace = true }
 miette = { workspace = true }
+mime = "0.3.18"
 opentelemetry = { workspace = true }
 opentelemetry_sdk = { workspace = true }
 prost-types = { workspace = true }
@@ -74,6 +76,7 @@ bundled-ca-roots = ["dep:webpki-roots"]
 experimental = ["openshell-policy/experimental"]
 
 [dev-dependencies]
+metrics-exporter-prometheus = { workspace = true }
 openshell-policy-cedar-runtime = { path = "../openshell-policy-cedar-runtime" }
 openshell-sandbox-backend = { path = "../openshell-sandbox-backend", features = ["test-support"] }
 

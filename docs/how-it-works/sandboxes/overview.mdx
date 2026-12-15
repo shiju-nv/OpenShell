@@ -50,6 +50,15 @@ replacement starts a new supervisor and main process. It retains the sandbox
 identity and configuration; filesystem persistence follows the compute driver's stop and
 start behavior. It does not restore process memory or terminal history.
 
+On Kubernetes, the restart policy also applies when the workload container
+stops before the supervisor reports a result, such as when it exceeds its
+memory limit. When the supervisor disconnects, OpenShell waits 30 seconds for
+its report. If none arrives and Kubernetes confirms that the container
+stopped, OpenShell uses the container's exit code as the result and applies
+the policy. A lost connection alone never restarts a sandbox.
+`openshell sandbox get` shows the latest result and its cause, such as
+`OOMKilled`, as `Last termination`, which remains visible after a restart.
+
 Detached commands have no attachment grace period. When the command exits,
 OpenShell records its terminal phase immediately. For a foreground command,
 the create request declares one expected SSH attachment. OpenShell retains the
@@ -1073,8 +1082,7 @@ longer need its retained state.
 
 To change the configuration of a retained `Completed` or `Error/MainProcessFailed`
 sandbox, run `sandbox stop` first. Stop cleans up compute and moves the sandbox
-to `Stopped`, preserving its exit code until the next start. This stop behavior
-also applies when sandbox updates are disabled.
+to `Stopped`, preserving its exit code until the next start.
 
 If the terminal sandbox's compute resource is already gone, stop succeeds and
 preserves its terminal phase and exit code. Configuration updates require a
@@ -1094,10 +1102,9 @@ changes for newly created persistent `/sandbox` workspaces. Metadata-only update
 work with every compute driver. There is no
 `sandbox update` CLI command or curated SDK update method.
 
-Image updates default to disabled. Ask the operator to complete the
-[compatible deployment rollout](/kubernetes/high-availability#activate-sandbox-updates)
-before enabling `enable_sandbox_updates` in the
-[gateway configuration](/how-it-works/gateways/configuration#sandbox-updates).
+For mixed-version deployments, follow the
+[upgrade and rollback guidance](/kubernetes/high-availability#sandbox-update-upgrades-and-rollbacks)
+before updating sandbox compute configuration.
 
 The update preserves the sandbox ID and persistent workspace. Kubernetes retains
 its custom resource and persistent volume claim; Docker replaces the stopped

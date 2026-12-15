@@ -42,6 +42,22 @@ async fn compatibility_uses_effective_workload_and_ignores_inventory_policy() {
 }
 
 #[tokio::test]
+async fn workspace_volume_changes_invalidate_spares() {
+    let mut driver = fixture(Arc::new(Mutex::new(State::default())));
+    let pool = pool_config();
+    let trust = request().trust;
+    let pvc = driver.warm_pool_fingerprint(&pool, &trust).await.unwrap();
+    driver.config.workspace_volume = WorkspaceVolume::EmptyDir;
+    let empty_dir = driver.warm_pool_fingerprint(&pool, &trust).await.unwrap();
+    assert_ne!(empty_dir, pvc);
+    driver.config.workspace_request_ephemeral_storage = true;
+    assert_ne!(
+        driver.warm_pool_fingerprint(&pool, &trust).await.unwrap(),
+        empty_dir
+    );
+}
+
+#[tokio::test]
 async fn namespace_scc_changes_invalidate_spares_before_claim() {
     let state = Arc::new(Mutex::new(State::default()));
     let mut driver = fixture(state.clone());

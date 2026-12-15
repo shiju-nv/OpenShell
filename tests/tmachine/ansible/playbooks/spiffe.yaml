@@ -8,10 +8,8 @@
 # socket and the supervisors' on a loopback port, as a system service that
 # environment setup enables, so it starts on every boot of the cached disk.
 # The gateway reads its Workload API socket only from
-# OPENSHELL_GATEWAY_SPIFFE_WORKLOAD_API_SOCKET. The packaged gateway is a
-# systemd user service whose installer rewrites gateway.env, and the binaries
-# installer runs a system service, so a drop-in for each unit sets the
-# variable. Supervisors use the driver's
+# OPENSHELL_GATEWAY_SPIFFE_WORKLOAD_API_SOCKET, so a drop-in on the binaries
+# installer's system service sets the variable. Supervisors use the driver's
 # provider_spiffe_workload_api_socket. Podman supervisors share the test VM's
 # network, so they reach theirs over loopback. The SPIFFE fixture
 # (tests/support/spiffe) reads the variable published below, and holds the
@@ -112,27 +110,25 @@
         port: "{{ spiffe_supervisor_port }}"
         timeout: 60
 
-    - name: Create the gateway unit drop-in directories
+    - name: Create the gateway unit drop-in directory
       become: true
       ansible.builtin.file:
-        path: "{{ item }}/openshell-gateway.service.d"
+        path: /etc/systemd/system/openshell-gateway.service.d
         state: directory
         owner: root
         group: root
         mode: "0755"
-      loop: [/etc/systemd/user, /etc/systemd/system]
 
     - name: Point the gateway at its Workload API
       become: true
       ansible.builtin.copy:
-        dest: "{{ item }}/openshell-gateway.service.d/spiffe.conf"
+        dest: /etc/systemd/system/openshell-gateway.service.d/spiffe.conf
         owner: root
         group: root
         mode: "0644"
         content: |
           [Service]
           Environment=OPENSHELL_GATEWAY_SPIFFE_WORKLOAD_API_SOCKET={{ spiffe_gateway_socket }}
-      loop: [/etc/systemd/user, /etc/systemd/system]
 
     - name: Point supervisors at their Workload API
       ansible.builtin.include_role:

@@ -54,33 +54,6 @@ jobs:
           - artifact: openshell-supervisor-aarch64-unknown-linux-gnu
             binary: openshell-supervisor
             package: supervisor-binary-linux-arm64
-          - artifact: openshell-driver-vm-x86_64-unknown-linux-gnu
-            binary: openshell-driver-vm
-            package: driver-vm-linux-amd64
-          - artifact: openshell-driver-vm-aarch64-unknown-linux-gnu
-            binary: openshell-driver-vm
-            package: driver-vm-linux-arm64
-          - artifact: openshell-driver-vm-aarch64-apple-darwin
-            binary: openshell-driver-vm
-            package: driver-vm-macos
-          - artifact: openshell-driver-podman-x86_64-unknown-linux-gnu
-            binary: openshell-driver-podman
-            package: driver-podman-linux-amd64
-          - artifact: openshell-driver-docker-x86_64-unknown-linux-gnu
-            binary: openshell-driver-docker
-            package: driver-docker-linux-amd64
-          - artifact: openshell-driver-podman-aarch64-unknown-linux-gnu
-            binary: openshell-driver-podman
-            package: driver-podman-linux-arm64
-          - artifact: openshell-driver-docker-aarch64-unknown-linux-gnu
-            binary: openshell-driver-docker
-            package: driver-docker-linux-arm64
-          - artifact: openshell-driver-podman-aarch64-apple-darwin
-            binary: openshell-driver-podman
-            package: driver-podman-macos
-          - artifact: openshell-driver-docker-aarch64-apple-darwin
-            binary: openshell-driver-docker
-            package: driver-docker-macos
           - artifact: openshell-prover-x86_64-unknown-linux-musl
             binary: openshell-prover
             package: prover-binary-linux-amd64
