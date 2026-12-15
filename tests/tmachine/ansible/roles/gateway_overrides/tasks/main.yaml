@@ -1,25 +1,24 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-# Add gateway settings to /etc/openshell-test/gateway-overrides.toml, which
-# the `binaries`, `deb` and `rpm` installers apply to the gateway's
-# configuration (openshell_gateway/tasks/merge-settings.yaml; k3s installers
-# ignore it).
+# Add gateway settings to /etc/openshell-test/gateway-overrides.d/<name>.toml,
+# which the `binaries` installer installs as `gateway.d` drop-in configs next to the gateway's configuration
+# (openshell_gateway/tasks/merge-settings.yaml; k3s installers ignore it).
 #
 # Inputs:
-#   gateway_overrides_name     names the marked block, such as `cdi`; writing
-#                              the same name again replaces its block
+#   gateway_overrides_name     names the drop-in file, such as `cdi`; writing
+#                              the same name again replaces its file
 #   gateway_overrides_content  whole TOML tables, such as
 #                              `[openshell.drivers.podman]`
-#   gateway_overrides_state    `absent` removes the name's block and keeps the
+#   gateway_overrides_state    `absent` removes the name's file and keeps the
 #                              others; the default is `present`
 #
-# Each name gets its own marked block, so writers keep each other's settings
-# and may run in any order. Two blocks must not declare the same table: TOML
-# rejects a table defined twice, and the installer fails on it.
+# Each name gets its own drop-in file, so writers keep each other's settings
+# and may run in any order, even when modifying different keys in the same
+# table (the gateway merges `gateway.d/*.toml` files key by key).
 #
-# TODO: https://github.com/NVIDIA/OpenShell/pull/5489 reads gateway.d drop-in
-# files. When it lands, write each name to its own drop-in here instead.
+# A drop-in config must declare the schema version, so the role prepends
+# `[openshell] version = 2` to each file. Callers leave it out.
 ---
 - name: Require a gateway override name and content
   ansible.builtin.assert:
@@ -37,11 +36,11 @@
       gateway_overrides_content that starts with a table header, such as
       `[openshell.gateway]`, unless the state is absent
 
-- name: Create the test configuration directory
+- name: Create the gateway overrides directory
   become: true
   when: gateway_overrides_state == 'present'
   ansible.builtin.file:
-    path: "{{ gateway_overrides_path | dirname }}"
+    path: "{{ gateway_overrides_dir }}"
     state: directory
     owner: root
     group: root
@@ -49,28 +48,21 @@
 
 - name: Write the {{ gateway_overrides_name }} gateway overrides
   become: true
-  ansible.builtin.blockinfile:
-    path: "{{ gateway_overrides_path }}"
-    create: true
+  ansible.builtin.copy:
+    dest: "{{ gateway_overrides_dir }}/{{ gateway_overrides_name }}.toml"
     owner: root
     group: root
     mode: "0644"
-    marker: "# {mark} {{ gateway_overrides_name }}"
-    block: "{{ gateway_overrides_content }}"
-  when: gateway_overrides_state == 'present'
+    content: |
+      [openshell]
+      version = 2
 
-- name: Check for the gateway overrides file
-  ansible.builtin.stat:
-    path: "{{ gateway_overrides_path }}"
-  register: gateway_overrides_file
-  when: gateway_overrides_state == 'absent'
+      {{ gateway_overrides_content | trim }}
+  when: gateway_overrides_state == 'present'
 
 - name: Remove the {{ gateway_overrides_name }} gateway overrides
   become: true
-  ansible.builtin.blockinfile:
-    path: "{{ gateway_overrides_path }}"
-    marker: "# {mark} {{ gateway_overrides_name }}"
+  ansible.builtin.file:
+    path: "{{ gateway_overrides_dir }}/{{ gateway_overrides_name }}.toml"
     state: absent
-  when:
-    - gateway_overrides_state == 'absent'
-    - gateway_overrides_file.stat.exists
+  when: gateway_overrides_state == 'absent'

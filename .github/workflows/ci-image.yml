@@ -7,6 +7,7 @@ on:
       - 'deploy/docker/Dockerfile.ci'
       - 'mise.toml'
       - 'mise.lock'
+      - 'rust-toolchain.toml'
       - 'tasks/**'
       - '.github/workflows/ci-image.yml'
   workflow_dispatch:
@@ -17,11 +18,13 @@ env:
 
 permissions:
   contents: read
-  packages: write
 
 jobs:
   build-ci-image:
     name: Build (${{ matrix.arch }})
+    permissions:
+      contents: read
+      packages: write
     strategy:
       fail-fast: false
       matrix:
@@ -72,12 +75,16 @@ jobs:
           docker run --rm --platform "${{ matrix.platform }}" "$ARCH_IMAGE" mise --version
           docker run --rm --platform "${{ matrix.platform }}" "$ARCH_IMAGE" gh --version
           docker run --rm --platform "${{ matrix.platform }}" "$ARCH_IMAGE" docker buildx version
+          docker run --rm --platform "${{ matrix.platform }}" "$ARCH_IMAGE" sh -c 'cd /opt/mise && rustc --version'
 
   merge-ci-image:
     name: Merge manifest
     needs: build-ci-image
     runs-on: ubuntu-24.04
     timeout-minutes: 10
+    permissions:
+      contents: read
+      packages: write
     steps:
       - name: Log in to GitHub Container Registry
         uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0

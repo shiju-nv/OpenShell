@@ -68,11 +68,12 @@ render "${work_dir}/app-listener.yaml" \
 extract_toml "${work_dir}/app-listener.yaml" "${work_dir}/app-listener.toml"
 preflight "${work_dir}/app-listener.toml"
 
-# Exercise all serializer shapes through a raw driver table and prove that
-# literal strings, TOML escaping, and null omission survive parsing.
+# Exercise serializer shapes through a raw driver table and verify the legacy
+# sandbox update setting still renders and passes gateway preflight.
 render "${work_dir}/shapes.yaml" --values "${fixture}"
 extract_toml "${work_dir}/shapes.yaml" "${work_dir}/shapes.toml"
 preflight "${work_dir}/shapes.toml"
+grep -Fx 'enable_sandbox_updates = false' "${work_dir}/shapes.toml" >/dev/null
 grep -F 'rendered_name = "{{ .Release.Namespace }}/{{ .Release.Name }}"' "${work_dir}/shapes.toml" >/dev/null
 grep -F 'empty_value = ""' "${work_dir}/shapes.toml" >/dev/null
 if grep -Fq 'omitted_value' "${work_dir}/shapes.toml"; then

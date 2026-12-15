@@ -16,7 +16,9 @@ use openshell_sandbox_backend::test_support as rpc_test;
 
 use crate::identity::{BinaryIdentityCache, SuppliedIdentityError};
 use crate::l7::correlation::{HttpOutcome, RequestStage};
+use crate::l7::credential_preparation::{CredentialPreparation, CredentialStage};
 use crate::l7::tls::ProxyTlsState;
+use crate::metrics::{self, Outcome, Route, Timer};
 #[cfg(any(test, feature = "test-support"))]
 use crate::policy_dns::ResolvedEndpointStore;
 #[cfg(any(test, feature = "test-support"))]
@@ -43,7 +45,7 @@ use openshell_core::net::{
 };
 use openshell_core::policy::ProxyPolicy;
 use openshell_core::provider_credentials::ProviderCredentialState;
-use openshell_core::secrets::{self, SecretResolver, rewrite_header_line_checked};
+use openshell_core::secrets::{self, SecretResolver};
 #[cfg(any(test, feature = "test-support"))]
 use openshell_isolation_interface::contract::ExecutableIdentity as ContractExecutableIdentity;
 use openshell_isolation_interface::contract::{
@@ -142,8 +144,8 @@ use self::destination::{
     build_validation_plan, validate_destination,
 };
 use self::egress::{
-    EgressDecision, EgressIntent, EndpointDecision, IdentityUnavailableReason, L7ConfigSnapshot,
-    L7RouteSnapshot, ProcessIdentityEvidence,
+    DecisionProvenance, EgressDecision, EgressIntent, EndpointDecision, IdentityUnavailableReason,
+    L7ConfigSnapshot, L7RouteSnapshot, ProcessIdentityEvidence,
 };
 
 const MAX_HEADER_BYTES: usize = 8192;
@@ -754,6 +756,7 @@ async fn preauthorize_transparent_open(
                 &binary_identity,
                 "sandbox-local policy API requires port 80 and an active context",
                 "transparent_tcp_policy_local_invalid_destination",
+                None,
             );
             let _ = completion.send(TcpOpenDecision::Denied(TcpOpenDenial::InvalidDestination));
             return None;
@@ -778,6 +781,7 @@ async fn preauthorize_transparent_open(
                 &binary_identity,
                 "sandbox-local policy API requires a verified workload identity",
                 "transparent_tcp_policy_local_identity_unavailable",
+                None,
             );
             let _ = completion.send(TcpOpenDecision::Denied(denial));
             return None;
@@ -807,6 +811,7 @@ async fn preauthorize_transparent_open(
                     &binary_identity,
                     &error.to_string(),
                     "transparent_tcp_mapping_denied",
+                    None,
                 );
                 let _ = completion.send(TcpOpenDecision::Denied(TcpOpenDenial::InvalidDestination));
                 return None;
@@ -845,6 +850,7 @@ async fn preauthorize_transparent_open(
             &binary_identity,
             reason,
             status_detail,
+            Some(decision.provenance()),
         );
         if supplied_authorization.denial.is_none()
             && !is_always_blocked_ip(destination.ip())
@@ -873,6 +879,7 @@ async fn preauthorize_transparent_open(
             &binary_identity,
             &denial.reason,
             "transparent_tcp_destination_denied",
+            Some(decision.provenance()),
         );
         let _ = completion.send(TcpOpenDecision::Denied(TcpOpenDenial::InvalidDestination));
         return None;
@@ -914,6 +921,7 @@ async fn preauthorize_transparent_open(
                         &binary_identity,
                         &reason,
                         status_detail,
+                        Some(decision.provenance()),
                     );
                     let _ =
                         completion.send(TcpOpenDecision::Denied(TcpOpenDenial::InvalidDestination));
@@ -948,6 +956,7 @@ async fn preauthorize_transparent_open(
                 &binary_identity,
                 &denial.reason,
                 "transparent_tcp_destination_denied",
+                Some(decision.provenance()),
             );
             let _ = completion.send(TcpOpenDecision::Denied(TcpOpenDenial::InvalidDestination));
             return None;
@@ -1074,7 +1083,7 @@ pub(crate) fn connect_destination_outcome_for_test(
     input: &crate::policy_types::NetworkInput,
     addresses: &[IpAddr],
 ) -> String {
-    let Ok(authorization) = engine.authorize_egress(input) else {
+    let Ok(authorization) = metrics::authorize_egress(engine, input) else {
         return "deny".to_string();
     };
     if matches!(authorization.action, NetworkAction::Deny { .. }) {
@@ -1133,12 +1142,15 @@ pub(crate) fn connect_destination_outcome_for_test(
     .to_string()
 }
 
+/// `decided_by` names the engine and generation of the egress decision that
+/// denied the open, or is `None` when the open failed before policy evaluation.
 fn emit_staged_transparent_denial(
     destination: SocketAddr,
     mapped_host: Option<&str>,
     identity: &Result<ContractBinaryIdentity, ResolveError>,
     reason: &str,
     status_detail: &'static str,
+    decided_by: Option<DecisionProvenance>,
 ) {
     egress_emit!(build_staged_transparent_denial_event(
         destination,
@@ -1146,6 +1158,7 @@ fn emit_staged_transparent_denial(
         identity,
         reason,
         status_detail,
+        decided_by,
     ));
 }
 
@@ -1155,6 +1168,7 @@ fn build_staged_transparent_denial_event(
     identity: &Result<ContractBinaryIdentity, ResolveError>,
     reason: &str,
     status_detail: &'static str,
+    decided_by: Option<DecisionProvenance>,
 ) -> openshell_ocsf::OcsfEvent {
     let (binary, ancestors, cmdline, process) = identity.as_ref().map_or_else(
         |_| ("-".to_string(), "-".to_string(), "-".to_string(), None),
@@ -1178,7 +1192,7 @@ fn build_staged_transparent_denial_event(
         },
     );
     let pid = process.map_or_else(|| "-".to_string(), |process| process.pid.to_string());
-    NetworkActivityBuilder::new(openshell_ocsf::ctx::ctx())
+    let mut builder = NetworkActivityBuilder::new(openshell_ocsf::ctx::ctx())
         .activity(ActivityId::Open)
         .action(ActionId::Denied)
         .disposition(DispositionId::Blocked)
@@ -1187,7 +1201,11 @@ fn build_staged_transparent_denial_event(
         .dst_endpoint(transparent_destination_endpoint(destination, mapped_host))
         .actor_process(egress::actor_process(
             &binary, &pid, &ancestors, &cmdline, process,
-        ))
+        ));
+    if let Some(provenance) = decided_by {
+        builder = builder.firewall_rule_value(provenance.rule("-"));
+    }
+    builder
         .message(format!("Transparent TCP denied before relay: {reason}"))
         .status_detail(status_detail)
         .build()
@@ -1434,7 +1452,13 @@ async fn handle_transparent_tcp_connection(
         Ok(mapping) => mapping,
         Err(error) => {
             warn!(%original, %error, "Denied transparent connection mapping");
-            emit_transparent_mapping_denial(workload_addr, original, None, error.mapping_error());
+            emit_transparent_mapping_denial(
+                workload_addr,
+                original,
+                None,
+                error.mapping_error(),
+                None,
+            );
             emit_activity(&activity_tx, true, "transparent_tcp_mapping");
             return Ok(());
         }
@@ -1478,6 +1502,7 @@ async fn handle_transparent_tcp_connection(
             original,
             Some(&host),
             MappingLookupError::EndpointMismatch,
+            Some(decision.provenance()),
         );
         emit_activity(&activity_tx, true, "transparent_tcp_mapping");
         return Ok(());
@@ -1501,12 +1526,19 @@ async fn handle_transparent_tcp_connection(
                 original,
                 Some(&host),
                 MappingLookupError::InvalidMapping,
+                Some(decision.provenance()),
             );
             emit_activity(&activity_tx, true, "transparent_tcp_mapping");
             return Ok(());
         }
         Err(TransparentPinRefusal::Mapping(error)) => {
-            emit_transparent_mapping_denial(workload_addr, original, Some(&host), error);
+            emit_transparent_mapping_denial(
+                workload_addr,
+                original,
+                Some(&host),
+                error,
+                Some(decision.provenance()),
+            );
             emit_activity(&activity_tx, true, "transparent_tcp_mapping");
             return Ok(());
         }
@@ -1606,7 +1638,14 @@ async fn handle_transparent_tcp_connection(
         }
     ));
     emit_activity(&activity_tx, false, "transparent_tcp");
-    relay::relay_tcp(&mut client, &mut upstream, &generation_guard, &ctx).await
+    relay::relay_tcp(
+        &mut client,
+        &mut upstream,
+        &generation_guard,
+        &ctx,
+        decision.engine,
+    )
+    .await
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -1663,7 +1702,11 @@ fn build_transparent_tcp_allow_ocsf_event(
         ))
         .src_endpoint_addr(audit.workload.ip(), audit.workload.port())
         .actor_process(Process::from_bypass(audit.binary, audit.pid, ""))
-        .firewall_rule(audit.policy_name, audit.engine)
+        .firewall_rule_at_generation(
+            audit.policy_name,
+            audit.engine,
+            audit.authorization_policy_generation,
+        )
         .unmapped("matched_policy", audit.policy_name)
         .unmapped("normalized_domain", audit.normalized_domain)
         .unmapped("logical_destination", logical_destination)
@@ -1771,7 +1814,28 @@ fn emit_transparent_mapping_denial(
     original: SocketAddr,
     mapped_host: Option<&str>,
     error: MappingLookupError,
+    decided_by: Option<DecisionProvenance>,
 ) {
+    egress_emit!(build_transparent_mapping_denial_event(
+        workload,
+        original,
+        mapped_host,
+        error,
+        decided_by,
+    ));
+}
+
+/// `decided_by` names the engine and generation of the egress decision made
+/// before the mapping check, or is `None` when the open failed before policy
+/// evaluation.
+#[cfg(target_os = "linux")]
+fn build_transparent_mapping_denial_event(
+    workload: SocketAddr,
+    original: SocketAddr,
+    mapped_host: Option<&str>,
+    error: MappingLookupError,
+    decided_by: Option<DecisionProvenance>,
+) -> openshell_ocsf::OcsfEvent {
     let detail = match error {
         MappingLookupError::Missing => "transparent_tcp_mapping_missing",
         MappingLookupError::Expired => "transparent_tcp_mapping_expired",
@@ -1780,19 +1844,21 @@ fn emit_transparent_mapping_denial(
         | MappingLookupError::InvalidMapping
         | MappingLookupError::LockPoisoned => "transparent_tcp_destination_denied",
     };
-    egress_emit!(
-        NetworkActivityBuilder::new(openshell_ocsf::ctx::ctx())
-            .activity(ActivityId::Open)
-            .action(ActionId::Denied)
-            .disposition(DispositionId::Blocked)
-            .severity(SeverityId::Medium)
-            .status(StatusId::Failure)
-            .dst_endpoint(transparent_destination_endpoint(original, mapped_host))
-            .src_endpoint_addr(workload.ip(), workload.port())
-            .message(format!("Transparent TCP denied: {error}"))
-            .status_detail(detail)
-            .build()
-    );
+    let mut builder = NetworkActivityBuilder::new(openshell_ocsf::ctx::ctx())
+        .activity(ActivityId::Open)
+        .action(ActionId::Denied)
+        .disposition(DispositionId::Blocked)
+        .severity(SeverityId::Medium)
+        .status(StatusId::Failure)
+        .dst_endpoint(transparent_destination_endpoint(original, mapped_host))
+        .src_endpoint_addr(workload.ip(), workload.port());
+    if let Some(provenance) = decided_by {
+        builder = builder.firewall_rule_value(provenance.rule("-"));
+    }
+    builder
+        .message(format!("Transparent TCP denied: {error}"))
+        .status_detail(detail)
+        .build()
 }
 
 #[cfg(target_os = "linux")]
@@ -1824,7 +1890,7 @@ fn emit_transparent_policy_denial(
             .dst_endpoint(Endpoint::from_domain(host, port))
             .src_endpoint_addr(workload.ip(), workload.port())
             .actor_process(Process::from_bypass(&binary, &pid, "-"))
-            .firewall_rule("-", decision.engine)
+            .firewall_rule_value(decision.provenance().rule("-"))
             .message(format!("Transparent TCP denied {host}:{port}"))
             .status_detail(status_detail)
             .build()
@@ -2237,8 +2303,8 @@ fn build_connect_allow_ocsf_event(
     port: u16,
     actor: &Process,
     policy: &str,
+    provenance: DecisionProvenance,
     l7_inspection: bool,
-    engine: &str,
 ) -> openshell_ocsf::OcsfEvent {
     let connect_msg = if l7_inspection {
         "CONNECT_L7"
@@ -2254,7 +2320,7 @@ fn build_connect_allow_ocsf_event(
         .dst_endpoint(Endpoint::from_domain(host, port))
         .src_endpoint_addr(peer_addr.ip(), peer_addr.port())
         .actor_process(actor.clone())
-        .firewall_rule(policy, engine)
+        .firewall_rule_value(provenance.rule(policy))
         .message(format!("{connect_msg} allowed {host}:{port}"))
         .build()
 }
@@ -2268,7 +2334,7 @@ fn build_forward_allow_ocsf_event(
     path: &str,
     actor: &Process,
     policy: &str,
-    engine: &str,
+    provenance: DecisionProvenance,
 ) -> openshell_ocsf::OcsfEvent {
     HttpActivityBuilder::new(openshell_ocsf::ctx::ctx())
         .activity(ActivityId::for_http_method(method))
@@ -2283,7 +2349,7 @@ fn build_forward_allow_ocsf_event(
         .dst_endpoint(Endpoint::from_domain(host, port))
         .src_endpoint(Endpoint::from_ip(peer_addr.ip(), peer_addr.port()))
         .actor_process(actor.clone())
-        .firewall_rule(policy, engine)
+        .firewall_rule_value(provenance.rule(policy))
         .message(format!("FORWARD allowed {method} {host}:{port}{path}"))
         .build()
 }
@@ -2446,7 +2512,7 @@ fn build_forward_policy_deny_ocsf_event(
     path: &str,
     actor: &Process,
     reason: &str,
-    engine: &str,
+    provenance: DecisionProvenance,
 ) -> openshell_ocsf::OcsfEvent {
     HttpActivityBuilder::new(openshell_ocsf::ctx::ctx())
         .activity(ActivityId::Other)
@@ -2461,7 +2527,7 @@ fn build_forward_policy_deny_ocsf_event(
         .dst_endpoint(Endpoint::from_domain(host, port))
         .src_endpoint(Endpoint::from_ip(peer_addr.ip(), peer_addr.port()))
         .actor_process(actor.clone())
-        .firewall_rule("-", engine)
+        .firewall_rule_value(provenance.rule("-"))
         .message(format!("FORWARD denied {method} {host}:{port}{path}"))
         .status_detail(reason)
         .build()
@@ -2519,6 +2585,7 @@ fn build_connect_destination_deny_ocsf_event(
     host: &str,
     port: u16,
     actor: &Process,
+    policy_generation: u64,
 ) -> openshell_ocsf::OcsfEvent {
     let detail = destination_denial_detail(denial.kind);
     let message = if denial.kind == DestinationDenialKind::InternalAddress {
@@ -2536,7 +2603,7 @@ fn build_connect_destination_deny_ocsf_event(
         .dst_endpoint(Endpoint::from_domain(host, port))
         .src_endpoint_addr(peer_addr.ip(), peer_addr.port())
         .actor_process(actor.clone())
-        .firewall_rule("-", "ssrf")
+        .firewall_rule_at_generation("-", "ssrf", policy_generation)
         .message(message)
         .status_detail(&denial.reason)
         .build()
@@ -2552,6 +2619,7 @@ fn build_forward_destination_deny_ocsf_event(
     path: &str,
     actor: &Process,
     policy: &str,
+    policy_generation: u64,
 ) -> openshell_ocsf::OcsfEvent {
     let detail = destination_denial_detail(denial.kind);
     let log_detail = if denial.kind == DestinationDenialKind::InternalAddress {
@@ -2573,7 +2641,7 @@ fn build_forward_destination_deny_ocsf_event(
         .dst_endpoint(Endpoint::from_domain(host, port))
         .src_endpoint(Endpoint::from_ip(peer_addr.ip(), peer_addr.port()))
         .actor_process(actor.clone())
-        .firewall_rule(policy, "ssrf")
+        .firewall_rule_at_generation(policy, "ssrf", policy_generation)
         .message(format!("FORWARD blocked: {log_detail} for {host}:{port}"))
         .status_detail(&denial.reason)
         .build()
@@ -2597,7 +2665,12 @@ where
 {
     let detail = destination_denial_detail(denial.kind);
     egress_emit!(build_connect_destination_deny_ocsf_event(
-        denial, peer_addr, host, port, actor,
+        denial,
+        peer_addr,
+        host,
+        port,
+        actor,
+        decision.policy_generation,
     ));
 
     emit_denial(
@@ -2649,10 +2722,18 @@ where
 {
     let detail = destination_denial_detail(denial.kind);
     let event = build_forward_destination_deny_ocsf_event(
-        denial, peer_addr, method, host, port, path, actor, policy,
+        denial,
+        peer_addr,
+        method,
+        host,
+        port,
+        path,
+        actor,
+        policy,
+        decision.policy_generation,
     );
     if let Some(correlation) = correlation {
-        correlation.record_rejection(403, HttpOutcome::Denied, None);
+        correlation.reject_inspection(403, HttpOutcome::Denied, None);
         correlation.emit(event);
     } else {
         crate::telemetry::emit_decision([event], Some(connect_span));
@@ -3100,7 +3181,7 @@ async fn handle_mediated_connection(
             .dst_endpoint(Endpoint::from_domain(&host_lc, port))
             .src_endpoint_addr(workload_addr.ip(), workload_addr.port())
             .actor_process(actor.clone())
-            .firewall_rule("-", decision.engine)
+            .firewall_rule_value(decision.provenance().rule("-"))
             .message(format!("CONNECT denied {host_lc}:{port}"))
             .status_detail(&deny_reason)
             .build();
@@ -3135,8 +3216,15 @@ async fn handle_mediated_connection(
     let connect_generation_guard = match connect_pin {
         Ok(guard) => guard,
         Err(error) => {
-            reject_stale_connect_policy(&mut client, &host_lc, port, activity_tx.as_ref(), error)
-                .await?;
+            reject_stale_connect_policy(
+                &mut client,
+                &host_lc,
+                port,
+                activity_tx.as_ref(),
+                decision.provenance(),
+                error,
+            )
+            .await?;
             return Ok(());
         }
     };
@@ -3344,8 +3432,15 @@ async fn handle_mediated_connection(
         decision.policy_generation,
         &connect_generation_guard,
     ) {
-        reject_stale_connect_policy(&mut client, &host_lc, port, activity_tx.as_ref(), error)
-            .await?;
+        reject_stale_connect_policy(
+            &mut client,
+            &host_lc,
+            port,
+            activity_tx.as_ref(),
+            decision.provenance(),
+            error,
+        )
+        .await?;
         return Ok(());
     }
 
@@ -3404,6 +3499,7 @@ async fn handle_mediated_connection(
             &host_lc,
             port,
             activity_tx.as_ref(),
+            decision.provenance(),
             miette::miette!(
                 "policy changed while CONNECT was dialing upstream \
                  [captured_generation:{} current_generation:{}]",
@@ -3425,8 +3521,15 @@ async fn handle_mediated_connection(
         }
     };
     if let Err(error) = connect_generation_guard.ensure_current() {
-        reject_stale_connect_policy(&mut client, &host_lc, port, activity_tx.as_ref(), error)
-            .await?;
+        reject_stale_connect_policy(
+            &mut client,
+            &host_lc,
+            port,
+            activity_tx.as_ref(),
+            decision.provenance(),
+            error,
+        )
+        .await?;
         return Ok(());
     }
 
@@ -3445,8 +3548,8 @@ async fn handle_mediated_connection(
         port,
         &actor,
         policy_str,
+        decision.provenance(),
         should_inspect_l7,
-        decision.engine,
     ));
     emit_connect_activity_if_l4_only(&activity_tx, l7_route);
 
@@ -3464,7 +3567,14 @@ async fn handle_mediated_connection(
         else {
             return Ok(());
         };
-        relay::relay_tcp(&mut client, &mut upstream, &generation_guard, &ctx).await?;
+        relay::relay_tcp(
+            &mut client,
+            &mut upstream,
+            &generation_guard,
+            &ctx,
+            decision.engine,
+        )
+        .await?;
         return Ok(());
     }
 
@@ -3675,7 +3785,14 @@ async fn handle_mediated_connection(
         else {
             return Ok(());
         };
-        relay::relay_tcp(&mut client, &mut upstream, &generation_guard, &ctx).await?;
+        relay::relay_tcp(
+            &mut client,
+            &mut upstream,
+            &generation_guard,
+            &ctx,
+            decision.engine,
+        )
+        .await?;
     }
 
     Ok(())
@@ -3995,7 +4112,7 @@ fn authorize_egress_intent_inner(
         cmdline_paths: cmdline_paths.clone(),
     };
 
-    match engine.authorize_egress(&input) {
+    match metrics::authorize_egress(engine, &input) {
         Ok(authorization) => EgressDecision {
             intent: intent.clone(),
             action: authorization.action.clone(),
@@ -4043,7 +4160,7 @@ fn evaluate_endpoint_only_opa_inner(engine: &PolicyEngine, intent: EgressIntent)
         cmdline_paths: vec![],
     };
 
-    match engine.authorize_egress(&input) {
+    match metrics::authorize_egress(engine, &input) {
         Ok(authorization) => EgressDecision {
             intent,
             action: authorization.action.clone(),
@@ -4189,7 +4306,7 @@ fn authorize_supplied_identity_with_denial_inner(
         ancestors: ancestor_paths.clone(),
         cmdline_paths: identity.cmdline_paths.clone(),
     };
-    let decision = match engine.authorize_egress(&input) {
+    let decision = match metrics::authorize_egress(engine, &input) {
         Ok(authorization) => EgressDecision {
             intent,
             action: authorization.action.clone(),
@@ -4245,19 +4362,39 @@ fn authorize_egress_intent_inner(
     }
 }
 
-fn emit_l7_tunnel_close_after_policy_change(host: &str, port: u16, error: miette::Report) {
-    let event = NetworkActivityBuilder::new(openshell_ocsf::ctx::ctx())
+/// `provenance` carries the last generation that authorized the connection.
+/// The L7 relay's stale-tunnel close event and the established relay's close
+/// event record the same value: an unrelated reload that re-validated the
+/// connection moves it forward.
+fn emit_l7_tunnel_close_after_policy_change(
+    host: &str,
+    port: u16,
+    provenance: DecisionProvenance,
+    error: miette::Report,
+) {
+    egress_emit!(build_l7_tunnel_close_after_policy_change_event(
+        host, port, provenance, &error,
+    ));
+}
+
+fn build_l7_tunnel_close_after_policy_change_event(
+    host: &str,
+    port: u16,
+    provenance: DecisionProvenance,
+    error: &miette::Report,
+) -> openshell_ocsf::OcsfEvent {
+    NetworkActivityBuilder::new(openshell_ocsf::ctx::ctx())
         .activity(ActivityId::Open)
         .action(ActionId::Denied)
         .disposition(DispositionId::Blocked)
         .severity(SeverityId::Medium)
         .status(StatusId::Failure)
         .dst_endpoint(Endpoint::from_domain(host, port))
+        .firewall_rule_value(provenance.rule("-"))
         .message(format!(
             "L7 tunnel closed before inspection because policy changed: {error}"
         ))
-        .build();
-    egress_emit!(event);
+        .build()
 }
 
 async fn reject_stale_connect_policy<C>(
@@ -4265,6 +4402,7 @@ async fn reject_stale_connect_policy<C>(
     host: &str,
     port: u16,
     activity_tx: Option<&ActivitySender>,
+    provenance: DecisionProvenance,
     error: miette::Report,
 ) -> Result<()>
 where
@@ -4276,7 +4414,7 @@ where
         error = %error,
         "CONNECT rejected because policy changed after L4 authorization"
     );
-    emit_l7_tunnel_close_after_policy_change(host, port, error);
+    emit_l7_tunnel_close_after_policy_change(host, port, provenance, error);
     emit_activity_simple(activity_tx, true, "policy_stale");
     respond(
         client,
@@ -4913,30 +5051,32 @@ async fn dial_upstream(
     if let Some(cfg) = upstream_proxy.as_ref() {
         return match cfg.decision(host_lc, port, addrs) {
             upstream_proxy::ProxyDecision::Proxy(endpoint) => {
-                if cfg.connect_by_hostname() {
-                    upstream_proxy::connect_via(
-                        endpoint,
-                        raw_host_lc,
-                        port,
-                        upstream_proxy::ConnectTarget::Hostname,
-                    )
-                    .await
-                } else {
-                    // Try every validated address in order, matching the
-                    // fallback the direct path's `TcpStream::connect` does.
-                    upstream_proxy::connect_via_validated(endpoint, host_lc, port, addrs).await
-                }
+                metrics::connect(Route::Proxy, async {
+                    if cfg.connect_by_hostname() {
+                        upstream_proxy::connect_via(
+                            endpoint,
+                            raw_host_lc,
+                            port,
+                            upstream_proxy::ConnectTarget::Hostname,
+                        )
+                        .await
+                    } else {
+                        // Try every validated address in order, as on the direct path.
+                        upstream_proxy::connect_via_validated(endpoint, host_lc, port, addrs).await
+                    }
+                })
+                .await
             }
-            upstream_proxy::ProxyDecision::Direct(direct_addrs) => {
-                Ok(upstream_proxy::PrefixedStream::without_prefix(
-                    connect_tcp_nodelay_best_effort(&direct_addrs[..]).await?,
-                ))
-            }
+            upstream_proxy::ProxyDecision::Direct(direct_addrs) => dial_direct(&direct_addrs).await,
         };
     }
-    Ok(upstream_proxy::PrefixedStream::without_prefix(
-        connect_tcp_nodelay_best_effort(addrs).await?,
-    ))
+    dial_direct(addrs).await
+}
+
+async fn dial_direct(addrs: &[SocketAddr]) -> std::io::Result<upstream_proxy::PrefixedStream> {
+    metrics::connect(Route::Direct, connect_tcp_nodelay_best_effort(addrs))
+        .await
+        .map(upstream_proxy::PrefixedStream::without_prefix)
 }
 
 /// Dial a policy-DNS-correlated transparent TCP destination.
@@ -4955,18 +5095,16 @@ async fn dial_transparent_upstream(
     if let Some(cfg) = upstream_proxy.as_ref() {
         return match cfg.decision(host_lc, port, addrs) {
             upstream_proxy::ProxyDecision::Proxy(endpoint) => {
-                upstream_proxy::connect_via_validated(endpoint, host_lc, port, addrs).await
+                metrics::connect(
+                    Route::Proxy,
+                    upstream_proxy::connect_via_validated(endpoint, host_lc, port, addrs),
+                )
+                .await
             }
-            upstream_proxy::ProxyDecision::Direct(direct_addrs) => {
-                Ok(upstream_proxy::PrefixedStream::without_prefix(
-                    connect_tcp_nodelay_best_effort(&direct_addrs[..]).await?,
-                ))
-            }
+            upstream_proxy::ProxyDecision::Direct(direct_addrs) => dial_direct(&direct_addrs).await,
         };
     }
-    Ok(upstream_proxy::PrefixedStream::without_prefix(
-        connect_tcp_nodelay_best_effort(addrs).await?,
-    ))
+    dial_direct(addrs).await
 }
 
 /// Resolve a host:port using the supervisor resolver, then reject if any
@@ -5057,16 +5195,7 @@ fn parse_allowed_ips(raw: &[String]) -> std::result::Result<Vec<ipnet::IpNet>, S
     let mut errors = Vec::new();
 
     for entry in raw {
-        // Try as CIDR first, then as bare IP (convert to /32 or /128)
-        let parsed = entry.parse::<ipnet::IpNet>().or_else(|_| {
-            entry
-                .parse::<IpAddr>()
-                .map(|ip| match ip {
-                    IpAddr::V4(v4) => ipnet::IpNet::V4(ipnet::Ipv4Net::from(v4)),
-                    IpAddr::V6(v6) => ipnet::IpNet::V6(ipnet::Ipv6Net::from(v6)),
-                })
-                .map_err(|_| ())
-        });
+        let parsed = openshell_core::net::parse_ip_net(entry);
 
         match parsed {
             Ok(n) => {
@@ -5100,7 +5229,7 @@ fn parse_allowed_ips(raw: &[String]) -> std::result::Result<Vec<ipnet::IpNet>, S
                 }
                 nets.push(n);
             }
-            Err(()) => errors.push(format!("invalid CIDR/IP in allowed_ips: {entry}")),
+            Err(_) => errors.push(format!("invalid CIDR/IP in allowed_ips: {entry}")),
         }
     }
 
@@ -5313,8 +5442,8 @@ fn prepare_forward_target(
         .as_deref()
         .filter(|query| !query.is_empty())
         .map_or_else(
-            || canonical.path.clone(),
-            |query| format!("{}?{query}", canonical.path),
+            || canonical.wire_path.clone(),
+            |query| format!("{}?{query}", canonical.wire_path),
         );
     Ok(PreparedForwardTarget {
         canonical_path: canonical.path,
@@ -5392,6 +5521,7 @@ fn canonicalize_forward_host_header(raw: &[u8], authority: &str) -> Result<Vec<u
 /// strips proxy hop-by-hop headers, injects `Connection: close` and `Via`.
 ///
 /// Returns the rewritten request bytes (headers + any overflow body bytes).
+#[cfg(test)]
 fn rewrite_forward_request(
     raw: &[u8],
     used: usize,
@@ -5399,13 +5529,31 @@ fn rewrite_forward_request(
     canonical_authority: &str,
     secret_resolver: Option<&SecretResolver>,
 ) -> Result<Vec<u8>, secrets::UnresolvedPlaceholderError> {
+    rewrite_forward_request_reported(raw, used, path, canonical_authority, secret_resolver)
+        .map(|(rewritten, _)| rewritten)
+}
+
+/// [`rewrite_forward_request`], also reporting the credential placements it
+/// substituted.
+fn rewrite_forward_request_reported(
+    raw: &[u8],
+    used: usize,
+    path: &str,
+    canonical_authority: &str,
+    secret_resolver: Option<&SecretResolver>,
+) -> Result<(Vec<u8>, secrets::CredentialSubstitutions), secrets::UnresolvedPlaceholderError> {
     let header_end = raw[..used]
         .windows(4)
         .position(|w| w == b"\r\n\r\n")
         .map_or(used, |p| p + 4);
     let websocket_upgrade = crate::l7::rest::request_is_websocket_upgrade(&raw[..header_end]);
+    let mut substitutions = secrets::CredentialSubstitutions::default();
     let upstream_path = match secret_resolver {
-        Some(resolver) => secrets::rewrite_target_for_eval(path, resolver)?.resolved,
+        Some(resolver) => {
+            let target = secrets::rewrite_target_for_eval(path, resolver)?;
+            substitutions.merge(target.substitutions);
+            target.resolved
+        }
         None => path.to_string(),
     };
 
@@ -5475,7 +5623,12 @@ fn rewrite_forward_request(
         }
 
         let rewritten_line = match secret_resolver {
-            Some(resolver) => rewrite_header_line_checked(line, resolver)?,
+            Some(resolver) => {
+                let (rewritten, line_substitutions) =
+                    secrets::rewrite_header_line_reported(line, resolver)?;
+                substitutions.merge(line_substitutions);
+                rewritten
+            }
             None => line.to_string(),
         };
 
@@ -5526,7 +5679,7 @@ fn rewrite_forward_request(
         return Err(secrets::UnresolvedPlaceholderError::unavailable("header"));
     }
 
-    Ok(output)
+    Ok((output, substitutions))
 }
 
 fn initial_forward_body_prefix_len(header_str: &str, overflow: &[u8]) -> usize {
@@ -5582,7 +5735,9 @@ fn complete_chunked_body_prefix_len(bytes: &[u8]) -> Option<usize> {
 }
 
 struct ForwardRelayOptions<'a> {
+    propagation: crate::l7::UpstreamPropagation,
     body_classifier: Option<&'a secrets::body::BodyCredentialClassifier>,
+    graphql_post_policy: Option<&'a str>,
     generation_guard: &'a PolicyGenerationGuard,
     credential_generation: Option<crate::l7::rest::CredentialGenerationGuard<'a>>,
     websocket_extensions: crate::l7::rest::WebSocketExtensionMode,
@@ -5646,12 +5801,14 @@ where
             request_id: None,
             resolver: options.secret_resolver,
             body_classifier: options.body_classifier,
+            graphql_post_policy: options.graphql_post_policy,
             mcp_request_validation: None,
             credential_generation: options.credential_generation,
             generation_guard: Some(options.generation_guard),
             websocket_extensions: options.websocket_extensions,
             request_body_credential_rewrite: options.request_body_credential_rewrite,
             deny_uninspected_credentials: options.deny_uninspected_credentials,
+            propagation: options.propagation,
             identity_response_coding: false,
             credential_signing: options.credential_signing,
             signing_service: options.signing_service,
@@ -5669,6 +5826,7 @@ where
 #[allow(clippy::too_many_arguments)]
 async fn inject_token_grant_for_forward_request(
     method: &str,
+    policy_path: &str,
     upstream_target: &str,
     forward_request_bytes: Vec<u8>,
     l7_ctx: &mut crate::l7::relay::L7EvalContext,
@@ -5677,18 +5835,17 @@ async fn inject_token_grant_for_forward_request(
     observation_context: Option<&EndpointObservationContext>,
     correlation: Option<&crate::l7::correlation::RequestCorrelation>,
 ) -> Result<Vec<u8>> {
-    let (path, _) = crate::l7::rest::parse_target_query(upstream_target)?;
     let request = if correlation.is_some() {
         crate::l7::rest::request_from_buffered_http(
             method,
-            path,
+            policy_path,
             upstream_target,
             forward_request_bytes,
         )?
     } else {
         crate::l7::rest::request_from_buffered_http_unprotected(
             method,
-            path,
+            policy_path,
             upstream_target,
             forward_request_bytes,
         )?
@@ -5973,7 +6130,7 @@ async fn handle_forward_proxy_inner(
                     &telemetry_path,
                     &actor,
                     reason,
-                    decision.engine,
+                    decision.provenance(),
                 )],
                 Some(&connect_span),
             );
@@ -6031,7 +6188,7 @@ async fn handle_forward_proxy_inner(
                 error = %e,
                 "Forward proxy rejected request because policy generation changed after L4 decision"
             );
-            emit_l7_tunnel_close_after_policy_change(&host_lc, port, e);
+            emit_l7_tunnel_close_after_policy_change(&host_lc, port, decision.provenance(), e);
             emit_activity_simple(activity_tx, true, "policy_stale");
             respond(
                 client,
@@ -6065,6 +6222,7 @@ async fn handle_forward_proxy_inner(
     let mut forward_upgrade_query_params = std::collections::HashMap::new();
     let mut forward_websocket_request =
         crate::l7::rest::request_is_websocket_upgrade(&forward_request_bytes);
+    let mut propagation = crate::l7::UpstreamPropagation::default();
     let mut request_body_credential_rewrite = false;
     let mut deny_uninspected_credentials = false;
     let mut l7_activity_pending = false;
@@ -6181,6 +6339,7 @@ async fn handle_forward_proxy_inner(
             emit_l7_tunnel_close_after_policy_change(
                 &host_lc,
                 port,
+                decision.provenance(),
                 miette::miette!(
                     "policy changed before forward L7 evaluation [expected_generation:{} current_generation:{}]",
                     forward_generation_guard.captured_generation(),
@@ -6188,19 +6347,12 @@ async fn handle_forward_proxy_inner(
                 ),
             );
             emit_activity_simple(activity_tx, true, "policy_stale");
-            correlation.record_rejection(403, HttpOutcome::Denied, None);
-            respond(
+            return reject_forward_policy_reload(
                 client,
-                &build_json_error_response_with_request_id(
-                    403,
-                    "Forbidden",
-                    "policy_denied",
-                    &format!("{method} {host_lc}:{port}{telemetry_path} not permitted by policy"),
-                    receipt_id,
-                ),
+                request_correlation,
+                &format!("{method} {host_lc}:{port}{telemetry_path} not permitted by policy"),
             )
-            .await?;
-            return Ok(());
+            .await;
         }
         let tunnel_pin = relay::pin_l7_evaluator(
             &network_engine,
@@ -6219,28 +6371,19 @@ async fn handle_forward_proxy_inner(
                     error = %e,
                     "Forward proxy rejected request because L7 tunnel engine could not be cloned"
                 );
-                emit_l7_tunnel_close_after_policy_change(&host_lc, port, e);
+                emit_l7_tunnel_close_after_policy_change(&host_lc, port, decision.provenance(), e);
                 emit_activity_simple(activity_tx, true, "policy_stale");
-                correlation.record_rejection(403, HttpOutcome::Denied, None);
-                respond(
+                return reject_forward_policy_reload(
                     client,
-                    &build_json_error_response_with_request_id(
-                        403,
-                        "Forbidden",
-                        "policy_denied",
-                        &format!(
-                            "{method} {host_lc}:{port}{telemetry_path} not permitted by policy"
-                        ),
-                        receipt_id,
-                    ),
+                    request_correlation,
+                    &format!("{method} {host_lc}:{port}{telemetry_path} not permitted by policy"),
                 )
-                .await?;
-                return Ok(());
+                .await;
             }
         };
 
         let Ok(redacted_path) = secrets::redact_target_for_policy(&path) else {
-            correlation.record_rejection(
+            correlation.reject_inspection(
                 400,
                 HttpOutcome::PlatformError,
                 Some("invalid_credential_placeholder"),
@@ -6259,7 +6402,7 @@ async fn handle_forward_proxy_inner(
             return Ok(());
         };
         let Some(l7_config) = select_l7_config_for_path(&route.configs, &redacted_path) else {
-            correlation.record_rejection(403, HttpOutcome::Denied, None);
+            correlation.reject_inspection(403, HttpOutcome::Denied, None);
             emit_activity_simple(activity_tx, true, "l7_policy");
             respond(
                 client,
@@ -6283,6 +6426,7 @@ async fn handle_forward_proxy_inner(
             None,
             Some(&forward_generation_guard),
         );
+        correlation.inspection(|timer| timer.select_inspector(l7_config.config.protocol));
         // `canonicalize_options` was built before the matching config was
         // known, so `allow_encoded_slash` was taken permissively across every
         // config on this route. Re-check it against the config that actually
@@ -6293,7 +6437,7 @@ async fn handle_forward_proxy_inner(
         if !l7_config.config.allow_encoded_slash
             && crate::l7::path::canonical_path_has_encoded_slash(&path)
         {
-            correlation.record_rejection(400, HttpOutcome::Denied, None);
+            correlation.reject_inspection(400, HttpOutcome::Denied, None);
             correlation.emit(build_forward_l7_parse_rejection_ocsf_event(
                 workload_addr,
                 method,
@@ -6324,7 +6468,7 @@ async fn handle_forward_proxy_inner(
             &forward_request_bytes,
             l7_config.config.protocol,
         ) {
-            correlation.record_rejection(403, HttpOutcome::Denied, None);
+            correlation.reject_inspection(403, HttpOutcome::Denied, None);
             if let Some(observer) = endpoint_observer.as_ref() {
                 observer.observe(EndpointResult::PolicyDenied);
             }
@@ -6376,6 +6520,7 @@ async fn handle_forward_proxy_inner(
         forward_websocket_request =
             crate::l7::rest::request_is_websocket_upgrade(&forward_request_bytes);
         websocket_extensions = crate::l7::relay::websocket_extension_mode(&l7_config.config, false);
+        propagation = l7_config.config.propagation;
         request_body_credential_rewrite = l7_config.config.protocol == crate::l7::L7Protocol::Rest
             && l7_config.config.request_body_credential_rewrite;
         deny_uninspected_credentials = l7_config
@@ -6408,7 +6553,7 @@ async fn handle_forward_proxy_inner(
             {
                 Ok(info) => info,
                 Err(e) => {
-                    correlation.record_rejection(400, HttpOutcome::Denied, None);
+                    correlation.reject_inspection(400, HttpOutcome::Denied, None);
                     let event = build_forward_rejection_event(
                         &host_lc,
                         port,
@@ -6450,44 +6595,38 @@ async fn handle_forward_proxy_inner(
                 raw_header: forward_request_bytes,
                 body_length,
             };
-            let info = if crate::l7::jsonrpc::jsonrpc_receive_stream_request(&jsonrpc_request) {
-                crate::l7::jsonrpc::JsonRpcRequestInfo::receive_stream()
-            } else {
-                let body = match crate::l7::http::read_body_for_inspection(
-                    client,
-                    &mut jsonrpc_request,
-                    l7_config.config.json_rpc_max_body_bytes,
-                )
-                .await
-                {
-                    Ok(body) => body,
-                    Err(e) => {
-                        correlation.record_rejection(400, HttpOutcome::Denied, None);
-                        let event = build_forward_rejection_event(
-                            &host_lc,
-                            port,
-                            format!("FORWARD_JSONRPC_L7 request rejected: {e}"),
-                        );
-                        correlation.emit(event);
-                        emit_activity_simple(activity_tx, true, "l7_parse_rejection");
-                        respond(
-                            client,
-                            &build_json_error_response_with_request_id(
-                                400,
-                                "Bad Request",
-                                "invalid_jsonrpc_request",
-                                &format!("JSON-RPC request rejected before policy evaluation: {e}"),
-                                receipt_id,
-                            ),
-                        )
-                        .await?;
-                        return Ok(());
-                    }
-                };
-                crate::l7::jsonrpc::parse_jsonrpc_body_with_options(
-                    &body,
-                    crate::l7::jsonrpc::JsonRpcInspectionOptions::for_config(&l7_config.config),
-                )
+            let info = match crate::l7::jsonrpc::inspect_jsonrpc_request(
+                client,
+                &mut jsonrpc_request,
+                l7_config.config.json_rpc_max_body_bytes,
+                crate::l7::jsonrpc::JsonRpcInspectionOptions::for_config(&l7_config.config),
+                |update| correlation.inspection(update),
+            )
+            .await
+            {
+                Ok(info) => info,
+                Err(e) => {
+                    correlation.reject_inspection(400, HttpOutcome::Denied, None);
+                    let event = build_forward_rejection_event(
+                        &host_lc,
+                        port,
+                        format!("FORWARD_JSONRPC_L7 request rejected: {e}"),
+                    );
+                    correlation.emit(event);
+                    emit_activity_simple(activity_tx, true, "l7_parse_rejection");
+                    respond(
+                        client,
+                        &build_json_error_response_with_request_id(
+                            400,
+                            "Bad Request",
+                            "invalid_jsonrpc_request",
+                            &format!("JSON-RPC request rejected before policy evaluation: {e}"),
+                            receipt_id,
+                        ),
+                    )
+                    .await?;
+                    return Ok(());
+                }
             };
             // Policy evaluation must use the selected revision's inspection,
             // including method classification, just as the CONNECT relays do.
@@ -6522,7 +6661,7 @@ async fn handle_forward_proxy_inner(
             crate::l7::relay::l7_request_hard_deny_reason(l7_config.config.protocol, &request_info);
         let force_deny = hard_deny_reason.is_some();
         let mut evaluation_error = None;
-        let (allowed, reason) = hard_deny_reason.map_or_else(
+        let l7_decision = hard_deny_reason.map_or_else(
             || {
                 let evaluation = correlation.run_stage_sync(
                     RequestStage::PolicyEvaluate,
@@ -6543,11 +6682,16 @@ async fn handle_forward_proxy_inner(
                         l7_config.config.enforcement,
                         &e.to_string(),
                     ));
-                    (false, format!("L7 evaluation error: {e}"))
+                    crate::l7::L7Decision::deny(format!("L7 evaluation error: {e}"), Vec::new())
                 })
             },
-            |reason| (false, reason),
+            |reason| crate::l7::L7Decision::deny(reason, Vec::new()),
         );
+        let crate::l7::L7Decision {
+            allowed,
+            ref reason,
+            ..
+        } = l7_decision;
 
         let decision_str = match (allowed, l7_config.config.enforcement) {
             (_, _) if force_deny => "deny",
@@ -6596,11 +6740,11 @@ async fn handle_forward_proxy_inner(
                         &endpoint,
                         jsonrpc_info,
                         tunnel_engine.captured_generation(),
-                        &reason,
+                        reason,
                     )
                 },
             );
-            let event = HttpActivityBuilder::new(openshell_ocsf::ctx::ctx())
+            let builder = HttpActivityBuilder::new(openshell_ocsf::ctx::ctx())
                 .activity(ActivityId::Other)
                 .action(action_id)
                 .disposition(disposition_id)
@@ -6612,9 +6756,14 @@ async fn handle_forward_proxy_inner(
                 .dst_endpoint(Endpoint::from_domain(&host_lc, port))
                 .src_endpoint(Endpoint::from_ip(workload_addr.ip(), workload_addr.port()))
                 .actor_process(actor.clone())
-                .firewall_rule(policy_str, engine_type)
-                .message(log_message)
-                .build();
+                .message(log_message);
+            let event = crate::l7::with_request_decision(
+                builder,
+                &l7_decision,
+                crate::l7::request_rule(&l7_decision, engine_type)
+                    .with_policy_generation(tunnel_engine.captured_generation()),
+            )
+            .build();
             emit_forward_l7_decision(event, evaluation_error, &connect_span, request_correlation);
         }
 
@@ -6622,6 +6771,7 @@ async fn handle_forward_proxy_inner(
             || (!allowed && l7_config.config.enforcement == crate::l7::EnforcementMode::Enforce);
 
         if effectively_denied {
+            correlation.finish_inspection(Outcome::Denied);
             correlation.record_outcome(HttpOutcome::Denied);
             correlation.record_response_status(403);
             emit_activity_simple(activity_tx, true, "l7_policy");
@@ -6631,7 +6781,7 @@ async fn handle_forward_proxy_inner(
                 port,
                 &binary_str,
                 &decision,
-                &reason,
+                reason,
                 "forward-l7-deny",
             );
             respond(
@@ -6697,6 +6847,7 @@ async fn handle_forward_proxy_inner(
     } else {
         egress::resolve_span(&connect_span)
     };
+    correlation.inspection(Timer::pause);
     let resolved = validate_destination(DestinationRequest {
         host: &raw_host,
         port,
@@ -6705,6 +6856,7 @@ async fn handle_forward_proxy_inner(
     })
     .instrument(resolve_span.clone())
     .await;
+    correlation.inspection(Timer::resume);
     if inspected {
         if resolved.is_err() {
             egress::mark_error(&resolve_span);
@@ -6749,21 +6901,14 @@ async fn handle_forward_proxy_inner(
             error = %e,
             "Forward proxy rejected request because policy changed before upstream connect"
         );
-        emit_l7_tunnel_close_after_policy_change(&host_lc, port, e);
+        emit_l7_tunnel_close_after_policy_change(&host_lc, port, decision.provenance(), e);
         emit_activity_simple(activity_tx, true, "policy_stale");
-        correlation.record_rejection(403, HttpOutcome::Denied, None);
-        respond(
+        return reject_forward_policy_reload(
             client,
-            &build_json_error_response_with_request_id(
-                403,
-                "Forbidden",
-                "policy_denied",
-                &format!("{method} {host_lc}:{port}{telemetry_path} not permitted by policy"),
-                receipt_id,
-            ),
+            request_correlation,
+            &format!("{method} {host_lc}:{port}{telemetry_path} not permitted by policy"),
         )
-        .await?;
-        return Ok(());
+        .await;
     }
 
     let middleware_path = path.split_once('?').map_or(path.as_str(), |(path, _)| path);
@@ -6772,23 +6917,17 @@ async fn handle_forward_proxy_inner(
         emit_l7_tunnel_close_after_policy_change(
             &host_lc,
             port,
+            decision.provenance(),
             miette::miette!(
                 "policy changed before forward middleware evaluation [expected_generation:{middleware_expected_generation} current_generation:{generation}]",
             ),
         );
-        correlation.record_rejection(403, HttpOutcome::Denied, None);
-        respond(
+        return reject_forward_policy_reload(
             client,
-            &build_json_error_response_with_request_id(
-                403,
-                "Forbidden",
-                "policy_denied",
-                &format!("{method} {host_lc}:{port}{telemetry_path} not permitted by policy"),
-                receipt_id,
-            ),
+            request_correlation,
+            &format!("{method} {host_lc}:{port}{telemetry_path} not permitted by policy"),
         )
-        .await?;
-        return Ok(());
+        .await;
     }
     let request_id = correlation.request_id().to_string();
     let websocket_chain = forward_websocket_request.then(|| chain.clone());
@@ -6836,7 +6975,7 @@ async fn handle_forward_proxy_inner(
             }
             crate::l7::middleware::MiddlewareApplyResult::RequestTimeout => {
                 emit_activity_simple(activity_tx, true, "middleware");
-                correlation.record_rejection(
+                correlation.reject_inspection(
                     408,
                     HttpOutcome::PlatformError,
                     Some("request_timeout"),
@@ -6852,17 +6991,13 @@ async fn handle_forward_proxy_inner(
                 crate::l7::middleware::close_after_early_response(client).await?;
                 return Ok(());
             }
-            crate::l7::middleware::MiddlewareApplyResult::Denied { denial, failure } => {
+            crate::l7::middleware::MiddlewareApplyResult::Denied {
+                denial,
+                failure,
+                failure_kind,
+            } => {
                 emit_activity_simple(activity_tx, true, "middleware");
-                correlation.record_rejection(
-                    403,
-                    if denial.is_some() {
-                        HttpOutcome::Denied
-                    } else {
-                        HttpOutcome::PlatformError
-                    },
-                    denial.is_none().then_some("request_middleware_failed"),
-                );
+                correlation.reject_request_middleware(denial.is_some(), failure_kind);
                 let response = denial.as_ref().map_or_else(
                     || {
                         build_middleware_failure_response(
@@ -6881,7 +7016,7 @@ async fn handle_forward_proxy_inner(
             }
             crate::l7::middleware::MiddlewareApplyResult::AdmissionExhausted => {
                 emit_activity_simple(activity_tx, true, "middleware");
-                correlation.record_rejection(
+                correlation.reject_inspection(
                     503,
                     HttpOutcome::PlatformError,
                     Some("middleware_admission_exhausted"),
@@ -6926,7 +7061,7 @@ async fn handle_forward_proxy_inner(
             Ok(preflight) => preflight,
             Err(error) => {
                 warn!(error = %error, "Plaintext WebSocket middleware preflight failed");
-                correlation.record_rejection(
+                correlation.reject_inspection(
                     502,
                     HttpOutcome::PlatformError,
                     Some("websocket_preflight_failed"),
@@ -6947,7 +7082,7 @@ async fn handle_forward_proxy_inner(
         };
         crate::l7::middleware::emit_websocket_preflight_events(&l7_ctx, &preflight);
         if preflight.terminal_reason.is_some() {
-            correlation.record_rejection(
+            correlation.reject_inspection(
                 403,
                 if preflight.denial.is_some() {
                     HttpOutcome::Denied
@@ -6976,6 +7111,7 @@ async fn handle_forward_proxy_inner(
     }
     forward_request_bytes = match inject_token_grant_for_forward_request(
         method,
+        middleware_path,
         &upstream_target,
         forward_request_bytes,
         &mut l7_ctx,
@@ -6997,7 +7133,7 @@ async fn handle_forward_proxy_inner(
         Err(e) => {
             let refusal =
                 e.downcast_ref::<crate::l7::token_grant_injection::TokenGrantInjectionError>();
-            correlation.record_rejection(
+            correlation.reject_inspection(
                 502,
                 HttpOutcome::PlatformError,
                 Some("token_grant_failed"),
@@ -7040,12 +7176,11 @@ async fn handle_forward_proxy_inner(
     // asynchronous admission step. Holding an endpoint-scoped resolver across
     // middleware or token-grant awaits would let a revoked generation reach
     // the upstream.
-    let credential_stage =
-        if l7_ctx.provider_credentials.is_some() || l7_ctx.secret_resolver.is_some() {
-            correlation.stage(RequestStage::CredentialPrepare)
-        } else {
-            tracing::Span::none()
-        };
+    let credential_stage = CredentialStage::open(Some(&correlation).filter(|_| {
+        l7_ctx.provider_credentials.is_some()
+            || l7_ctx.secret_resolver.is_some()
+            || secrets::contains_reserved_credential_marker_bytes(&forward_request_bytes)
+    }));
     let endpoint_credentials = credential_stage.in_scope(|| {
         if forward_l7_reeval.is_some() {
             ForwardEndpointCredentials {
@@ -7074,20 +7209,18 @@ async fn handle_forward_proxy_inner(
         ),
         _ => None,
     };
-    if let Some(guard) = credential_generation {
-        guard.ensure_current().inspect_err(|_| {
-            egress::mark_error(&credential_stage);
-            credential_stage.record(
-                "openshell.request.failure_reason",
-                "credential_generation_stale",
-            );
-            correlation.record_failure(HttpOutcome::PlatformError, "credential_generation_stale");
-        })?;
+    if let Some(guard) = credential_generation
+        && let Err(error) = guard.ensure_current()
+    {
+        credential_stage.finish(&CredentialPreparation::Stale);
+        correlation.finish_inspection(Outcome::Cancelled);
+        correlation.record_failure(HttpOutcome::PlatformError, "credential_generation_stale");
+        return Err(error);
     }
 
     // 9. Rewrite request and forward to upstream
     let rewrite = credential_stage.in_scope(|| {
-        rewrite_forward_request(
+        rewrite_forward_request_reported(
             &forward_request_bytes,
             forward_request_bytes.len(),
             &upstream_target,
@@ -7095,18 +7228,11 @@ async fn handle_forward_proxy_inner(
             secret_resolver.as_deref(),
         )
     });
-    if rewrite.is_err() {
-        egress::mark_error(&credential_stage);
-        credential_stage.record(
-            "openshell.request.failure_reason",
-            "credential_resolution_refused",
-        );
-    } else {
-        credential_stage.record("otel.status_code", "OK");
-    }
-    drop(credential_stage);
+    credential_stage.finish(&CredentialPreparation::from_static_rewrite(
+        rewrite.as_ref().map(|(_, substitutions)| *substitutions),
+    ));
     let rewritten = match rewrite {
-        Ok(bytes) => bytes,
+        Ok((bytes, _)) => bytes,
         Err(e) => {
             warn!(
                 dst_host = %host_lc,
@@ -7131,7 +7257,7 @@ async fn handle_forward_proxy_inner(
                 .await?;
                 client.shutdown().await.into_diagnostic()?;
             } else if e.is_endpoint_mismatch() {
-                correlation.record_rejection(403, HttpOutcome::Denied, None);
+                correlation.reject_inspection(403, HttpOutcome::Denied, None);
                 if let Some(observer) = endpoint_observer.as_ref() {
                     observer.observe_credential_failure(true);
                 }
@@ -7166,7 +7292,7 @@ async fn handle_forward_proxy_inner(
                 })
                 .await;
             } else {
-                correlation.record_rejection(
+                correlation.reject_inspection(
                     500,
                     HttpOutcome::PlatformError,
                     Some("credential_injection_failed"),
@@ -7230,25 +7356,18 @@ async fn handle_forward_proxy_inner(
             error = %e,
             "Forward proxy rejected request because policy changed before relay"
         );
-        emit_l7_tunnel_close_after_policy_change(&host_lc, port, e);
+        emit_l7_tunnel_close_after_policy_change(&host_lc, port, decision.provenance(), e);
         if let Some(session) = middleware_session.take() {
             session
                 .end(openshell_core::proto::MiddlewareSessionEndReason::PolicyReload)
                 .await;
         }
-        correlation.record_rejection(403, HttpOutcome::Denied, None);
-        respond(
+        return reject_forward_policy_reload(
             client,
-            &build_json_error_response_with_request_id(
-                403,
-                "Forbidden",
-                "policy_denied",
-                &format!("{method} {host_lc}:{port}{telemetry_path} not permitted by policy"),
-                receipt_id,
-            ),
+            request_correlation,
+            &format!("{method} {host_lc}:{port}{telemetry_path} not permitted by policy"),
         )
-        .await?;
-        return Ok(());
+        .await;
     }
     // Plain-HTTP requests dial the destination directly: only TLS (CONNECT)
     // tunnels chain through the corporate proxy, since plain-HTTP forwarding
@@ -7260,7 +7379,11 @@ async fn handle_forward_proxy_inner(
     } else {
         egress::dial_span(&connect_span)
     };
-    let dial_result = connector.connect().instrument(dial_span.clone()).await;
+    correlation.inspection(Timer::pause);
+    let dial_result = metrics::connect(Route::Direct, connector.connect())
+        .instrument(dial_span.clone())
+        .await;
+    correlation.inspection(Timer::resume);
     let mut upstream = match dial_result {
         Ok(s) => {
             if inspected {
@@ -7271,6 +7394,7 @@ async fn handle_forward_proxy_inner(
         Err(e) => {
             egress::mark_error(&dial_span);
             if inspected {
+                correlation.finish_inspection(Outcome::from_io(&e));
                 dial_span.record(
                     "openshell.request.failure_reason",
                     "upstream_connect_failed",
@@ -7326,25 +7450,18 @@ async fn handle_forward_proxy_inner(
             error = %e,
             "Forward proxy rejected request because policy changed during upstream connect"
         );
-        emit_l7_tunnel_close_after_policy_change(&host_lc, port, e);
+        emit_l7_tunnel_close_after_policy_change(&host_lc, port, decision.provenance(), e);
         if let Some(session) = middleware_session.take() {
             session
                 .end(openshell_core::proto::MiddlewareSessionEndReason::PolicyReload)
                 .await;
         }
-        correlation.record_rejection(403, HttpOutcome::Denied, None);
-        respond(
+        return reject_forward_policy_reload(
             client,
-            &build_json_error_response_with_request_id(
-                403,
-                "Forbidden",
-                "policy_denied",
-                &format!("{method} {host_lc}:{port}{path} not permitted by policy"),
-                receipt_id,
-            ),
+            request_correlation,
+            &format!("{method} {host_lc}:{port}{path} not permitted by policy"),
         )
-        .await?;
-        return Ok(());
+        .await;
     }
 
     let credential_signing = forward_upgrade_config
@@ -7365,6 +7482,12 @@ async fn handle_forward_proxy_inner(
         client,
         &mut upstream,
         ForwardRelayOptions {
+            propagation,
+            graphql_post_policy: (method.eq_ignore_ascii_case("POST")
+                && forward_upgrade_config
+                    .as_ref()
+                    .is_some_and(|config| config.protocol == crate::l7::L7Protocol::Graphql))
+            .then_some(l7_ctx.policy_name.as_str()),
             generation_guard: &forward_generation_guard,
             credential_generation,
             websocket_extensions,
@@ -7474,7 +7597,7 @@ async fn handle_forward_proxy_inner(
         &telemetry_path,
         &actor,
         policy_str,
-        network_engine.label(),
+        decision.provenance(),
     ));
     emit_forward_success_activity(activity_tx, l7_activity_pending);
 
@@ -7590,6 +7713,29 @@ async fn respond(client: &mut (impl TokioAsyncWrite + Unpin), bytes: &[u8]) -> R
     client.write_all(bytes).await.into_diagnostic()?;
     client.flush().await.into_diagnostic()?;
     Ok(())
+}
+
+async fn reject_forward_policy_reload(
+    client: &mut (impl TokioAsyncWrite + Unpin),
+    correlation: Option<&crate::l7::correlation::RequestCorrelation>,
+    detail: &str,
+) -> Result<()> {
+    let receipt_id = correlation.map(|correlation| {
+        correlation.finish_inspection(Outcome::Cancelled);
+        correlation.record_rejection(403, HttpOutcome::Denied, None);
+        correlation.request_id()
+    });
+    respond(
+        client,
+        &build_json_error_response_with_request_id(
+            403,
+            "Forbidden",
+            "policy_denied",
+            detail,
+            receipt_id,
+        ),
+    )
+    .await
 }
 
 /// Build an HTTP error response with a JSON body.
@@ -7876,6 +8022,7 @@ fn is_benign_relay_error(err: &miette::Report) -> bool {
 mod tests {
     mod destination_policy;
     mod ipv4_mapped;
+    mod request_attribution;
     mod request_trace;
 
     #[test]
@@ -8029,8 +8176,8 @@ process:
             443,
             &decision.actor_process(),
             "api",
+            decision.provenance(),
             false,
-            "opa",
         );
 
         let json = serde_json::to_value(&event).unwrap();
@@ -8932,7 +9079,7 @@ process: { run_as_user: sandbox, run_as_group: sandbox }
 network_policies:
   other_binary:
     name: other_binary
-    endpoints: [{{ host: db.service.example, port: 5432, protocol: tcp }}]
+    endpoints: [{{ host: db.service.example, port: 5432, protocol: tcp{allowed_ips} }}]
     binaries: [{{ path: {other_binary} }}]
   caller:
     name: caller
@@ -10102,6 +10249,62 @@ process: { run_as_user: sandbox, run_as_group: sandbox }
     }
 
     #[test]
+    fn policy_change_close_records_the_pinned_generation() {
+        let event = build_l7_tunnel_close_after_policy_change_event(
+            "api.github.com",
+            443,
+            DecisionProvenance::new("opa", 1),
+            &miette::miette!(
+                "policy generation is stale [captured_generation:1 current_generation:2]"
+            ),
+        );
+        let json = serde_json::to_value(event).unwrap();
+        assert_eq!(json["action"], "Denied");
+        assert_eq!(
+            json["firewall_rule"],
+            serde_json::json!({"name": "-", "type": "opa", "version": "1"})
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn mapping_denial_after_evaluation_records_the_decision_generation() {
+        let workload: SocketAddr = "10.0.0.5:40000".parse().unwrap();
+        let original: SocketAddr = "198.18.0.2:443".parse().unwrap();
+
+        let stale = build_transparent_mapping_denial_event(
+            workload,
+            original,
+            Some("api.example.test"),
+            MappingLookupError::PolicyChanged,
+            Some(DecisionProvenance::new("opa", 5)),
+        );
+        let stale = serde_json::to_value(stale).unwrap();
+        assert_eq!(
+            stale["status_detail"],
+            "transparent_tcp_mapping_stale_policy"
+        );
+        assert_eq!(
+            stale["firewall_rule"],
+            serde_json::json!({"name": "-", "type": "opa", "version": "5"})
+        );
+
+        let before_evaluation = build_transparent_mapping_denial_event(
+            workload,
+            original,
+            None,
+            MappingLookupError::Missing,
+            None,
+        );
+        let before_evaluation = serde_json::to_value(before_evaluation).unwrap();
+        assert_eq!(
+            before_evaluation["status_detail"],
+            "transparent_tcp_mapping_missing"
+        );
+        assert!(before_evaluation.get("firewall_rule").is_none());
+    }
+
+    #[test]
     fn staged_denial_names_the_mapped_host_and_keeps_the_synthetic_address() {
         let (open, _) = staged_curl_open("198.18.0.2:80".parse().unwrap(), 1);
         let mapped = build_staged_transparent_denial_event(
@@ -10110,18 +10313,21 @@ process: { run_as_user: sandbox, run_as_group: sandbox }
             &open.binary_identity,
             "endpoint blocked.invalid:80 is not allowed by any policy",
             "transparent_tcp_policy_denied",
+            Some(DecisionProvenance::new("opa", 4)),
         );
         assert_eq!(
             mapped.format_shorthand(),
             format!(
-                "NET:OPEN [MED] DENIED {}(0) -> blocked.invalid:80 [reason:transparent_tcp_policy_denied]",
+                "NET:OPEN [MED] DENIED {}(0) -> blocked.invalid:80 [policy:- engine:opa] [reason:transparent_tcp_policy_denied]",
                 executable_path("/usr/bin/curl").display()
             )
         );
+        let mapped = serde_json::to_value(mapped).unwrap();
         assert_eq!(
-            serde_json::to_value(mapped).unwrap()["dst_endpoint"],
+            mapped["dst_endpoint"],
             serde_json::json!({"domain": "blocked.invalid", "ip": "198.18.0.2", "port": 80})
         );
+        assert_eq!(mapped["firewall_rule"]["version"], "4");
 
         let unmapped = build_staged_transparent_denial_event(
             "203.0.113.7:443".parse().unwrap(),
@@ -10129,11 +10335,14 @@ process: { run_as_user: sandbox, run_as_group: sandbox }
             &open.binary_identity,
             "endpoint 203.0.113.7:443 is not allowed by any policy",
             "transparent_tcp_policy_denied",
+            None,
         );
+        let unmapped = serde_json::to_value(unmapped).unwrap();
         assert_eq!(
-            serde_json::to_value(unmapped).unwrap()["dst_endpoint"],
+            unmapped["dst_endpoint"],
             serde_json::json!({"ip": "203.0.113.7", "port": 443})
         );
+        assert!(unmapped.get("firewall_rule").is_none());
     }
 
     #[tokio::test]
@@ -13072,6 +13281,12 @@ network_policies:
 
     #[tokio::test]
     async fn dial_upstream_preserves_trailing_dot_in_hostname_connect() {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new()
+            .set_buckets(&[0.001, 0.01, 0.1, 1.0])
+            .unwrap()
+            .build_recorder();
+        let _guard = ::metrics::set_default_local_recorder(&recorder);
+        metrics::describe_latency_histograms();
         // Fake upstream proxy: capture the request line, then 200.
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let proxy_addr = listener.local_addr().unwrap();
@@ -13111,6 +13326,13 @@ network_policies:
             request.starts_with("CONNECT api.example.com.:443 HTTP/1.1\r\n"),
             "proxy must receive the absolute FQDN: {request}"
         );
+        let rendered = recorder.handle().render();
+        assert!(rendered.lines().any(|line| {
+            line.starts_with("openshell_supervisor_upstream_connect_duration_seconds_count{")
+                && line.contains("route=\"proxy\"")
+                && line.contains("result=\"success\"")
+                && line.ends_with(" 1")
+        }));
     }
 
     #[test]
@@ -13282,11 +13504,12 @@ network_policies:
             &Process::from_bypass("/usr/bin/curl", "42", "/usr/bin/bash")
                 .with_cmd_line("curl http://api.example.com/v1/models"),
             reason,
-            "opa",
+            DecisionProvenance::new("opa", 9),
         );
         let json = event.to_json().unwrap();
 
         assert_eq!(json["status_detail"], reason);
+        assert_eq!(json["firewall_rule"]["version"], "9");
         assert_eq!(json["action"], "Denied");
         assert_eq!(json["disposition"], "Blocked");
     }
@@ -13358,6 +13581,7 @@ network_policies:
         assert!(json["actor"]["process"].get("parent_process").is_none());
         assert_eq!(json["dst_endpoint"]["domain"], "redis.openshell.demo");
         assert_eq!(json["firewall_rule"]["name"], "redis");
+        assert_eq!(json["firewall_rule"]["version"], "7");
         assert_eq!(json["unmapped"]["synthetic_destination"], "198.18.0.7:6379");
         assert_eq!(
             json["unmapped"]["connected_real_destination"],
@@ -13475,7 +13699,7 @@ network_policies:
             &path,
             &Process::from_bypass("/usr/bin/curl", "42", "/usr/bin/bash").with_cmd_line("curl"),
             "allow_api",
-            "opa",
+            DecisionProvenance::new("opa", 3),
         )
         .to_json()
         .unwrap();
@@ -13487,11 +13711,12 @@ network_policies:
             &path,
             &Process::from_bypass("/usr/bin/curl", "42", "/usr/bin/bash").with_cmd_line("curl"),
             "policy denied",
-            "opa",
+            DecisionProvenance::new("opa", 3),
         )
         .to_json()
         .unwrap();
         for event in [&allowed, &denied] {
+            assert_eq!(event["firewall_rule"]["version"], "3");
             assert_eq!(event["http_request"]["url"]["path"], "/v1/[CREDENTIAL]");
             let serialized = event.to_string();
             assert!(!serialized.contains("API_TOKEN"), "{serialized}");
@@ -13511,7 +13736,7 @@ network_policies:
             &forward_telemetry_path(target),
             &Process::from_bypass("/usr/bin/curl", "42", "/usr/bin/bash").with_cmd_line("curl"),
             "allow_api",
-            "opa",
+            DecisionProvenance::new("opa", 3),
         )
         .to_json()
         .unwrap();
@@ -13606,6 +13831,7 @@ network_policies:
             request_body_credential_rewrite: false,
             allow_uninspected_credentials: false,
             provider_credentialed: false,
+            propagation: crate::l7::UpstreamPropagation::default(),
             websocket_graphql_policy: false,
             credential_signing: crate::l7::CredentialSigning::None,
             signing_service: String::new(),
@@ -14239,6 +14465,8 @@ network_policies:
             &mut proxy_to_client,
             &mut proxy_to_upstream,
             ForwardRelayOptions {
+                propagation: crate::l7::UpstreamPropagation::default(),
+                graphql_post_policy: None,
                 body_classifier: None,
                 generation_guard: &guard,
                 credential_generation: None,
@@ -14329,6 +14557,8 @@ network_policies:
             &mut proxy_to_client,
             &mut proxy_to_upstream,
             ForwardRelayOptions {
+                propagation: crate::l7::UpstreamPropagation::default(),
+                graphql_post_policy: None,
                 body_classifier: None,
                 generation_guard: &guard,
                 credential_generation: None,
@@ -14452,6 +14682,8 @@ network_policies:
             &mut proxy_to_client,
             &mut proxy_to_upstream,
             ForwardRelayOptions {
+                propagation: crate::l7::UpstreamPropagation::default(),
+                graphql_post_policy: None,
                 generation_guard: &guard,
                 credential_generation: None,
                 body_classifier,
@@ -14502,6 +14734,7 @@ network_policies:
     ) -> Result<Vec<u8>> {
         inject_token_grant_for_forward_request(
             "GET",
+            "/v1/projects",
             "/v1/projects",
             raw,
             ctx,
@@ -14759,6 +14992,8 @@ network_policies:
                 &mut proxy_to_client,
                 &mut proxy_to_upstream,
                 ForwardRelayOptions {
+                    propagation: crate::l7::UpstreamPropagation::default(),
+                    graphql_post_policy: None,
                     generation_guard: guard,
                     credential_generation: None,
                     body_classifier: None,
@@ -15083,6 +15318,7 @@ network_policies:
                     request_body_credential_rewrite: false,
                     allow_uninspected_credentials: false,
                     provider_credentialed: false,
+                    propagation: crate::l7::UpstreamPropagation::default(),
                     websocket_graphql_policy: false,
                     credential_signing: crate::l7::CredentialSigning::None,
                     signing_service: String::new(),
@@ -15106,6 +15342,7 @@ network_policies:
                     request_body_credential_rewrite: false,
                     allow_uninspected_credentials: false,
                     provider_credentialed: false,
+                    propagation: crate::l7::UpstreamPropagation::default(),
                     websocket_graphql_policy: false,
                     credential_signing: crate::l7::CredentialSigning::None,
                     signing_service: String::new(),
@@ -17197,6 +17434,26 @@ network_policies:
     }
 
     #[test]
+    fn test_prepare_forward_target_forwards_encoded_reserved_path_bytes_as_sent() {
+        let prepared = prepare_forward_target(
+            "/tags/urn%3Aexample%3Aregion-1%3Acluster%2Fdemo?x=1",
+            crate::l7::path::CanonicalizeOptions {
+                allow_encoded_slash: true,
+                ..crate::l7::path::CanonicalizeOptions::default()
+            },
+        )
+        .expect("prepared target");
+        assert_eq!(
+            prepared.canonical_path,
+            "/tags/urn:example:region-1:cluster%2Fdemo"
+        );
+        assert_eq!(
+            prepared.upstream_target, "/tags/urn%3Aexample%3Aregion-1%3Acluster%2Fdemo?x=1",
+            "the forwarded target must keep the client's encoding"
+        );
+    }
+
+    #[test]
     fn test_rewrite_resolves_placeholder_auth_headers() {
         let (_, resolver) = SecretResolver::from_provider_env(
             [("ANTHROPIC_API_KEY".to_string(), "sk-test".to_string())]
@@ -17485,6 +17742,8 @@ network_policies:
             &mut proxy_to_client,
             &mut proxy_to_upstream,
             ForwardRelayOptions {
+                propagation: crate::l7::UpstreamPropagation::default(),
+                graphql_post_policy: None,
                 generation_guard: &guard,
                 credential_generation: None,
                 body_classifier: None,
@@ -17570,6 +17829,8 @@ network_policies:
             &mut proxy_to_client,
             &mut proxy_to_upstream,
             ForwardRelayOptions {
+                propagation: crate::l7::UpstreamPropagation::default(),
+                graphql_post_policy: None,
                 generation_guard: &guard,
                 credential_generation: None,
                 body_classifier: None,
@@ -17640,6 +17901,40 @@ network_policies:
     }
 
     #[tokio::test]
+    async fn forward_policy_reload_returns_403_and_records_one_cancelled_inspection() {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new()
+            .set_buckets(&[0.001, 0.01])
+            .unwrap()
+            .build_recorder();
+        let _guard = ::metrics::set_default_local_recorder(&recorder);
+        metrics::describe_latency_histograms();
+        let correlation = crate::l7::correlation::RequestCorrelation::new_http(
+            "GET",
+            b"GET /api HTTP/1.1\r\nHost: api.example.test\r\n\r\n",
+            &crate::l7::relay::L7EvalContext::default(),
+        );
+        let mut response = Vec::new();
+        reject_forward_policy_reload(&mut response, Some(&correlation), "policy changed")
+            .await
+            .unwrap();
+        assert!(response.starts_with(b"HTTP/1.1 403 Forbidden\r\n"));
+        drop(correlation);
+
+        let rendered = recorder.handle().render();
+        let counts: Vec<_> = rendered
+            .lines()
+            .filter(|line| {
+                line.starts_with("openshell_supervisor_request_inspection_duration_seconds_count{")
+            })
+            .collect();
+        assert_eq!(counts.len(), 1, "{rendered}");
+        assert!(
+            counts[0].contains("result=\"cancelled\"") && counts[0].ends_with(" 1"),
+            "{rendered}"
+        );
+    }
+
+    #[tokio::test]
     async fn test_forward_relay_guard_blocks_stale_generation_before_upstream_write() {
         let policy = include_str!("../data/sandbox-policy.rego");
         let policy_data = "network_policies: {}\n";
@@ -17662,6 +17957,8 @@ network_policies:
             &mut proxy_to_client,
             &mut proxy_to_upstream,
             ForwardRelayOptions {
+                propagation: crate::l7::UpstreamPropagation::default(),
+                graphql_post_policy: None,
                 generation_guard: &guard,
                 credential_generation: None,
                 body_classifier: None,
@@ -17716,6 +18013,8 @@ network_policies:
             &mut proxy_to_client,
             &mut proxy_to_upstream,
             ForwardRelayOptions {
+                propagation: crate::l7::UpstreamPropagation::default(),
+                graphql_post_policy: None,
                 generation_guard: &guard,
                 credential_generation: None,
                 body_classifier: None,
@@ -18160,6 +18459,14 @@ network_policies:
         endpoint_yaml: &str,
         target: &str,
     ) -> (Vec<u8>, Vec<String>) {
+        let request = format!("GET {target} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+        drive_forward_request_through_handler(endpoint_yaml, request).await
+    }
+
+    async fn drive_forward_request_through_handler(
+        endpoint_yaml: &str,
+        request: String,
+    ) -> (Vec<u8>, Vec<String>) {
         const POLICY_REGO: &str = include_str!("../data/sandbox-policy.rego");
 
         let exe = std::env::current_exe().expect("current_exe");
@@ -18179,12 +18486,10 @@ network_policies:
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let proxy_port = listener.local_addr().unwrap().port();
-        let target = target.to_string();
         let client = tokio::spawn(async move {
             let mut socket = connect_tcp_nodelay_best_effort(("127.0.0.1", proxy_port))
                 .await
                 .unwrap();
-            let request = format!("GET {target} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
             socket.write_all(request.as_bytes()).await.unwrap();
             let mut response = Vec::new();
             socket.read_to_end(&mut response).await.unwrap();
@@ -18289,6 +18594,105 @@ network_policies:
         assert!(
             !resp.contains("503"),
             "SSRF runs before the fail-closed gate, so the 503 must not appear; got: {resp:?}"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn forward_graphql_checks_get_and_post_parameters_before_the_destination() {
+        // Loopback is always blocked by the destination check, which runs after L7.
+        // Its distinct denial stage proves whether the request passed inspection.
+        for enforcement in ["enforce", "audit"] {
+            let endpoint = format!(
+                r#"      - host: "127.0.0.1"
+        port: 80
+        path: /graphql
+        protocol: graphql
+        enforcement: {enforcement}
+        rules:
+          - allow:
+              operation_type: query
+              fields: [viewer]
+"#
+            );
+            for (query, expected_stage, alias) in [
+                ("query=%7Bviewer%7D&vendor=one&Vendor=two", "ssrf", false),
+                (
+                    "%51uery=%7Badmin%7D&query=%7Bviewer%7D",
+                    "forward-l7-deny",
+                    true,
+                ),
+                (
+                    "query=%7Badmin%7D",
+                    if enforcement == "audit" {
+                        "ssrf"
+                    } else {
+                        "forward-l7-deny"
+                    },
+                    false,
+                ),
+            ] {
+                let target = format!("http://127.0.0.1/graphql?{query}");
+                let (response, stages) =
+                    Box::pin(drive_forward_through_handler(&endpoint, &target)).await;
+                assert_eq!(stages, [expected_stage], "{enforcement} {target}");
+                let response = std::str::from_utf8(&response).unwrap();
+                assert!(response.starts_with("HTTP/1.1 403"), "{response}");
+                assert_eq!(response.contains("noncanonical alias"), alias, "{response}");
+            }
+            let body = r#"{"query":"{ viewer }","extra":"&query=mutation%7BdeleteAll%7D&x="}"#;
+            for (query, media_type, stage) in [
+                ("trace=1", "application/json", "ssrf"),
+                (
+                    "operationName=Delete",
+                    "application/json",
+                    "forward-l7-deny",
+                ),
+                (
+                    "trace=1",
+                    "application/x-www-form-urlencoded",
+                    "forward-l7-deny",
+                ),
+            ] {
+                let request = format!(
+                    "POST http://127.0.0.1/graphql?{query} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: {media_type}\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                let (_, stages) =
+                    Box::pin(drive_forward_request_through_handler(&endpoint, request)).await;
+                assert_eq!(stages, [stage], "{enforcement} {query} {media_type}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    #[cfg(target_os = "linux")]
+    async fn forward_graphql_rejects_a_stripped_content_type_on_the_wire() {
+        let Some(ip) = non_loopback_test_ipv4() else {
+            eprintln!("skipping: no routable non-loopback IPv4 test address");
+            return;
+        };
+        let upstream = TcpListener::bind((ip, 0)).await.unwrap();
+        let port = upstream.local_addr().unwrap().port();
+        let endpoint = format!(
+            "      - {{ host: '{ip}', port: {port}, allowed_ips: ['{ip}/32'], protocol: graphql, rules: [{{ allow: {{ operation_type: query }} }}] }}\n"
+        );
+        let body = r#"{"query":"{ viewer }"}"#;
+        let request = format!(
+            "POST http://{ip}:{port}/graphql HTTP/1.1\r\nHost: {ip}:{port}\r\nContent-Type: application/json\r\nConnection: Content-Type\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        // The upstream never responds. The proxy must reject the final headers locally.
+        let (response, _) = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            Box::pin(drive_forward_request_through_handler(&endpoint, request)),
+        )
+        .await
+        .expect("forward proxy must reject before waiting for an upstream response");
+        assert!(
+            response.starts_with(b"HTTP/1.1 415 "),
+            "{}",
+            String::from_utf8_lossy(&response)
         );
     }
 

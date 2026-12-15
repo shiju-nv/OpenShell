@@ -5,6 +5,8 @@ syntax = "proto3";
 
 package openshell.driver.launch.v1;
 
+import "google/protobuf/duration.proto";
+
 // Private gateway-to-driver launch protocol.
 //
 // The gateway starts a compute driver with only bootstrap arguments and the
@@ -109,4 +111,6 @@ message CollectorTls {
   string ca_file = 1;
   string cert_file = 2;
   string key_file = 3;
+  // How often the driver reads the files again. Unset means never.
+  google.protobuf.Duration reload_interval = 4;
 }

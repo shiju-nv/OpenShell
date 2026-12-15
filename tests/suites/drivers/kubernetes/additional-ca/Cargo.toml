@@ -1,0 +1,21 @@
+# SPDX-License-Identifier: Apache-2.0
+
+[package]
+name = "additional-ca"
+description = "Kubernetes driver suite: how the gateway's additional destination CA reaches a sandbox's supervisor, and only it"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.95"
+license = "Apache-2.0"
+repository = "https://github.com/ai-openshell/openshell"
+publish = false
+
+[[test]]
+name = "kubernetes-additional-ca"
+path = "tests/additional_ca.rs"
+harness = false
+
+[dependencies]
+kube-support = { path = "../../../../support/kube" }
+openshell-crypto = { path = "../../../../../crates/openshell-crypto" }
+openshell-testkit = { path = "../../../../testkit/testkit" }

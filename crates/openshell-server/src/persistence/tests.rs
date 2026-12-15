@@ -10,6 +10,193 @@ use openshell_core::proto::{ObjectForTest, Sandbox, SandboxPolicy, SandboxSpec};
 use prost::Message;
 use std::collections::HashMap as StdHashMap;
 
+async fn object_stamps_are_batched_and_scoped(store: &Store) {
+    let names: Vec<_> = (0..=super::OBJECT_STAMPS_BATCH_SIZE)
+        .map(|index| format!("route-{index}"))
+        .collect();
+    for name in &names {
+        store
+            .put("watched", name, name, "workspace-a", b"payload", None)
+            .await
+            .unwrap();
+    }
+    store
+        .put(
+            "watched",
+            "other-workspace",
+            &names[0],
+            "workspace-b",
+            b"payload",
+            None,
+        )
+        .await
+        .unwrap();
+    store
+        .put(
+            "other-type",
+            "other-type-id",
+            &names[0],
+            "workspace-a",
+            b"payload",
+            None,
+        )
+        .await
+        .unwrap();
+    store
+        .put_if(
+            "watched",
+            &names[0],
+            &names[0],
+            "workspace-a",
+            b"updated",
+            None,
+            super::WriteCondition::Unconditional,
+        )
+        .await
+        .unwrap();
+    let mut requested = names.clone();
+    requested.extend(["missing".into(), "' OR 1=1 --".into(), names[0].clone()]);
+    let stamps = store
+        .object_stamps("watched", "workspace-a", &requested)
+        .await
+        .unwrap();
+    assert_eq!(stamps.len(), names.len());
+    assert_eq!(stamps[&names[0]].id, names[0]);
+    assert_eq!(stamps[&names[0]].resource_version, 2);
+    assert_eq!(stamps[names.last().unwrap()].resource_version, 1);
+    assert!(
+        store
+            .object_stamps("watched", "workspace-a", &[])
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn sqlite_object_stamps_are_batched_and_scoped() {
+    object_stamps_are_batched_and_scoped(&test_store().await).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database in OPENSHELL_TEST_POSTGRES_URL; run mise run test:rust:postgres"]
+async fn postgres_object_stamps_are_batched_and_scoped() {
+    let schema = super::test_postgres::TestSchema::create("object_stamps").await;
+    let store = schema.connect_store().await;
+    object_stamps_are_batched_and_scoped(&store).await;
+    store.close().await;
+    schema.drop_schema().await;
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database in OPENSHELL_TEST_POSTGRES_URL; run mise run test:rust:postgres"]
+async fn postgres_sandbox_service_selector_uses_label_index() {
+    use sqlx::Connection;
+
+    let schema = super::test_postgres::TestSchema::create("service_labels").await;
+    let store = schema.connect_store().await;
+    let mut connection = sqlx::PgConnection::connect(schema.url()).await.unwrap();
+    // Two endpoints per sandbox, with the same sandbox names in both workspaces.
+    sqlx::query(
+        r"
+INSERT INTO objects (object_type, id, name, workspace, payload, created_at_ms, updated_at_ms, labels)
+SELECT 'service_endpoint', 'endpoint-' || i, 'endpoint-' || i,
+       CASE WHEN i % 2 = 0 THEN 'team-a' ELSE 'team-b' END,
+       decode(repeat('ab', 256), 'hex'), i, i,
+       jsonb_build_object('sandbox', 'sandbox-' || (i / 4))
+FROM generate_series(0, 7999) AS i
+",
+    )
+    .execute(&mut connection)
+    .await
+    .unwrap();
+    sqlx::query("VACUUM ANALYZE objects")
+        .execute(&mut connection)
+        .await
+        .unwrap();
+
+    let query = ObjectListQuery::WorkspaceSelector {
+        workspace: "team-a",
+        label_selector: "sandbox=sandbox-1000",
+    };
+    let first = store
+        .list_object_page("service_endpoint", query, None, 1)
+        .await
+        .unwrap();
+    assert_eq!(first.records.len(), 1);
+    assert_eq!(first.records[0].id, "endpoint-4000");
+    let second = store
+        .list_object_page(
+            "service_endpoint",
+            query,
+            Some(first.next_cursor.as_ref().unwrap()),
+            1,
+        )
+        .await
+        .unwrap();
+    assert_eq!(second.records.len(), 1);
+    assert_eq!(second.records[0].id, "endpoint-4002");
+    assert!(second.next_cursor.is_none());
+    let additional_filter = store
+        .list_object_page(
+            "service_endpoint",
+            ObjectListQuery::WorkspaceSelector {
+                workspace: "team-a",
+                label_selector: "sandbox=sandbox-1000,other=absent",
+            },
+            None,
+            10,
+        )
+        .await
+        .unwrap();
+    assert!(additional_filter.records.is_empty());
+
+    // SQLx reuses prepared statements: the index must work for generic plans,
+    // where the object type and JSON selector are parameters rather than constants.
+    sqlx::query("SET plan_cache_mode = force_generic_plan")
+        .execute(&mut connection)
+        .await
+        .unwrap();
+    let builder =
+        super::postgres::PostgresStore::object_page_query("service_endpoint", query, None, 1025)
+            .unwrap();
+    // The SQL comes only from the production builder; values remain parameters.
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "PREPARE sandbox_services AS {}",
+        builder.sql().as_str()
+    )))
+    .execute(&mut connection)
+    .await
+    .unwrap();
+    let plan: serde_json::Value = sqlx::query_scalar(
+        r#"EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON)
+EXECUTE sandbox_services('service_endpoint', 'team-a', 'sandbox-1000', '{"sandbox":"sandbox-1000"}', 1025)"#,
+    )
+    .fetch_one(&mut connection)
+    .await
+    .unwrap();
+    let root = &plan[0]["Plan"];
+    assert_eq!(root["Actual Rows"], 2);
+    let mut nodes = vec![root];
+    let mut indexed = false;
+    while let Some(node) = nodes.pop() {
+        indexed |= node["Index Name"] == "objects_sandbox_page_idx";
+        if let Some(children) = node["Plans"].as_array() {
+            nodes.extend(children);
+        }
+    }
+    assert!(indexed, "sandbox selector must use the label index: {plan}");
+    assert!(
+        root["Shared Hit Blocks"].as_u64().unwrap() + root["Shared Read Blocks"].as_u64().unwrap()
+            < 128,
+        "fetching two endpoints must not scan the workspace: {plan}"
+    );
+
+    connection.close().await.unwrap();
+    store.close().await;
+    schema.drop_schema().await;
+}
+
 /// A failed store call must be visible as a failure in the trace, not as a
 /// span that merely happened to return nothing.
 #[tokio::test]
@@ -3143,6 +3330,11 @@ async fn atomic_write_groups_apply_all_or_nothing(store: &Store) {
         id: id.to_string(),
         expected_version,
     };
+    let check = |id: &str, expected_version| AtomicWrite::CheckVersion {
+        object_type: "atomic_test".to_string(),
+        id: id.to_string(),
+        expected_version,
+    };
     let results = store
         .write_atomically(&[create("x", "x"), create("b", "b"), create("a", "a")])
         .await
@@ -3176,6 +3368,8 @@ async fn atomic_write_groups_apply_all_or_nothing(store: &Store) {
         create("y", "x"),
         // A delete at a stale version.
         delete("x", 7),
+        check("x", 7),
+        check("z", 1),
     ];
     for last in failing_last {
         let unique = matches!(last, AtomicWrite::Create { .. });
@@ -3198,13 +3392,29 @@ async fn atomic_write_groups_apply_all_or_nothing(store: &Store) {
     }
 
     // A group whose conditions hold applies every write.
+    let checked = store.get("atomic_test", "x").await.unwrap().unwrap();
     let applied = store
-        .write_atomically(&[delete("b", 1), update("a", 1), create("c", "c")])
+        .write_atomically(&[
+            delete("b", 1),
+            update("a", 1),
+            create("c", "c"),
+            check("x", 1),
+        ])
         .await
         .unwrap();
     assert!(applied[0].is_none());
     assert_eq!(applied[1].as_ref().unwrap().resource_version, 2);
     assert_eq!(applied[2].as_ref().unwrap().resource_version, 1);
+    assert!(applied[3].is_none());
+    let after = store.get("atomic_test", "x").await.unwrap().unwrap();
+    assert_eq!(
+        (after.resource_version, after.updated_at_ms, after.payload),
+        (
+            checked.resource_version,
+            checked.updated_at_ms,
+            checked.payload
+        )
+    );
     assert!(store.get("atomic_test", "b").await.unwrap().is_none());
     assert!(store.get("atomic_test", "c").await.unwrap().is_some());
     let a = store.get("atomic_test", "a").await.unwrap().unwrap();

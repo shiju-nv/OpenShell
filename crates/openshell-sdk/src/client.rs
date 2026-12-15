@@ -1056,13 +1056,13 @@ impl OpenShellClient {
         workspace: &str,
         options: CreateRetryOptions,
     ) -> Result<SandboxRef> {
-        self.create_with_retry_using(
+        Box::pin(self.create_with_retry_using(
             request,
             workspace,
             options,
             create_retry_seed(),
             tokio::time::sleep,
-        )
+        ))
         .await
     }
 

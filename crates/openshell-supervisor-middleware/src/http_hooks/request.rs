@@ -263,11 +263,18 @@ impl ChainRunner {
 
 /// No HTTP hook buffering slot freed up within the chain deadline.
 fn capacity_exhausted(headers: Vec<HttpHeader>) -> HttpRequestPreflightOutcome {
+    let (reason, _, kind) = crate::PlatformFailure::SessionCapacityExhausted.details();
     HttpRequestPreflightOutcome {
         allowed: false,
-        reason: "middleware_failed: session_capacity_exhausted".into(),
+        reason: format!("middleware_failed: {reason}"),
         session_capacity_exhausted: true,
-        ..outcome(headers, HttpStageDiagnostics::default())
+        ..outcome(
+            headers,
+            HttpStageDiagnostics {
+                failure_kind: Some(kind),
+                ..Default::default()
+            },
+        )
     }
 }
 

@@ -31,11 +31,20 @@ inputs:
     required: false
     default: ""
 
+outputs:
+  pushed:
+    description: The <repository>@<digest> of each chart this run pushed, space-separated.
+    value: ${{ steps.pushed.outputs.pushed }}
+
 runs:
   using: composite
   steps:
+    # Pinned: the pushed digests are read from the stdout of helm push, and
+    # Helm before 4.3 prints them on stderr.
     - name: Install Helm
       uses: azure/setup-helm@9bc31f4ebc9c6b171d7bfbaa5d006ae7abdb4310 # v5.0.1
+      with:
+        version: v4.3.2
 
     # Needs id-token: write and the release environment on the calling job.
     - name: Log in to Quay
@@ -90,7 +99,7 @@ runs:
           echo "Charts ${CHART_VERSION} are already published; keeping them."
           echo "published=true" >> "$GITHUB_OUTPUT"
         elif [ "${found}" -ne 0 ]; then
-          echo "::error::Only one chart is published at ${CHART_VERSION}. Delete it or publish the other chart manually."
+          echo "::error::Only one chart is published at ${CHART_VERSION}. Delete it and re-run the failed jobs; a chart pushed by hand cannot be signed."
           exit 1
         fi
 
@@ -118,7 +127,7 @@ runs:
         push_chart() {
           local attempt
           for attempt in 1 2 3 4; do
-            if helm push "$1" oci://quay.io/ai-openshell/charts; then
+            if helm push "$1" oci://quay.io/ai-openshell/charts | tee -a "${RUNNER_TEMP}/helm-push.log"; then
               return 0
             fi
             if [ "${attempt}" -lt 4 ]; then
@@ -145,7 +154,7 @@ runs:
         push_chart() {
           local attempt
           for attempt in 1 2 3 4; do
-            if helm push "$1" oci://quay.io/ai-openshell/charts; then
+            if helm push "$1" oci://quay.io/ai-openshell/charts | tee -a "${RUNNER_TEMP}/helm-push.log"; then
               return 0
             fi
             if [ "${attempt}" -lt 4 ]; then
@@ -167,3 +176,37 @@ runs:
         for archive in /tmp/sha-pin/*.tgz; do
           push_chart "${archive}"
         done
+
+    # The job can still fail after the push. Its rerun keeps the charts and
+    # pushes nothing, so save the digests now for that rerun to sign. A failed
+    # save must not stop this attempt from reporting them.
+    - name: Save pushed chart digests
+      if: inputs.release-kind == 'public' && steps.published.outputs.published != 'true'
+      continue-on-error: true
+      uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+      with:
+        name: chart-digests
+        path: ${{ runner.temp }}/helm-push.log
+        overwrite: true
+
+    # Only an earlier attempt of this run has the artifact. A run that keeps the
+    # charts of another run has none: `pattern` then downloads nothing, where
+    # `name` would fail, and the run signs no chart. A failed download must fail
+    # the job: "Re-run failed jobs" skips a job that passed and reuses its output.
+    - name: Restore pushed chart digests
+      if: steps.published.outputs.published == 'true'
+      uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+      with:
+        pattern: chart-digests
+        path: ${{ runner.temp }}
+        merge-multiple: true
+
+    # The signature must cover what Helm pushed, so take the digests it prints
+    # on stdout, never a registry lookup. stderr can carry text the registry chose.
+    - name: Report pushed chart digests
+      id: pushed
+      shell: bash
+      run: |
+        touch "${RUNNER_TEMP}/helm-push.log"
+        echo "pushed=$(awk '/^Pushed: /{ref=$2; sub(/:[^:]*$/, "", ref)} /^Digest: /{printf "%s@%s ", ref, $2}' \
+          "${RUNNER_TEMP}/helm-push.log")" >> "$GITHUB_OUTPUT"

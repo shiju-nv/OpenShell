@@ -8,6 +8,7 @@
 //! TLS and auth code paths are skipped — those are exercised by the CLI's
 //! `mtls_integration` and OIDC tests.
 
+use openshell_core::create_retry::MAX_CLEANUP_WAIT_DELAY;
 use openshell_core::proto;
 use openshell_core::proto::open_shell_server::{OpenShell, OpenShellServer};
 use openshell_core::proto::sandbox_updates_server::{SandboxUpdates, SandboxUpdatesServer};
@@ -963,6 +964,13 @@ impl OpenShell for TestOpenShell {
         &self,
         _: tonic::Request<proto::RevealSecretRequest>,
     ) -> Result<Response<proto::RevealSecretResponse>, Status> {
+        Err(Status::unimplemented("unused"))
+    }
+
+    async fn set_secret_refresh_use(
+        &self,
+        _: tonic::Request<proto::SetSecretRefreshUseRequest>,
+    ) -> Result<Response<proto::SecretResponse>, Status> {
         Err(Status::unimplemented("unused"))
     }
 
@@ -1999,14 +2007,15 @@ async fn create_sandbox_with_retry_treats_an_empty_holder_response_as_not_found(
 #[tokio::test]
 async fn create_sandbox_with_retry_annotates_an_exhausted_cleanup_wait() {
     // The first attempt loses the lock and retries; the retry then finds the
-    // name held by a deleting sandbox. A one-second poll delay cannot fit in
-    // the remaining budget, so the loop stops and the error names the attempt
-    // count and the lock timeout that started the retries: never a bare name
-    // conflict.
+    // name held by a deleting sandbox. The cleanup wait is at least the full
+    // budget, so it cannot fit in what remains however fast the runner is, and
+    // the loop stops. The error names the attempt count and the lock timeout
+    // that started the retries: never a bare name conflict.
+    let budget = MAX_CLEANUP_WAIT_DELAY;
     let state = Arc::new(MockState {
         create_errors: vec![
             lock_timeout_status(Duration::from_millis(1)),
-            already_exists_status(Some(Duration::from_secs(1))),
+            already_exists_status(Some(budget)),
         ],
         phase_sequence: vec![proto::SandboxPhase::Deleting],
         ..Default::default()
@@ -2015,12 +2024,7 @@ async fn create_sandbox_with_retry_annotates_an_exhausted_cleanup_wait() {
     let client = connect(&endpoint).await;
 
     let err = client
-        .create_sandbox_with_retry(
-            named_sandbox("my-box"),
-            CreateRetryOptions {
-                budget: Duration::from_millis(100),
-            },
-        )
+        .create_sandbox_with_retry(named_sandbox("my-box"), CreateRetryOptions { budget })
         .await
         .unwrap_err();
     assert_eq!(err.code(), "already_exists");

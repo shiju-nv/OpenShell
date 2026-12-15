@@ -26,6 +26,7 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::linux::proc_status::thread_group_id;
+use crate::linux::process_mediation_error::ProcessMediationError;
 use crate::linux::seccomp_notify::{Notification, NotificationListener, scalar_int};
 use crate::linux::task_memory;
 
@@ -41,19 +42,18 @@ pub fn mediate_process_signal(
     notification: Notification,
     sandbox_tgid: u32,
     workload_frozen: &AtomicBool,
-) -> io::Result<()> {
+) -> Result<(), ProcessMediationError> {
     listener.validate_id(notification.id)?;
     let target = scalar_int(notification.args[0]);
     let signal = scalar_int(notification.args[1]);
-    if target <= 0 || !(0..=64).contains(&signal) {
-        return Err(io::Error::from_raw_os_error(if target <= 0 {
-            libc::EPERM
-        } else {
-            libc::EINVAL
-        }));
+    if target <= 0 {
+        return Err(ProcessMediationError::Denied);
+    }
+    if !(0..=64).contains(&signal) {
+        return Err(ProcessMediationError::errno(libc::EINVAL));
     }
     refuse_resume_while_frozen(signal, workload_frozen)?;
-    let target = u32::try_from(target).map_err(|_| io::Error::from_raw_os_error(libc::ESRCH))?;
+    let target = u32::try_from(target).map_err(|_| ProcessMediationError::errno(libc::ESRCH))?;
     let (retained, target_group) = retain_signal_target(target, sandbox_tgid)?;
     // SAFETY: all-zero siginfo consists of valid integer/pointer fields. A
     // queued operation copies the entire object once before it is consumed.
@@ -72,7 +72,7 @@ pub fn mediate_process_signal(
             task_memory::read_exact(notification.tid, notification.args[2], bytes)?;
             // Positive/kernel-origin and SI_TKILL codes cannot be impersonated.
             if info.si_code >= 0 || info.si_code == libc::SI_TKILL {
-                return Err(io::Error::from_raw_os_error(libc::EPERM));
+                return Err(ProcessMediationError::Denied);
             }
             // Native `rt_sigqueueinfo` overwrites `si_signo` with the syscall
             // signal argument; `pidfd_send_signal` rejects a mismatch with
@@ -80,7 +80,7 @@ pub fn mediate_process_signal(
             info.si_signo = signal;
             &raw const info
         }
-        _ => return Err(io::Error::from_raw_os_error(libc::ENOSYS)),
+        _ => return Err(ProcessMediationError::errno(libc::ENOSYS)),
     };
     listener.validate_id(notification.id)?;
     refuse_resume_while_frozen(signal, workload_frozen)?;
@@ -91,7 +91,7 @@ pub fn mediate_process_signal(
     // does; a sibling blocked in another mediated syscall can then observe
     // EINTR from it (see the `process_sched` module documentation).
     if target_group == thread_group_id(notification.tid)? {
-        return listener.respond_continue(notification.id);
+        return Ok(listener.respond_continue(notification.id)?);
     }
     // SAFETY: retained owns a live pidfd; info is null or a complete trusted
     // copy. The kernel targets that process object, never a reused numeric PID.
@@ -105,9 +105,9 @@ pub fn mediate_process_signal(
         )
     };
     if result < 0 {
-        return Err(io::Error::last_os_error());
+        return Err(io::Error::last_os_error().into());
     }
-    listener.respond_value(notification.id, 0)
+    Ok(listener.respond_value(notification.id, 0)?)
 }
 
 /// Continue a thread-directed signal (`tkill`, `tgkill`,
@@ -125,32 +125,32 @@ pub fn mediate_thread_signal(
     notification: Notification,
     sandbox_tgid: u32,
     workload_frozen: &AtomicBool,
-) -> io::Result<()> {
+) -> Result<(), ProcessMediationError> {
     listener.validate_id(notification.id)?;
     let signal = match i64::from(notification.syscall) {
         libc::SYS_tkill => {
             let target = scalar_int(notification.args[0]);
             let signal = scalar_int(notification.args[1]);
             if target <= 0 {
-                return Err(io::Error::from_raw_os_error(libc::EPERM));
+                return Err(ProcessMediationError::Denied);
             }
             let target =
-                u32::try_from(target).map_err(|_| io::Error::from_raw_os_error(libc::ESRCH))?;
+                u32::try_from(target).map_err(|_| ProcessMediationError::errno(libc::ESRCH))?;
             let target_group = thread_group_id(target)?;
             if target_group == sandbox_tgid || target_group == 0 {
-                return Err(io::Error::from_raw_os_error(libc::EPERM));
+                return Err(ProcessMediationError::Denied);
             }
             signal
         }
         libc::SYS_tgkill | libc::SYS_rt_tgsigqueueinfo => scalar_int(notification.args[2]),
-        _ => return Err(io::Error::from_raw_os_error(libc::ENOSYS)),
+        _ => return Err(ProcessMediationError::errno(libc::ENOSYS)),
     };
     if !(0..=64).contains(&signal) {
-        return Err(io::Error::from_raw_os_error(libc::EINVAL));
+        return Err(ProcessMediationError::errno(libc::EINVAL));
     }
     listener.validate_id(notification.id)?;
     refuse_resume_while_frozen(signal, workload_frozen)?;
-    listener.respond_continue(notification.id)
+    Ok(listener.respond_continue(notification.id)?)
 }
 
 /// While the boundary has stopped the workload for supervisor recovery, a
@@ -159,25 +159,31 @@ pub fn mediate_thread_signal(
 /// The flag is read immediately before delivery. The freezer does not wait
 /// for in-flight notifications, so a signal already past this check when the
 /// freeze begins can still be delivered.
-fn refuse_resume_while_frozen(signal: i32, workload_frozen: &AtomicBool) -> io::Result<()> {
+fn refuse_resume_while_frozen(
+    signal: i32,
+    workload_frozen: &AtomicBool,
+) -> Result<(), ProcessMediationError> {
     if signal == libc::SIGCONT && workload_frozen.load(Ordering::Acquire) {
-        return Err(io::Error::from_raw_os_error(libc::EPERM));
+        return Err(ProcessMediationError::Denied);
     }
     Ok(())
 }
 
-fn retain_signal_target(tid: u32, sandbox_tgid: u32) -> io::Result<(OwnedFd, u32)> {
+fn retain_signal_target(
+    tid: u32,
+    sandbox_tgid: u32,
+) -> Result<(OwnedFd, u32), ProcessMediationError> {
     if sandbox_tgid == 0 {
-        return Err(io::Error::from_raw_os_error(libc::EINVAL));
+        return Err(ProcessMediationError::errno(libc::EINVAL));
     }
     let target_group = thread_group_id(tid)?;
     if target_group == sandbox_tgid || target_group == 0 {
-        return Err(io::Error::from_raw_os_error(libc::EPERM));
+        return Err(ProcessMediationError::Denied);
     }
     // SAFETY: pidfd_open takes only scalar arguments and returns a new owned FD.
     let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, target_group, 0) };
     if fd < 0 {
-        return Err(io::Error::last_os_error());
+        return Err(io::Error::last_os_error().into());
     }
     let fd = i32::try_from(fd).map_err(|_| io::Error::other("pidfd does not fit RawFd"))?;
     // SAFETY: successful pidfd_open transferred this descriptor to the caller.

@@ -248,6 +248,7 @@ async fn main() -> Result<()> {
             ca_file: args.otlp.ca_file.as_deref(),
             cert_file: args.otlp.cert_file.as_deref(),
             key_file: args.otlp.key_file.as_deref(),
+            tls_reload_interval: args.otlp.tls_reload_interval(),
             gateway_name: args.gateway_name.as_deref(),
             service_version: VERSION,
             log_level: &args.log_level,
@@ -273,6 +274,7 @@ async fn main() -> Result<()> {
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     let driver = KubernetesComputeDriver::new(
         KubernetesComputeConfig {
+            warm_pool: openshell_driver_kubernetes::config::WarmPoolSettings::default(),
             supervisor_topology: None,
             shared_supervisor: None,
             allow_driver_config: args.admission_config_json.allow_driver_config,
@@ -328,6 +330,21 @@ async fn main() -> Result<()> {
             .unwrap_or_else(|_| {
                 openshell_driver_kubernetes::DEFAULT_WORKSPACE_STORAGE_SIZE.to_string()
             }),
+            workspace_volume: std::env::var("OPENSHELL_K8S_WORKSPACE_VOLUME")
+                .ok()
+                .as_deref()
+                .map(str::parse)
+                .transpose()
+                .map_err(|err: String| {
+                    miette::miette!("invalid OPENSHELL_K8S_WORKSPACE_VOLUME: {err}")
+                })?
+                .unwrap_or_default(),
+            workspace_max_storage_size: std::env::var("OPENSHELL_K8S_WORKSPACE_MAX_STORAGE_SIZE")
+                .unwrap_or_default(),
+            workspace_request_ephemeral_storage: std::env::var(
+                "OPENSHELL_K8S_WORKSPACE_REQUEST_EPHEMERAL_STORAGE",
+            )
+            .is_ok_and(|value| value == "true"),
             workspace_storage_class: std::env::var("OPENSHELL_K8S_WORKSPACE_STORAGE_CLASS")
                 .unwrap_or_default(),
             default_runtime_class_name: std::env::var("OPENSHELL_K8S_DEFAULT_RUNTIME_CLASS_NAME")
@@ -353,7 +370,6 @@ async fn main() -> Result<()> {
 
     let driver_service = ComputeDriverService::new(driver);
     let configuration_updates_service = openshell_core::proto::compute::v1::compute_driver_configuration_updates_server::ComputeDriverConfigurationUpdatesServer::new(driver_service.clone());
-    let app_endpoints_service = openshell_core::proto::compute::v1::compute_driver_app_endpoints_server::ComputeDriverAppEndpointsServer::new(driver_service.clone());
     let service = ComputeDriverServer::new(driver_service);
     let shutdown = async move {
         shutdown_signal().await;
@@ -369,7 +385,6 @@ async fn main() -> Result<()> {
             .layer(openshell_otel::compute_driver_rpc_layer())
             .add_service(service)
             .add_service(configuration_updates_service)
-            .add_service(app_endpoints_service)
             .serve_with_incoming_shutdown(
                 openshell_core::external_driver_socket::SameUidUnixIncoming::new(listener),
                 shutdown,
@@ -382,7 +397,6 @@ async fn main() -> Result<()> {
             .layer(openshell_otel::compute_driver_rpc_layer())
             .add_service(service)
             .add_service(configuration_updates_service)
-            .add_service(app_endpoints_service)
             .serve_with_shutdown(args.bind_address, shutdown)
             .await
             .into_diagnostic()

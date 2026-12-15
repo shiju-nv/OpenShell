@@ -27,6 +27,7 @@ tracing = { workspace = true }
 nix = { workspace = true }
 
 [dev-dependencies]
+prost-types = { workspace = true }
 tempfile = "3"
 tokio = { workspace = true, features = ["test-util"] }
 

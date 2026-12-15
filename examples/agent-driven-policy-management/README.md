@@ -131,17 +131,8 @@ that judgment per chunk before pressing `a`.
 
 ## Going further
 
-Two LLM-less regression scripts cover adjacent slices of the same surface
-when you're iterating on the sandbox or gateway code:
-
-- `e2e/policy-advisor/test.sh` — drives the original deny-observe-approve
-  loop end-to-end against a real GitHub repo, using `curl` from inside the
-  sandbox in a retry loop until policy hot-reloads. Exercises the L7 proxy
-  enforcement, the proposal-submit path, and the merged-policy reload.
-- `e2e/policy-advisor/wait-smoke.sh` — pure wire-contract regression for the
-  `GET /v1/proposals/{id}/wait` endpoint shipped here. No LLM, no GitHub, no
-  real network traffic; just submits a synthetic proposal, blocks on
-  `/wait`, and asserts the developer's approve or `reject --reason` text
-  round-trips back into the response body. Faster (~10s) and the right
-  thing to add to when changing `policy.local` or the gateway draft-chunk
-  persistence.
+The `policy_advisor` module of the conformance suite
+(`tests/suites/conformance/src/policy_advisor.rs`) covers the same loop
+without an LLM or GitHub: an L7 denial, a proposal through `policy.local`, an
+approve or `reject --reason` that wakes `/wait`, and the hot-reloaded rule.
+Add to it when changing `policy.local` or the gateway draft-chunk persistence.

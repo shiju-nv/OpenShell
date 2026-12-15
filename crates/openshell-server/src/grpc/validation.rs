@@ -780,7 +780,7 @@ fn validate_optional_credential_handle_string(
 /// Examples: `app`, `kubernetes.io/app`, `example.com/my-label`
 ///
 /// See: <https://kubernetes.io/docs/concepts/overview/working-with-objects/labels/>
-pub(super) fn validate_label_key(key: &str) -> Result<(), Status> {
+pub fn validate_label_key(key: &str) -> Result<(), Status> {
     if key.is_empty() {
         return Err(Status::invalid_argument("label key cannot be empty"));
     }
@@ -890,7 +890,7 @@ pub(super) fn validate_label_key(key: &str) -> Result<(), Status> {
 /// - If non-empty, must start and end with alphanumeric character
 ///
 /// See: <https://kubernetes.io/docs/concepts/overview/working-with-objects/labels/>
-pub(super) fn validate_label_value(value: &str) -> Result<(), Status> {
+pub fn validate_label_value(value: &str) -> Result<(), Status> {
     // Empty values are allowed in Kubernetes
     if value.is_empty() {
         return Ok(());

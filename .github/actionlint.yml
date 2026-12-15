@@ -12,7 +12,3 @@ paths:
   .github/workflows/windows-msvc.yml:
     ignore:
       - 'constant expression "false" in condition'
-  # Kept in the tree but no longer called: GitHub-hosted runners have no GPUs.
-  .github/workflows/e2e-gpu-test.yaml:
-    ignore:
-      - 'label ".+-gpu-.+" is unknown'

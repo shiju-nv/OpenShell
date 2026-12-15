@@ -8,7 +8,7 @@
   gather_facts: false
   vars:
     helm_version: 4.2.0
-    k3s_version: 1.33.13+k3s2
+    k3s_agent_sandbox_releases: "{{ query('ansible.builtin.varnames', '^agent_sandbox_manifest_') | sort }}"
   tasks:
     - name: Wait for SSH
       ansible.builtin.wait_for_connection:
@@ -21,12 +21,18 @@
         state: present
         update_cache: true
 
-    # get.k3s.io serves the latest script, so pin the one from the k3s_version
-    # release tag. Update the checksum whenever k3s_version changes.
-    - name: Download K3s installer
-      ansible.builtin.get_url:
-        url: "https://raw.githubusercontent.com/k3s-io/k3s/v{{ k3s_version | urlencode }}/install.sh"
-        checksum: sha256:9ca7930c31179d83bc13de20078fd8ad3e1ee00875b31f39a7e524ca4ef7d9de
+    # The host provides the K3s binary and the install script from the same
+    # release (`k3s_binary` and `k3s_installer`, pinned and checksummed in
+    # tests/tmachine/config.nix), so the script doesn't download anything.
+    - name: Copy K3s binary
+      ansible.builtin.copy:
+        src: "{{ k3s_binary }}"
+        dest: /usr/local/bin/k3s
+        mode: "0755"
+
+    - name: Copy K3s installer
+      ansible.builtin.copy:
+        src: "{{ k3s_installer }}"
         dest: /tmp/install-k3s.sh
         mode: "0755"
 
@@ -37,9 +43,9 @@
           - server
           - --disable=servicelb
           - --disable=traefik
-        creates: /usr/local/bin/k3s
+        creates: /etc/systemd/system/k3s.service
       environment:
-        INSTALL_K3S_VERSION: "v{{ k3s_version }}"
+        INSTALL_K3S_SKIP_DOWNLOAD: "true"
 
     - name: Wait for K3s
       ansible.builtin.command:
@@ -71,6 +77,91 @@
         creates: /usr/local/bin/helm
       environment:
         DESIRED_VERSION: "v{{ helm_version }}"
+
+    # Installers run on every CI run, because their layer holds per-commit
+    # images, but this layer is cached. Stage what installers deploy besides
+    # OpenShell here, so they need no network: the Agent Sandbox manifest, the
+    # fixture charts and the images of everything they deploy.
+    - name: Create the K3s staging directory
+      ansible.builtin.file:
+        path: /var/lib/openshell/k3s
+        state: directory
+        mode: "0755"
+
+    # agent_sandbox_manifest_<name> inputs stage other releases as
+    # agent-sandbox-<name>.yaml, for installers that pick one.
+    - name: Stage the other Agent Sandbox releases
+      ansible.builtin.copy:
+        src: "{{ lookup('ansible.builtin.vars', item) }}"
+        dest: "/var/lib/openshell/k3s/{{ item | replace('agent_sandbox_manifest_', 'agent-sandbox-') }}.yaml"
+        mode: "0644"
+      loop: "{{ k3s_agent_sandbox_releases }}"
+
+    - name: Stage the Agent Sandbox manifest and fixtures
+      ansible.builtin.copy:
+        src: "{{ item.src }}"
+        dest: "/var/lib/openshell/k3s/{{ item.name }}"
+        mode: "0644"
+      loop:
+        - name: agent-sandbox.yaml
+          src: "{{ agent_sandbox_manifest }}"
+        - name: openbao.tgz
+          src: "{{ openbao_chart }}"
+        - name: openbao-values.yaml
+          src: "{{ openbao_fixture_values }}"
+        - name: postgres.yaml
+          src: "{{ postgres_fixture }}"
+        - name: otlp-collector.yaml
+          src: "{{ otlp_collector_fixture }}"
+        - name: spire-crds.tgz
+          src: "{{ spire_crds_chart }}"
+        - name: spire.tgz
+          src: "{{ spire_chart }}"
+        - name: spire-values.yaml
+          src: "{{ spire_fixture_values }}"
+
+    - name: Render the OpenBao fixture
+      ansible.builtin.command:
+        argv:
+          - /usr/local/bin/helm
+          - template
+          - openbao
+          - /var/lib/openshell/k3s/openbao.tgz
+          - --values=/var/lib/openshell/k3s/openbao-values.yaml
+      register: k3s_openbao_render
+      changed_when: false
+
+    - name: Render the SPIRE fixture
+      ansible.builtin.command:
+        argv:
+          - /usr/local/bin/helm
+          - template
+          - spire
+          - /var/lib/openshell/k3s/spire.tgz
+          - --namespace=spire
+          - --values=/var/lib/openshell/k3s/spire-values.yaml
+      register: k3s_spire_render
+      changed_when: false
+
+    - name: Pull the images the staged manifests use
+      vars:
+        k3s_staged_manifests: >-
+          {{ lookup('ansible.builtin.file', agent_sandbox_manifest) }}
+          {% for release in k3s_agent_sandbox_releases %}
+          {{ lookup('ansible.builtin.file', lookup('ansible.builtin.vars', release)) }}
+          {% endfor %}
+          {{ lookup('ansible.builtin.file', postgres_fixture) }}
+          {{ lookup('ansible.builtin.file', otlp_collector_fixture) }}
+          {{ k3s_openbao_render.stdout }}
+          {{ k3s_spire_render.stdout }}
+        k3s_image_pattern: 'image:[ \t]*"?([^\s"]+)'
+      ansible.builtin.command:
+        argv: [/usr/local/bin/k3s, crictl, pull, "{{ item }}"]
+      loop: "{{ k3s_staged_manifests | regex_findall(k3s_image_pattern) | unique }}"
+      register: k3s_image_pull
+      until: k3s_image_pull.rc == 0
+      retries: 5
+      delay: 10
 
     # This layer is cached across runs, so it must not carry cluster
     # credentials: every disk built on it would share one CA, token and admin

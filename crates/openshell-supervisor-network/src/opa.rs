@@ -252,7 +252,7 @@ impl RegoTunnelEvaluator {
         middleware_configs_from_rego(&configs, &input.host)?.select(&input.host)
     }
 
-    /// Evaluates one L7 request and returns `(allowed, deny_reason)`.
+    /// Evaluates one L7 request and the policies that decided it.
     ///
     /// # Errors
     ///
@@ -261,7 +261,7 @@ impl RegoTunnelEvaluator {
         &self,
         ctx: &openshell_policy_runtime_interface::L7PolicyContext,
         request: &crate::l7::L7RequestInfo,
-    ) -> Result<(bool, String)> {
+    ) -> Result<crate::l7::L7Decision> {
         let input = regorus_input(
             openshell_policy_runtime_interface::l7::l7_request_policy_input(ctx, request),
         )?;
@@ -272,22 +272,21 @@ impl RegoTunnelEvaluator {
         let allowed = engine
             .eval_rule("data.openshell.sandbox.allow_request".into())
             .map_err(|e| miette::miette!("{e}"))?;
-        let allowed = allowed == regorus::Value::from(true);
+        if allowed == regorus::Value::from(true) {
+            let policies = eval_policy_names(&mut engine, "request_allowing_policies");
+            return Ok(crate::l7::L7Decision::allow(policies));
+        }
 
-        let reason = if allowed {
-            String::new()
-        } else {
-            let val = engine
-                .eval_rule("data.openshell.sandbox.request_deny_reason".into())
-                .map_err(|e| miette::miette!("{e}"))?;
-            match val {
-                regorus::Value::String(s) => s.to_string(),
-                regorus::Value::Undefined => "request denied by policy".to_string(),
-                other => other.to_string(),
-            }
+        let reason = match engine
+            .eval_rule("data.openshell.sandbox.request_deny_reason".into())
+            .map_err(|e| miette::miette!("{e}"))?
+        {
+            regorus::Value::String(s) => s.to_string(),
+            regorus::Value::Undefined => "request denied by policy".to_string(),
+            other => other.to_string(),
         };
-
-        Ok((allowed, reason))
+        let policies = eval_policy_names(&mut engine, "request_denying_policies");
+        Ok(crate::l7::L7Decision::deny(reason, policies))
     }
 
     /// Returns the token-grant owners whose own endpoint admits one request.
@@ -321,6 +320,40 @@ impl RegoTunnelEvaluator {
             })
             .collect()
     }
+}
+
+/// Reads the policies that decided a request. Attribution only labels the
+/// decision, so a rule the loaded rules file does not define, or one that
+/// fails or returns another shape, names no policy instead of failing it.
+fn eval_policy_names(engine: &mut regorus::Engine, rule: &str) -> Vec<String> {
+    let names = engine
+        .eval_query(format!("data.openshell.sandbox.{rule}"), false)
+        .map_err(|error| error.to_string())
+        .and_then(|results| {
+            let Some(value) = results
+                .result
+                .into_iter()
+                .next()
+                .and_then(|result| result.expressions.into_iter().next())
+                .map(|expression| expression.value)
+            else {
+                return Ok(Vec::new());
+            };
+            let regorus::Value::Array(names) = value else {
+                return Err("not an array".to_string());
+            };
+            names
+                .iter()
+                .map(|name| match name {
+                    regorus::Value::String(name) => Ok(name.to_string()),
+                    _ => Err("non-string entry".to_string()),
+                })
+                .collect()
+        });
+    names.unwrap_or_else(|error| {
+        tracing::debug!(rule, %error, "Request attribution unavailable");
+        Vec::new()
+    })
 }
 
 impl OpaEngine {
@@ -1108,9 +1141,10 @@ impl OpaEngine {
         Ok(Some(operation(current_generation)))
     }
 
-    /// Replace the complete middleware service registry and invalidate
-    /// existing tunnels so subsequent requests use the new service set.
-    pub fn replace_middleware_registry(&self, registry: MiddlewareRegistry) -> Result<()> {
+    /// Replace the complete middleware service registry, invalidate existing
+    /// tunnels so subsequent requests use the new service set, and return the
+    /// policy generation the replacement activated.
+    pub fn replace_middleware_registry(&self, registry: MiddlewareRegistry) -> Result<u64> {
         // Generation changes serialize through the engine lock so guarded
         // publication cannot overlap any runtime generation transition.
         let engine = self
@@ -1126,7 +1160,7 @@ impl OpaEngine {
             .fetch_add(1, Ordering::AcqRel);
         let generation = self.advance_generation();
         self.record_generation(generation, &engine, self.fail_closed_reason());
-        Ok(())
+        Ok(generation)
     }
 
     /// Publish a new generation of the unchanged policy, so pinned relays wake
@@ -1901,6 +1935,7 @@ fn preprocess_yaml_data(
             "invalid L7 policy configuration",
         )));
     }
+    raw_schema::validate_endpoint_ambiguities(&data)?;
     // Emit authored warnings only after the candidate passes validation.
     emit_l7_config_warnings(&warnings, "L7 policy validation warning");
 
@@ -5416,6 +5451,41 @@ process:
     }
 
     #[test]
+    fn l7_graphql_denials_name_only_policies_whose_deny_rules_matched() {
+        let engine = l7_engine();
+        let denial = |operation: serde_json::Value| {
+            let mut eng = engine.engine.lock().unwrap();
+            set_regorus_input(
+                &mut eng,
+                l7_graphql_input("api.graphql.com", serde_json::json!([operation])),
+            )
+            .unwrap();
+            let denied = eng
+                .eval_rule("data.openshell.sandbox.deny_request".into())
+                .unwrap();
+            (
+                denied == regorus::Value::from(true),
+                eval_policy_names(&mut eng, "request_denying_policies"),
+            )
+        };
+
+        let unlisted = denial(serde_json::json!({
+            "operation_type": "query",
+            "fields": ["viewer", "adminAuditLog"],
+            "persisted_query": false
+        }));
+        assert_eq!(unlisted, (true, Vec::new()));
+
+        let deny_rule = denial(serde_json::json!({
+            "operation_type": "mutation",
+            "operation_name": "IssueDelete",
+            "fields": ["deleteRepository"],
+            "persisted_query": false
+        }));
+        assert_eq!(deny_rule, (true, vec!["graphql_api".to_string()]));
+    }
+
+    #[test]
     fn l7_graphql_deny_rule_takes_precedence() {
         let engine = l7_engine();
         let input = l7_graphql_input(
@@ -8253,6 +8323,54 @@ network_policies:
     }
 
     #[test]
+    fn attribution_failures_keep_the_decision() {
+        let renamed = TEST_POLICY
+            .replace("request_allowing_policies", "legacy_allowing_policies")
+            .replace("request_denying_policies", "legacy_denying_policies");
+        let malformed = format!(
+            "{renamed}\nrequest_allowing_policies := \"a\"\nrequest_denying_policies := [1]\n"
+        );
+        let tunnel = |rules: &str| {
+            let engine = OpaEngine::from_strings(rules, L7_TEST_DATA).unwrap();
+            engine
+                .clone_engine_for_tunnel(engine.current_generation())
+                .unwrap()
+        };
+        let context = openshell_policy_runtime_interface::L7PolicyContext {
+            host: "api.example.com".into(),
+            port: 8080,
+            binary_path: "/usr/bin/curl".into(),
+            ..Default::default()
+        };
+        let request = |action: &str, target: &str| crate::l7::L7RequestInfo {
+            action: action.into(),
+            target: target.into(),
+            query_params: std::collections::HashMap::default(),
+            graphql: None,
+            jsonrpc: None,
+        };
+        let expected_denial = tunnel(TEST_POLICY)
+            .evaluate_request(&context, &request("DELETE", "/repos/myorg/foo"))
+            .unwrap();
+
+        for rules in [renamed.as_str(), malformed.as_str()] {
+            let engine = tunnel(rules);
+            let allowed = engine
+                .evaluate_request(&context, &request("GET", "/repos/myorg/foo"))
+                .unwrap();
+            assert_eq!(allowed, crate::l7::L7Decision::allow(Vec::new()));
+
+            let denied = engine
+                .evaluate_request(&context, &request("DELETE", "/repos/myorg/foo"))
+                .unwrap();
+            assert_eq!(
+                denied,
+                crate::l7::L7Decision::deny(expected_denial.reason.clone(), Vec::new())
+            );
+        }
+    }
+
+    #[test]
     fn l7_clone_engine_for_tunnel() {
         let engine = l7_engine();
         let cloned = engine
@@ -8272,7 +8390,18 @@ network_policies:
             graphql: None,
             jsonrpc: None,
         };
-        assert!(cloned.evaluate_request(&context, &request).unwrap().0);
+        assert!(cloned.evaluate_request(&context, &request).unwrap().allowed);
+    }
+
+    #[test]
+    fn replacing_the_middleware_registry_returns_the_activated_generation() {
+        let engine = test_engine();
+        let before = engine.current_generation();
+        let activated = engine
+            .replace_middleware_registry(MiddlewareRegistry::default())
+            .unwrap();
+        assert_eq!(activated, before + 1);
+        assert_eq!(engine.current_generation(), activated);
     }
 
     #[test]
@@ -8321,7 +8450,7 @@ network_policies:
             graphql: None,
             jsonrpc: None,
         };
-        assert!(cloned.evaluate_request(&context, &request).unwrap().0);
+        assert!(cloned.evaluate_request(&context, &request).unwrap().allowed);
     }
 
     #[test]
@@ -8931,6 +9060,9 @@ network_policies:
         port: 8567
         protocol: rest
         enforcement: enforce
+        tls: skip
+        allowed_ips:
+          - 192.168.1.100
         rules:
           - allow:
               method: GET
@@ -9020,7 +9152,7 @@ process:
         assert_eq!(configs.len(), 2);
         assert_eq!(configs[0].tls, crate::policy_types::TlsSetting::Skip);
         assert_eq!(configs[0].allowed_ips, ["192.168.1.100"]);
-        assert_eq!(configs[1].tls, crate::policy_types::TlsSetting::Auto);
+        assert_eq!(configs[1].tls, crate::policy_types::TlsSetting::Skip);
 
         let selected = engine.query_endpoint_config(&input).unwrap().unwrap();
         assert_eq!(
@@ -9378,8 +9510,7 @@ network_policies:
         port: 443
         protocol: rest
         access: full
-        tls: skip
-        allowed_ips: ["10.0.5.0/24"]
+        enforcement: enforce
     binaries:
       - { path: /usr/bin/curl }
 filesystem_policy:
@@ -9414,12 +9545,7 @@ process:
         );
         let config = crate::l7::parse_l7_config(&configs[0]).expect("inspected endpoint config");
         assert_eq!(config.protocol, crate::l7::L7Protocol::Rest);
-        assert_eq!(config.tls, crate::l7::TlsMode::Skip);
-        assert_eq!(
-            engine.query_allowed_ips(&input).unwrap(),
-            vec!["10.0.5.0/24"],
-            "SSRF allowlist must still come from the inspected endpoint"
-        );
+        assert_eq!(config.enforcement, crate::l7::EnforcementMode::Enforce);
 
         let guards = engine.query_endpoint_credential_guards(&input).unwrap();
         assert_eq!(
@@ -9492,6 +9618,268 @@ process:
             authorization.matched_endpoints[0].endpoint.host,
             "my-service.corp.net"
         );
+    }
+
+    /// `a_open_web` sorts before `pinned_provider`, so these tests fail if
+    /// endpoint-config order rather than host precedence picks the metadata.
+    const HOST_PRECEDENCE_DATA: &str = r#"
+network_policies:
+  a_open_web:
+    name: a_open_web
+    endpoints:
+      - port: 443
+        allowed_ips: ["172.0.0.0/6", "192.0.0.0/2"]
+    binaries:
+      - { path: "/**" }
+  pinned_provider:
+    name: pinned_provider
+    endpoints:
+      - host: example.com
+        port: 443
+        protocol: rest
+        path: "/v1/**"
+        access: full
+        allowed_ips: ["172.66.147.243"]
+    binaries:
+      - { path: /usr/bin/agent }
+  plain_host:
+    name: plain_host
+    endpoints:
+      - host: github.com
+        port: 443
+        allowed_ips: ["172.66.147.243"]
+    binaries:
+      - { path: /usr/bin/agent }
+filesystem_policy:
+  include_workdir: true
+  read_only: []
+  read_write: []
+landlock:
+  compatibility: best_effort
+process:
+  run_as_user: sandbox
+  run_as_group: sandbox
+"#;
+
+    fn host_precedence_authorization(host: &str, binary: &str) -> EgressAuthorization {
+        let engine = OpaEngine::from_strings(TEST_POLICY, HOST_PRECEDENCE_DATA)
+            .expect("hosted and hostless endpoints on one port should load");
+        engine
+            .authorize_egress(&NetworkInput {
+                host: host.into(),
+                port: 443,
+                binary_path: PathBuf::from(binary),
+                binary_sha256: "unused".into(),
+                ancestors: vec![],
+                cmdline_paths: vec![],
+            })
+            .unwrap()
+    }
+
+    #[test]
+    fn hosted_endpoint_config_takes_precedence_over_hostless_endpoint() {
+        let authorization = host_precedence_authorization("example.com", "/usr/bin/agent");
+
+        assert!(matches!(authorization.action, NetworkAction::Allow { .. }));
+        assert_eq!(authorization.endpoint_configs.len(), 1);
+        assert_eq!(authorization.endpoint_configs[0].host, "example.com");
+        assert_eq!(
+            authorization.endpoint_configs[0].allowed_ips,
+            vec!["172.66.147.243"]
+        );
+    }
+
+    #[test]
+    fn hostless_endpoint_applies_when_hosted_endpoint_binary_does_not_match() {
+        let authorization = host_precedence_authorization("example.com", "/usr/bin/curl");
+
+        assert!(matches!(authorization.action, NetworkAction::Allow { .. }));
+        assert_eq!(authorization.endpoint_configs.len(), 1);
+        assert!(authorization.endpoint_configs[0].host.is_empty());
+        assert_eq!(
+            authorization.endpoint_configs[0].allowed_ips,
+            vec!["172.0.0.0/6", "192.0.0.0/2"]
+        );
+    }
+
+    #[test]
+    fn hostless_endpoint_applies_to_undeclared_hosts() {
+        let authorization = host_precedence_authorization("other.example.net", "/usr/bin/agent");
+
+        assert!(matches!(authorization.action, NetworkAction::Allow { .. }));
+        assert_eq!(authorization.endpoint_configs.len(), 1);
+        assert!(authorization.endpoint_configs[0].host.is_empty());
+    }
+
+    #[test]
+    fn host_precedence_keys_on_hostname_not_pinned_ip() {
+        let authorization = host_precedence_authorization("172.66.147.243", "/usr/bin/agent");
+
+        assert!(matches!(authorization.action, NetworkAction::Allow { .. }));
+        assert_eq!(authorization.endpoint_configs.len(), 1);
+        assert!(authorization.endpoint_configs[0].host.is_empty());
+    }
+
+    #[test]
+    fn hosted_endpoint_keeps_its_validated_allowed_ips() {
+        let authorization = host_precedence_authorization("github.com", "/usr/bin/agent");
+
+        assert!(matches!(authorization.action, NetworkAction::Allow { .. }));
+        assert!(authorization.exact_declared_endpoint_host);
+        assert_eq!(authorization.endpoint_configs.len(), 1);
+        assert_eq!(
+            authorization.endpoint_configs[0].allowed_ips,
+            vec!["172.66.147.243"]
+        );
+    }
+
+    #[test]
+    fn hosted_path_is_selected_before_request_path_matching() {
+        let authorization = host_precedence_authorization("example.com", "/usr/bin/agent");
+        assert_eq!(authorization.endpoint_configs.len(), 1);
+        let config = crate::l7::parse_l7_config(&authorization.endpoint_configs[0]).unwrap();
+        assert!(config.matches_path("/v1/models"));
+        assert!(!config.matches_path("/v2/models"));
+        // The hostless config is gone at connection time. The relay has no
+        // fallback configuration to select for /v2/models and returns 403.
+    }
+
+    #[test]
+    fn local_path_overrides_preserve_lowered_mcp_restrictions() {
+        let broader = serde_json::json!({
+            "host": "mcp.example.com", "port": 443, "protocol": "mcp",
+            "rules": [{"allow": {"method": "tools/list"}}],
+            "mcp": {"max_body_bytes": 1024}
+        });
+        for options in [
+            serde_json::json!({"mcp": {"strict_tool_names": false}}),
+            serde_json::json!({"mcp": {"versions": ["2025-03-26"]}}),
+            serde_json::json!({"mcp": {"max_body_bytes": 2048}}),
+            serde_json::json!({"mcp_strict_tool_names": false}),
+            serde_json::json!({"mcp_versions": ["2025-03-26"]}),
+            serde_json::json!({"json_rpc_max_body_bytes": 2048}),
+        ] {
+            let mut narrower = broader.clone();
+            narrower.as_object_mut().unwrap().remove("mcp");
+            narrower["path"] = serde_json::json!("/v1/**");
+            narrower
+                .as_object_mut()
+                .unwrap()
+                .extend(options.as_object().unwrap().clone());
+            let data = serde_json::json!({"network_policies": {"mcp": {
+                "endpoints": [broader, narrower], "binaries": [{"path": "/**"}]
+            }}})
+            .to_string();
+            let error = OpaEngine::from_strings(TEST_POLICY, &data)
+                .err()
+                .expect("narrower path must preserve MCP restrictions");
+            assert!(
+                error
+                    .to_string()
+                    .contains("network endpoint ambiguity validation failed")
+            );
+        }
+    }
+
+    #[test]
+    fn local_policy_ingress_rejects_unsafe_overrides_and_preserves_generation() {
+        let directory = tempfile::tempdir().unwrap();
+        let rules_path = directory.path().join("policy.rego");
+        let data_path = directory.path().join("data.yaml");
+        std::fs::write(&rules_path, TEST_POLICY).unwrap();
+        let engine = OpaEngine::from_strings(TEST_POLICY, HOST_PRECEDENCE_DATA).unwrap();
+        let guard = engine
+            .generation_guard(engine.current_generation())
+            .unwrap();
+        let broader = serde_json::json!({
+            "port": 443, "allowed_ips": ["8.0.0.0/8"],
+            "protocol": "rest", "access": "full", "enforcement": "enforce"
+        });
+        let safe = serde_json::json!({
+            "host": "api.example.com", "port": 443, "allowed_ips": ["8.8.8.8"],
+            "protocol": "rest", "access": "full", "enforcement": "enforce"
+        });
+        let mut candidates = vec![
+            serde_json::json!({"host": "internal.corp", "port": 443}),
+            serde_json::json!({
+                "host": "api.example.com", "port": 443, "allowed_ips": ["8.8.8.8"],
+                "protocol": "sql",
+                "rules": [{"allow": {"command": "SELECT"}}]
+            }),
+        ];
+        for (key, value) in [
+            ("tls", serde_json::json!("skip")),
+            ("enforcement", serde_json::json!("audit")),
+            ("allow_uninspected_credentials", serde_json::json!(true)),
+            ("request_body_credential_rewrite", serde_json::json!(true)),
+        ] {
+            let mut candidate = safe.clone();
+            candidate[key] = value;
+            candidates.push(candidate);
+        }
+        let mut signed = safe;
+        signed["credential_signing"] = serde_json::json!("sigv4");
+        signed["signing_service"] = serde_json::json!("bedrock");
+        candidates.push(signed);
+        for candidate in candidates {
+            for endpoints in [
+                serde_json::json!([broader, candidate]),
+                serde_json::json!([candidate, broader]),
+            ] {
+                let data = serde_json::json!({"network_policies": {
+                    "private-policy-name": {"endpoints": endpoints, "binaries": [{"path": "/**"}]}
+                }})
+                .to_string();
+                std::fs::write(&data_path, &data).unwrap();
+                for error in [
+                    OpaEngine::from_strings(TEST_POLICY, &data)
+                        .err()
+                        .expect("unsafe strings"),
+                    OpaEngine::from_strings_with_middleware_config(TEST_POLICY, &data, None)
+                        .err()
+                        .expect("unsafe middleware strings"),
+                    OpaEngine::from_files(&rules_path, &data_path)
+                        .err()
+                        .expect("unsafe files"),
+                    OpaEngine::from_files_with_middleware_config(&rules_path, &data_path, None)
+                        .err()
+                        .expect("unsafe middleware files"),
+                    OpaEngine::from_files_for_endpoint_only_proxy(&rules_path, &data_path, None)
+                        .err()
+                        .expect("unsafe proxy files"),
+                    engine
+                        .reload(TEST_POLICY, &data)
+                        .expect_err("unsafe reload"),
+                ] {
+                    assert!(
+                        error
+                            .to_string()
+                            .contains("network endpoint ambiguity validation failed"),
+                        "{error}"
+                    );
+                    assert_safe_load_error(
+                        &error,
+                        &["private-policy-name", "internal.corp", "api.example.com"],
+                    );
+                }
+                assert_eq!(engine.current_generation(), 0);
+                assert!(!guard.is_stale());
+                let (configs, _) = engine
+                    .query_endpoint_configs_with_generation(&NetworkInput {
+                        host: "example.com".into(),
+                        port: 443,
+                        binary_path: PathBuf::from("/usr/bin/agent"),
+                        binary_sha256: "unused".into(),
+                        ancestors: vec![],
+                        cmdline_paths: vec![],
+                    })
+                    .unwrap();
+                assert_eq!(configs[0].allowed_ips, vec!["172.66.147.243"]);
+            }
+        }
+        engine.reload(TEST_POLICY, HOST_PRECEDENCE_DATA).unwrap();
+        assert_eq!(engine.current_generation(), 1);
+        assert!(guard.is_stale());
     }
 
     #[test]

@@ -424,6 +424,9 @@ network_policies:
         port: 8567
         protocol: rest
         enforcement: enforce
+        tls: skip
+        allowed_ips:
+          - 192.168.1.100
         rules:
           - allow:
               method: GET

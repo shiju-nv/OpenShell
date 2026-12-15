@@ -1682,6 +1682,8 @@ fn endpoint_to_proto(endpoint: &EndpointProfile) -> NetworkEndpoint {
         allow_uninspected_credentials: endpoint.allow_uninspected_credentials,
         provider_credentialed: false,
         token_grant_owner: String::new(),
+        forward_request_id: false,
+        forward_trace_context: false,
         advisor_proposed: false,
         persisted_queries: endpoint.persisted_queries.clone(),
         graphql_persisted_queries: endpoint

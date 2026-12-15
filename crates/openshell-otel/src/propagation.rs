@@ -164,6 +164,12 @@ impl Extractor for TraceContextMapExtractor<'_> {
     }
 }
 
+/// Writes `span`'s W3C trace context into outbound tonic metadata.
+pub fn inject_span_context(span: &tracing::Span, metadata: &mut tonic::metadata::MetadataMap) {
+    TraceContextPropagator::new()
+        .inject_context(&span.context(), &mut MetadataMapInjector::new(metadata));
+}
+
 /// Injects the active W3C trace context into an outbound tonic request.
 #[derive(Debug, Clone, Copy)]
 pub struct TraceContextInterceptor;
@@ -173,11 +179,7 @@ impl tonic::service::Interceptor for TraceContextInterceptor {
         &mut self,
         mut request: tonic::Request<()>,
     ) -> Result<tonic::Request<()>, tonic::Status> {
-        let context = tracing::Span::current().context();
-        TraceContextPropagator::new().inject_context(
-            &context,
-            &mut MetadataMapInjector::new(request.metadata_mut()),
-        );
+        inject_span_context(&tracing::Span::current(), request.metadata_mut());
         Ok(request)
     }
 }

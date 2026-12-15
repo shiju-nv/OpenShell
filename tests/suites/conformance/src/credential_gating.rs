@@ -19,14 +19,14 @@ use serde_json::json;
 use testkit::policy::{self, Access, Endpoint as _};
 use testkit::sdk::raw::proto;
 use testkit::{
-    Context, Credential, Error, GrpcCode, PYTHON_BINARIES, Profile, Result, ResultExt as _, Sandbox,
+    Context, Credential, Error, GrpcCode, PLACEHOLDER_PREFIX, PYTHON_BINARIES, Profile, Result,
+    ResultExt as _, Sandbox,
 };
 
 const BASH: &str = "/usr/bin/bash";
 
 const TOKEN_ENV: &str = "E2E_GATING_TOKEN";
 const TEST_SECRET: &str = "e2e-gating-secret-value";
-const PLACEHOLDER_PREFIX: &str = "openshell:resolve:env:";
 
 const TOKEN_PRESENCE: &str = r#"if [ "${E2E_GATING_TOKEN+x}" != x ]; then
   echo TOKEN_ABSENT
@@ -203,7 +203,7 @@ async fn profile_rest_endpoint_rewrites_header_and_body(cx: &mut Context) -> tes
             .request_body_credential_rewrite(true);
     })
     .await?;
-    let token = provider_token(&sandbox).await?;
+    let token = sandbox.env_var(TOKEN_ENV).await?;
     let body = json!({ "credential": token }).to_string();
     for _ in 0..2 {
         let reply = http(
@@ -493,20 +493,10 @@ async fn expect_rejected(
     }
 }
 
-/// The provider token's placeholder, as the sandbox's environment holds it.
-async fn provider_token(sandbox: &Sandbox) -> Result<String> {
-    let output = sandbox
-        .exec(["printenv", TOKEN_ENV])
-        .await?
-        .success()
-        .context("read the provider token from the sandbox environment")?;
-    Ok(output.stdout.trim().to_string())
-}
-
 /// POST `prefix-<token>-suffix` to `/token` on `TEST_HOST` at `port`, and
 /// fail unless it gets `200`.
 async fn post_token_body(sandbox: &Sandbox, port: u16) -> Result {
-    let token = provider_token(sandbox).await?;
+    let token = sandbox.env_var(TOKEN_ENV).await?;
     let reply = http(
         sandbox,
         TEST_HOST,

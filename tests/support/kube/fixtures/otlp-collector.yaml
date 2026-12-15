@@ -1,0 +1,86 @@
+# SPDX-License-Identifier: Apache-2.0
+#
+# An OpenTelemetry Collector the gateway exports traces to. Its file exporter
+# appends every export to /var/lib/openshell-test/otlp/traces.jsonl on the
+# node, one OTLP/JSON ExportTraceServiceRequest per line, where tests on the
+# node read it (tests/support/otlp). The k3s-otlp.yaml playbook creates that
+# directory, writable by the collector's user.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: openshell-test-otlp
+  labels:
+    app.kubernetes.io/name: openshell-test-otlp
+data:
+  config.yaml: |
+    receivers:
+      otlp:
+        protocols:
+          grpc:
+            endpoint: 0.0.0.0:4317
+    exporters:
+      file:
+        path: /otlp/traces.jsonl
+        append: true
+        flush_interval: 10ms
+    service:
+      pipelines:
+        traces:
+          receivers: [otlp]
+          exporters: [file]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: openshell-test-otlp
+  labels:
+    app.kubernetes.io/name: openshell-test-otlp
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: openshell-test-otlp
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: openshell-test-otlp
+    spec:
+      containers:
+        - name: collector
+          image: ghcr.io/open-telemetry/opentelemetry-collector-releases/opentelemetry-collector:0.166.0
+          imagePullPolicy: IfNotPresent
+          args: [--config, /etc/otlp/config.yaml]
+          ports:
+            - name: otlp-grpc
+              containerPort: 4317
+          readinessProbe:
+            tcpSocket:
+              port: otlp-grpc
+          volumeMounts:
+            - name: config
+              mountPath: /etc/otlp
+              readOnly: true
+            - name: log
+              mountPath: /otlp
+      volumes:
+        - name: config
+          configMap:
+            name: openshell-test-otlp
+        - name: log
+          hostPath:
+            path: /var/lib/openshell-test/otlp
+            type: Directory
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: openshell-test-otlp
+  labels:
+    app.kubernetes.io/name: openshell-test-otlp
+spec:
+  selector:
+    app.kubernetes.io/name: openshell-test-otlp
+  ports:
+    - name: otlp-grpc
+      port: 4317
+      targetPort: otlp-grpc

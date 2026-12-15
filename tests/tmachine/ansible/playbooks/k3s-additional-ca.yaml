@@ -1,0 +1,41 @@
+# SPDX-License-Identifier: Apache-2.0
+
+# A k3s installer fixture: a CA (additional-ca-certificate.yaml) in a
+# ConfigMap in the release namespace, which
+# files/k3s-values-additional-ca.yaml names as the gateway's additional
+# destination CA.
+---
+- name: Additional destination CA for the gateway on k3s
+  hosts: all
+  gather_facts: false
+  vars:
+    additional_ca_dir: /etc/openshell-test/additional-ca
+  tasks:
+    - name: Wait for SSH
+      ansible.builtin.wait_for_connection:
+
+    - name: Create the additional CA
+      ansible.builtin.include_tasks: additional-ca-certificate.yaml
+
+    - name: Create the OpenShell namespace
+      ansible.builtin.include_tasks: k3s-namespace.yaml
+      vars:
+        k3s_namespace: openshell
+
+    - name: Read the additional CA
+      become: true
+      ansible.builtin.slurp:
+        src: "{{ additional_ca_dir }}/ca.pem"
+      register: k3s_additional_ca_pem
+
+    - name: Give the gateway the additional CA
+      ansible.builtin.include_tasks: k3s-apply.yaml
+      vars:
+        k3s_apply_namespace: openshell
+        k3s_apply_manifest:
+          apiVersion: v1
+          kind: ConfigMap
+          metadata:
+            name: openshell-test-additional-ca
+          data:
+            ca.crt: "{{ k3s_additional_ca_pem.content | b64decode }}"

@@ -56,8 +56,8 @@ pub use enums::{
 // --- Object types ---
 pub use objects::{
     Actor, AiModel, Api, Attack, ConnectionInfo, Container, Device, Endpoint, Evidence,
-    FindingInfo, FirewallRule, HttpRequest, HttpResponse, Image, Metadata, OsInfo, Process,
-    Product, Remediation, ResourceDetails, Service, Tactic, Technique, Url, User,
+    FindingInfo, FirewallRule, Group, HttpRequest, HttpResponse, Image, KeyValue, Metadata, OsInfo,
+    Process, Product, Remediation, ResourceDetails, Service, Tactic, Technique, Url, User,
 };
 
 // --- Sanitizers ---
@@ -67,7 +67,8 @@ pub use sanitize::sanitize_reason_for_audit;
 pub use builders::{
     ApiActivityBuilder, AppLifecycleBuilder, AuthenticationBuilder, BaseEventBuilder,
     ConfigStateChangeBuilder, ContextRef, DetectionFindingBuilder, EventContext, EventOrigin,
-    HttpActivityBuilder, NetworkActivityBuilder, ProcessActivityBuilder, SshActivityBuilder,
+    HttpActivityBuilder, NetworkActivityBuilder, ProcessActivityBuilder, SandboxTags,
+    SshActivityBuilder,
 };
 
 // --- Tracing layers ---

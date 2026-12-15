@@ -28,6 +28,7 @@ POLL_INTERVAL_OVERRIDE="${OPENSHELL_AGENT_POLL_INTERVAL_SECONDS:-}"
 MAX_TRANSIENT_FAILURES_OVERRIDE="${OPENSHELL_AGENT_MAX_TRANSIENT_FAILURES:-}"
 RESET_REFRESH="${OPENSHELL_AGENT_RESET_REFRESH:-0}"
 KEEP_SANDBOX=0
+AGENT_OPTIONS=()
 
 usage() {
     printf '%s\n' 'Usage: scripts/agents/run.sh --agent <name-or-path> [options] "agent prompt"'
@@ -50,7 +51,8 @@ Options:
   --once                  Run one bounded agent cycle
   --watch                 Keep the sandbox alive and re-run bounded cycles
   --poll-interval SECONDS Sleep duration between watch cycles
-  --reset-refresh         Replace gateway-owned refresh material from host auth before rotating
+  --option NAME=VALUE     Set a runtime option declared in the agent manifest
+  --reset-refresh         Replace refresh material from host auth (except GitHub App keys)
   --keep                  Keep the sandbox after the harness exits
   -h, --help              Show this help
 EOF
@@ -151,6 +153,11 @@ while [[ $# -gt 0 ]]; do
             POLL_INTERVAL_OVERRIDE="$2"
             shift 2
             ;;
+        --option)
+            [[ $# -ge 2 ]] || fail "--option requires NAME=VALUE"
+            AGENT_OPTIONS+=("$2")
+            shift 2
+            ;;
         --reset-refresh)
             RESET_REFRESH=1
             shift
@@ -207,7 +214,8 @@ cleanup_config() {
 }
 trap cleanup_config EXIT
 
-ruby -ryaml -rshellwords - "$MANIFEST_FILE" "$HARNESS_OVERRIDE" >"$CONFIG_FILE" <<'RUBY'
+ruby -ryaml -rshellwords - "$MANIFEST_FILE" "$HARNESS_OVERRIDE" \
+    ${AGENT_OPTIONS[@]+"${AGENT_OPTIONS[@]}"} >"$CONFIG_FILE" <<'RUBY'
 manifest = YAML.load_file(ARGV[0]) || {}
 harness = ARGV[1].to_s.empty? ? manifest.dig("harness", "default").to_s : ARGV[1].to_s
 supported = manifest.dig("harness", "supported") || {}
@@ -240,6 +248,41 @@ emit_array "PROFILE_PATHS", manifest.fetch("profile_paths", [])
 
 runtime = manifest.fetch("runtime", {})
 emit "RUNTIME_MODE", runtime.fetch("mode", "once")
+
+# Runtime options are launch inputs: the manifest declares each option's
+# allowed values and default, and the sandbox receives the chosen value as
+# OPENSHELL_AGENT_OPTION_<NAME> for the {{OPTION_<NAME>}} prompt variable.
+declared_options = runtime.fetch("options", {})
+abort "runtime.options must be a mapping" unless declared_options.is_a?(Hash)
+chosen_options = {}
+ARGV.drop(2).each do |pair|
+  name, value = pair.split("=", 2)
+  abort "invalid --option '#{pair}': expected NAME=VALUE" if value.nil? || name.to_s.empty?
+  unless declared_options.key?(name)
+    abort "unknown option '#{name}' (declared: #{declared_options.keys.join(', ')})"
+  end
+  chosen_options[name] = value
+end
+def validate_option(name, spec, value)
+  values = Array(spec.fetch("values", [])).map(&:to_s)
+  minimum = spec["min_integer"]
+  return if values.include?(value)
+  return if minimum && value.match?(/\A(?:0|-?[1-9][0-9]*)\z/) && value.to_i >= minimum
+
+  supported = values.dup
+  supported << "integer >= #{minimum}" if minimum
+  abort "unsupported value '#{value}' for option '#{name}' (supported: #{supported.join(', ')})"
+end
+resolved_options = declared_options.to_h do |name, spec|
+  abort "invalid option name '#{name}': expected [a-z][a-z0-9_]*" unless name.to_s.match?(/\A[a-z][a-z0-9_]*\z/)
+  value = chosen_options.fetch(name, spec.fetch("default").to_s)
+  if spec.key?("min_integer") && !spec["min_integer"].is_a?(Integer)
+    abort "min_integer for option '#{name}' must be an integer"
+  end
+  validate_option(name, spec, value)
+  [name, value]
+end
+emit_array "OPTION_ENV_ARGS", resolved_options.map { |name, value| "OPENSHELL_AGENT_OPTION_#{name.upcase}=#{value}" }
 emit "RUNTIME_POLL_INTERVAL_SECONDS", runtime.fetch("poll_interval_seconds", 900)
 emit "RUNTIME_MAX_TRANSIENT_FAILURES", runtime.fetch("max_transient_failures", 5)
 
@@ -250,8 +293,16 @@ settings.each_with_index do |setting, index|
   emit "SETTING_#{index}_VALUE", setting.fetch("value")
 end
 
+# A provider with "option: {NAME: VALUE}" is used only when every named
+# runtime option has that value.
 providers = manifest.fetch("providers", []).select do |provider|
-  provider["harness"].nil? || provider["harness"] == harness
+  when_options = provider.fetch("option", {})
+  when_options.each do |name, value|
+    abort "provider #{provider.fetch('id')} uses undeclared option '#{name}'" unless declared_options.key?(name)
+    validate_option(name, declared_options[name], value.to_s)
+  end
+  (provider["harness"].nil? || provider["harness"] == harness) &&
+    when_options.all? { |name, value| resolved_options[name] == value.to_s }
 end
 emit "PROVIDER_COUNT", providers.length
 providers.each_with_index do |provider, index|
@@ -269,6 +320,7 @@ providers.each_with_index do |provider, index|
     emit "#{prefix}_KIND", source.fetch("kind", "value")
     emit "#{prefix}_COMMAND", source.fetch("command", "")
     emit "#{prefix}_PATH", source.fetch("path", "")
+    emit "#{prefix}_PATH_ENV", source.fetch("path_env", "")
     emit "#{prefix}_QUERY", source.fetch("query", "")
     emit "#{prefix}_VALUE", source.fetch("value", "")
   end
@@ -287,6 +339,7 @@ providers.each_with_index do |provider, index|
     emit "#{prefix}_KIND", source.fetch("kind", material.key?("value") ? "value" : "")
     emit "#{prefix}_COMMAND", source.fetch("command", "")
     emit "#{prefix}_PATH", source.fetch("path", "")
+    emit "#{prefix}_PATH_ENV", source.fetch("path_env", "")
     emit "#{prefix}_QUERY", source.fetch("query", "")
     emit "#{prefix}_VALUE", material.fetch("value", source.fetch("value", ""))
   end
@@ -455,6 +508,12 @@ resolve_source_value() {
     local path_value="$3"
     local query_value="$4"
     local literal_value="$5"
+    local path_env="${6:-}"
+
+    if [[ -n "$path_env" ]]; then
+        path_value="${!path_env:-}"
+        [[ -n "$path_value" ]] || fail "set $path_env to the path of the required credential file"
+    fi
 
     case "$kind" in
         host_command)
@@ -473,6 +532,12 @@ end
 print value.to_s
 RUBY
             ;;
+        file)
+            local expanded_path
+            expanded_path="$(expand_home_path "$path_value")"
+            [[ -f "$expanded_path" ]] || fail "missing credential file: $expanded_path"
+            cat "$expanded_path"
+            ;;
         value)
             printf '%s' "$literal_value"
             ;;
@@ -484,20 +549,40 @@ RUBY
 
 configure_provider_refresh() {
     local provider_index="$1"
+    local reset="$2"
     local provider_name_var="PROVIDER_${provider_index}_NAME"
     local key_var="PROVIDER_${provider_index}_REFRESH_CREDENTIAL_KEY"
     local strategy_var="PROVIDER_${provider_index}_REFRESH_STRATEGY"
     local count_var="PROVIDER_${provider_index}_REFRESH_MATERIAL_COUNT"
+    local id_var="PROVIDER_${provider_index}_ID"
     local provider_name="${!provider_name_var}"
     local credential_key="${!key_var}"
     local strategy="${!strategy_var}"
     local material_count="${!count_var}"
-    local status_output
-    if [[ "$RESET_REFRESH" != "1" ]]; then
+    local status_output refresh_status expires_at
+    if [[ "$reset" != "1" ]]; then
         status_output="$(openshell_cmd provider refresh status "$provider_name" --credential-key "$credential_key")" || return 1
-        if [[ "$status_output" != *"No refresh configuration found"* ]]; then
-            log "Reusing gateway refresh state for $provider_name/$credential_key. Use --reset-refresh to replace it from host auth."
-            return
+        if [[ "$status_output" != "No refresh configuration found"* ]]; then
+            if [[ "$strategy" == github-app-installation ]]; then
+                read -r refresh_status expires_at < <(awk -v provider="$provider_name" -v key="$credential_key" '
+                    $1 == provider && $2 == key && $3 == "github_app_installation" { print $4, $6, $7; exit }
+                ' <<< "$status_output") || fail "could not read GitHub App refresh status for $provider_name/$credential_key"
+                case "$refresh_status" in
+                    refreshed)
+                        if [[ "$expires_at" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}\ [0-9]{2}:[0-9]{2}:[0-9]{2}$ &&
+                              "$expires_at" > "$(date -u '+%Y-%m-%d %H:%M:%S')" ]]; then
+                            log "Reusing gateway refresh state for $provider_name/$credential_key."
+                            return 0
+                        fi ;;
+                    configured|error) ;;
+                    *)
+                        fail "GitHub App refresh for $provider_name/$credential_key is not usable (${refresh_status:-unknown status}); fix the App configuration and launch with a new --github-provider name"
+                        ;;
+                esac
+                openshell_cmd provider refresh rotate "$provider_name" --credential-key "$credential_key" >/dev/null || return 1
+            fi
+            log "Reusing gateway refresh state for $provider_name/$credential_key."
+            return 0
         fi
     fi
     local args=(
@@ -505,6 +590,9 @@ configure_provider_refresh() {
         --credential-key "$credential_key"
         --strategy "$strategy"
     )
+    # Secret material reaches the CLI through its environment so it never
+    # appears in a process listing.
+    local secret_envs=()
 
     local material_index
     for ((material_index = 0; material_index < material_count; material_index++)); do
@@ -516,22 +604,32 @@ configure_provider_refresh() {
         local path_var="${prefix}_PATH"
         local query_var="${prefix}_QUERY"
         local value_var="${prefix}_VALUE"
+        local path_env_var="${prefix}_PATH_ENV"
         local material_name="${!name_var}"
         local material_value
 
-        if [[ "$material_name" == "client_id" && -n "${GATOR_CODEX_OAUTH_CLIENT_ID:-}" ]]; then
+        if [[ "${!id_var}" == codex && "$material_name" == client_id && -n "${GATOR_CODEX_OAUTH_CLIENT_ID:-}" ]]; then
             material_value="$GATOR_CODEX_OAUTH_CLIENT_ID"
         else
-            material_value="$(resolve_source_value "${!kind_var}" "${!command_var}" "${!path_var}" "${!query_var}" "${!value_var}")"
+            material_value="$(resolve_source_value "${!kind_var}" "${!command_var}" "${!path_var}" "${!query_var}" "${!value_var}" "${!path_env_var}")"
         fi
         [[ -n "$material_value" ]] || fail "empty refresh material: $provider_name/$material_name"
-        args+=(--material "$material_name=$material_value")
         if [[ "${!secret_var}" == "true" ]]; then
-            args+=(--secret-material-key "$material_name")
+            local secret_env="OPENSHELL_REFRESH_SECRET_${material_index}"
+            secret_envs+=("$secret_env=$material_value")
+            args+=(--secret-material-env "$material_name=$secret_env")
+        else
+            args+=(--material "$material_name=$material_value")
         fi
     done
 
-    openshell_cmd "${args[@]}" >/dev/null || return 1
+    (
+        local entry
+        for entry in ${secret_envs[@]+"${secret_envs[@]}"}; do
+            export "$entry"
+        done
+        openshell_cmd "${args[@]}" >/dev/null
+    ) || return 1
     echo "Configured gateway refresh for $provider_name/$credential_key."
     openshell_cmd provider refresh rotate "$provider_name" --credential-key "$credential_key" >/dev/null || return 1
     echo "Rotated gateway refresh credential for $provider_name/$credential_key."
@@ -561,7 +659,7 @@ for ((provider_index = 0; provider_index < PROVIDER_COUNT; provider_index++)); d
     name_var="PROVIDER_${provider_index}_NAME"
     refresh_key_var="PROVIDER_${provider_index}_REFRESH_CREDENTIAL_KEY"
     case "${!profile_var}" in
-        github-gator)
+        github-gator|github-app-gator)
             [[ -z "$GITHUB_PROVIDER_OVERRIDE" ]] || set_var "$name_var" "$GITHUB_PROVIDER_OVERRIDE"
             ;;
         codex-gator)
@@ -581,6 +679,9 @@ cleanup_payload() {
 trap 'cleanup_config; cleanup_payload' EXIT
 
 log "Preparing $AGENT_DISPLAY_NAME with harness '$HARNESS' in '$RUN_MODE' mode on gateway '$GATEWAY'."
+for option in ${OPTION_ENV_ARGS[@]+"${OPTION_ENV_ARGS[@]}"}; do
+    log "Runtime option ${option#OPENSHELL_AGENT_OPTION_}."
+done
 source "$SCRIPT_DIR/image.sh"
 prepare_agent_image_transport
 
@@ -625,6 +726,7 @@ values = {
   "PAYLOAD_VERSION" => manifest.fetch("payload_version", 1).to_s,
 }
 runtime_variables = %w[HARNESS RUN_MODE POLL_INTERVAL_SECONDS USER_PROMPT]
+runtime_variable = lambda { |key| runtime_variables.include?(key) || key.start_with?("OPTION_") }
 
 subagents.each do |subagent|
   next unless subagent.key?("expose_as")
@@ -633,7 +735,7 @@ subagents.each do |subagent|
   unless expose_as.match?(/\A[A-Z][A-Z0-9_]*\z/)
     abort "invalid subagent expose_as '#{expose_as}': expected [A-Z][A-Z0-9_]*"
   end
-  abort "prompt variable '#{expose_as}' is already defined" if values.key?(expose_as) || runtime_variables.include?(expose_as)
+  abort "prompt variable '#{expose_as}' is already defined" if values.key?(expose_as) || runtime_variable.call(expose_as)
 
   values[expose_as] = subagent_command.call(subagent.fetch("id"))
 end
@@ -641,7 +743,7 @@ end
 template = File.read(template_path)
 rendered = template.gsub(/\{\{([A-Z0-9_]+)\}\}/) do
   key = Regexp.last_match(1)
-  runtime_variables.include?(key) ? Regexp.last_match(0) : values.fetch(key)
+  runtime_variable.call(key) ? Regexp.last_match(0) : values.fetch(key)
 end
 File.write(output_path, rendered)
 RUBY
@@ -735,10 +837,15 @@ for ((provider_index = 0; provider_index < PROVIDER_COUNT; provider_index++)); d
     credential_count_var="PROVIDER_${provider_index}_CREDENTIAL_COUNT"
     refresh_enabled_var="PROVIDER_${provider_index}_REFRESH_ENABLED"
     refresh_key_var="PROVIDER_${provider_index}_REFRESH_CREDENTIAL_KEY"
+    strategy_var="PROVIDER_${provider_index}_REFRESH_STRATEGY"
     provider_name="${!name_var}"
     profile_id="${!profile_var}"
     credential_mode="${!mode_var}"
     credential_count="${!credential_count_var}"
+    reset=0
+    if [[ "$RESET_REFRESH" == 1 && "${!strategy_var}" != github-app-installation ]]; then
+        reset=1
+    fi
     profile_file="$(resolve_profile_file "$profile_id")"
 
     log "Importing provider profile '$profile_id' for provider '$provider_name'."
@@ -754,8 +861,9 @@ for ((provider_index = 0; provider_index < PROVIDER_COUNT; provider_index++)); d
         path_var="${prefix}_PATH"
         query_var="${prefix}_QUERY"
         value_var="${prefix}_VALUE"
+        path_env_var="${prefix}_PATH_ENV"
         credential_env="${!env_var}"
-        credential_value="$(resolve_source_value "${!kind_var}" "${!command_var}" "${!path_var}" "${!query_var}" "${!value_var}")"
+        credential_value="$(resolve_source_value "${!kind_var}" "${!command_var}" "${!path_var}" "${!query_var}" "${!value_var}" "${!path_env_var}")"
         [[ -n "$credential_value" ]] || fail "empty credential value: $provider_name/$credential_env"
         if [[ "${!export_var}" == "true" ]]; then
             export "$credential_env=$credential_value"
@@ -773,17 +881,23 @@ for ((provider_index = 0; provider_index < PROVIDER_COUNT; provider_index++)); d
         from_existing)
             provider_credential_args=(--from-existing)
             ;;
+        runtime)
+            [[ "${!refresh_enabled_var}" == "true" ]] || fail "credential_mode runtime requires refresh for $provider_name"
+            provider_credential_args=(--runtime-credentials)
+            ;;
         *)
             fail "unsupported credential_mode for $provider_name: $credential_mode"
             ;;
     esac
 
     if [[ "${!refresh_enabled_var}" == "true" ]] && provider_exists "$provider_name"; then
-        if [[ "$RESET_REFRESH" == "1" ]]; then
+        if [[ "$reset" == 1 ]]; then
             log "Resetting refresh-owned provider credential '$provider_name/${!refresh_key_var}'."
             openshell_cmd provider refresh delete "$provider_name" \
                 --credential-key "${!refresh_key_var}" >/dev/null
-            upsert_provider "$provider_name" "$profile_id" "${provider_credential_args[@]}"
+            if [[ "$credential_mode" != runtime ]]; then
+                upsert_provider "$provider_name" "$profile_id" "${provider_credential_args[@]}"
+            fi
         else
             log "Reusing provider '$provider_name' because its credentials are managed by gateway refresh."
         fi
@@ -793,7 +907,7 @@ for ((provider_index = 0; provider_index < PROVIDER_COUNT; provider_index++)); d
 
     if [[ "${!refresh_enabled_var}" == "true" ]]; then
         log "Preparing gateway refresh for '$provider_name/${!refresh_key_var}'."
-        configure_provider_refresh "$provider_index"
+        configure_provider_refresh "$provider_index" "$reset"
     fi
     PROVIDER_ARGS+=(--provider "$provider_name")
 done
@@ -806,6 +920,7 @@ HARNESS_ENV_ARGS=(
     "OPENSHELL_AGENT_MAX_TRANSIENT_FAILURES=$MAX_TRANSIENT_FAILURES"
     "OPENSHELL_AGENT_PAYLOAD_VERSION=$AGENT_PAYLOAD_VERSION"
     "OPENSHELL_AGENT_TASK=$USER_PROMPT"
+    ${OPTION_ENV_ARGS[@]+"${OPTION_ENV_ARGS[@]}"}
 )
 
 case "$HARNESS" in

@@ -25,7 +25,8 @@ For how the CLI resolves gateways and stores credentials, refer to [Gateway Auth
 Kubernetes sandbox supervisors use gateway-issued session JWTs for sandbox-specific
 RPCs. A dedicated supervisor reads its preissued credential bundle from a mounted
 Secret. A shared supervisor receives each sandbox's bundle through its assignment
-stream, authenticated with a separate supervisor-host JWT. See
+stream, authenticated with a separate supervisor-host JWT and a Pod-bound
+token for the supervisor's ServiceAccount. See
 [Getting the first credential](/about/architecture#getting-the-first-credential).
 
 The separate `IssueSandboxToken` bootstrap exchange remains available. When used,

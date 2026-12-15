@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Continuity suite: state that must survive a disruption of the gateway or
-//! of the environment it runs in, such as a restart or an upgrade.
+//! of the environment it runs in, such as a restart.
 //!
 //! Each module is one scenario with two tests, `seed` and `verify`. The
 //! `openshell-test-runner` runs every `seed`, applies the disruption named by
@@ -11,10 +11,12 @@
 //!
 //! The tests share state through names derived from [`id`], which the runner
 //! sets once per run, so nothing is written to disk. `seed` must not leave
-//! cleanup behind that deletes what `verify` reads: it creates resources
-//! through the CLI, which testkit doesn't track, and `verify` adopts them so
-//! its own cleanup removes them.
+//! cleanup behind that deletes what `verify` reads: it creates sandboxes with
+//! [`scenario::sandbox`], which cleanup keeps, and `verify` adopts them so its
+//! own cleanup removes them.
 
+pub mod probe;
+mod sandbox_intent;
 mod sandbox_workspace;
 mod scenario;
 

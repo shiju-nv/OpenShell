@@ -132,3 +132,102 @@ impl ServerTls {
         }
     }
 }
+
+/// A `localhost` TLS listener that records the ALPN protocols each client
+/// offers, then closes the connection.
+#[derive(Debug)]
+pub struct AlpnRecorder {
+    endpoint: String,
+    offers: tokio::sync::mpsc::UnboundedReceiver<Vec<Vec<u8>>>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl AlpnRecorder {
+    pub async fn start() -> Self {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!(
+            "https://localhost:{}",
+            listener.local_addr().unwrap().port()
+        );
+        let (tx, offers) = tokio::sync::mpsc::unbounded_channel();
+        let task = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let acceptor = tokio_rustls::LazyConfigAcceptor::new(
+                    rustls::server::Acceptor::default(),
+                    stream,
+                );
+                if let Ok(start) = acceptor.await {
+                    let offered = start
+                        .client_hello()
+                        .alpn()
+                        .map(|protocols| protocols.map(<[u8]>::to_vec).collect())
+                        .unwrap_or_default();
+                    let _ = tx.send(offered);
+                }
+            }
+        });
+        Self {
+            endpoint,
+            offers,
+            task,
+        }
+    }
+
+    #[must_use]
+    pub fn endpoint(&self) -> &str {
+        &self.endpoint
+    }
+
+    pub async fn next_offer(&mut self) -> Vec<Vec<u8>> {
+        self.offers.recv().await.unwrap()
+    }
+}
+
+impl Drop for AlpnRecorder {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+/// A `localhost` TLS listener that completes handshakes, selecting from
+/// `alpn` when the client offers one of them, and then holds each connection
+/// without answering.
+#[derive(Debug)]
+pub struct SilentTlsListener {
+    endpoint: String,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl SilentTlsListener {
+    pub async fn start(tls: &ServerTls, alpn: &[&[u8]]) -> Self {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!(
+            "https://localhost:{}",
+            listener.local_addr().unwrap().port()
+        );
+        let mut config = (*tls.rustls_config()).clone();
+        config.alpn_protocols = alpn.iter().map(|protocol| protocol.to_vec()).collect();
+        let acceptor = tokio_rustls::TlsAcceptor::from(std::sync::Arc::new(config));
+        let task = tokio::spawn(async move {
+            #[allow(clippy::collection_is_never_read)]
+            let mut held = Vec::new();
+            while let Ok((stream, _)) = listener.accept().await {
+                if let Ok(stream) = acceptor.accept(stream).await {
+                    held.push(stream);
+                }
+            }
+        });
+        Self { endpoint, task }
+    }
+
+    #[must_use]
+    pub fn endpoint(&self) -> &str {
+        &self.endpoint
+    }
+}
+
+impl Drop for SilentTlsListener {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}

@@ -1,0 +1,161 @@
+# SPDX-License-Identifier: Apache-2.0
+
+# A k3s installer fixture: SPIRE, from the hardened charts with
+# deploy/helm/openshell/ci/values-spire-broker-stack.yaml, serving the SPIFFE
+# Broker API to the gateway (ci/values-supervisor-spiffe*.yaml). It runs in
+# namespace spire, so the SPIRE Controller Manager's class is spire-spire.
+# The agents may resolve Sandbox references and review access, the gateway's
+# identity may impersonate Sandboxes in namespace openshell, and every agent
+# registers as spiffe://openshell.local/openshell/broker-agents, the parent
+# of the entries tests create. A spire-broker Service fronts the agents'
+# Broker API unless spire_node_local is "true", when the gateway reaches the
+# agent on its own node. The setup layer (k3s.yaml) staged the charts, the
+# values and the images.
+---
+- name: Stage SPIRE for the SPIFFE Broker API
+  hosts: all
+  become: true
+  gather_facts: false
+  vars:
+    spire_kubectl: [/usr/local/bin/k3s, kubectl]
+    spire_helm_environment:
+      KUBECONFIG: /etc/rancher/k3s/k3s.yaml
+    spire_broker_service: "{{ not (spire_node_local | default(false) | bool) }}"
+  tasks:
+    - name: Wait for SSH
+      ansible.builtin.wait_for_connection:
+
+    - name: Create the fixture namespaces
+      ansible.builtin.include_tasks: k3s-namespace.yaml
+      vars:
+        k3s_namespace: "{{ item }}"
+      loop: [spire, openshell]
+
+    - name: Install the SPIRE CRDs
+      ansible.builtin.command:
+        argv:
+          - /usr/local/bin/helm
+          - install
+          - spire-crds
+          - /var/lib/openshell/k3s/spire-crds.tgz
+          - --namespace=spire
+          - --wait
+      environment: "{{ spire_helm_environment }}"
+
+    - name: Install SPIRE
+      ansible.builtin.command:
+        argv:
+          - /usr/local/bin/helm
+          - install
+          - spire
+          - /var/lib/openshell/k3s/spire.tgz
+          - --namespace=spire
+          - --values=/var/lib/openshell/k3s/spire-values.yaml
+          - --wait
+          - --timeout=5m
+      environment: "{{ spire_helm_environment }}"
+
+    - name: Wait for the SPIRE agents
+      ansible.builtin.command:
+        argv: "{{ spire_kubectl + ['--namespace=spire', 'rollout', 'status', 'daemonset/spire-agent', '--timeout=180s'] }}"
+      changed_when: false
+
+    - name: Front the agents' Broker API with a Service
+      ansible.builtin.command:
+        argv: "{{ spire_kubectl + ['apply', '--filename=-'] }}"
+        stdin: |
+          apiVersion: v1
+          kind: Service
+          metadata:
+            name: spire-broker
+            namespace: spire
+          spec:
+            selector:
+              app.kubernetes.io/name: agent
+              app.kubernetes.io/instance: spire
+            ports:
+              - name: broker
+                port: 8443
+                targetPort: 8443
+      when: spire_broker_service
+
+    # UID-only references are resolved by SPIRE, never by a supervisor. The
+    # agents need object lookup and access reviews; the gateway's grant is
+    # namespace scoped.
+    - name: Authorize the agents and the gateway
+      ansible.builtin.command:
+        argv: "{{ spire_kubectl + ['apply', '--filename=-'] }}"
+        stdin: |
+          apiVersion: rbac.authorization.k8s.io/v1
+          kind: ClusterRole
+          metadata:
+            name: openshell-e2e-spire-broker
+          rules:
+            - apiGroups: [agents.x-k8s.io]
+              resources: [sandboxes]
+              verbs: [get, list]
+            - apiGroups: [authorization.k8s.io]
+              resources: [subjectaccessreviews]
+              verbs: [create]
+          ---
+          apiVersion: rbac.authorization.k8s.io/v1
+          kind: ClusterRoleBinding
+          metadata:
+            name: openshell-e2e-spire-broker
+          subjects:
+            - kind: ServiceAccount
+              name: spire-agent
+              namespace: spire
+          roleRef:
+            apiGroup: rbac.authorization.k8s.io
+            kind: ClusterRole
+            name: openshell-e2e-spire-broker
+          ---
+          apiVersion: rbac.authorization.k8s.io/v1
+          kind: Role
+          metadata:
+            name: openshell-e2e-spire-broker
+            namespace: openshell
+          rules:
+            - apiGroups: [agents.x-k8s.io]
+              resources: [sandboxes]
+              verbs: [impersonate-via-spire]
+          ---
+          apiVersion: rbac.authorization.k8s.io/v1
+          kind: RoleBinding
+          metadata:
+            name: openshell-e2e-spire-broker
+            namespace: openshell
+          subjects:
+            - kind: User
+              name: spiffe://openshell.local/ns/openshell/sa/openshell
+              apiGroup: rbac.authorization.k8s.io
+          roleRef:
+            apiGroup: rbac.authorization.k8s.io
+            kind: Role
+            name: openshell-e2e-spire-broker
+
+    - name: Register the agents under one parent
+      ansible.builtin.command:
+        argv: "{{ spire_kubectl + ['apply', '--filename=-'] }}"
+        stdin: |
+          apiVersion: spire.spiffe.io/v1alpha1
+          kind: ClusterStaticEntry
+          metadata:
+            name: openshell-broker-agents
+          spec:
+            className: spire-spire
+            spiffeID: spiffe://openshell.local/openshell/broker-agents
+            parentID: spiffe://openshell.local/spire/server
+            selectors:
+              - k8s_psat:cluster:openshell-e2e
+              - k8s_psat:agent_ns:spire
+              - k8s_psat:agent_sa:spire-agent
+
+    - name: Publish SPIRE test variables
+      ansible.builtin.include_tasks: test-env.yaml
+      vars:
+        test_env_name: spire
+        test_env_vars:
+          OPENSHELL_TEST_SPIRE_NAMESPACE: spire
+          OPENSHELL_TEST_SPIRE_MIN_AGENTS: "{{ spire_min_agents | default(1) }}"
