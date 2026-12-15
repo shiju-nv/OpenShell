@@ -41,11 +41,17 @@ if timeout 15s "$k3s" kubectl --request-timeout=10s get namespace spire >/dev/nu
   fi
 fi
 
+# Installers pick the Agent Sandbox release, so use the API version its CRD
+# stores: v1beta1, or v1alpha1 on v0.4.6.
 uid=
 for _ in $(seq "$retries"); do
-  uid=$(timeout 15s "$k3s" kubectl --request-timeout=10s apply --filename=- \
+  version=$(timeout 15s "$k3s" kubectl --request-timeout=10s \
+    get crd/sandboxes.agents.x-k8s.io \
+    --output=jsonpath='{.spec.versions[?(@.storage==true)].name}') &&
+    [ -n "$version" ] &&
+    uid=$(timeout 15s "$k3s" kubectl --request-timeout=10s apply --filename=- \
     --output=jsonpath='{.metadata.uid}' <<EOF
-apiVersion: agents.x-k8s.io/v1beta1
+apiVersion: agents.x-k8s.io/$version
 kind: Sandbox
 metadata:
   name: "$name"

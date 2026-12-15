@@ -2083,6 +2083,8 @@ pub struct SettingsPollResult {
     pub policy_validation_failure_mode: crate::PolicyValidationFailureMode,
     /// Whether the gateway can mint authenticated extension credentials.
     pub extension_authentication_enabled: bool,
+    /// Sandbox labels recorded as tags of the sandbox container.
+    pub captured_labels: HashMap<String, String>,
 }
 
 fn settings_poll_result(inner: crate::proto::GetSandboxConfigResponse) -> SettingsPollResult {
@@ -2109,6 +2111,7 @@ fn settings_poll_result(inner: crate::proto::GetSandboxConfigResponse) -> Settin
             .parse()
             .unwrap_or_default(),
         extension_authentication_enabled: inner.extension_authentication_enabled,
+        captured_labels: inner.captured_labels,
     }
 }
 
@@ -2118,6 +2121,7 @@ impl From<crate::proto::SandboxConfigSnapshot> for SettingsPollResult {
     fn from(snapshot: crate::proto::SandboxConfigSnapshot) -> Self {
         settings_poll_result(crate::proto::GetSandboxConfigResponse {
             service_routes: snapshot.service_routes,
+            captured_labels: snapshot.captured_labels,
             policy: snapshot.policy,
             version: snapshot.version,
             policy_hash: snapshot.policy_hash,

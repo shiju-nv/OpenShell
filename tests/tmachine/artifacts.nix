@@ -50,7 +50,8 @@ rec {
 
       cargo build --target ${gnuToolchain.target} \
         -p openshell-gateway \
-        -p openshell-supervisor
+        -p openshell-supervisor \
+        -p openshell-driver-kubernetes
 
       install -D -m 0755 \
         target/${muslToolchain.target}/debug/openshell \
@@ -67,6 +68,11 @@ rec {
       install -D -m 0755 \
         target/${gnuToolchain.target}/debug/openshell-supervisor \
         artifacts/binaries/${gnuToolchain.target}/openshell-supervisor
+
+      # For the k3s-external-driver installer.
+      install -D -m 0755 \
+        target/${gnuToolchain.target}/debug/openshell-driver-kubernetes \
+        artifacts/binaries/${gnuToolchain.target}/openshell-driver-kubernetes
 
       install -D -m 0755 \
         target/${muslToolchain.target}/debug/openshell-prover \

@@ -32,6 +32,7 @@ use crate::l7::correlation::{HttpOutcome, RequestCorrelation, RequestStage};
 use crate::l7::credential_preparation::{CredentialPreparation, CredentialStage};
 use crate::l7::http::{parse_chunk_size_line, validate_chunk_trailer_line};
 use crate::l7::provider::{BodyLength, L7Provider, L7Request, RelayOutcome};
+use crate::l7::request_trace::TRACE_CONTEXT_HEADERS;
 use crate::policy_types::PolicyGenerationGuard;
 use aws_sigv4::http_request::SignableBody;
 use base64::Engine as _;
@@ -809,6 +810,7 @@ where
             websocket_extensions: WebSocketExtensionMode::Preserve,
             request_body_credential_rewrite: false,
             deny_uninspected_credentials: false,
+            propagation: crate::l7::UpstreamPropagation::default(),
             identity_response_coding: false,
             credential_signing: crate::l7::CredentialSigning::None,
             signing_service: "",
@@ -829,6 +831,7 @@ pub(crate) enum WebSocketExtensionMode {
 
 #[derive(Clone, Copy, Default)]
 pub(crate) struct RelayRequestOptions<'a> {
+    pub(crate) propagation: crate::l7::UpstreamPropagation,
     pub(crate) request_id: Option<&'a str>,
     pub(crate) resolver: Option<&'a SecretResolver>,
     pub(crate) body_classifier: Option<&'a openshell_core::secrets::body::BodyCredentialClassifier>,
@@ -1292,6 +1295,7 @@ where
                 offered_subprotocols: request.subprotocols.clone(),
             });
 
+    let header_bytes = apply_upstream_propagation(header_bytes, options.propagation, correlation)?;
     let rewrite_result =
         rewrite_credential_header_block(&header_bytes, options.resolver, correlation)
             .map_err(miette::Report::new)?;
@@ -1493,12 +1497,13 @@ where
                     }
                 }
                 BodyLength::Chunked => {
-                    relay_chunked_with_receipt_protection(
+                    relay_chunked_with_protection(
                         client,
                         upstream,
                         overflow,
                         options.generation_guard,
                         correlation.is_some(),
+                        options.propagation.trace_context,
                     )
                     .await?;
                 }
@@ -1582,12 +1587,13 @@ where
                 }
             }
             BodyLength::Chunked => {
-                relay_chunked_with_receipt_protection(
+                relay_chunked_with_protection(
                     client,
                     upstream,
                     overflow,
                     options.generation_guard,
                     correlation.is_some(),
+                    options.propagation.trace_context,
                 )
                 .await?;
             }
@@ -1918,6 +1924,15 @@ where
     Ok(())
 }
 
+fn protected_trailer(line: &[u8], receipt: bool, trace: bool) -> bool {
+    (receipt
+        && http_field_line_has_name(line, openshell_core::token_grant_failure::REQUEST_ID_HEADER))
+        || (trace
+            && TRACE_CONTEXT_HEADERS
+                .iter()
+                .any(|name| http_field_line_has_name(line, name)))
+}
+
 async fn relay_chunked_with_marker_guard<C, U>(
     client: &mut C,
     upstream: &mut U,
@@ -1959,11 +1974,7 @@ where
                     write_body_bytes(upstream, b"\r\n", options).await?;
                     return Ok(());
                 }
-                if !protect_receipt
-                    || !http_field_line_has_name(
-                        &trailer,
-                        openshell_core::token_grant_failure::REQUEST_ID_HEADER,
-                    )
+                if !protected_trailer(&trailer, protect_receipt, options.propagation.trace_context)
                 {
                     write_body_bytes(upstream, &trailer, options).await?;
                     write_body_bytes(upstream, b"\r\n", options).await?;
@@ -2874,6 +2885,39 @@ fn set_content_length(headers: &[u8], len: usize) -> Result<Vec<u8>> {
         out.push_str("\r\n");
     }
     Ok(out.into_bytes())
+}
+
+fn apply_upstream_propagation(
+    mut header_bytes: Vec<u8>,
+    propagation: crate::l7::UpstreamPropagation,
+    correlation: Option<&RequestCorrelation>,
+) -> Result<Vec<u8>> {
+    if propagation.trace_context {
+        for name in TRACE_CONTEXT_HEADERS {
+            header_bytes = strip_header(&header_bytes, name)?;
+        }
+        if let Some(request) = correlation {
+            for (name, value) in request.upstream_trace_headers() {
+                if !value.is_empty() {
+                    header_bytes = append_header(&header_bytes, &name, &value);
+                }
+            }
+        }
+    }
+    if propagation.request_id
+        && let Some(request) = correlation
+    {
+        header_bytes = strip_header(
+            &header_bytes,
+            openshell_core::token_grant_failure::REQUEST_ID_HEADER,
+        )?;
+        header_bytes = append_header(
+            &header_bytes,
+            openshell_core::token_grant_failure::REQUEST_ID_HEADER,
+            request.request_id(),
+        );
+    }
+    Ok(header_bytes)
 }
 
 fn strip_header(headers: &[u8], strip_name: &str) -> Result<Vec<u8>> {
@@ -4085,6 +4129,29 @@ where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
+    relay_chunked_with_protection(
+        reader,
+        writer,
+        already_read,
+        generation_guard,
+        protect_receipt,
+        false,
+    )
+    .await
+}
+
+async fn relay_chunked_with_protection<R, W>(
+    reader: &mut R,
+    writer: &mut W,
+    already_read: &[u8],
+    generation_guard: Option<&PolicyGenerationGuard>,
+    protect_receipt: bool,
+    protect_trace: bool,
+) -> Result<()>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
     let started_at = std::time::Instant::now();
     let mut input = ChunkedRelayInput::new(already_read);
     let mut chunk_count = 0usize;
@@ -4130,12 +4197,7 @@ where
                     );
                     return Ok(());
                 }
-                if protect_receipt
-                    && http_field_line_has_name(
-                        &trailer_line,
-                        openshell_core::token_grant_failure::REQUEST_ID_HEADER,
-                    )
-                {
+                if protected_trailer(&trailer_line, protect_receipt, protect_trace) {
                     input.pending.truncate(pending_start);
                 }
                 if trailer_count == MAX_CHUNK_TRAILER_FIELDS {
@@ -5905,6 +5967,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn relay_chunked_protects_trace_trailers_only_on_opt_in() {
+        let body = b"0\r\nTraceParent: forged\r\ntracestate: forged\r\nX-Checksum: ok\r\n\r\n";
+        for enabled in [false, true] {
+            let mut writer = Vec::new();
+            relay_chunked_with_protection(
+                &mut body.as_slice(),
+                &mut writer,
+                &[],
+                None,
+                true,
+                enabled,
+            )
+            .await
+            .unwrap();
+            let expected: &[u8] = if enabled {
+                b"0\r\nX-Checksum: ok\r\n\r\n"
+            } else {
+                body
+            };
+            assert_eq!(writer, expected);
+        }
+    }
+
+    #[tokio::test]
     async fn relay_chunked_strips_platform_request_id_trailer() {
         let mut reader =
             b"3\r\nabc\r\n0\r\nX-OpenShell-Request-ID: forged\r\nX-Checksum: ok\r\n\r\n".as_slice();
@@ -5920,14 +6006,20 @@ mod tests {
     #[tokio::test]
     async fn guarded_chunked_request_strips_platform_request_id_trailer() {
         let mut reader =
-            b"3\r\nabc\r\n0\r\nx-openshell-request-id: forged\r\nX-Checksum: ok\r\n\r\n".as_slice();
+            b"3\r\nabc\r\n0\r\nx-openshell-request-id: forged\r\nTraceparent: forged\r\nTraceState: forged\r\nX-Checksum: ok\r\n\r\n".as_slice();
         let mut writer = Vec::new();
 
         relay_chunked_with_marker_guard(
             &mut reader,
             &mut writer,
             &[],
-            RelayRequestOptions::default(),
+            RelayRequestOptions {
+                propagation: crate::l7::UpstreamPropagation {
+                    request_id: true,
+                    trace_context: true,
+                },
+                ..Default::default()
+            },
             true,
         )
         .await

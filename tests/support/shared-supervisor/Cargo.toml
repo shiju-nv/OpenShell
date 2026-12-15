@@ -15,4 +15,4 @@ host-server-support = { path = "../host-server" }
 kube-support = { path = "../kube" }
 openshell-testkit = { path = "../../testkit/testkit" }
 sandbox-clients-support = { path = "../sandbox-clients" }
-tokio = { version = "1.43", features = ["process", "time"] }
+tokio = { version = "1.43", features = ["io-util", "net", "process", "time"] }

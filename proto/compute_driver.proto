@@ -74,16 +74,6 @@ service ComputeDriver {
   rpc DeleteWorkspace(DeleteWorkspaceRequest) returns (DeleteWorkspaceResponse);
 }
 
-// Experimental: optional application-endpoint resolution on the same driver endpoint.
-// Drivers without this service return UNIMPLEMENTED; the baseline trait is unchanged.
-service ComputeDriverAppEndpoints {
-  // Establish a shared supervisor's listener independently of workload placement.
-  // The gateway binds the trusted address to the authenticated host process.
-  // Unsupported drivers return UNIMPLEMENTED; an absent endpoint prevents registration.
-  rpc ResolveSupervisorAppEndpoint(ResolveSupervisorAppEndpointRequest)
-      returns (ResolveSupervisorAppEndpointResponse);
-}
-
 // Optional stopped-sandbox configuration update extension on the same endpoint.
 // Baseline generated driver traits remain unchanged. Negotiate
 // openshell.compute.update-sandbox-configuration before calling this service.
@@ -508,29 +498,6 @@ message GetSandboxResponse {
   DriverSandbox sandbox = 1;
   reserved 2;
   reserved "supervisor_app_endpoint";
-}
-
-message ResolveSupervisorAppEndpointRequest {
-  reserved 1, 2;
-  reserved "sandbox_id", "name";
-  string member_id = 3;
-  string runtime_address = 4;
-}
-
-message ResolveSupervisorAppEndpointResponse {
-  reserved 1, 2;
-  reserved "sandbox_id", "supervisor_app_endpoint";
-  string member_id = 3;
-  string runtime_address = 4;
-  SupervisorAppEndpoint endpoint = 5;
-}
-
-// Experimental: driver-owned app endpoint; absent when unsupported or not safely resolvable.
-message SupervisorAppEndpoint {
-  string host = 1;
-  uint32 port = 2;
-  reserved 3, 4, 5;
-  reserved "runtime_identity", "pool_route", "ownership_epoch";
 }
 
 message ListSandboxesRequest {}

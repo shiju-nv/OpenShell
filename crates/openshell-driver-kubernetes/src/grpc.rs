@@ -348,24 +348,6 @@ impl ComputeDriver for ComputeDriverService {
 }
 
 #[tonic::async_trait]
-impl openshell_core::proto::compute::v1::compute_driver_app_endpoints_server::ComputeDriverAppEndpoints for ComputeDriverService {
-    async fn resolve_supervisor_app_endpoint(
-        &self,
-        request: Request<openshell_core::proto::compute::v1::ResolveSupervisorAppEndpointRequest>,
-    ) -> Result<Response<openshell_core::proto::compute::v1::ResolveSupervisorAppEndpointResponse>, Status> {
-        self.rpc_tracer.trace(openshell_otel::rpc::RESOLVE_SUPERVISOR_APP_ENDPOINT, async {
-            let request = request.into_inner();
-            if request.member_id.is_empty() || request.runtime_address.is_empty() {
-                return Err(Status::invalid_argument("member_id and runtime_address are required"));
-            }
-            let endpoint = self.driver.supervisor_app_endpoint(&request.member_id, &request.runtime_address).await.map_err(|error| Status::unavailable(error.to_string()))?;
-            Ok(Response::new(openshell_core::proto::compute::v1::ResolveSupervisorAppEndpointResponse { member_id: request.member_id, runtime_address: request.runtime_address, endpoint }))
-        }).await
-    }
-
-}
-
-#[tonic::async_trait]
 impl openshell_core::compute::ComputeDriver for ComputeDriverService {
     async fn update_sandbox_configuration(
         &self,

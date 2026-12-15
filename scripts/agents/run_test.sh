@@ -53,6 +53,18 @@ grep -Fq '{{OPTION_REVIEWER}}' "$tmp/first/openshell-agent-payload/agent-prompt.
 grep -Fq '{{OPTION_SPECIALIST_BUDGET}}' "$tmp/first/openshell-agent-payload/agent-prompt.md"
 echo 'ok - different assignments and runtime settings produce identical tooling build contexts'
 
+# Gator reaches only ai-openshell/openshell until providers are generated per
+# repository, so the launcher rejects other targets before building anything.
+if PATH="$tmp/bin:$PATH" OPENSHELL_BIN="$tmp/bin/openshell" CONTAINER_ENGINE=docker \
+    CAPTURE_CONTEXT="$tmp/other-repo" bash "$SCRIPT_DIR/run.sh" --agent gator --gateway test \
+    --name test --once --option repo=ai-openshell/desktop task > "$tmp/other-repo.log" 2>&1; then
+    echo 'gator accepted a repository outside ai-openshell/openshell' >&2
+    exit 1
+fi
+grep -Fq "unsupported value 'ai-openshell/desktop' for option 'repo'" "$tmp/other-repo.log"
+[[ ! -e "$tmp/other-repo" ]]
+echo 'ok - gator rejects repositories other than ai-openshell/openshell'
+
 # Exercise the complete launcher with a credential-free agent fixture. All
 # external commands remain mocked; the runtime task must reach sandbox create.
 mkdir -p "$tmp/agent"

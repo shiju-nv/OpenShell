@@ -1,0 +1,63 @@
+# SPDX-License-Identifier: Apache-2.0
+
+# A k3s installer fixture: an OpenTelemetry Collector the gateway exports
+# traces to (deploy/helm/openshell/ci/values-otlp.yaml), writing what it receives to a log on
+# the node that tests read (tests/support/otlp). The setup layer (k3s.yaml)
+# staged the manifest and its image.
+---
+- name: Stage an OTLP collector for the gateway
+  hosts: all
+  become: true
+  gather_facts: false
+  vars:
+    otlp_directory: /var/lib/openshell-test/otlp
+  tasks:
+    - name: Wait for SSH
+      ansible.builtin.wait_for_connection:
+
+    # The collector runs as its image's own user, which owns nothing here.
+    # It creates the log with mode 0644, which the test user can read.
+    - name: Create the collector directory
+      ansible.builtin.file:
+        path: "{{ otlp_directory }}"
+        state: directory
+        owner: root
+        group: root
+        mode: "0777"
+
+    - name: Create the OpenShell namespace
+      ansible.builtin.include_tasks: k3s-namespace.yaml
+      vars:
+        k3s_namespace: openshell
+
+    - name: Apply the OTLP collector fixture
+      ansible.builtin.command:
+        argv:
+          - /usr/local/bin/k3s
+          - kubectl
+          - --namespace
+          - openshell
+          - apply
+          - --filename
+          - /var/lib/openshell/k3s/otlp-collector.yaml
+
+    - name: Wait for the OTLP collector
+      ansible.builtin.command:
+        argv:
+          - /usr/local/bin/k3s
+          - kubectl
+          - --namespace
+          - openshell
+          - rollout
+          - status
+          - deployment/openshell-test-otlp
+          - --timeout=300s
+      changed_when: false
+
+    - name: Publish OTLP test variables
+      ansible.builtin.include_tasks: test-env.yaml
+      vars:
+        test_env_name: otlp
+        test_env_vars:
+          OPENSHELL_TEST_OTLP_LOG: "{{ otlp_directory }}/traces.jsonl"
+          OPENSHELL_TEST_OTLP_ENDPOINT: http://openshell-test-otlp.openshell.svc.cluster.local:4317

@@ -715,6 +715,7 @@ pub async fn run_network_proxy(
         proxy_ip: listen.ip(),
         proxy_port: listen.port(),
         origin: openshell_ocsf::EventOrigin::Supervisor,
+        container_tags: openshell_ocsf::SandboxTags::default(),
     }) {
         debug!("OCSF context already initialized, keeping existing");
     }
@@ -899,6 +900,7 @@ pub fn sandbox_instance_event_context(
         proxy_ip: std::net::IpAddr::from([127, 0, 0, 1]),
         proxy_port: 3128,
         origin: openshell_ocsf::EventOrigin::Supervisor,
+        container_tags: openshell_ocsf::SandboxTags::default(),
     }
 }
 
@@ -3084,6 +3086,16 @@ async fn load_policy_with_gateway(
         // rebase this fence and displace a newer supervisor instance.
         let registration_snapshot =
             grpc_retry("Startup configuration fetch", || gateway.snapshot(sandbox)).await?;
+        // Labels change only while the sandbox is stopped, so the first
+        // snapshot's hold for this instance's life.
+        ocsf_ctx()
+            .container_tags
+            .set(openshell_ocsf::KeyValue::tags(
+                registration_snapshot
+                    .captured_labels
+                    .iter()
+                    .map(|(key, value)| (key.as_str(), value.as_str())),
+            ));
         grpc_retry("Supervisor registration", || {
             gateway.report(
                 id,
@@ -5466,6 +5478,7 @@ network_policies:
             configuration_error: String::new(),
             configuration_instance_id: String::new(),
             settings_revision: 0,
+            captured_labels: std::collections::HashMap::new(),
         }
     }
 
@@ -5643,6 +5656,65 @@ network_policies:
             .await
             .unwrap()
             .expect("matching repair should permit startup");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn startup_tags_the_sandbox_container_with_its_captured_labels() {
+        use openshell_core::proto::PolicySource;
+        let mut policy = proto_policy_fixture();
+        enrich_proto_baseline_paths(&mut policy);
+        policy.process = Some(openshell_core::proto::ProcessPolicy {
+            run_as_user: "sandbox".into(),
+            run_as_group: "1001".into(),
+        });
+        let mut desired = settings_poll_result(Some(policy), 1, PolicySource::Sandbox);
+        desired.captured_labels = std::collections::HashMap::from([
+            ("team".to_string(), "agents".to_string()),
+            ("run".to_string(), "r-42".to_string()),
+        ]);
+        let (reports, _reported) = tokio::sync::mpsc::unbounded_channel();
+        let gateway = TestStartupGateway {
+            desired: Arc::new(std::sync::Mutex::new(desired)),
+            reports,
+            reject_next_accept: Arc::new(AtomicBool::new(false)),
+            snapshot_error: None,
+            report_error: None,
+            pending_snapshot: false,
+            pending_acceptance: false,
+        };
+        let context = Arc::new(sandbox_instance_event_context(
+            Some("sandbox-id"),
+            Some("sandbox"),
+            String::new(),
+        ));
+        openshell_ocsf::ctx::bind_thread_ctx(Some(context.clone()));
+
+        let loaded = load_policy_with_gateway(
+            Some("sandbox-id".into()),
+            Some("sandbox".into()),
+            Some(test_gateway()),
+            None,
+            None,
+            &openshell_extension_core::ExtensionCredentialStore::new(),
+            LocalPolicyIdentity::Required,
+            Some(VmPolicyIdentity {
+                uid: 1000,
+                gid: 1001,
+            }),
+            Some(ImagePolicyDiscovery::Missing),
+            &gateway,
+        )
+        .await;
+        openshell_ocsf::ctx::bind_thread_ctx(None);
+
+        loaded.expect("startup configuration accepted");
+        assert_eq!(
+            context.container().unwrap().tags,
+            Some(openshell_ocsf::KeyValue::tags([
+                ("run", "r-42"),
+                ("team", "agents")
+            ]))
+        );
     }
 
     #[test]

@@ -4,14 +4,14 @@
 //! Spreads shared supervisors evenly across gateway replicas.
 //!
 //! A supervisor goes to the first replica clockwise from it on the gateway
-//! ring that serves fewer than an even share of supervisors. Counts come from
+//! ring that serves less than an even share of sandbox load. Counts come from
 //! the pool's member records plus the placements this replica made that the
 //! records do not show yet, so a burst of arrivals or a replica handing off
 //! its supervisors does not pile onto one replica.
 //!
 //! Replicas do not coordinate, so the spread is best effort: concurrent
-//! arrivals at different replicas can leave one above its share, and
-//! established supervisors never move to correct it.
+//! arrivals at different replicas can leave one above its share. Idle hosts
+//! move gradually once membership stabilizes, weighted by their sandbox load.
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -32,6 +32,9 @@ pub struct SupervisorSpread {
 
 #[derive(Debug, Default)]
 struct Inner {
+    weights: HashMap<String, usize>,
+    ring: Option<(GatewayRing, Instant)>,
+    last_move: Option<Instant>,
     /// Replica serving each live member that is not leaving, by its record.
     homes: HashMap<String, String>,
     /// Replica each member was placed on here, and when.
@@ -39,13 +42,68 @@ struct Inner {
 }
 
 impl SupervisorSpread {
+    pub(crate) fn observe_load(&self, weights: HashMap<String, usize>) {
+        self.inner.lock().unwrap().weights = weights;
+    }
+
+    /// At most one locally initiated move per interval. In-flight placements
+    /// must settle before another move can use the observed load.
+    pub(crate) fn rebalance(
+        &self,
+        ring: &GatewayRing,
+        here: &str,
+        member: &str,
+        interval: Duration,
+        ready: impl FnOnce(&str) -> bool,
+    ) -> Option<String> {
+        let mut inner = self.inner.lock().unwrap();
+        if inner
+            .ring
+            .as_ref()
+            .is_none_or(|(previous, _)| previous != ring)
+        {
+            inner.ring = Some((ring.clone(), Instant::now()));
+            return None;
+        }
+        if inner.ring.as_ref()?.1.elapsed() < interval
+            || inner.last_move.is_some_and(|at| at.elapsed() < interval)
+            || !inner.placed.is_empty()
+        {
+            return None;
+        }
+        let mut loads: HashMap<&str, usize> =
+            ring.replicas().into_iter().map(|id| (id, 0)).collect();
+        for (id, home) in &inner.homes {
+            *loads.entry(home).or_default() += inner.weight(id);
+        }
+        if inner.homes.get(member)?.as_str() != here {
+            return None;
+        }
+        let weight = inner.weight(member);
+        let to = ring
+            .replicas()
+            .into_iter()
+            // Moving this indivisible host must reduce squared fleet load.
+            .filter(|to| loads[here].saturating_sub(loads[to]) > weight)
+            .min_by_key(|to| (loads[to], *to))?;
+        if !ready(to) {
+            return None;
+        }
+        let to = to.to_string();
+        inner
+            .placed
+            .insert(member.to_string(), (to.clone(), Instant::now()));
+        inner.last_move = Some(Instant::now());
+        Some(to)
+    }
+
     /// Take the pool's live member records.
     pub fn observe(&self, members: &[LiveMember]) {
         let mut inner = self
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Inner { homes, placed } = &mut *inner;
+        let Inner { homes, placed, .. } = &mut *inner;
         *homes = members
             .iter()
             .filter(|member| !member.leaving)
@@ -82,11 +140,14 @@ impl SupervisorSpread {
 }
 
 impl Inner {
+    fn weight(&self, member: &str) -> usize {
+        self.weights.get(member).copied().unwrap_or(0).max(1)
+    }
     /// The first replica on `ring` below an even share, counting from
     /// `member_id`.
     fn place(&self, ring: &GatewayRing, member_id: &str) -> Option<String> {
         let mut load = HashMap::<&str, usize>::new();
-        let mut supervisors = 1_usize;
+        let mut supervisors = self.weight(member_id);
         let recorded = self
             .homes
             .iter()
@@ -95,12 +156,12 @@ impl Inner {
             .placed
             .iter()
             .map(|(member, (replica, _))| (member, replica));
-        for (_, replica) in recorded
+        for (member, replica) in recorded
             .chain(pending)
             .filter(|(member, _)| *member != member_id)
         {
-            supervisors += 1;
-            *load.entry(replica.as_str()).or_default() += 1;
+            supervisors += self.weight(member);
+            *load.entry(replica.as_str()).or_default() += self.weight(member);
         }
         let cap = supervisors.div_ceil(ring.replica_count().max(1));
         ring.first_below(member_id, cap, |replica| {
@@ -113,6 +174,71 @@ impl Inner {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_idle_host_moves_to_a_new_gateway_after_membership_stabilizes() {
+        let spread = SupervisorSpread::default();
+        spread.observe(&[member("sup-1", "gw-a"), member("sup-2", "gw-a")]);
+        spread.observe_load(HashMap::from([("sup-1".into(), 100), ("sup-2".into(), 20)]));
+        let ring = GatewayRing::new(["gw-a", "gw-b"]);
+        let interval = Duration::from_secs(10);
+        assert!(
+            spread
+                .rebalance(&ring, "gw-a", "sup-2", interval, |_| true)
+                .is_none()
+        );
+        spread.inner.lock().unwrap().ring.as_mut().unwrap().1 =
+            Instant::now().checked_sub(interval).unwrap();
+        assert_eq!(
+            spread
+                .rebalance(&ring, "gw-a", "sup-2", interval, |_| true)
+                .as_deref(),
+            Some("gw-b")
+        );
+        assert!(
+            spread
+                .rebalance(&ring, "gw-a", "sup-1", interval, |_| true)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn a_busy_host_does_not_reserve_a_placement_or_block_an_idle_host() {
+        let spread = SupervisorSpread::default();
+        spread.observe(&[member("busy", "gw-a"), member("idle", "gw-a")]);
+        let ring = GatewayRing::new(["gw-a", "gw-b"]);
+        spread.inner.lock().unwrap().ring = Some((ring.clone(), Instant::now()));
+        assert!(
+            spread
+                .rebalance(&ring, "gw-a", "busy", Duration::ZERO, |_| false)
+                .is_none()
+        );
+        assert_eq!(
+            spread
+                .rebalance(&ring, "gw-a", "idle", Duration::ZERO, |_| true)
+                .as_deref(),
+            Some("gw-b")
+        );
+    }
+
+    #[test]
+    fn weighted_rebalancing_does_not_move_a_host_that_would_worsen_skew() {
+        let spread = SupervisorSpread::default();
+        spread.observe(&[member("large", "gw-a"), member("small", "gw-b")]);
+        spread.observe_load(HashMap::from([("large".into(), 100), ("small".into(), 1)]));
+        let ring = GatewayRing::new(["gw-a", "gw-b"]);
+        spread.inner.lock().unwrap().ring = Some((ring.clone(), Instant::now()));
+        assert!(
+            spread
+                .rebalance(&ring, "gw-a", "large", Duration::ZERO, |_| true)
+                .is_none()
+        );
+        assert!(
+            spread
+                .rebalance(&ring, "gw-b", "small", Duration::ZERO, |_| true)
+                .is_none()
+        );
+    }
 
     fn member(member_id: &str, gateway_replica: &str) -> LiveMember {
         LiveMember {

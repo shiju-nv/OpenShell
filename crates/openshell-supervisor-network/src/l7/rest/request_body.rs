@@ -945,6 +945,8 @@ where
                         head = require_identity_response_coding(&head)
                             .map_err(LiveWriteError::Failed)?;
                     }
+                    let head = apply_upstream_propagation(head, options.propagation, correlation)
+                        .map_err(LiveWriteError::Failed)?;
                     let head =
                         rewrite_credential_header_block(&head, options.resolver, correlation)
                             .map_err(|error| LiveWriteError::Failed(miette::Report::new(error)))?
@@ -1020,9 +1022,20 @@ where
         }
         return Ok(());
     }
+    write_live_trailers(upstream, finish.trailers, options).await
+}
+
+async fn write_live_trailers<U: AsyncWrite + Unpin>(
+    upstream: &mut U,
+    trailers: Vec<HttpHeader>,
+    options: RelayRequestOptions<'_>,
+) -> Result<()> {
     write_body_bytes(upstream, b"0\r\n", options).await?;
-    for trailer in finish.trailers {
+    for trailer in trailers {
         let encoded = format!("{}: {}\r\n", trailer.name, trailer.value);
+        if protected_trailer(encoded.as_bytes(), true, options.propagation.trace_context) {
+            continue;
+        }
         if options.deny_uninspected_credentials
             && contains_reserved_credential_marker_bytes(encoded.as_bytes())
         {
@@ -1365,6 +1378,34 @@ mod tests {
             client.read_to_end(&mut remaining).await.unwrap();
             assert_eq!(remaining, next, "prefix={prefix_len}");
         }
+    }
+
+    #[tokio::test]
+    async fn live_middleware_cannot_override_correlation_in_trailers() {
+        let mut writer = Vec::new();
+        let trailers = [
+            "X-OpenShell-Request-ID",
+            "Traceparent",
+            "TraceState",
+            "X-Checksum",
+        ]
+        .into_iter()
+        .map(|name| HttpHeader {
+            name: name.into(),
+            value: "value".into(),
+        })
+        .collect();
+        let options = RelayRequestOptions {
+            propagation: crate::l7::UpstreamPropagation {
+                request_id: true,
+                trace_context: true,
+            },
+            ..Default::default()
+        };
+        write_live_trailers(&mut writer, trailers, options)
+            .await
+            .unwrap();
+        assert_eq!(writer, b"0\r\nX-Checksum: value\r\n\r\n");
     }
 
     #[test]

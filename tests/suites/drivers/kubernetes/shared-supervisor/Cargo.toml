@@ -1,0 +1,24 @@
+# SPDX-License-Identifier: Apache-2.0
+
+[package]
+name = "shared-supervisor"
+description = "Kubernetes driver suite: sandbox instances on one shared supervisor keep their own credentials, policy and routes"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.95"
+license = "Apache-2.0"
+repository = "https://github.com/ai-openshell/openshell"
+publish = false
+
+[[test]]
+name = "kubernetes-shared-supervisor-isolation"
+path = "tests/shared_supervisor.rs"
+harness = false
+
+[dependencies]
+host-server-support = { path = "../../../../support/host-server" }
+kube-support = { path = "../../../../support/kube" }
+openshell-testkit = { path = "../../../../testkit/testkit" }
+sandbox-clients-support = { path = "../../../../support/sandbox-clients" }
+shared-supervisor-support = { path = "../../../../support/shared-supervisor" }
+tokio = { version = "1.43", features = ["io-util", "macros", "net", "time"] }

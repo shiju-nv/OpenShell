@@ -15,9 +15,9 @@ from pathlib import Path
 
 from release import _parse_prerelease_tag, _parse_semver_tag
 
-# Accepted migration of the experimental, version-locked application-endpoint
-# extension (#6363). Keep the baseline driver contract checked, including every
-# other field and all wire-type changes. Old numbers/names remain reserved.
+# Accepted migration and retirement of the experimental, version-locked
+# application-endpoint extension (#6363). The baseline driver contract and all
+# other services, messages, fields and wire-type changes remain checked.
 # TODO(#6363): Remove this allowlist and its JSON-diagnostic fallback once the
 # release-train compatibility baseline includes this contract migration.
 APP_ENDPOINT_REMOVALS = {
@@ -32,16 +32,30 @@ APP_ENDPOINT_REMOVALS = {
 
 
 def accepted_app_endpoint_removal(diagnostic: dict) -> bool:
-    return (
-        diagnostic.get("path") == "proto/compute_driver.proto"
-        and diagnostic.get("type") == "FIELD_NO_DELETE"
-        and diagnostic.get("message")
-        in {
-            f'Previously present field "{number}" with name "{name}" '
-            f'on message "{message}" was deleted.'
-            for message, number, name in APP_ENDPOINT_REMOVALS
-        }
-    )
+    if diagnostic.get("path") != "proto/compute_driver.proto":
+        return False
+    retired = {
+        "MESSAGE_NO_DELETE": {
+            f'Previously present message "{name}" was deleted from file.'
+            for name in (
+                "ResolveSupervisorAppEndpointRequest",
+                "ResolveSupervisorAppEndpointResponse",
+                "SupervisorAppEndpoint",
+            )
+        },
+        "SERVICE_NO_DELETE": {
+            'Previously present service "ComputeDriverAppEndpoints" was deleted from file.'
+        },
+    }
+    if diagnostic.get("message") in retired.get(diagnostic.get("type"), set()):
+        return True
+    return diagnostic.get("type") == "FIELD_NO_DELETE" and diagnostic.get(
+        "message"
+    ) in {
+        f'Previously present field "{number}" with name "{name}" '
+        f'on message "{message}" was deleted.'
+        for message, number, name in APP_ENDPOINT_REMOVALS
+    }
 
 
 def git(*args: str) -> str:

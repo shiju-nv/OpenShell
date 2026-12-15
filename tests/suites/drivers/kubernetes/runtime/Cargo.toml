@@ -15,7 +15,21 @@ name = "kubernetes-reconcile"
 path = "tests/reconcile.rs"
 harness = false
 
+[[test]]
+name = "kubernetes-ephemeral-cleanup"
+path = "tests/ephemeral_cleanup.rs"
+harness = false
+
+[[test]]
+name = "kubernetes-image-update"
+path = "tests/image_update.rs"
+harness = false
+
 [dependencies]
 kube-support = { path = "../../../../support/kube" }
 openshell-testkit = { path = "../../../../testkit/testkit" }
+serde = "1"
 serde_json = "1"
+tokio = { version = "1.43", features = ["time"] }
+tonic = "0.14"
+uuid = { version = "1.10", features = ["v4"] }

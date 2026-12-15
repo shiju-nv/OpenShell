@@ -27,6 +27,10 @@ use testkit::policy::{Access, Endpoint as _};
 use testkit::sdk::raw::proto;
 use testkit::{Context, Error, Poll, Result, Sandbox, poll_until, with_deadline};
 
+mod route;
+
+pub use route::{RUNTIME_PORT, RouteAnswer, expect_challenged, expect_refused, probe};
+
 pub const KILL_CONTAINER_ENV: &str = "OPENSHELL_TEST_KILL_CONTAINER";
 pub const SUPERVISOR_COMPONENT: &str = "app.kubernetes.io/component=supervisor";
 const INSTANCE_ROUTE_ANNOTATION: &str = "openshell.ai/sandbox-runtime-supervisor-session";
@@ -348,6 +352,13 @@ pub async fn members(cluster: &Cluster) -> Result<Members> {
             .filter_map(|pod| Some((pod.metadata.name?, pod.metadata.uid.unwrap_or_default())))
             .collect(),
     })
+}
+
+/// The one item in `items`, or an error naming `what` and the items found.
+pub fn only<T: fmt::Debug>(items: Vec<T>, what: &str) -> Result<T> {
+    <[T; 1]>::try_from(items)
+        .map(|[item]| item)
+        .map_err(|items| Error::msg(format!("expected exactly one {what}: {items:?}")))
 }
 
 /// Names of the running shared supervisor Pods.

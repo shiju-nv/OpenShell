@@ -1242,6 +1242,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "gateway-session-migration"
+version = "0.0.0"
+dependencies = [
+ "http",
+ "kube-support",
+ "openshell-testkit",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "generic-array"
 version = "0.14.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1314,6 +1325,15 @@ dependencies = [
  "futures-core",
  "js-sys",
  "wasm-bindgen",
+]
+
+[[package]]
+name = "gpu"
+version = "0.0.0"
+dependencies = [
+ "noyalib",
+ "openshell-testkit",
+ "serde",
 ]
 
 [[package]]
@@ -2183,6 +2203,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "kube-support"
+version = "0.0.0"
+dependencies = [
+ "http",
+ "k8s-openapi",
+ "kube",
+ "openshell-crypto",
+ "openshell-testkit",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "lazy_static"
 version = "1.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2935,18 +2969,6 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror 2.0.20",
-]
-
-[[package]]
-name = "openshell-test-feature-kubernetes-updates"
-version = "0.0.0"
-dependencies = [
- "openshell-testkit",
- "serde_json",
- "tempfile",
- "tokio",
- "tonic",
- "uuid",
 ]
 
 [[package]]

@@ -40,6 +40,11 @@ on:
         required: false
         type: boolean
         default: false
+      kubernetes-driver:
+        description: Also run the rows whose installer runs the standalone Kubernetes compute driver, which need the integration inputs prepared with kubernetes-driver
+        required: false
+        type: boolean
+        default: false
     secrets:
       CACHIX_AUTH_TOKEN:
         description: Token used to push Nix builds, such as the test runner, to Cachix
@@ -81,11 +86,15 @@ jobs:
         id: rows
         env:
           FAMILY: ${{ inputs.family }}
+          KUBERNETES_DRIVER: ${{ inputs.kubernetes-driver }}
         run: |
           set -euo pipefail
           selection=()
           if [ -n "${FAMILY}" ]; then
             selection+=(--family "${FAMILY}")
+          fi
+          if [ "${KUBERNETES_DRIVER}" = true ]; then
+            selection+=(--kubernetes-driver)
           fi
           # openshell-test-matrix is the runner without the VM tools, which
           # listing rows doesn't need. Retry dependency preparation, then list

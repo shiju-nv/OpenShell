@@ -240,6 +240,7 @@ pub struct ConnectedMember {
     pub process_id: String,
     pub runtime_address: String,
     pub app_endpoint: Option<AppListenerEndpoint>,
+    pub app_listener_port: u32,
     /// The member reported that it is leaving.
     pub leaving: bool,
     /// When this stream was accepted (Unix milliseconds); a newer stream of a
@@ -331,6 +332,7 @@ struct HostSession {
     connection_epoch: u64,
     member: PoolMember,
     app_endpoint: Option<AppListenerEndpoint>,
+    app_listener_port: u32,
     superseded: watch::Sender<bool>,
     /// Highest snapshot revision sent on this stream; acks beyond it are
     /// impossible and rejected.
@@ -857,6 +859,28 @@ impl SupervisorHostController {
         pool.loaded.then(|| pool.view.clone())
     }
 
+    /// Sandbox sessions that must be idle to hand off this member's gateway.
+    /// Missing assignment material means reconciliation has not loaded the
+    /// complete member yet. Prepared routes have no sandbox control session.
+    #[must_use]
+    pub fn member_sandboxes(&self, member_id: &str) -> Option<Vec<String>> {
+        let pool = lock(&self.inner.pool);
+        if !pool.loaded {
+            return None;
+        }
+        let mut sandbox_ids = Vec::new();
+        for (route, owner) in &pool.view.owners {
+            if owner.member_id != member_id {
+                continue;
+            }
+            let assignment = pool.view.assignments.get(route)?;
+            if !assignment.prepared {
+                sandbox_ids.push(assignment.sandbox_id.clone());
+            }
+        }
+        Some(sandbox_ids)
+    }
+
     /// Pool members whose streams this gateway serves, for its durable
     /// membership records.
     #[must_use]
@@ -869,6 +893,7 @@ impl SupervisorHostController {
                 process_id: session.instance_id.clone(),
                 runtime_address: session.member.runtime_address.clone(),
                 app_endpoint: session.app_endpoint.clone(),
+                app_listener_port: session.app_listener_port,
                 leaving: session.status.as_ref().is_some_and(|status| status.leaving),
                 connected_at_ms: session.connected_at_ms,
                 node: session.identity.node.clone(),
@@ -1221,6 +1246,7 @@ impl SupervisorHostController {
                 connection_epoch: hello.connection_epoch,
                 member,
                 app_endpoint,
+                app_listener_port: hello.app_listener_port,
                 superseded,
                 sent_revision: 0,
                 status: None,
@@ -2169,6 +2195,7 @@ mod tests {
                 runtime_address: format!("10.0.0.{}:5500", member.len()),
             }),
             accepts_redirect: false,
+            app_listener_port: 0,
         }
     }
 
@@ -2869,6 +2896,7 @@ mod tests {
                     connection_epoch: 1,
                     member: None,
                     accepts_redirect: false,
+                    app_listener_port: 0,
                 },
             )
             .unwrap_err();

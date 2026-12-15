@@ -24,11 +24,15 @@ pub struct Matrix {
     rows: Vec<Row>,
 }
 
-/// A tmachine installer the rows use. It has no settings yet; listing it
-/// catches a mistyped installer name before any job starts.
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Installer {}
+/// A tmachine installer the rows use. Listing it catches a mistyped
+/// installer name before any job starts.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+struct Installer {
+    /// The installer runs the standalone Kubernetes compute driver, a binary
+    /// only some callers build, so its rows run only when asked for.
+    kubernetes_driver: bool,
+}
 
 /// What a row runs: the `run` flags of the same names.
 #[derive(Debug, Deserialize)]
@@ -72,6 +76,8 @@ struct Row {
 pub struct Select<'a> {
     /// Only suites whose path is this workspace or under it.
     pub family: Option<&'a str>,
+    /// Include the rows whose installer needs the Kubernetes driver binary.
+    pub kubernetes_driver: bool,
 }
 
 /// One job of the GitHub Actions matrix. The workflow passes `suite`,
@@ -88,6 +94,16 @@ pub struct Job<'a> {
     /// The prebuilt bundle artifact of the suite's workspace, without the
     /// target the workflow builds it for.
     bundle: String,
+}
+
+impl Select<'_> {
+    /// Whether to run a row of `suite` installed by `installer`.
+    fn admits(&self, suite: &Suite, installer: &Installer) -> bool {
+        let in_family = self.family.is_none_or(|family| {
+            suite.family == family || suite.family.starts_with(&format!("{family}/"))
+        });
+        in_family && (!installer.kubernetes_driver || self.kubernetes_driver)
+    }
 }
 
 impl Matrix {
@@ -138,11 +154,10 @@ impl Matrix {
             .rows
             .iter()
             .filter_map(|row| {
+                // `load` checked that every row's suite and installer exist.
                 let suite = &self.suites[&row.suite];
-                let in_family = select.family.is_none_or(|family| {
-                    suite.family == family || suite.family.starts_with(&format!("{family}/"))
-                });
-                in_family.then(|| Job {
+                let installer = &self.installers[&row.installer];
+                select.admits(suite, installer).then(|| Job {
                     suite: &row.suite,
                     family: &suite.family,
                     environment: &row.environment,

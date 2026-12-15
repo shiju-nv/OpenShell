@@ -72,7 +72,7 @@ DOCKER_BUILDKIT = "1"
 
 [vars]
 # Python paths to include in formatting/linting
-python_paths = "tasks/scripts/*.py e2e/kubernetes/app-listener/*.py deploy/sbom/*.py e2e/configs/gateway/*.py"
+python_paths = "tasks/scripts/*.py tests/suites/drivers/kubernetes/app-listener/fixtures/*.py deploy/sbom/*.py e2e/configs/gateway/*.py"
 
 [task_config]
 includes = ["tasks/*.toml"]

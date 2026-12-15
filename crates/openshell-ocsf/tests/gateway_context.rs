@@ -24,6 +24,7 @@ fn gateway_ctx() -> EventContext {
         origin: EventOrigin::Gateway {
             name: "production-us-west".to_string(),
         },
+        container_tags: openshell_ocsf::SandboxTags::default(),
     }
 }
 
@@ -39,6 +40,7 @@ fn supervisor_ctx() -> EventContext {
         proxy_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
         proxy_port: 8888,
         origin: EventOrigin::Supervisor,
+        container_tags: openshell_ocsf::SandboxTags::default(),
     }
 }
 
