@@ -114,6 +114,142 @@ impl FromStr for KubernetesControlConnection {
     }
 }
 
+/// Default ceiling for a per-sandbox `workspace_storage_size` override.
+///
+/// Caller requests above this are rejected so a single sandbox cannot claim an
+/// unbounded `emptyDir` (and starve the node) or an oversized PVC.
+pub const DEFAULT_WORKSPACE_MAX_STORAGE_SIZE: &str = "10Gi";
+
+/// How the sandbox workspace (`/sandbox`) is backed on Kubernetes.
+///
+/// - `PersistentVolumeClaim` (default) — a per-sandbox PVC declared via
+///   `volumeClaimTemplates` on the `agents.x-k8s.io/Sandbox` CR. Survives pod
+///   rescheduling, but requires dynamic provisioning (a `StorageClass`).
+/// - `EmptyDir` — a size-capped `emptyDir` mounted at `/sandbox`. No PVC is
+///   created, so it works on clusters without dynamic provisioning; the
+///   workspace is reclaimed by kubelet when the Pod goes away.
+///
+/// Set gateway-wide via `workspace_volume`, and per-sandbox via
+/// `driver_config.kubernetes.workspace_volume` on gateways that enable
+/// `allow_driver_config`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkspaceVolume {
+    /// Per-sandbox PVC via `volumeClaimTemplates` on the Sandbox CR.
+    #[default]
+    PersistentVolumeClaim,
+    /// Size-capped `emptyDir` volume — no PVC, reclaimed with the Pod.
+    EmptyDir,
+}
+
+impl std::fmt::Display for WorkspaceVolume {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::PersistentVolumeClaim => f.write_str("persistent_volume_claim"),
+            Self::EmptyDir => f.write_str("empty_dir"),
+        }
+    }
+}
+
+impl FromStr for WorkspaceVolume {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "persistent_volume_claim" => Ok(Self::PersistentVolumeClaim),
+            "empty_dir" => Ok(Self::EmptyDir),
+            other => Err(format!(
+                "unknown workspace volume '{other}'; expected 'persistent_volume_claim' or 'empty_dir'"
+            )),
+        }
+    }
+}
+
+/// Parse a Kubernetes resource quantity into a byte count for comparison.
+///
+/// Supports bare integers (bytes), IEC binary suffixes (`Ki Mi Gi Ti Pi Ei`),
+/// and SI decimal suffixes (`k M G T P E`, plus the `m` milli suffix which
+/// rounds up to at least one byte). This is deliberately a small subset of the
+/// full quantity grammar — enough to bound a workspace size. The number must be
+/// plain decimal digits with an optional fraction: no sign, no exponent (`e`)
+/// notation. Zero is rejected because a zero-sized workspace evicts the pod.
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_precision_loss,
+    reason = "value is validated finite and non-negative, then clamped below u64::MAX before the cast"
+)]
+pub(crate) fn parse_quantity_bytes(quantity: &str) -> Result<u64, String> {
+    let trimmed = quantity.trim();
+    if trimmed.is_empty() {
+        return Err("empty quantity".to_string());
+    }
+
+    let (number, multiplier) = split_quantity_suffix(trimmed);
+    if number.is_empty() {
+        return Err(format!("invalid quantity '{quantity}': missing number"));
+    }
+
+    let plain_decimal = number.chars().all(|c| c.is_ascii_digit() || c == '.')
+        && number.chars().filter(|c| *c == '.').count() <= 1
+        && number.chars().any(|c| c.is_ascii_digit());
+    if !plain_decimal {
+        return Err(format!(
+            "invalid quantity '{quantity}': '{number}' is not a plain decimal number"
+        ));
+    }
+    let value: f64 = number
+        .parse()
+        .map_err(|_| format!("invalid quantity '{quantity}': '{number}' is not a number"))?;
+
+    // Round up so a fractional or milli quantity never resolves to zero bytes.
+    let bytes = (value * multiplier).ceil();
+    if !bytes.is_finite() || bytes > u64::MAX as f64 {
+        return Err(format!("invalid quantity '{quantity}': out of range"));
+    }
+    if bytes == 0.0 {
+        return Err(format!(
+            "invalid quantity '{quantity}': must be greater than zero"
+        ));
+    }
+    Ok(bytes as u64)
+}
+
+/// Split a quantity string into its numeric part and the byte multiplier its
+/// suffix implies.
+fn split_quantity_suffix(quantity: &str) -> (&str, f64) {
+    const KI: f64 = 1024.0;
+    const K: f64 = 1000.0;
+    let binary = [
+        ("Ki", KI),
+        ("Mi", KI * KI),
+        ("Gi", KI * KI * KI),
+        ("Ti", KI * KI * KI * KI),
+        ("Pi", KI * KI * KI * KI * KI),
+        ("Ei", KI * KI * KI * KI * KI * KI),
+    ];
+    for (suffix, multiplier) in binary {
+        if let Some(number) = quantity.strip_suffix(suffix) {
+            return (number, multiplier);
+        }
+    }
+    let decimal = [
+        ("m", 0.001),
+        ("k", K),
+        ("M", K * K),
+        ("G", K * K * K),
+        ("T", K * K * K * K),
+        ("P", K * K * K * K * K),
+        ("E", K * K * K * K * K * K),
+    ];
+    for (suffix, multiplier) in decimal {
+        if let Some(number) = quantity.strip_suffix(suffix) {
+            return (number, multiplier);
+        }
+    }
+    (quantity, 1.0)
+}
+
 /// Driver-owned requirements for the Kubernetes sandbox runtime.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -220,10 +356,13 @@ where
 #[serde(rename_all = "snake_case")]
 pub enum SupervisorTopology {
     Gateway,
+    /// One shared supervisor per node, serving the sandboxes whose workload
+    /// Pods run on that node.
+    Node,
     Workspace,
 }
 
-/// The supervisor Helm deploys for the gateway topology.
+/// The supervisor Helm deploys for the gateway or node topology.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SharedSupervisorConfig {
@@ -236,6 +375,16 @@ pub struct SharedSupervisorConfig {
     /// gateway-minted supervisor token (key `token`); the supervisor Pod
     /// mounts it and presents the token on its assignment stream.
     pub token_secret_name: String,
+    /// `ServiceAccount` in `service_namespace` the supervisor Pods run as; a
+    /// pod-bound token for it accompanies the supervisor token. Unset, the
+    /// gateway topology accepts the supervisor token alone and refuses a
+    /// pod-bound token it cannot verify.
+    #[serde(default)]
+    pub service_account_name: Option<String>,
+    /// Refuse a supervisor token without the pod-bound token. A present
+    /// token is verified either way.
+    #[serde(default)]
+    pub require_identity_token: bool,
 }
 
 impl SharedSupervisorConfig {
@@ -250,6 +399,15 @@ impl SharedSupervisorConfig {
         }
         if !is_dns_subdomain(&self.token_secret_name) {
             return Err("shared_supervisor token_secret_name must be a DNS subdomain name".into());
+        }
+        if self
+            .service_account_name
+            .as_deref()
+            .is_some_and(|name| !is_dns_subdomain(name))
+        {
+            return Err(
+                "shared_supervisor service_account_name must be a DNS subdomain name".into(),
+            );
         }
         Ok(())
     }
@@ -286,9 +444,77 @@ fn is_dns_label(value: &str) -> bool {
         && !value.ends_with('-')
 }
 
+/// Each pass may run this many Kubernetes operations concurrently per pool.
+pub const MAX_REFILL_PER_PASS: u32 = 64;
+
+/// Operator limits for template-driven spare capacity. Pools stay off until an
+/// operator sets `enabled`; templates then supply the workload and desired count.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct WarmPoolSettings {
+    pub enabled: bool,
+    /// Increment when changing pool policy or effective runtime configuration.
+    pub revision: u64,
+    /// Per-template bound, including provisioning and deleting spares.
+    pub max_size: u32,
+    pub max_age_secs: u64,
+    pub preparation_timeout_secs: u64,
+    /// Pool operations (new spares, resumptions, retirements) started per
+    /// template on each reconcile pass. Local pacing, not journal policy.
+    pub refill_per_pass: u32,
+}
+
+impl Default for WarmPoolSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            revision: 1,
+            max_size: 16,
+            max_age_secs: 3600,
+            preparation_timeout_secs: 300,
+            refill_per_pass: 4,
+        }
+    }
+}
+
+/// Internal plan derived from a persisted workload template, never TOML input.
+#[derive(Debug, Clone)]
+pub struct WarmPoolConfig {
+    pub name: String,
+    pub workspace: String,
+    pub revision: u64,
+    pub target_size: u32,
+    pub max_size: u32,
+    pub max_age_secs: u64,
+    pub preparation_timeout_secs: u64,
+    pub refill_per_pass: u32,
+    pub spec: openshell_core::proto::compute::v1::DriverSandboxSpec,
+}
+
+impl WarmPoolConfig {
+    pub fn validate(&self) -> Result<(), String> {
+        if !is_dns_label(&self.name)
+            || !is_dns_label(&self.workspace)
+            || self.revision == 0
+            || self.max_size == 0
+            || self.max_size > 256
+            || self.target_size > self.max_size
+            || !(60..=86_400).contains(&self.max_age_secs)
+            || !(30..=3600).contains(&self.preparation_timeout_secs)
+            || self.preparation_timeout_secs > self.max_age_secs
+            || !(1..=MAX_REFILL_PER_PASS).contains(&self.refill_per_pass)
+        {
+            return Err("invalid template warm-pool plan".into());
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct KubernetesComputeConfig {
+    /// Template-driven spare capacity, disabled by default.
+    pub warm_pool: WarmPoolSettings,
     /// Supervise new sandbox generations with one supervisor shared by the
     /// gateway instead of a supervisor Pod per sandbox. Existing generations
     /// keep the topology recorded when they started.
@@ -346,6 +572,17 @@ pub struct KubernetesComputeConfig {
     pub supervisor_image_pull_policy: Option<KubernetesImagePullPolicy>,
     /// Cross-pod sandbox/supervisor settings.
     pub sandbox_runtime: KubernetesSandboxRuntimeConfig,
+    /// Bound on how long a crash-interrupted, fail-closed sandbox runtime
+    /// bootstrap may remain stranded before the driver reclaims it, in seconds. Slow
+    /// VM-backed runtimes (CoCo/peer-pods) need longer than the default.
+    pub runtime_bootstrap_grace_seconds: u64,
+    /// Supervisor attach/policy-discover request timeout, in seconds.
+    /// When set, the driver copies the value into the supervisor pod
+    /// environment (`OPENSHELL_ATTACH_REQUEST_TIMEOUT_SECONDS`) so slow VM-backed
+    /// runtimes have time to boot the remote boundary before the supervisor
+    /// gives up.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox_attach_request_timeout_seconds: Option<u64>,
     /// Corporate HTTP forward proxy used by the network supervisor for
     /// policy-approved TLS CONNECT egress.
     pub https_proxy: Option<String>,
@@ -384,6 +621,12 @@ pub struct KubernetesComputeConfig {
     /// Only meaningful with `https_proxy` set; the bundle must exist and
     /// contain at least one usable trust anchor.
     pub proxy_ca_bundle: Option<String>,
+    /// AAAA handling for the supervisor's mediated policy DNS (`auto`,
+    /// `enabled` or `disabled`). Unset means the supervisor default, `auto`.
+    pub policy_dns_ipv6_egress: Option<openshell_core::PolicyDnsIpv6Egress>,
+    /// NAT64 prefixes (RFC 6052) of the cluster network. The supervisor
+    /// classifies addresses inside them by their embedded IPv4 address.
+    pub nat64_prefixes: Vec<String>,
     pub grpc_endpoint: String,
     /// OTLP exports passed to supervisor pods. The gateway supplies them
     /// from `[otlp]`; driver TOML cannot set them.
@@ -399,16 +642,37 @@ pub struct KubernetesComputeConfig {
     pub host_gateway_ip: String,
     pub enable_user_namespaces: bool,
     pub workspace_default_storage_size: String,
+    /// How the sandbox workspace (`/sandbox`) is backed. `"persistent_volume_claim"`
+    /// (default) creates a per-sandbox PVC via `volumeClaimTemplates`;
+    /// `"empty_dir"` mounts a size-capped `emptyDir` instead, so sandboxes run
+    /// on clusters without dynamic storage provisioning. The workspace is then
+    /// reclaimed with the Pod and does not survive a reschedule or eviction.
+    pub workspace_volume: WorkspaceVolume,
+    /// Upper bound for a per-sandbox `workspace_storage_size` override. A caller
+    /// request above this is rejected. Bounds both the `emptyDir` `sizeLimit`
+    /// and the PVC storage request. Empty (default) = `10Gi`, raised to
+    /// `workspace_default_storage_size` when the default is larger.
+    pub workspace_max_storage_size: String,
+    /// When `true`, an `empty_dir` workspace also sets the agent container's
+    /// `ephemeral-storage` request to the workspace size, so the scheduler only
+    /// places the sandbox on a node with that much free local disk. Off by
+    /// default because namespaces with an `ephemeral-storage` `ResourceQuota`
+    /// or `LimitRange` may then reject the pod.
+    pub workspace_request_ephemeral_storage: bool,
     /// Kubernetes `StorageClass` name for the default workspace PVC.
     /// Empty string (default) = omit `storageClassName`, using the cluster's
     /// default `StorageClass`. Set this on clusters with no default
     /// `StorageClass`, otherwise the workspace PVC stays `Pending` and the
-    /// sandbox never starts.
+    /// sandbox never starts. Ignored when `workspace_volume = "empty_dir"`.
     pub workspace_storage_class: String,
     /// Default Kubernetes `runtimeClassName` for sandbox pods.
     /// Applied when a `CreateSandbox` request does not specify one.
     /// Empty string (default) = omit the field, using the cluster default.
     pub default_runtime_class_name: String,
+    /// Kubernetes `runtimeClassName` for dedicated supervisor pods. Set only
+    /// by the gateway administrator; sandbox creators cannot change it, and
+    /// it never inherits the workload class. Empty (default) = omit the field.
+    pub supervisor_runtime_class_name: String,
     /// Pod annotation keys that sandbox templates may set. Each entry is an
     /// exact key (`example.com/team`) or a prefix wildcard (`example.com/*`).
     /// Empty (default) rejects every caller-supplied pod annotation.
@@ -485,6 +749,7 @@ pub const ANNOTATION_SCC_SUPPLEMENTAL_GROUPS: &str = "openshift.io/sa.scc.supple
 impl Default for KubernetesComputeConfig {
     fn default() -> Self {
         Self {
+            warm_pool: WarmPoolSettings::default(),
             supervisor_topology: None,
             shared_supervisor: None,
             workspace_mode: WorkspaceMode::default(),
@@ -509,6 +774,8 @@ impl Default for KubernetesComputeConfig {
             supervisor_image: config::default_supervisor_image(),
             supervisor_image_pull_policy: None,
             sandbox_runtime: KubernetesSandboxRuntimeConfig::default(),
+            runtime_bootstrap_grace_seconds: 300,
+            sandbox_attach_request_timeout_seconds: None,
             https_proxy: None,
             no_proxy: None,
             proxy_auth_secret_name: None,
@@ -516,6 +783,8 @@ impl Default for KubernetesComputeConfig {
             proxy_auth_allow_insecure: None,
             proxy_connect_by_hostname: None,
             proxy_ca_bundle: None,
+            policy_dns_ipv6_egress: None,
+            nat64_prefixes: Vec::new(),
             grpc_endpoint: String::new(),
             supervisor_otlp: openshell_core::sandbox_env::SupervisorOtlp::default(),
             supervisor_gateway_name: None,
@@ -524,8 +793,12 @@ impl Default for KubernetesComputeConfig {
             host_gateway_ip: String::new(),
             enable_user_namespaces: false,
             workspace_default_storage_size: DEFAULT_WORKSPACE_STORAGE_SIZE.to_string(),
+            workspace_volume: WorkspaceVolume::default(),
+            workspace_max_storage_size: String::new(),
+            workspace_request_ephemeral_storage: false,
             workspace_storage_class: String::new(),
             default_runtime_class_name: String::new(),
+            supervisor_runtime_class_name: String::new(),
             allowed_pod_annotations: Vec::new(),
             allowed_pod_labels: Vec::new(),
             sa_token_ttl_secs: 3600,
@@ -537,16 +810,59 @@ impl Default for KubernetesComputeConfig {
 }
 
 impl KubernetesComputeConfig {
+    pub fn validate_warm_pools(&self) -> Result<(), String> {
+        let pool = &self.warm_pool;
+        if pool.enabled
+            && self.shared_supervisor.is_none()
+            && self.sandbox_runtime.boundary_port == crate::sandbox_runtime::CONTROL_HEALTH_PORT
+        {
+            return Err("dedicated warm supervisors reserve port 5501 for readiness; choose another sandbox_runtime.boundary_port".into());
+        }
+        if pool.revision == 0
+            || pool.revision == u64::MAX
+            || pool.max_size == 0
+            || pool.max_size > 256
+            || !(60..=86_400).contains(&pool.max_age_secs)
+            || !(30..=3600).contains(&pool.preparation_timeout_secs)
+            || pool.preparation_timeout_secs > pool.max_age_secs
+            || !(1..=MAX_REFILL_PER_PASS).contains(&pool.refill_per_pass)
+        {
+            return Err("warm_pool requires a positive revision below u64::MAX, max_size 1..256, age 60..86400s, preparation timeout 30..3600s <= age, and refill_per_pass 1..64".into());
+        }
+        Ok(())
+    }
     /// Validate startup configuration without connecting to Kubernetes.
     pub fn validate_configuration(&self) -> Result<(), String> {
+        self.validate_bootstrap_windows()?;
+        self.validate_warm_pools()?;
         self.validate_supervisor_topology()?;
         self.validate_workspace_mode()?;
+        self.validate_workspace_sizes()?;
         self.validate_provider_spiffe_workload_api_socket_path()?;
         self.validate_sandbox_identity_config()?;
         self.validate_proxy_uid()?;
         self.validate_upstream_proxy_config()?;
         self.validate_allowed_pod_annotations()?;
-        self.validate_allowed_pod_labels()
+        self.validate_allowed_pod_labels()?;
+        self.ipv6_egress_config().validate()
+    }
+
+    fn validate_bootstrap_windows(&self) -> Result<(), String> {
+        for (name, value) in [
+            (
+                "runtime_bootstrap_grace_seconds",
+                Some(self.runtime_bootstrap_grace_seconds),
+            ),
+            (
+                "sandbox_attach_request_timeout_seconds",
+                self.sandbox_attach_request_timeout_seconds,
+            ),
+        ] {
+            if value.is_some_and(|value| !(1..=86_400).contains(&value)) {
+                return Err(format!("{name} must be between 1 and 86400 seconds"));
+            }
+        }
+        Ok(())
     }
 
     /// The shared supervisor serves only sandbox instances it can isolate: it
@@ -556,34 +872,45 @@ impl KubernetesComputeConfig {
         match self.supervisor_topology {
             None => {
                 if self.shared_supervisor.is_some() {
-                    return Err("shared_supervisor requires supervisor_topology=gateway".into());
+                    return Err(
+                        "shared_supervisor requires supervisor_topology=gateway or node".into(),
+                    );
                 }
                 Ok(())
             }
             Some(SupervisorTopology::Workspace) => {
                 Err("supervisor_topology=workspace is not implemented".into())
             }
-            Some(SupervisorTopology::Gateway) => {
+            Some(topology @ (SupervisorTopology::Gateway | SupervisorTopology::Node)) => {
+                let topology_name = if topology == SupervisorTopology::Node {
+                    "node"
+                } else {
+                    "gateway"
+                };
                 let shared = self.shared_supervisor.as_ref().ok_or_else(|| {
-                    "supervisor_topology=gateway requires shared_supervisor".to_string()
+                    format!("supervisor_topology={topology_name} requires shared_supervisor")
                 })?;
                 shared.validate()?;
+                if shared.service_account_name.is_none() {
+                    if topology == SupervisorTopology::Node {
+                        return Err("supervisor_topology=node requires shared_supervisor.service_account_name; the pod-bound token for it proves each supervisor's node".into());
+                    }
+                    if shared.require_identity_token {
+                        return Err("shared_supervisor.require_identity_token requires shared_supervisor.service_account_name".into());
+                    }
+                }
                 if self.sandbox_runtime.app_listener.common.enabled
                     && self.sandbox_runtime.app_listener.common.port == shared.runtime_port
                 {
                     return Err("supervisor.app_listener.port conflicts with shared_supervisor.runtime_port".into());
                 }
-                if self.provider_spiffe_enabled() {
-                    return Err("supervisor_topology=gateway does not support provider_spiffe_workload_api_socket_path; a shared supervisor has no per-sandbox workload identity".into());
-                }
                 if self.https_proxy.is_some()
                     || self.proxy_auth_secret_name.is_some()
                     || self.proxy_ca_bundle.is_some()
                 {
-                    return Err(
-                        "supervisor_topology=gateway does not support upstream proxy settings"
-                            .into(),
-                    );
+                    return Err(format!(
+                        "supervisor_topology={topology_name} does not support upstream proxy settings"
+                    ));
                 }
                 Ok(())
             }
@@ -608,6 +935,71 @@ impl KubernetesComputeConfig {
     #[must_use]
     pub fn pod_label_allowed(&self, key: &str) -> bool {
         pod_metadata_key_allowed(&self.allowed_pod_labels, key)
+    }
+
+    /// Supervisor IPv6 egress settings in their shared form.
+    #[must_use]
+    pub fn ipv6_egress_config(&self) -> openshell_core::SupervisorIpv6EgressConfig {
+        openshell_core::SupervisorIpv6EgressConfig {
+            policy_dns_ipv6_egress: self.policy_dns_ipv6_egress,
+            nat64_prefixes: self.nat64_prefixes.clone(),
+        }
+    }
+
+    /// Reject workspace size settings that would never admit a sandbox: a
+    /// malformed quantity, or a default size above an explicitly configured
+    /// per-sandbox maximum. Surfaces operator mistakes at startup instead of
+    /// at first `sandbox create`.
+    pub fn validate_workspace_sizes(&self) -> Result<(), String> {
+        let default_size = self.effective_workspace_default_storage_size();
+        let default_bytes = parse_quantity_bytes(default_size)
+            .map_err(|err| format!("workspace_default_storage_size: {err}"))?;
+
+        let max_size = self.workspace_max_storage_size.trim();
+        if max_size.is_empty() {
+            return Ok(());
+        }
+        let max_bytes = parse_quantity_bytes(max_size)
+            .map_err(|err| format!("workspace_max_storage_size: {err}"))?;
+
+        if default_bytes > max_bytes {
+            return Err(format!(
+                "workspace_default_storage_size ('{default_size}') exceeds \
+                 workspace_max_storage_size ('{max_size}')"
+            ));
+        }
+        Ok(())
+    }
+
+    /// The gateway default workspace size, trimmed, with the empty-string
+    /// sentinel resolved to the built-in default.
+    #[must_use]
+    pub fn effective_workspace_default_storage_size(&self) -> &str {
+        let size = self.workspace_default_storage_size.trim();
+        if size.is_empty() {
+            DEFAULT_WORKSPACE_STORAGE_SIZE
+        } else {
+            size
+        }
+    }
+
+    /// The effective per-sandbox maximum workspace size. When unset, this is
+    /// the built-in maximum, raised to the gateway default size if that is
+    /// larger, so gateways configured before the maximum existed keep starting.
+    #[must_use]
+    pub fn effective_workspace_max_storage_size(&self) -> &str {
+        let max_size = self.workspace_max_storage_size.trim();
+        if !max_size.is_empty() {
+            return max_size;
+        }
+        let default_size = self.effective_workspace_default_storage_size();
+        match (
+            parse_quantity_bytes(default_size),
+            parse_quantity_bytes(DEFAULT_WORKSPACE_MAX_STORAGE_SIZE),
+        ) {
+            (Ok(default_bytes), Ok(max_bytes)) if default_bytes > max_bytes => default_size,
+            _ => DEFAULT_WORKSPACE_MAX_STORAGE_SIZE,
+        }
     }
 
     /// Clamp `sa_token_ttl_secs` into the `[MIN_SA_TOKEN_TTL_SECS,
@@ -774,10 +1166,15 @@ impl KubernetesComputeConfig {
     pub fn resolve_sandbox_gid(
         &self,
         resolved_uid: u32,
-        _namespace_annotations: Option<&BTreeMap<String, String>>,
+        namespace_annotations: Option<&BTreeMap<String, String>>,
     ) -> u32 {
         self.sandbox_gid
             .or(self.sandbox_uid)
+            .or_else(|| {
+                namespace_annotations?
+                    .get(ANNOTATION_SCC_SUPPLEMENTAL_GROUPS)
+                    .and_then(|range| Self::from_open_shift_supplemental_groups(range))
+            })
             .unwrap_or(resolved_uid)
     }
 
@@ -1141,9 +1538,10 @@ mod tests {
         assert!(!config.app_listener.common.enabled);
         assert!(config.validate().is_ok());
         config.app_listener.common = openshell_core::app_listener::AppListenerConfig {
+            base_url: Some("https://services.example.com".into()),
             enabled: true,
             port: 9443,
-            domain: "services.example.com".into(),
+            ..Default::default()
         };
         assert!(config.validate().is_ok());
         config.app_listener.common.port = config.boundary_port;
@@ -1154,12 +1552,23 @@ mod tests {
     }
 
     #[test]
+    fn dedicated_warm_boundary_cannot_use_readiness_port() {
+        let mut config = KubernetesComputeConfig::default();
+        config.sandbox_runtime.boundary_port = crate::sandbox_runtime::CONTROL_HEALTH_PORT;
+        assert!(config.validate_warm_pools().is_ok());
+        config.warm_pool.enabled = true;
+        assert!(config.validate_warm_pools().unwrap_err().contains("5501"));
+    }
+
+    #[test]
     fn gateway_supervisor_topology_requires_its_connection_and_refuses_unsupported_inputs() {
         let shared = || SharedSupervisorConfig {
             service_name: "openshell-supervisor".to_string(),
             service_namespace: "openshell".to_string(),
             runtime_port: 8443,
             token_secret_name: "openshell-supervisor-token".to_string(),
+            service_account_name: Some("openshell-supervisor".to_string()),
+            require_identity_token: false,
         };
         let gateway = |shared: Option<SharedSupervisorConfig>| KubernetesComputeConfig {
             supervisor_topology: Some(SupervisorTopology::Gateway),
@@ -1191,6 +1600,10 @@ mod tests {
                 token_secret_name: "Not_A_Secret_Name".to_string(),
                 ..shared()
             },
+            SharedSupervisorConfig {
+                service_account_name: Some("Not_A_Name".to_string()),
+                ..shared()
+            },
         ] {
             assert!(
                 gateway(Some(invalid))
@@ -1214,6 +1627,48 @@ mod tests {
             ..KubernetesComputeConfig::default()
         };
         assert!(workspace.validate_supervisor_topology().is_err());
+    }
+
+    #[test]
+    fn shared_supervisor_account_is_required_only_to_verify_pod_identity() {
+        let legacy: KubernetesComputeConfig = toml::from_str(
+            r#"
+            supervisor_topology = "gateway"
+
+            [shared_supervisor]
+            service_name = "openshell-supervisor"
+            service_namespace = "openshell"
+            runtime_port = 5500
+            token_secret_name = "openshell-supervisor-token"
+            "#,
+        )
+        .expect("a shared_supervisor table without the account parses");
+        let shared = legacy.shared_supervisor.clone().unwrap();
+        assert_eq!(shared.service_account_name, None);
+        assert!(legacy.validate_supervisor_topology().is_ok());
+
+        let node = KubernetesComputeConfig {
+            supervisor_topology: Some(SupervisorTopology::Node),
+            ..legacy.clone()
+        };
+        assert!(
+            node.validate_supervisor_topology()
+                .unwrap_err()
+                .contains("service_account_name")
+        );
+        let enforced = KubernetesComputeConfig {
+            shared_supervisor: Some(SharedSupervisorConfig {
+                require_identity_token: true,
+                ..shared
+            }),
+            ..legacy
+        };
+        assert!(
+            enforced
+                .validate_supervisor_topology()
+                .unwrap_err()
+                .contains("service_account_name")
+        );
     }
 
     #[test]
@@ -1241,6 +1696,43 @@ mod tests {
         ] {
             let input = format!("{field} = \"sometimes\"");
             assert!(toml::from_str::<KubernetesComputeConfig>(&input).is_err());
+        }
+    }
+
+    #[test]
+    fn bootstrap_grace_defaults_and_parses_from_toml() {
+        assert_eq!(
+            KubernetesComputeConfig::default().runtime_bootstrap_grace_seconds,
+            300
+        );
+        assert!(
+            KubernetesComputeConfig::default()
+                .sandbox_attach_request_timeout_seconds
+                .is_none()
+        );
+        let config: KubernetesComputeConfig = toml::from_str(
+            "runtime_bootstrap_grace_seconds = 900\nsandbox_attach_request_timeout_seconds = 900\n",
+        )
+        .unwrap();
+        assert_eq!(config.runtime_bootstrap_grace_seconds, 900);
+        assert_eq!(config.sandbox_attach_request_timeout_seconds, Some(900));
+        assert!(config.validate_configuration().is_ok());
+        let partial: KubernetesComputeConfig = toml::from_str("namespace = 'custom'").unwrap();
+        assert_eq!(partial.runtime_bootstrap_grace_seconds, 300);
+        for field in [
+            "runtime_bootstrap_grace_seconds",
+            "sandbox_attach_request_timeout_seconds",
+        ] {
+            for value in [0, 86_401] {
+                let config: KubernetesComputeConfig =
+                    toml::from_str(&format!("{field} = {value}")).unwrap();
+                assert!(config.validate_configuration().unwrap_err().contains(field));
+            }
+            for value in [1, 86_400] {
+                let config: KubernetesComputeConfig =
+                    toml::from_str(&format!("{field} = {value}")).unwrap();
+                assert!(config.validate_configuration().is_ok());
+            }
         }
     }
 
@@ -1332,6 +1824,161 @@ mod tests {
         });
         let cfg: KubernetesComputeConfig = serde_json::from_value(json).unwrap();
         assert_eq!(cfg.workspace_storage_class, "fast-ssd");
+    }
+
+    #[test]
+    fn default_workspace_volume_is_persistent_volume_claim() {
+        let cfg = KubernetesComputeConfig::default();
+        assert_eq!(cfg.workspace_volume, WorkspaceVolume::PersistentVolumeClaim);
+    }
+
+    #[test]
+    fn default_workspace_max_storage_size_is_10gi() {
+        let cfg = KubernetesComputeConfig::default();
+        assert!(cfg.workspace_max_storage_size.is_empty());
+        assert_eq!(
+            cfg.effective_workspace_max_storage_size(),
+            DEFAULT_WORKSPACE_MAX_STORAGE_SIZE
+        );
+    }
+
+    #[test]
+    fn unset_workspace_max_accepts_larger_default_and_follows_it() {
+        let cfg = KubernetesComputeConfig {
+            workspace_default_storage_size: "20Gi".to_string(),
+            ..KubernetesComputeConfig::default()
+        };
+        cfg.validate_workspace_sizes().unwrap();
+        assert_eq!(cfg.effective_workspace_max_storage_size(), "20Gi");
+    }
+
+    #[test]
+    fn explicit_workspace_max_is_used_as_is() {
+        let cfg = KubernetesComputeConfig {
+            workspace_max_storage_size: "50Gi".to_string(),
+            ..KubernetesComputeConfig::default()
+        };
+        assert_eq!(cfg.effective_workspace_max_storage_size(), "50Gi");
+    }
+
+    #[test]
+    fn serde_override_workspace_volume_empty_dir() {
+        let json = serde_json::json!({ "workspace_volume": "empty_dir" });
+        let cfg: KubernetesComputeConfig = serde_json::from_value(json).unwrap();
+        assert_eq!(cfg.workspace_volume, WorkspaceVolume::EmptyDir);
+    }
+
+    #[test]
+    fn serde_override_workspace_volume_persistent_volume_claim() {
+        let json = serde_json::json!({ "workspace_volume": "persistent_volume_claim" });
+        let cfg: KubernetesComputeConfig = serde_json::from_value(json).unwrap();
+        assert_eq!(cfg.workspace_volume, WorkspaceVolume::PersistentVolumeClaim);
+    }
+
+    #[test]
+    fn serde_rejects_unknown_workspace_volume() {
+        let json = serde_json::json!({ "workspace_volume": "tmpfs" });
+        let err = serde_json::from_value::<KubernetesComputeConfig>(json).unwrap_err();
+        assert!(err.to_string().contains("unknown variant"));
+    }
+
+    #[test]
+    fn workspace_volume_display_round_trips() {
+        for volume in [
+            WorkspaceVolume::PersistentVolumeClaim,
+            WorkspaceVolume::EmptyDir,
+        ] {
+            let rendered = volume.to_string();
+            let parsed: WorkspaceVolume = rendered.parse().unwrap();
+            assert_eq!(parsed, volume);
+        }
+    }
+
+    #[test]
+    fn validate_workspace_sizes_accepts_default() {
+        KubernetesComputeConfig::default()
+            .validate_workspace_sizes()
+            .unwrap();
+    }
+
+    #[test]
+    fn validate_workspace_sizes_rejects_default_above_max() {
+        let cfg = KubernetesComputeConfig {
+            workspace_default_storage_size: "20Gi".to_string(),
+            workspace_max_storage_size: "10Gi".to_string(),
+            ..KubernetesComputeConfig::default()
+        };
+        let err = cfg.validate_workspace_sizes().unwrap_err();
+        assert!(err.contains("exceeds"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn validate_workspace_sizes_rejects_malformed_quantity() {
+        let cfg = KubernetesComputeConfig {
+            workspace_default_storage_size: "banana".to_string(),
+            ..KubernetesComputeConfig::default()
+        };
+        assert!(cfg.validate_workspace_sizes().is_err());
+    }
+
+    #[test]
+    fn parse_quantity_bytes_handles_binary_and_decimal_suffixes() {
+        assert_eq!(parse_quantity_bytes("2Gi").unwrap(), 2 * 1024 * 1024 * 1024);
+        assert_eq!(parse_quantity_bytes("500Mi").unwrap(), 500 * 1024 * 1024);
+        assert_eq!(parse_quantity_bytes("1G").unwrap(), 1_000_000_000);
+        assert_eq!(parse_quantity_bytes("1000").unwrap(), 1000);
+        // Comparisons used by the per-sandbox clamp.
+        assert!(parse_quantity_bytes("5Gi").unwrap() < parse_quantity_bytes("10Gi").unwrap());
+        assert!(parse_quantity_bytes("2000Mi").unwrap() > parse_quantity_bytes("1Gi").unwrap());
+    }
+
+    #[test]
+    fn parse_quantity_bytes_rejects_garbage() {
+        assert!(parse_quantity_bytes("").is_err());
+        assert!(parse_quantity_bytes("abc").is_err());
+        assert!(parse_quantity_bytes("-5Gi").is_err());
+        assert!(parse_quantity_bytes("+5Gi").is_err());
+        assert!(parse_quantity_bytes(".").is_err());
+        assert!(parse_quantity_bytes("1.2.3Gi").is_err());
+        assert!(parse_quantity_bytes("inf").is_err());
+        assert!(parse_quantity_bytes("NaN").is_err());
+    }
+
+    #[test]
+    fn parse_quantity_bytes_rejects_zero() {
+        for zero in ["0", "0Gi", "0.0Mi", "0m"] {
+            assert!(
+                parse_quantity_bytes(zero).is_err(),
+                "{zero} must be rejected"
+            );
+        }
+        assert_eq!(parse_quantity_bytes("1m").unwrap(), 1);
+    }
+
+    #[test]
+    fn parse_quantity_bytes_rejects_exponent_notation() {
+        for exponent in ["1e3", "1E3", "2e9Mi", "1.5e3"] {
+            assert!(
+                parse_quantity_bytes(exponent).is_err(),
+                "{exponent} must be rejected"
+            );
+        }
+        assert_eq!(
+            parse_quantity_bytes("1E").unwrap(),
+            1_000_000_000_000_000_000
+        );
+    }
+
+    #[test]
+    fn workspace_sizes_are_trimmed() {
+        let cfg = KubernetesComputeConfig {
+            workspace_default_storage_size: " 20Gi ".to_string(),
+            workspace_max_storage_size: " 30Gi ".to_string(),
+            ..KubernetesComputeConfig::default()
+        };
+        cfg.validate_workspace_sizes().unwrap();
+        assert_eq!(cfg.effective_workspace_default_storage_size(), "20Gi");
+        assert_eq!(cfg.effective_workspace_max_storage_size(), "30Gi");
     }
 
     #[test]
@@ -1430,6 +2077,17 @@ mod tests {
     #[test]
     fn default_runtime_class_name_is_empty() {
         let cfg = KubernetesComputeConfig::default();
+        assert!(cfg.default_runtime_class_name.is_empty());
+        assert!(cfg.supervisor_runtime_class_name.is_empty());
+    }
+
+    #[test]
+    fn serde_override_supervisor_runtime_class_name() {
+        let json = serde_json::json!({
+            "supervisor_runtime_class_name": "kata-supervisor"
+        });
+        let cfg: KubernetesComputeConfig = serde_json::from_value(json).unwrap();
+        assert_eq!(cfg.supervisor_runtime_class_name, "kata-supervisor");
         assert!(cfg.default_runtime_class_name.is_empty());
     }
 
@@ -1675,6 +2333,32 @@ mod tests {
             ..KubernetesComputeConfig::default()
         };
         assert!(cfg.validate_upstream_proxy_config().is_ok());
+    }
+
+    #[test]
+    fn toml_deserializes_and_validates_ipv6_egress_settings() {
+        let cfg: KubernetesComputeConfig = toml::from_str(
+            r#"
+                policy_dns_ipv6_egress = "enabled"
+                nat64_prefixes = ["64:ff9b:1::/96"]
+            "#,
+        )
+        .expect("config parses");
+        assert_eq!(
+            cfg.ipv6_egress_config().supervisor_args(),
+            [
+                "--policy-dns-ipv6-egress",
+                "enabled",
+                "--nat64-prefix",
+                "64:ff9b:1::/96"
+            ]
+        );
+        assert!(cfg.ipv6_egress_config().validate().is_ok());
+        let bad = KubernetesComputeConfig {
+            nat64_prefixes: vec!["64:ff9b:1::/100".to_string()],
+            ..KubernetesComputeConfig::default()
+        };
+        assert!(bad.validate_configuration().is_err());
     }
 
     #[test]

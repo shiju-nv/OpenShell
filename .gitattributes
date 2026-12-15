@@ -1,13 +1,11 @@
 # Mark auto-generated protobuf files so GitHub linguist ignores them in
 # diffs, stats, and language detection.
 
-# Generated Python protobuf stubs
-python/openshell/_proto/*_pb2.py linguist-generated
-python/openshell/_proto/*_pb2_grpc.py linguist-generated
-python/openshell/_proto/*_pb2.pyi linguist-generated
-
 # Generated Rust protobuf code (excludes hand-written mod.rs)
 crates/openshell-core/src/proto/openshell.*.rs linguist-generated
 
 # Vendored OCSF schemas fetched from schema.ocsf.io
 crates/openshell-ocsf-validate/schemas/v*/** linguist-generated
+
+# Rendered Grafana dashboards (source lives in dashboards/*.libsonnet)
+deploy/openshell-mixin/build/dashboards/*.json linguist-generated

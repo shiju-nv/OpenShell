@@ -25,7 +25,8 @@ use openshell_isolation_interface::AgentSpec;
 use openshell_isolation_interface::contract::Sha256Digest;
 use openshell_isolation_interface::contract::{
     BackendDescriptor, BackendError, BinaryIdentity, BoundaryConfirmation, BoundaryExitStatus,
-    BoundarySignal, ExecSpec, ExecutableIdentity, ProvisioningEvidence, ResolveError, ShellSpec,
+    BoundarySignal, ExecSpec, ExecutableIdentity, ProcessInstance, ProvisioningEvidence,
+    ResolveError, ShellSpec,
 };
 use rcgen::{CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, KeyUsagePurpose};
 use serde::{Deserialize, Serialize};
@@ -487,6 +488,7 @@ pub struct GatewayVerificationKey {
 #[serde(deny_unknown_fields)]
 pub struct SandboxRuntimeDescriptor {
     /// Stable identity of the boundary, normally the sandbox ID.
+    /// Empty only while a physical runtime is prepared before assignment.
     pub boundary_id: String,
     /// Immutable driver-owned workload generation.
     pub generation: String,
@@ -544,6 +546,7 @@ impl SandboxRuntimeDescriptor {
 #[serde(deny_unknown_fields)]
 pub struct BoundaryConfig {
     /// Stable identity expected in every authenticated request.
+    /// Empty for a prepared runtime awaiting a physically bound gateway token.
     pub boundary_id: String,
     /// Immutable driver-owned workload generation.
     pub generation: String,
@@ -861,6 +864,11 @@ pub enum Request {
     /// plane.
     OpenMediation,
     AcceptNetwork,
+    ReadProcessEvents {
+        /// `None` resumes after the last sequence a reader acknowledged.
+        after_sequence: Option<u64>,
+        wait: bool,
+    },
 }
 
 impl Request {
@@ -974,6 +982,14 @@ impl fmt::Debug for Request {
                 .finish(),
             Self::OpenMediation => formatter.write_str("OpenMediation"),
             Self::AcceptNetwork => formatter.write_str("AcceptNetwork"),
+            Self::ReadProcessEvents {
+                after_sequence,
+                wait,
+            } => formatter
+                .debug_struct("ReadProcessEvents")
+                .field("after_sequence", after_sequence)
+                .field("wait", wait)
+                .finish(),
         }
     }
 }
@@ -1039,6 +1055,30 @@ pub enum Response {
         kind: BoundaryErrorKind,
         message: String,
     },
+    ProcessEvents {
+        events: Vec<ProcessEventWire>,
+        /// Events after the requested sequence that are no longer retained.
+        lost: u64,
+    },
+}
+
+/// A workload process the runtime started directly, launched or exited.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProcessEventWire {
+    pub sequence: u64,
+    pub process: ProcessInstance,
+    pub executable: String,
+    pub kind: ProcessEventKindWire,
+    /// When the runtime observed the event, in milliseconds since the epoch.
+    pub time_ms: i64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProcessEventKindWire {
+    Launched,
+    Exited(ExitStatusWire),
 }
 
 /// Sandbox-monotonic timing carried across the boundary protocol.
@@ -1135,6 +1175,8 @@ pub enum BinaryIdentityWire {
         executable: ExecutableIdentityWire,
         ancestors: Vec<ExecutableIdentityWire>,
         cmdline_paths: Vec<PathBuf>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        process: Option<ProcessInstance>,
     },
     Failed {
         message: String,
@@ -1148,6 +1190,7 @@ impl From<Result<BinaryIdentity, ResolveError>> for BinaryIdentityWire {
                 executable: identity.executable.into(),
                 ancestors: identity.ancestors.into_iter().map(Into::into).collect(),
                 cmdline_paths: identity.cmdline_paths,
+                process: identity.process,
             },
             Err(error) => Self::Failed {
                 message: error.to_string(),
@@ -1163,10 +1206,12 @@ impl BinaryIdentityWire {
                 executable,
                 ancestors,
                 cmdline_paths,
+                process,
             } => Ok(BinaryIdentity {
                 executable: executable.into(),
                 ancestors: ancestors.into_iter().map(Into::into).collect(),
                 cmdline_paths,
+                process,
             }),
             Self::Failed { message } => Err(ResolveError::Failed(message)),
         }
@@ -1643,6 +1688,11 @@ mod tests {
                 digest: Some("b".repeat(64).parse().unwrap()),
             }],
             cmdline_paths: Vec::new(),
+            process: Some(ProcessInstance {
+                pid: 57,
+                parent_pid: 42,
+                start_time_ms: 1_793_750_400_123,
+            }),
         }));
         let encoded = serde_json::to_vec(&identity).unwrap();
         assert_eq!(

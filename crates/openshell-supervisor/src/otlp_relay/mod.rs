@@ -239,13 +239,12 @@ pub struct OtlpRelayConfig {
 /// The relay could not be started; it stays inactive.
 #[derive(Debug)]
 pub enum StartError {
-    /// The collector endpoint is empty or not a URI, judged the same way as
-    /// for the supervisor's own exporter.
+    /// The collector endpoint is empty, not an `http` or `https` URI, or
+    /// carries credentials, judged the same way as for the supervisor's own
+    /// exporter.
     InvalidEndpoint(openshell_otel::SetupError),
     /// The exporter could not be set up for the endpoint.
     Transport(exporter::EndpointError),
-    /// The collector endpoint uses a scheme other than `http` or `https`.
-    UnsupportedScheme(String),
     /// The TLS material from the launch bundle is unusable.
     Tls(openshell_otel::TlsError),
     /// TLS material was given for an `http` endpoint.
@@ -259,10 +258,6 @@ impl std::fmt::Display for StartError {
             Self::Transport(error) => write!(f, "collector transport could not be set up: {error}"),
             Self::Tls(error) => write!(f, "unusable collector TLS material: {error}"),
             Self::TlsWithoutHttps => f.write_str("collector TLS material needs an https endpoint"),
-            Self::UnsupportedScheme(scheme) => write!(
-                f,
-                "unsupported collector endpoint scheme {scheme:?}: use http or https"
-            ),
         }
     }
 }
@@ -331,12 +326,6 @@ fn relay_addr() -> SocketAddr {
 pub fn start(config: OtlpRelayConfig) -> Result<(OtlpRelay, ReservedDestination), StartError> {
     let (endpoint, uri) = openshell_otel::validated_endpoint(&config.endpoint)
         .map_err(StartError::InvalidEndpoint)?;
-    if let Some(scheme) = uri.scheme_str()
-        && !scheme.eq_ignore_ascii_case("http")
-        && !scheme.eq_ignore_ascii_case("https")
-    {
-        return Err(StartError::UnsupportedScheme(scheme.to_string()));
-    }
     let tls = config
         .tls
         .as_ref()
@@ -1115,7 +1104,10 @@ mod tests {
         })
         .err()
         .expect("only http and https are spoken");
-        assert!(matches!(error, StartError::UnsupportedScheme(ref scheme) if scheme == "ftp"));
+        assert!(matches!(
+            error,
+            StartError::InvalidEndpoint(openshell_otel::SetupError::EndpointScheme { .. })
+        ));
     }
 
     #[tokio::test]

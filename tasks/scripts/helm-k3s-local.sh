@@ -165,7 +165,7 @@ merge_kubeconfig() {
 apply_base_manifests() {
   require_kubectl
   AGENT_SANDBOX_VERSION="${AGENT_SANDBOX_VERSION}" \
-    bash "${ROOT}/e2e/support/install-agent-sandbox.sh" \
+    bash "${ROOT}/tasks/scripts/install-agent-sandbox.sh" \
       --kubeconfig="${KUBECONFIG_TARGET}"
 }
 
@@ -402,6 +402,7 @@ EOF
   else
     echo "Creating k3d cluster '${CLUSTER_NAME}'..."
     k3d cluster create "${CLUSTER_NAME}" \
+      --agents "${HELM_K3S_AGENT_COUNT:-0}" \
       --wait \
       --kubeconfig-update-default=false \
       --kubeconfig-switch-context=false \

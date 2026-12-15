@@ -10,7 +10,7 @@ ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 
 source "${SCRIPT_DIR}/container-engine.sh"
 
-IMAGES_ROOT="${ROOT}/e2e/gpu/images"
+IMAGES_ROOT="${ROOT}/tests/suites/features/gpu/images"
 BUILD_DIR="${IMAGES_ROOT}/.build"
 BASE_IMAGE="${OPENSHELL_SANDBOX_BASE_IMAGE:-nvcr.io/nvidia/base/ubuntu:24.04}"
 CUDA_BUILD_IMAGE="${CUDA_BUILD_IMAGE:-nvcr.io/nvidia/cuda:12.8.1-base-ubuntu22.04}"
@@ -241,7 +241,7 @@ manifest_path="${BUILD_DIR}/workloads.yaml"
   write_env_var CUDA_SAMPLES_REPO "${CUDA_SAMPLES_REPO}"
   write_env_var CUDA_SAMPLES_REF "${CUDA_SAMPLES_REF}"
   write_env_var OPENSHELL_GPU_WORKLOAD_CONTAINER_ENGINE "${CONTAINER_ENGINE}"
-  write_env_var OPENSHELL_E2E_WORKLOAD_MANIFEST "${manifest_path}"
+  write_env_var OPENSHELL_TEST_GPU_WORKLOAD_MANIFEST "${manifest_path}"
   for name in "${selected[@]}"; do
     write_env_var "$(image_env_var "${name}")" "${image_refs[${name}]}"
   done

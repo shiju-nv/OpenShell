@@ -1,0 +1,71 @@
+# SPDX-License-Identifier: Apache-2.0
+
+# A k3s installer fixture: the TLS Secret the supervisor's application
+# listener serves (`tls_secret_name` in
+# ansible/playbooks/files/k3s-values-app-listener.yaml), a wildcard
+# certificate for *.services.example.com signed by a CA generated here. Tests
+# read the CA from /etc/openshell-test/app-listener-ca.crt
+# (OPENSHELL_TEST_APP_LISTENER_CA); no private key leaves the node's root-only
+# directory.
+---
+- name: Stage the application listener's TLS Secret
+  hosts: all
+  become: true
+  gather_facts: false
+  vars:
+    app_listener_pki: /var/lib/openshell/app-listener-pki
+  tasks:
+    - name: Wait for SSH
+      ansible.builtin.wait_for_connection:
+
+    - name: Create the OpenShell namespace
+      ansible.builtin.include_tasks: k3s-namespace.yaml
+      vars:
+        k3s_namespace: openshell
+
+    - name: Generate the application CA and listener certificate
+      ansible.builtin.shell:
+        executable: /bin/bash
+        cmd: |
+          set -euo pipefail
+          umask 077
+          mkdir -p "{{ app_listener_pki }}"
+          cd "{{ app_listener_pki }}"
+          openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes \
+            -days 3650 -subj /CN=openshell-app-listener-e2e-ca -keyout ca.key -out ca.crt
+          openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes \
+            -subj /CN=*.services.example.com -keyout tls.key -out tls.csr
+          openssl x509 -req -in tls.csr -CA ca.crt -CAkey ca.key -CAcreateserial \
+            -days 3650 -out tls.crt -extfile <(printf '%s\n' \
+              'basicConstraints=critical,CA:FALSE' \
+              'extendedKeyUsage=serverAuth' \
+              'subjectAltName=DNS:*.services.example.com')
+        creates: "{{ app_listener_pki }}/tls.crt"
+
+    - name: Create the application listener TLS Secret
+      ansible.builtin.shell:
+        executable: /bin/bash
+        cmd: |
+          set -euo pipefail
+          /usr/local/bin/k3s kubectl --namespace openshell create secret tls openshell-app-tls \
+            --cert "{{ app_listener_pki }}/tls.crt" --key "{{ app_listener_pki }}/tls.key" \
+            --dry-run=client --output yaml \
+            | /usr/local/bin/k3s kubectl apply --filename -
+      changed_when: true
+
+    - name: Create the test directory
+      ansible.builtin.file:
+        path: /etc/openshell-test
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+
+    - name: Publish the application CA to tests
+      ansible.builtin.copy:
+        src: "{{ app_listener_pki }}/ca.crt"
+        remote_src: true
+        dest: /etc/openshell-test/app-listener-ca.crt
+        owner: tmachine
+        group: tmachine
+        mode: "0644"

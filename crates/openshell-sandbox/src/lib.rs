@@ -3,6 +3,11 @@
 
 //! Capability-free in-workload sandbox boundary.
 
+// Crate-scoped: Cargo rejects mixing `[lints] workspace = true` with a
+// crate-specific lint table (see #5188).
+#![warn(clippy::undocumented_unsafe_blocks)]
+#![cfg_attr(test, allow(clippy::undocumented_unsafe_blocks))]
+
 #[cfg(target_os = "linux")]
 mod accept_errors;
 pub mod binary_pins;
@@ -28,6 +33,8 @@ mod network_broker;
 pub mod perf;
 #[cfg(target_os = "linux")]
 pub mod process;
+#[cfg(target_os = "linux")]
+pub mod process_events;
 #[cfg(target_os = "linux")]
 mod provider_files;
 #[cfg(target_os = "linux")]

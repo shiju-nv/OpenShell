@@ -1,0 +1,35 @@
+# SPDX-License-Identifier: Apache-2.0
+
+[package]
+name = "runtime"
+description = "Kubernetes driver suite: the objects the driver keeps for a sandbox, on any install"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.95"
+license = "Apache-2.0"
+repository = "https://github.com/ai-openshell/openshell"
+publish = false
+
+[[test]]
+name = "kubernetes-reconcile"
+path = "tests/reconcile.rs"
+harness = false
+
+[[test]]
+name = "kubernetes-ephemeral-cleanup"
+path = "tests/ephemeral_cleanup.rs"
+harness = false
+
+[[test]]
+name = "kubernetes-image-update"
+path = "tests/image_update.rs"
+harness = false
+
+[dependencies]
+kube-support = { path = "../../../../support/kube" }
+openshell-testkit = { path = "../../../../testkit/testkit" }
+serde = "1"
+serde_json = "1"
+tokio = { version = "1.43", features = ["time"] }
+tonic = "0.14"
+uuid = { version = "1.10", features = ["v4"] }

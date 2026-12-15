@@ -2,7 +2,7 @@
 
 Companion to [SKILL.md](SKILL.md). Use this file for quick lookup while
 maintaining the native Windows MSVC and MXC runtime lane on the
-[`windows` development and release branch](https://github.com/NVIDIA/OpenShell/tree/windows).
+[`windows` development and release branch](https://github.com/ai-openshell/openshell/tree/windows).
 Run the commands below from that branch or a branch based on it, including
 when reading this reference on `main`.
 
@@ -127,12 +127,9 @@ The Windows wrapper intentionally excludes unsupported runtime packages as
 top-level workspace targets for check/test:
 
 ```text
---exclude openshell-driver-docker
 --exclude openshell-driver-kubernetes
 --exclude openshell-driver-kubernetes-secrets
---exclude openshell-driver-podman
 --exclude openshell-driver-vault
---exclude openshell-driver-vm
 --exclude openshell-sandbox
 --exclude openshell-vfio
 ```

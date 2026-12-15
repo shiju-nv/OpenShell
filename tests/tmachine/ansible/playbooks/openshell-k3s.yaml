@@ -2,10 +2,27 @@
 # SPDX-License-Identifier: Apache-2.0
 
 ---
+# The installer's inputs (tests/tmachine/config.nix, k3sInstaller) shape the
+# install:
+#
+# - openshell_k3s_values_<NN>: Helm values files, applied in order after the
+#   base values below.
+# - openshell_k3s_tls: "true" serves the gateway over mTLS and registers the
+#   client with the chart's client certificate.
+# - openshell_k3s_agent_sandbox: the staged Agent Sandbox release to install
+#   instead of the baseline, such as "v1alpha1".
+# - openshell_k3s_test_env_<NAME>: published to tests as <NAME>.
 - name: Install OpenShell on K3s
   hosts: all
   become: true
   gather_facts: false
+  vars:
+    k3s_tls: "{{ openshell_k3s_tls | default(false) | bool }}"
+    k3s_agent_sandbox_manifest: >-
+      {{ 'agent-sandbox-' ~ openshell_k3s_agent_sandbox ~ '.yaml'
+         if openshell_k3s_agent_sandbox is defined else 'agent-sandbox.yaml' }}
+    k3s_values: "{{ query('ansible.builtin.varnames', '^openshell_k3s_values_[0-9]+$') | sort }}"
+    k3s_test_env_inputs: "{{ query('ansible.builtin.varnames', '^openshell_k3s_test_env_') | sort }}"
   tasks:
     - name: Wait for SSH
       ansible.builtin.wait_for_connection:
@@ -66,7 +83,8 @@
     # address must be the one of the node the tests run on. QEMU user
     # networking gives every boot the same guest address (10.0.2.15), so the
     # value stays valid when the disk is reused.
-    # The node can also list an IPv6 address after it, so take the IPv4 one.
+    # The first address is IPv4, or IPv6 on an IPv6-only cluster
+    # (playbooks/k3s-ipv6.yaml).
     - name: Discover the K3s node address
       ansible.builtin.command:
         argv:
@@ -80,7 +98,7 @@
       changed_when: false
       until: >-
         k3s_node_address.rc == 0
-        and k3s_node_address.stdout.split() | select('match', '^[0-9.]+$') | list | length > 0
+        and k3s_node_address.stdout.split() | length > 0
       retries: 30
       delay: 2
 
@@ -91,9 +109,10 @@
       changed_when: false
       failed_when: k3s_nodes.rc != 0 or k3s_nodes.stdout_lines | length != 1
 
-    - name: Select the K3s node IPv4 address
+    - name: Select the K3s node address
       ansible.builtin.set_fact:
-        k3s_node_ipv4: "{{ k3s_node_address.stdout.split() | select('match', '^[0-9.]+$') | first }}"
+        k3s_node_ip: "{{ k3s_node_address.stdout.split()[0] }}"
+        k3s_ipv6: "{{ ':' in k3s_node_address.stdout.split()[0] }}"
 
     - name: Write OpenShell Helm values
       ansible.builtin.copy:
@@ -104,6 +123,7 @@
             image:
               registry: ""
           gateway:
+            listenAddress: "{{ '::' if k3s_ipv6 else '0.0.0.0' }}"
             image:
               repository: openshell/gateway
               tag: tmachine
@@ -114,6 +134,7 @@
               tag: tmachine
               pullPolicy: never
           supervisor:
+            listenAddress: "{{ '::' if k3s_ipv6 else '0.0.0.0' }}"
             image:
               repository: openshell/supervisor
               tag: tmachine
@@ -123,16 +144,18 @@
           server:
             auth:
               allowUnauthenticatedUsers: true
-            disableTls: true
-            hostGatewayIP: "{{ k3s_node_ipv4 }}"
+            disableTls: {{ (not k3s_tls) | string | lower }}
+            hostGatewayIP: "{{ k3s_node_ip }}"
             telemetryEnabled: false
 
-    - name: Write OpenShell Helm values overlay
+    - name: Copy the installer's Helm values
       ansible.builtin.copy:
-        dest: /var/lib/openshell/artifacts/values-overlay.yaml
+        src: "{{ lookup('ansible.builtin.vars', item) }}"
+        dest: "/var/lib/openshell/artifacts/{{ item }}.yaml"
         mode: "0600"
-        content: "{{ openshell_k3s_helm_values_overlay | default('{}') }}"
+      loop: "{{ k3s_values }}"
 
+    # Staged by the setup layer (k3s.yaml).
     - name: Install Agent Sandbox
       ansible.builtin.command:
         argv:
@@ -140,8 +163,10 @@
           - kubectl
           - apply
           - --filename
-          - "https://github.com/kubernetes-sigs/agent-sandbox/releases/download/v{{ agent_sandbox_version }}/manifest.yaml"
+          - "/var/lib/openshell/k3s/{{ k3s_agent_sandbox_manifest }}"
 
+    # kubectl wait fails at once, instead of waiting, while the new CRD has
+    # no status yet, so retry until it can wait.
     - name: Wait for Agent Sandbox CRD
       ansible.builtin.command:
         argv:
@@ -151,6 +176,10 @@
           - --for=condition=Established
           - crd/sandboxes.agents.x-k8s.io
           - --timeout=120s
+      register: agent_sandbox_crd
+      until: agent_sandbox_crd.rc == 0
+      retries: 10
+      delay: 2
       changed_when: false
 
     - name: Wait for Agent Sandbox controller
@@ -168,22 +197,118 @@
 
     - name: Install OpenShell Helm chart
       ansible.builtin.command:
-        argv:
-          - /usr/local/bin/helm
-          - install
-          - openshell
-          - /var/lib/openshell/artifacts/helm-chart.tgz
-          - --namespace
-          - openshell
-          - --create-namespace
-          - --values
-          - /var/lib/openshell/artifacts/values.yaml
-          - --values
-          - /var/lib/openshell/artifacts/values-overlay.yaml
-          - --wait
-          - --timeout=5m
+        argv: >-
+          {{
+            ['/usr/local/bin/helm', 'install', 'openshell',
+             '/var/lib/openshell/artifacts/helm-chart.tgz',
+             '--namespace', 'openshell', '--create-namespace',
+             '--values', '/var/lib/openshell/artifacts/values.yaml']
+            + (k3s_values
+               | map('regex_replace', '^', '--values=/var/lib/openshell/artifacts/')
+               | map('regex_replace', '$', '.yaml') | list)
+            + ['--wait', '--timeout=5m']
+          }}
       environment:
         KUBECONFIG: /etc/rancher/k3s/k3s.yaml
+
+    # The chart runs the gateway as a StatefulSet, or as a Deployment when
+    # workload.kind is deployment (k3s-ha).
+    - name: Discover the gateway workload
+      ansible.builtin.command:
+        argv:
+          - /usr/local/bin/k3s
+          - kubectl
+          - --request-timeout=10s
+          - --namespace
+          - openshell
+          - get
+          - deployment/openshell
+          - statefulset/openshell
+          - --ignore-not-found
+          - --output=name
+      register: k3s_gateway_workload
+      changed_when: false
+      failed_when: k3s_gateway_workload.rc != 0 or k3s_gateway_workload.stdout_lines | length != 1
+
+    # The runner's continuity disruptions run the executables staged here as
+    # the login user. Tests reach the gateway through its Service, which keeps
+    # its address across the restart. The runner waits for the gateway to be
+    # ready afterwards, but until the rollout finishes an old pod can still
+    # answer, so wait for it here.
+    - name: Create disruptions directory
+      ansible.builtin.file:
+        path: /var/lib/openshell-qualification/disruptions
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+
+    - name: Stage the gateway-restart disruption
+      ansible.builtin.copy:
+        content: |
+          #!/usr/bin/env bash
+          set -euo pipefail
+          kubectl=(sudo -n /usr/local/bin/k3s kubectl --namespace openshell)
+          "${kubectl[@]}" rollout restart {{ k3s_gateway_workload.stdout | trim }}
+          "${kubectl[@]}" rollout status {{ k3s_gateway_workload.stdout | trim }} --timeout=5m
+        dest: /var/lib/openshell-qualification/disruptions/gateway-restart
+        owner: root
+        group: root
+        mode: "0755"
+
+    # Destructive tests SIGKILL a container through an executable here,
+    # the way the runner's continuity disruptions change the environment.
+    - name: Stage the kill-container disruption
+      ansible.builtin.copy:
+        src: files/k3s-kill-container.sh
+        dest: /var/lib/openshell-qualification/disruptions/kill-container
+        owner: root
+        group: root
+        mode: "0755"
+
+    # The Kubernetes driver suite inspects the objects the driver keeps for
+    # its sandboxes. See tests/support/kube. test-env.yaml creates
+    # /etc/openshell-test, so publish before copying the kubeconfig there.
+    - name: Publish Kubernetes test variables
+      ansible.builtin.include_tasks: test-env.yaml
+      vars:
+        test_env_name: kube
+        test_env_vars:
+          OPENSHELL_TEST_KUBECONFIG: /etc/openshell-test/kubeconfig
+          OPENSHELL_TEST_KUBE_NAMESPACE: openshell
+          OPENSHELL_TEST_KUBE_RELEASE: openshell
+          OPENSHELL_TEST_KILL_CONTAINER: /var/lib/openshell-qualification/disruptions/kill-container
+          OPENSHELL_TEST_KUBE_CHART: /etc/openshell-test/openshell.tgz
+
+    # Destructive tests upgrade the release with the chart it was installed
+    # from.
+    - name: Give tests the installed chart
+      ansible.builtin.copy:
+        src: /var/lib/openshell/artifacts/helm-chart.tgz
+        remote_src: true
+        dest: /etc/openshell-test/openshell.tgz
+        owner: tmachine
+        group: tmachine
+        mode: "0644"
+
+    - name: Publish the installer's test variables
+      ansible.builtin.include_tasks: test-env.yaml
+      vars:
+        test_env_name: installer
+        test_env_vars: >-
+          {{ dict(k3s_test_env_inputs
+                  | map('regex_replace', '^openshell_k3s_test_env_', '')
+                  | zip(query('ansible.builtin.vars', *k3s_test_env_inputs))) }}
+      when: k3s_test_env_inputs | length > 0
+
+    - name: Give the test user the cluster's kubeconfig
+      ansible.builtin.copy:
+        src: /etc/rancher/k3s/k3s.yaml
+        remote_src: true
+        dest: /etc/openshell-test/kubeconfig
+        owner: tmachine
+        group: tmachine
+        mode: "0600"
 
     - name: Discover the gateway ClusterIP and gRPC port
       ansible.builtin.command:
@@ -196,7 +321,7 @@
           - get
           - service
           - openshell
-          - --output=jsonpath={.spec.clusterIP}:{.spec.ports[?(@.name=="grpc")].port}
+          - --output=jsonpath={.spec.clusterIP} {.spec.ports[?(@.name=="grpc")].port}
       register: k3s_gateway_address
       changed_when: false
 
@@ -204,8 +329,24 @@
     - name: Require a gateway Service address
       ansible.builtin.assert:
         that:
-          - k3s_gateway_address.stdout is match('^[0-9.]+:[0-9]+$')
+          - k3s_gateway_address.stdout is match('^([0-9.]+|[0-9a-f:]+) [0-9]+$')
         fail_msg: "Unexpected gateway Service address: {{ k3s_gateway_address.stdout }}"
+
+    # A URL needs brackets around an IPv6 address, for example
+    # http://[fd00:43::a]:8080; without them the port can't be told apart.
+    - name: Record the gateway Service address
+      vars:
+        gateway_ip: "{{ k3s_gateway_address.stdout.split()[0] }}"
+        gateway_port: "{{ k3s_gateway_address.stdout.split()[1] }}"
+      ansible.builtin.set_fact:
+        k3s_gateway_ip: "{{ gateway_ip }}"
+        k3s_gateway_endpoint: >-
+          {{ ('https://openshell.openshell.svc.cluster.local:' ~ gateway_port) if k3s_tls
+             else ('http://' ~ (('[' ~ gateway_ip ~ ']') if ':' in gateway_ip else gateway_ip) ~ ':' ~ gateway_port) }}
+
+    - name: Install the client TLS bundle
+      ansible.builtin.include_tasks: k3s-client-mtls.yaml
+      when: k3s_tls
 
     # Deployment readiness doesn't establish that the controller reconciles
     # Sandboxes. This checks the installed cluster; a booted guest restarts the
@@ -218,6 +359,6 @@
   hosts: all
   gather_facts: false
   vars:
-    openshell_client_gateway_endpoint: "http://{{ k3s_gateway_address.stdout }}"
+    openshell_client_gateway_endpoint: "{{ k3s_gateway_endpoint }}"
   roles:
     - openshell_client

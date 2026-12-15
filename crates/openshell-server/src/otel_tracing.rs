@@ -11,29 +11,34 @@
 //!
 //! `[openshell.gateway.otlp]` decides **whether and where** to export each
 //! signal: a shared `endpoint` enables traces, `[otlp.traces]` overrides
-//! their endpoint, and `[otlp.ocsf]` with `enabled = true` exports OCSF
-//! records, optionally to their own endpoint. `OTEL_EXPORTER_OTLP_*ENDPOINT` is deliberately not
-//! read, so enablement has one source.
+//! their endpoint, `[otlp.metrics]` with `enabled = true` exports gateway
+//! metrics, and `[otlp.ocsf]` with `enabled = true` exports OCSF records.
+//! Each signal can use its own endpoint. `OTEL_EXPORTER_OTLP_*ENDPOINT` is
+//! deliberately not read, so enablement has one source.
 //!
 //! **How** to export — sampling, batching, span limits, transport headers —
 //! is the SDK's `OTEL_*` environment surface, read as the provider is built
 //! and mirrored nowhere here. `docs/how-it-works/gateways/configuration.mdx` documents
 //! the variables operators are likely to want.
 //!
-//! Diagnostic logs and metrics are not exported over OTLP. They have their own
-//! surfaces (the gateway log stream and the Prometheus `/metrics` endpoint).
+//! Gateway metrics are exported when `[otlp.metrics]` sets `enabled = true`.
+//! Diagnostic logs remain in the gateway log stream.
 
 use openshell_core::jwt::{OtlpTlsMaterial, SecretOtlpHeaders};
 use openshell_core::sandbox_env::OtlpProtocol;
+use openshell_ocsf::{ConfigStateChangeBuilder, SeverityId, StateId, StatusId};
 use openshell_otel::{OcsfOtlp, OtlpExportConfig, OtlpTarget, ServiceName};
 pub use openshell_otel::{SetupError, TraceContextInterceptor, mark_error};
+use opentelemetry::metrics::MeterProvider as _;
 #[cfg(test)]
 use opentelemetry_sdk::Resource;
+use opentelemetry_sdk::metrics::SdkMeterProvider;
 use opentelemetry_sdk::trace::SdkTracerProvider;
-use tracing::Subscriber;
+use tracing::{Subscriber, info, warn};
 use tracing_subscriber::registry::LookupSpan;
 
 use crate::config_file::{OtlpCollectorConfig, OtlpConfig};
+use crate::gateway_metrics::{OTLP_HISTOGRAM_BUCKETS, OtlpRecorder};
 
 /// `service.name` reported when the config file does not override it.
 const DEFAULT_SERVICE_NAME: &str = "openshell-gateway";
@@ -114,11 +119,11 @@ fn build_provider(
     openshell_otel::build_provider(&export_config(cfg, endpoint, gateway))
 }
 
-/// OTLP export configured by `[openshell.gateway.otlp]`: gateway spans and
-/// OCSF log records, each sent to its own configured collector.
+/// OTLP export configured by `[openshell.gateway.otlp]`.
 pub struct OtlpExport {
     traces: Option<Signal<SdkTracerProvider>>,
     ocsf: Option<Signal<OcsfOtlp>>,
+    metrics: Option<Signal<SdkMeterProvider>>,
     /// Validated collector that supervisors relay workload traces to. The
     /// gateway itself exports nothing for this signal.
     agent: Option<Signal<()>>,
@@ -203,6 +208,7 @@ impl OtlpExport {
         Ok(Self {
             traces,
             ocsf,
+            metrics: None,
             agent,
             traces_transport: cfg
                 .traces
@@ -210,6 +216,50 @@ impl OtlpExport {
                 .map(|traces| transport(&traces.collector))
                 .unwrap_or_default(),
         })
+    }
+
+    /// Start gateway metrics independently so failure leaves other signals enabled.
+    pub fn start_metrics(
+        &mut self,
+        cfg: &OtlpConfig,
+        gateway: GatewayResourceAttributes<'_>,
+    ) -> Result<Option<OtlpRecorder>, SetupError> {
+        let Some(collector) = &cfg.metrics else {
+            return Ok(None);
+        };
+        let mut config = export_config(cfg, &collector.endpoint, gateway);
+        if openshell_otel::resource_for(&config)
+            .get(&opentelemetry::Key::from_static_str("service.instance.id"))
+            .is_none()
+        {
+            config
+                .resource_attributes
+                .push(opentelemetry::KeyValue::new(
+                    "service.instance.id",
+                    uuid::Uuid::new_v4().to_string(),
+                ));
+        }
+        let target =
+            OtlpTarget::new(&config)?.with_transport(&openshell_otel::CollectorTransport {
+                protocol: collector.protocol.into(),
+                headers: collector.headers.header_map(),
+                tls: collector.tls.clone(),
+            });
+        let provider = target.meter_provider()?;
+        let recorder = OtlpRecorder::new(
+            provider.meter(INSTRUMENTATION_SCOPE),
+            OTLP_HISTOGRAM_BUCKETS,
+        );
+        self.metrics = Some(Signal {
+            endpoint: target.endpoint().to_string(),
+            protocol: collector.protocol,
+            exporter: provider,
+        });
+        Ok(Some(recorder))
+    }
+
+    pub fn metrics_endpoint(&self) -> Option<&str> {
+        self.metrics.as_ref().map(|signal| signal.endpoint.as_str())
     }
 
     /// The collector that supervisors relay workload traces to, when the
@@ -262,9 +312,15 @@ impl OtlpExport {
         self.ocsf.as_ref().map(|ocsf| &ocsf.exporter)
     }
 
-    /// Flush buffered spans, then export queued OCSF records within their
-    /// shutdown budget.
+    /// Flush gateway metrics, spans, and queued OCSF records.
     pub async fn shutdown(self) {
+        if let Some(metrics) = self.metrics {
+            match tokio::task::spawn_blocking(move || metrics.exporter.shutdown()).await {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => tracing::warn!(%error, "OTLP meter provider shutdown failed"),
+                Err(error) => tracing::warn!(%error, "OTLP meter provider shutdown task failed"),
+            }
+        }
         if let Some(traces) = self.traces
             && let Err(err) = traces.exporter.shutdown()
         {
@@ -384,8 +440,7 @@ pub fn supervisor_otlp_tls(otlp: Option<&OtlpConfig>) -> SupervisorOtlpTls {
     let Some(otlp) = otlp else {
         return SupervisorOtlpTls::default();
     };
-    let material = |collector: &OtlpCollectorConfig| {
-        let tls = collector.tls();
+    let material = |tls: &openshell_otel::OtlpTls| {
         let pem = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
         (!tls.is_default()).then(|| OtlpTlsMaterial {
             ca_pem: tls.ca_pem().map(pem),
@@ -405,13 +460,12 @@ pub fn supervisor_otlp_tls(otlp: Option<&OtlpConfig>) -> SupervisorOtlpTls {
     let mut materials = Vec::new();
     let mut seen = Vec::new();
     let [traces, ocsf, agent] = lanes.map(|collector| {
-        let collector = collector?;
-        let pem = (collector.tls().ca_pem(), collector.tls().client_identity());
-        if let Some(index) = seen.iter().position(|seen| *seen == pem) {
+        let tls = collector?.tls().current();
+        if let Some(index) = seen.iter().position(|seen| *seen == tls) {
             return Some(index);
         }
-        materials.push(material(collector)?);
-        seen.push(pem);
+        materials.push(material(&tls)?);
+        seen.push(tls);
         Some(materials.len() - 1)
     });
     SupervisorOtlpTls {
@@ -420,6 +474,67 @@ pub fn supervisor_otlp_tls(otlp: Option<&OtlpConfig>) -> SupervisorOtlpTls {
         ocsf,
         agent,
     }
+}
+
+/// Read the TLS files of each collector the gateway dials again every
+/// `tls_reload_interval_seconds` while it runs. Only supervisors dial the
+/// agent collector.
+pub fn reload_collector_tls(otlp: &OtlpConfig) -> Result<(), SetupError> {
+    let collectors = [
+        otlp.metrics.as_ref(),
+        otlp.traces.as_ref().map(|traces| &traces.collector),
+        otlp.ocsf.as_ref().map(|ocsf| &ocsf.collector),
+    ];
+    for collector in collectors.into_iter().flatten() {
+        if let Some(interval) = collector.tls_reload_interval() {
+            let endpoint = collector.endpoint.clone();
+            collector
+                .tls()
+                .reload_every(interval, move |reload| report_tls_reload(&endpoint, reload))?;
+        }
+    }
+    Ok(())
+}
+
+fn report_tls_reload(endpoint: &str, reload: openshell_otel::TlsReload) {
+    let context = crate::gateway_ocsf::context("", "");
+    let event = ConfigStateChangeBuilder::new(&context);
+    let event = match reload {
+        openshell_otel::TlsReload::Applied => {
+            info!(endpoint, "OTLP collector TLS files reloaded");
+            event
+                .severity(SeverityId::Informational)
+                .status(StatusId::Success)
+                .state(StateId::Enabled, "reloaded")
+                .message(format!("OTLP collector {endpoint} TLS files reloaded"))
+        }
+        openshell_otel::TlsReload::Failed(error) => {
+            warn!(
+                endpoint,
+                error = %error,
+                "OTLP collector TLS files could not be reloaded; keeping the last valid settings"
+            );
+            event
+                .severity(SeverityId::Medium)
+                .status(StatusId::Failure)
+                .state(StateId::Enabled, "reload_failed")
+                .message(format!(
+                    "OTLP collector {endpoint} TLS files could not be reloaded; \
+                     keeping the last valid settings: {error}"
+                ))
+        }
+        openshell_otel::TlsReload::Recovered => {
+            info!(endpoint, "OTLP collector TLS files can be reloaded again");
+            event
+                .severity(SeverityId::Informational)
+                .status(StatusId::Success)
+                .state(StateId::Enabled, "reload_recovered")
+                .message(format!(
+                    "OTLP collector {endpoint} TLS files can be reloaded again"
+                ))
+        }
+    };
+    openshell_ocsf::ocsf_emit!(event.build());
 }
 
 /// Build the `tracing` layer that forwards spans to `provider`.
@@ -760,6 +875,7 @@ mod tests {
 
     fn with_traces_endpoint(endpoint: &str) -> OtlpConfig {
         OtlpConfig {
+            metrics: None,
             service_name: None,
             traces: Some(OtlpTracesConfig {
                 collector: OtlpCollectorConfig::new(endpoint, OtlpProtocol::Grpc),
@@ -774,6 +890,60 @@ mod tests {
             collector: OtlpCollectorConfig::new(endpoint, OtlpProtocol::Grpc),
             schema_version: None,
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_gateway_reloads_the_tls_files_of_collectors_it_dials_at_their_interval() {
+        let (old, new) = (
+            openshell_otel_test_support::TestPki::generate(),
+            openshell_otel_test_support::TestPki::generate(),
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let every_minute = std::num::NonZeroU64::new(60).unwrap();
+        let collector = |name: &str, interval: Option<std::num::NonZeroU64>| {
+            let ca = dir.path().join(format!("{name}.crt"));
+            std::fs::write(&ca, &old.ca_pem).unwrap();
+            let collector =
+                OtlpCollectorConfig::new(format!("https://{name}:4317"), OtlpProtocol::Grpc)
+                    .with_tls_files(Some(ca), None, None)
+                    .unwrap();
+            match interval {
+                Some(interval) => collector.with_tls_reload_interval(interval),
+                None => collector,
+            }
+        };
+        let otlp = OtlpConfig {
+            metrics: Some(collector("metrics", Some(every_minute))),
+            service_name: None,
+            traces: Some(OtlpTracesConfig {
+                collector: collector("traces", None),
+            }),
+            ocsf: Some(OcsfOtlpConfig {
+                collector: collector("ocsf", Some(every_minute)),
+                schema_version: None,
+            }),
+            agent: Some(AgentOtlpConfig {
+                collector: collector("agent", Some(every_minute)),
+            }),
+        };
+        let held = [
+            otlp.metrics.as_ref().unwrap(),
+            &otlp.traces.as_ref().unwrap().collector,
+            &otlp.ocsf.as_ref().unwrap().collector,
+            &otlp.agent.as_ref().unwrap().collector,
+        ]
+        .map(|collector| collector.tls().clone());
+
+        reload_collector_tls(&otlp).unwrap();
+        for name in ["metrics", "traces", "ocsf", "agent"] {
+            std::fs::write(dir.path().join(format!("{name}.crt")), &new.ca_pem).unwrap();
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(61)).await;
+
+        let reloaded = held.map(|tls| tls.current().ca_pem() == Some(new.ca_pem.as_bytes()));
+        // Only supervisors dial the agent collector, with the files they
+        // were launched with.
+        assert_eq!(reloaded, [true, false, true, false]);
     }
 
     fn build_test_resource(cfg: &OtlpConfig) -> Resource {
@@ -888,7 +1058,7 @@ mod tests {
         .unwrap();
         let ca_only = openshell_otel::OtlpTls::from_pem(Some(pki.ca_pem.as_bytes()), None).unwrap();
         let mut otlp = with_traces_endpoint("https://traces:4317");
-        otlp.traces.as_mut().unwrap().collector.tls = mutual;
+        otlp.traces.as_mut().unwrap().collector.tls = mutual.into();
         otlp.agent = Some(AgentOtlpConfig {
             collector: OtlpCollectorConfig::new("https://agents:4318", OtlpProtocol::Grpc)
                 .with_tls(ca_only),
@@ -913,6 +1083,65 @@ mod tests {
     }
 
     #[test]
+    fn each_collector_tls_reload_outcome_is_an_ocsf_config_change() {
+        let capture = openshell_ocsf::test_support::OcsfCapture::default();
+        {
+            let _guard = capture.install();
+            for reload in [
+                openshell_otel::TlsReload::Applied,
+                openshell_otel::TlsReload::Failed(openshell_otel::TlsFileError::KeyMismatch {
+                    cert: "client.pem".into(),
+                    key: "client-key.pem".into(),
+                }),
+                openshell_otel::TlsReload::Recovered,
+            ] {
+                report_tls_reload("https://traces:4317", reload);
+            }
+        }
+
+        let seen: Vec<_> = capture
+            .json_events()
+            .into_iter()
+            .map(|event| {
+                (
+                    event["class_uid"].as_u64(),
+                    event["severity_id"].as_u64(),
+                    event["status_id"].as_u64(),
+                    event["message"].as_str().map(str::to_owned),
+                )
+            })
+            .collect();
+        let message = |text: &str| Some(text.to_owned());
+        assert_eq!(
+            seen,
+            [
+                (
+                    Some(5019),
+                    Some(1),
+                    Some(1),
+                    message("OTLP collector https://traces:4317 TLS files reloaded"),
+                ),
+                (
+                    Some(5019),
+                    Some(3),
+                    Some(2),
+                    message(
+                        "OTLP collector https://traces:4317 TLS files could not be reloaded; \
+                         keeping the last valid settings: key_file client-key.pem does not \
+                         match cert_file client.pem"
+                    ),
+                ),
+                (
+                    Some(5019),
+                    Some(1),
+                    Some(1),
+                    message("OTLP collector https://traces:4317 TLS files can be reloaded again"),
+                ),
+            ]
+        );
+    }
+
+    #[test]
     fn supervisors_receive_each_distinct_tls_material_once() {
         let pki = openshell_otel_test_support::TestPki::generate();
         let mutual = || {
@@ -929,6 +1158,7 @@ mod tests {
             OtlpCollectorConfig::new(endpoint, OtlpProtocol::Grpc).with_tls(mutual())
         };
         let otlp = OtlpConfig {
+            metrics: None,
             service_name: None,
             traces: Some(OtlpTracesConfig {
                 collector: collector("https://shared:4317"),
@@ -973,6 +1203,75 @@ mod tests {
         let export = export.expect("OCSF log export");
         assert!(export.tracer_provider().is_none());
         assert!(export.ocsf().is_some());
+        export.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn metrics_have_distinct_process_resources_and_flush_on_shutdown() {
+        Environment::new()
+            .remove("OTEL_RESOURCE_ATTRIBUTES")
+            .remove("OTEL_SERVICE_NAME")
+            .run_async(async {
+                let collector = openshell_otel_test_support::OtlpTestServer::start().await;
+                let mut cfg = with_traces_endpoint(collector.endpoint());
+                cfg.metrics = Some(OtlpCollectorConfig::new(
+                    collector.endpoint(),
+                    OtlpProtocol::Grpc,
+                ));
+                for _ in 0..2 {
+                    let (export, error) =
+                        OtlpExport::start(Some(&cfg), GatewayResourceAttributes::default());
+                    assert!(error.is_none());
+                    let mut export = export.unwrap();
+                    let recorder = export
+                        .start_metrics(
+                            &cfg,
+                            GatewayResourceAttributes::new(Some("production"), Some("docker")),
+                        )
+                        .unwrap()
+                        .unwrap();
+                    metrics::with_local_recorder(&recorder, || {
+                        metrics::counter!("resource_test_total").increment(1);
+                    });
+                    export.shutdown().await;
+                }
+                let received = collector.shutdown().await;
+                assert_eq!(received.metric_exports.len(), 2);
+                let resources = received.resource_attributes;
+                assert_eq!(resources[0]["openshell.gateway.name"], "production");
+                assert_eq!(resources[0]["openshell.gateway.compute_driver"], "docker");
+                assert_eq!(resources[0]["service.name"], "openshell-gateway");
+                assert_ne!(
+                    resources[0]["service.instance.id"],
+                    resources[1]["service.instance.id"]
+                );
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn metrics_setup_failure_preserves_traces() {
+        let mut cfg = config();
+        let (export, error) = OtlpExport::start(Some(&cfg), GatewayResourceAttributes::default());
+        assert!(error.is_none());
+        let mut export = export.unwrap();
+        assert!(
+            export
+                .start_metrics(&cfg, GatewayResourceAttributes::default())
+                .unwrap()
+                .is_none()
+        );
+        cfg.metrics = Some(OtlpCollectorConfig::new(
+            "not a valid URI",
+            OtlpProtocol::Grpc,
+        ));
+        assert!(
+            export
+                .start_metrics(&cfg, GatewayResourceAttributes::default())
+                .is_err()
+        );
+        assert!(export.tracer_provider().is_some());
+        assert!(export.metrics_endpoint().is_none());
         export.shutdown().await;
     }
 
