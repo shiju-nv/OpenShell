@@ -79,6 +79,7 @@ async fn connect_host(
                 runtime_address: "10.0.0.1:5500".into(),
             }),
             accepts_redirect: false,
+            app_listener_port: 0,
         })),
     })
     .await

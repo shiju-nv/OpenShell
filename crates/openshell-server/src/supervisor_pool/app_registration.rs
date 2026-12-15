@@ -17,6 +17,23 @@ pub struct ApplicationAttachment {
     pub ownership_epoch: u64,
 }
 
+fn listener_confirmed(state: &ServerState, hello: &HostHello) -> bool {
+    state.config.supervisor_app_listener.enabled
+        && hello.app_listener_port != 0
+        && hello.app_listener_port == u32::from(state.config.supervisor_app_listener.port)
+}
+
+pub(super) fn application_ip_allowed(ip: std::net::IpAddr) -> bool {
+    let ip = ip.to_canonical();
+    !ip.is_unspecified()
+        && !ip.is_multicast()
+        && !ip.is_loopback()
+        && match ip {
+            std::net::IpAddr::V4(ip) => !ip.is_link_local(),
+            std::net::IpAddr::V6(ip) => !ip.is_unicast_link_local(),
+        }
+}
+
 pub async fn register(
     state: &ServerState,
     hello: &HostHello,
@@ -24,32 +41,30 @@ pub async fn register(
     if let Some(endpoint) = cached(state, hello).await? {
         return Ok(Some(endpoint));
     }
-    if !state.config.supervisor_app_listener.enabled {
+    if !listener_confirmed(state, hello) {
         return Ok(None);
     }
     let member = hello
         .member
         .as_ref()
         .ok_or_else(|| Status::failed_precondition("pool member missing"))?;
-    let endpoint = tokio::time::timeout(
-        std::time::Duration::from_secs(5),
-        state
-            .compute
-            .supervisor_app_endpoint(&member.member_id, &member.runtime_address),
-    )
-    .await
-    .map_err(|_| Status::deadline_exceeded("supervisor listener registration timed out"))??
-    .ok_or_else(|| Status::failed_precondition("trusted supervisor listener unavailable"))?;
-    if endpoint.port != u32::from(state.config.supervisor_app_listener.port)
-        || endpoint.host.parse::<std::net::IpAddr>().is_err()
+    // The authenticated host advertises its own address; application endpoint
+    // registration is independent of the workload compute driver.
+    let address: std::net::SocketAddr = member
+        .runtime_address
+        .parse()
+        .map_err(|_| Status::failed_precondition("invalid supervisor runtime address"))?;
+    if !application_ip_allowed(address.ip())
+        || address.port() == 0
+        || state.config.supervisor_app_listener.port == 0
     {
         return Err(Status::failed_precondition(
             "invalid supervisor listener registration",
         ));
     }
     Ok(Some(AppListenerEndpoint {
-        host: endpoint.host,
-        port: endpoint.port,
+        host: address.ip().to_string(),
+        port: u32::from(state.config.supervisor_app_listener.port),
     }))
 }
 
@@ -79,7 +94,10 @@ pub async fn cached(
                 ));
             }
             if let Some(endpoint) = cached.app_endpoint
+                && endpoint.port != 0
+                && (hello.app_listener_port == 0 || hello.app_listener_port == endpoint.port)
                 && endpoint.port == u32::from(state.config.supervisor_app_listener.port)
+                && endpoint.host.parse().is_ok_and(application_ip_allowed)
             {
                 return Ok(Some(endpoint));
             }

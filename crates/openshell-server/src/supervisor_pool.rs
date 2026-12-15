@@ -1224,21 +1224,36 @@ impl SupervisorPool {
         let runtime_address = same_process.map_or(&member.runtime_address, |previous| {
             &previous.runtime_address
         });
+        let confirmed = |endpoint: &openshell_supervisor_control::AppListenerEndpoint| {
+            self.app_listener_port.map(u32::from) == Some(endpoint.port)
+                && endpoint.port != 0
+                && endpoint
+                    .host
+                    .parse()
+                    .is_ok_and(app_registration::application_ip_allowed)
+                && (member.app_listener_port == endpoint.port
+                    || (member.app_listener_port == 0
+                        && same_process.is_some_and(|previous| {
+                            previous.app_endpoint.as_ref() == Some(endpoint)
+                        })))
+        };
         let preserved_endpoint = same_process
             .and_then(|previous| previous.app_endpoint.clone())
-            .filter(|endpoint| {
-                self.app_listener_port.map(u32::from) == Some(endpoint.port)
-                    && endpoint.host.parse::<std::net::IpAddr>().is_ok()
-            });
+            .filter(confirmed);
+        let app_endpoint = if *runtime_address == member.runtime_address {
+            member
+                .app_endpoint
+                .clone()
+                .filter(confirmed)
+                .or(preserved_endpoint)
+        } else {
+            preserved_endpoint
+        };
         let payload = MemberPayload {
             member_id: member.member_id.clone(),
             process_id: member.process_id.clone(),
             runtime_address: runtime_address.clone(),
-            app_endpoint: if *runtime_address == member.runtime_address {
-                member.app_endpoint.clone().or(preserved_endpoint)
-            } else {
-                preserved_endpoint
-            },
+            app_endpoint,
             leaving: member.leaving,
             connected_at_ms: member.connected_at_ms,
             gateway_replica: self.replica_id.clone(),
@@ -2623,6 +2638,12 @@ impl SupervisorPool {
         self.confirm_absences(&mut owners, &mut desired, &withdrawals)
             .await?;
         let mut charges = charges_of(&self.capacities().await?);
+        self.spread.observe_load(
+            charges
+                .iter()
+                .map(|(member, routes)| (member.clone(), routes.len()))
+                .collect(),
+        );
         let stopping = self.controller.stopping_routes();
         self.forget_owned(&desired, &owners);
         // Routes whose granted owner's process is not confirmed live: its
@@ -3937,6 +3958,7 @@ mod tests {
                 member_id: member_id.to_string(),
                 process_id: process_id.to_string(),
                 runtime_address: "10.0.0.1:5500".to_string(),
+                app_listener_port: 9443,
                 app_endpoint: Some(openshell_supervisor_control::AppListenerEndpoint {
                     host: "10.0.0.1".into(),
                     port: 9443,
@@ -5893,6 +5915,7 @@ mod tests {
             member_id: member_id.to_string(),
             process_id: process_id.to_string(),
             runtime_address: "10.0.0.1:5500".to_string(),
+            app_listener_port: 9443,
             app_endpoint: Some(openshell_supervisor_control::AppListenerEndpoint {
                 host: "10.0.0.1".into(),
                 port: 9443,
@@ -5917,12 +5940,14 @@ mod tests {
     #[tokio::test]
     async fn membership_refresh_preserves_only_matching_listener_registrations() {
         let fixture = Fixture::new().await;
-        for (index, (process, address, port, preserved)) in [
-            ("process", "10.0.0.1:5500", Some(9443), true),
-            ("replacement", "10.0.0.1:5500", Some(9443), false),
-            ("process", "10.0.0.2:5500", Some(9443), true),
-            ("process", "10.0.0.1:5500", Some(9555), false),
-            ("process", "10.0.0.1:5500", None, false),
+        for (index, (process, address, port, confirmed_port, preserved)) in [
+            ("process", "10.0.0.1:5500", Some(9443), 9443, true),
+            ("replacement", "10.0.0.1:5500", Some(9443), 9443, false),
+            ("process", "10.0.0.2:5500", Some(9443), 9443, true),
+            ("process", "10.0.0.1:5500", Some(9555), 9443, false),
+            ("process", "10.0.0.1:5500", None, 9443, false),
+            ("process", "10.0.0.1:5500", Some(9443), 0, true),
+            ("process", "10.0.0.1:5500", Some(9443), 9444, false),
         ]
         .into_iter()
         .enumerate()
@@ -5933,6 +5958,7 @@ mod tests {
                 member_id: format!("host-{index}"),
                 process_id: "process".into(),
                 runtime_address: "10.0.0.1:5500".into(),
+                app_listener_port: 9443,
                 app_endpoint: Some(openshell_supervisor_control::AppListenerEndpoint {
                     host: "10.0.0.1".into(),
                     port: 9443,
@@ -5947,6 +5973,7 @@ mod tests {
             member.app_endpoint = None;
             member.connected_at_ms += 1;
             member.process_id = process.into();
+            member.app_listener_port = confirmed_port;
             member.runtime_address = address.into();
             pool.write_member(&member).await.unwrap();
             let record = member_record(&fixture, &member.member_id).await;
@@ -6355,6 +6382,18 @@ mod tests {
             app_endpoint_current(&fixture.store, &sandbox, &endpoint)
                 .await
                 .unwrap()
+        );
+        fixture
+            .write_report(ReportPayload {
+                connected_at_ms: report.connected_at_ms + 100,
+                ..report.clone()
+            })
+            .await;
+        assert!(
+            app_endpoint_current(&fixture.store, &sandbox, &endpoint)
+                .await
+                .unwrap(),
+            "a confirmed process can admit installations across control reconnects and clock skew"
         );
         fixture
             .write_report(ReportPayload {

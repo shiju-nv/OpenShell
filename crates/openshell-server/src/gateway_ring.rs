@@ -7,8 +7,8 @@
 //! replicas agree on which one should own a sandbox without coordinating.
 //!
 //! The ring answers who *should* own a sandbox. The ownership record in the
-//! store stays authoritative for who actually does, because a working session
-//! is never moved just because the ring changed. See [`crate::supervisor_owner`].
+//! store stays authoritative while idle sessions gradually move to the new
+//! placement. See [`crate::supervisor_owner`].
 
 use sha2::{Digest, Sha256};
 
@@ -21,13 +21,22 @@ use sha2::{Digest, Sha256};
 const VIRTUAL_NODES_PER_REPLICA: u32 = 128;
 
 /// Immutable snapshot of sandbox-to-replica placement.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct GatewayRing {
     /// `(point, replica_id)` pairs, sorted by point.
     points: Vec<(u64, String)>,
 }
 
 impl GatewayRing {
+    pub(crate) fn contains(&self, replica: &str) -> bool {
+        self.points.iter().any(|(_, id)| id == replica)
+    }
+    pub(crate) fn replicas(&self) -> Vec<&str> {
+        let mut ids: Vec<_> = self.points.iter().map(|(_, id)| id.as_str()).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        ids
+    }
     pub fn new<I, S>(replica_ids: I) -> Self
     where
         I: IntoIterator<Item = S>,

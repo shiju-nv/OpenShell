@@ -9,6 +9,21 @@
       ansible.builtin.set_fact:
         controller_probe_name: "conformance-startup-{{ 9999999999999999 | random }}"
 
+    # Installers pick the Agent Sandbox release, so use the API version
+    # its CRD stores: v1beta1, or v1alpha1 on v0.4.6.
+    - name: Discover the Agent Sandbox API version
+      ansible.builtin.command:
+        argv:
+          - /usr/local/bin/k3s
+          - kubectl
+          - --request-timeout=10s
+          - get
+          - crd/sandboxes.agents.x-k8s.io
+          - --output=jsonpath={.spec.versions[?(@.storage==true)].name}
+      register: controller_probe_api_version
+      changed_when: false
+      failed_when: controller_probe_api_version.rc != 0 or not controller_probe_api_version.stdout
+
     - name: Apply a scheduling-gated controller probe
       ansible.builtin.command:
         argv:
@@ -21,7 +36,7 @@
           - --filename=-
           - --output=json
         stdin: |
-          apiVersion: agents.x-k8s.io/v1beta1
+          apiVersion: "agents.x-k8s.io/{{ controller_probe_api_version.stdout }}"
           kind: Sandbox
           metadata:
             name: "{{ controller_probe_name }}"

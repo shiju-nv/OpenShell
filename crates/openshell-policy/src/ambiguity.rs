@@ -225,7 +225,7 @@ fn is_l7_protocol(protocol: &str) -> bool {
     !protocol.is_empty() && !is_explicit_tcp(protocol)
 }
 
-fn is_http_l7_protocol(protocol: &str) -> bool {
+pub fn is_http_l7_protocol(protocol: &str) -> bool {
     protocol.eq_ignore_ascii_case("rest")
         || protocol.eq_ignore_ascii_case("graphql")
         || protocol.eq_ignore_ascii_case("json-rpc")
@@ -412,6 +412,18 @@ fn request_pipeline_conflicts(left: &NetworkEndpoint, right: &NetworkEndpoint) -
         "allow_encoded_slash",
         &left.allow_encoded_slash,
         &right.allow_encoded_slash,
+    );
+    push_conflict(
+        &mut conflicts,
+        "forward_request_id",
+        &left.forward_request_id,
+        &right.forward_request_id,
+    );
+    push_conflict(
+        &mut conflicts,
+        "forward_trace_context",
+        &left.forward_trace_context,
+        &right.forward_trace_context,
     );
     conflicts.extend(credential_transform_conflicts(left, right));
     conflicts.extend(parser_option_conflicts(left, right));
@@ -1195,6 +1207,23 @@ mod tests {
                 .iter()
                 .any(|field| field.contains("allowed_ips"))
         );
+    }
+
+    #[test]
+    fn identical_routes_must_agree_on_upstream_correlation() {
+        let mut left = endpoint("api.example.com", 443);
+        left.protocol = "rest".into();
+        let mut right = left.clone();
+        right.forward_request_id = true;
+        right.forward_trace_context = true;
+        let ambiguities = find_endpoint_ambiguities(&policy_with(left, right));
+        for flag in ["forward_request_id", "forward_trace_context"] {
+            assert!(
+                ambiguities
+                    .iter()
+                    .any(|a| a.conflicts.iter().any(|field| field.contains(flag)))
+            );
+        }
     }
 
     #[test]

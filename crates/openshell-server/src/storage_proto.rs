@@ -256,11 +256,11 @@ mod tests {
     // The unused legacy lease message and envelope field are deprecated.
     // Peer discovery notifications now carry an explicit workspace selector.
     const PUBLIC_RPC_SCHEMA_SHA256: &str =
-        "2f980a92c00081b0166a8f157d859256f0d98777cc17d14cba93f40006c0d065";
+        "96fb6db1940940014421958e0936f496a0ff118b0c7e7a2af1283b6ec7479806";
     // The storage.v2 refresh root adds retired handles and the first mint's
     // provider revision. All fields from the prior root retain their wire tags.
     const DURABLE_SCHEMA_SHA256: &str =
-        "ca31950286327bc385fae933bbb9e34d3c9191214f9b549c558bba40957fcc65";
+        "124aabb3b06bda5a35d247d0d052a6ff9204eda6affb281e19cd2548ff2cdf63";
     const PUBLIC_DURABLE_OVERLAP_SHA256: &str =
         "d0eead2cd403f6f52ecd9b7df73ca7db15e84dd847e11bc9d50469970204e589";
     // Encoded with the schema that omitted stable_placeholder. Keep these
@@ -753,7 +753,7 @@ mod tests {
         }
         assert_eq!(
             compiled_method_count,
-            125 + PROVIDER_READINESS_RPC_SIGNATURES.len()
+            124 + PROVIDER_READINESS_RPC_SIGNATURES.len()
                 + PEER_OWNER_RPC_SIGNATURES.len()
                 + PEER_CONFIG_RPC_SIGNATURES.len()
                 + isolation_methods.len()
@@ -824,7 +824,7 @@ mod tests {
                 overlap_hash.as_str(),
             ),
             (
-                (371, 32),
+                (373, 32),
                 (104, 23),
                 (88, 23),
                 PUBLIC_RPC_SCHEMA_SHA256,
@@ -833,6 +833,20 @@ mod tests {
             ),
             "the public/durable schema inventory changed; review API and storage ownership, preserve prior-payload decoding, and update the reviewed fingerprints"
         );
+    }
+
+    #[test]
+    fn legacy_network_endpoint_keeps_upstream_propagation_disabled() {
+        // Encoded with c930a6d3 before NetworkEndpoint fields 28 and 29 existed.
+        let bytes = legacy_bytes("0a0f6170692e6578616d706c652e636f6d10bb031a0472657374");
+        let endpoint = openshell_core::proto::NetworkEndpoint::decode(bytes.as_slice())
+            .expect("stored network endpoint must decode");
+
+        assert_eq!(endpoint.host, "api.example.com");
+        assert_eq!(endpoint.port, 443);
+        assert_eq!(endpoint.protocol, "rest");
+        assert!(!endpoint.forward_request_id);
+        assert!(!endpoint.forward_trace_context);
     }
 
     #[test]

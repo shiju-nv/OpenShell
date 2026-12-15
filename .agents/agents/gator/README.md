@@ -140,6 +140,10 @@ GitHub requires **Contents: Read and write** and **Pull requests: Read and write
 
 To replace the PEM, launch with the new key and a new `--github-provider NAME`. The previous provider keeps serving while the replacement mints its first token. Use the new provider name on subsequent launches after it succeeds. `--reset-refresh` does not replace App keys.
 
+Each sandbox works in one repository, set with `--option repo=OWNER/NAME`.
+The default and currently only accepted value is `ai-openshell/openshell`,
+because the provider profiles reach no other repository.
+
 Use `--once` for a single reconciliation cycle and `--poll-interval <seconds>`
 to change the default 15-minute watch cadence. Use `--option reviewer=team`
 to let the generalist request scoped specialist consults. Set

@@ -2872,8 +2872,25 @@ pub fn unadmitted_sandbox_config(
             .policy_validation_failure_mode
             .as_str()
             .to_string(),
+        captured_labels: captured_labels(state, sandbox),
         ..Default::default()
     }
+}
+
+/// The labels of `sandbox` the gateway captures in OCSF records.
+fn captured_labels(state: &ServerState, sandbox: &Sandbox) -> HashMap<String, String> {
+    sandbox
+        .metadata
+        .as_ref()
+        .map(|metadata| {
+            crate::gateway_ocsf::captured_labels(
+                &state.config.audit.capture_sandbox_labels,
+                &metadata.labels,
+            )
+            .map(|(key, value)| (key.to_string(), value.to_string()))
+            .collect()
+        })
+        .unwrap_or_default()
 }
 
 async fn handle_get_sandbox_config_inner(
@@ -3146,6 +3163,7 @@ async fn build_sandbox_config_snapshot_with_sources(
     }
     Ok(SandboxConfigSnapshot {
         service_routes,
+        captured_labels: captured_labels(state, sandbox),
         configuration_instance_id: sandbox
             .status
             .as_ref()
@@ -3181,6 +3199,7 @@ async fn build_sandbox_config_snapshot_with_sources(
 fn sandbox_config_response(snapshot: SandboxConfigSnapshot) -> GetSandboxConfigResponse {
     GetSandboxConfigResponse {
         service_routes: snapshot.service_routes,
+        captured_labels: snapshot.captured_labels,
         policy: snapshot.policy,
         version: snapshot.version,
         policy_hash: snapshot.policy_hash,
@@ -25155,6 +25174,53 @@ mod tests {
             .unwrap()
             .into_inner();
         assert_eq!(beta_resp.workspace, "beta");
+    }
+
+    #[tokio::test]
+    async fn sandbox_config_carries_the_captured_labels() {
+        use openshell_core::proto::{SandboxPhase, SandboxSpec};
+        let mut state = test_server_state().await;
+        Arc::get_mut(&mut state)
+            .expect("unshared test state")
+            .config
+            .audit
+            .capture_sandbox_labels = vec!["team".into(), "run".into()];
+        let mut sandbox = Sandbox {
+            metadata: Some(openshell_core::proto::datamodel::v1::ObjectMeta {
+                id: "sb-labels".to_string(),
+                name: "labelled".to_string(),
+                labels: HashMap::from([
+                    ("team".to_string(), "agents".to_string()),
+                    ("owner".to_string(), "alice".to_string()),
+                ]),
+                workspace: "default".to_string(),
+                ..Default::default()
+            }),
+            spec: Some(SandboxSpec::default()),
+            ..Default::default()
+        };
+        sandbox.set_phase(SandboxPhase::Provisioning as i32);
+        state.store.put_message(&sandbox).await.unwrap();
+        let captured = HashMap::from([("team".to_string(), "agents".to_string())]);
+
+        let config = handle_get_sandbox_config(
+            &state,
+            with_sandbox(
+                Request::new(GetSandboxConfigRequest {
+                    name: "labelled".to_string(),
+                    ..Default::default()
+                }),
+                "sb-labels",
+            ),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+        let unadmitted =
+            unadmitted_sandbox_config(&state, &sandbox, &Status::internal("not admitted"));
+
+        assert_eq!(config.captured_labels, captured);
+        assert_eq!(unadmitted.captured_labels, captured);
     }
 
     #[test]

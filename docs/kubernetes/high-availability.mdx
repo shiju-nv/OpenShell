@@ -175,8 +175,8 @@ You do not need session affinity at the ingress or client-facing Service.
 ## Failure and Rollout Behavior
 
 When a non-owner gateway pod stops, Kubernetes removes it from ready Service
-endpoints and new requests go to another replica. Existing requests through the
-stopped pod disconnect and must be retried.
+endpoints and new requests go to another replica. Existing relays can finish on
+the departing pod within its drain deadline.
 
 When an owner gateway pod stops gracefully, it re-reads gateway membership and
 redirects its connected supervisors to the replicas that now own them,
@@ -195,18 +195,33 @@ A sandbox on a shared supervisor keeps its session on the gateway replica that
 serves its supervisor, and reconnects there when the supervisor moves to
 another replica.
 
-Shared supervisors spread across gateway replicas. A supervisor that starts,
-restarts, or loses its replica goes to the first replica on the gateway ring
-that serves fewer than its even share of supervisors, and a stopping replica
-hands its supervisors over the same way. Spreading is best effort: each
-replica places supervisors on its own, so after many supervisors reconnect at
-once a replica can serve about 20% more than its share until they reconnect
-again. A supervisor that reconnects after a
-token refresh or a short interruption stays on its replica, and supervisors
-never move when a replica joins, so a replica added without a rollout fills
-only as supervisors restart.
+Idle session rebalancing is enabled by default. Shared supervisors spread
+across gateway replicas, weighted by their assigned
+sandbox counts. After membership stabilizes, each gateway gradually transfers
+idle hosts to improve the distribution. A host is eligible when its sandbox
+sessions have no pending or active relays or unacknowledged configuration.
+Busy hosts wait; exact equality depends on host sizes and idle opportunities.
+Dedicated supervisors transfer idle sessions to their preferred gateway.
+With the defaults, transfers begin after ten seconds of stable membership and
+each gateway initiates at most one transfer every ten seconds. Allow successive
+transfers and placement updates to settle; busy hosts can delay convergence.
 
-Established streams do not move between gateway replicas. An interrupted exec,
+Gateway Deployments default to `workload.rollout.maxSurge: 1`,
+`maxUnavailable: 0`, and `minReadySeconds: 10`. A replacement joins gateway
+placement before becoming ready. Reserve scheduling and database connection
+capacity for surge and terminating pods. These values do not change StatefulSet updates;
+use a Deployment with external PostgreSQL for surge rollouts.
+
+On graceful shutdown, the gateway rejects new requests, redirects control
+sessions, and allows existing relays to finish for up to 30 seconds after
+control-session cleanup. The chart defaults `podLifecycle.terminationGracePeriodSeconds`
+to 60. Increase it when increasing the relay drain deadline, leaving time for
+ownership cleanup. Configure rebalancing and draining through
+[`gatewayConfig."openshell.gateway.supervisor_sessions"`](../how-it-works/gateways/configuration.mdx#supervisor-session-transfers).
+When upgrading an older chart, use `--reset-then-reuse-values` to load the new
+defaults and review any explicit termination grace override.
+
+Established streams stay on their original gateway until they finish. An interrupted exec,
 forwarding, or service stream must reconnect. File sync retries with a new SSH
 session instead of resuming the interrupted byte stream. Rolling updates can
 temporarily concentrate supervisor sessions on the replicas that stayed up;
@@ -358,11 +373,11 @@ above `1` without `server.externalDbSecret`. Each scale-down hands the removed
 replica's supervisor sessions to the remaining replicas, so the default behavior removes at most one pod every two minutes
 after a five-minute stabilization window. Override it with
 `autoscaling.behavior`, or set `autoscaling.behavior.scaleDown` to `null` to
-drop the default. New replicas do not take existing sessions.
+drop the default. New replicas gradually receive idle established sessions.
 
 <Note>
 A scale-down moves every supervisor session on the removed pod at once, and
-requests through that pod must be retried. To choose when that happens,
+requests still open after its drain deadline must be retried. To choose when that happens,
 set `autoscaling.behavior.scaleDown.selectPolicy` to `Disabled` so the
 autoscaler only adds replicas, and remove replicas yourself with
 `kubectl scale` at a quiet time.
@@ -409,9 +424,10 @@ install Prometheus or an adapter. A custom metric needs these pieces:
 
 Scale on signals that fall when you add replicas, such as CPU utilization. Do
 not scale on supervisor sessions, relay utilization, relay claim latency, or
-peer request rate. New replicas do not take existing sessions, relay load stays
-on the replica that owns each session, and peer traffic grows with the replica
-count. Alert on those signals instead.
+peer request rate. New replicas receive idle established sessions gradually;
+active relays stay on their original replicas, and peer traffic grows with
+the replica count. These signals do not fall promptly or proportionally when
+replicas are added. Alert on them instead.
 
 ```yaml
 autoscaling:

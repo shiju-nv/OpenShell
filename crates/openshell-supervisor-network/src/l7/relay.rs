@@ -934,6 +934,7 @@ where
                 && config.request_body_credential_rewrite,
             deny_uninspected_credentials: config
                 .deny_uninspected_body_credentials(ctx.secret_resolver.is_some()),
+            propagation: config.propagation,
             identity_response_coding: false,
             credential_signing: config.credential_signing,
             signing_service: &config.signing_service,
@@ -5432,6 +5433,7 @@ mod tests {
             proxy_ip: [127, 0, 0, 1].into(),
             proxy_port: 3128,
             origin: openshell_ocsf::EventOrigin::Supervisor,
+            container_tags: openshell_ocsf::SandboxTags::default(),
         };
 
         let eval = L7EvalContext {
@@ -11730,6 +11732,7 @@ network_policies:
             request_body_credential_rewrite: false,
             allow_uninspected_credentials: false,
             provider_credentialed: false,
+            propagation: crate::l7::UpstreamPropagation::default(),
             websocket_graphql_policy: false,
             credential_signing: crate::l7::CredentialSigning::None,
             signing_service: String::new(),
@@ -12338,6 +12341,7 @@ network_policies:
             request_body_credential_rewrite: false,
             allow_uninspected_credentials: false,
             provider_credentialed: false,
+            propagation: crate::l7::UpstreamPropagation::default(),
             websocket_graphql_policy: false,
             credential_signing: crate::l7::CredentialSigning::None,
             signing_service: String::new(),
@@ -12543,6 +12547,7 @@ network_policies:
             request_body_credential_rewrite: false,
             allow_uninspected_credentials: false,
             provider_credentialed: false,
+            propagation: crate::l7::UpstreamPropagation::default(),
             websocket_graphql_policy: false,
             credential_signing: crate::l7::CredentialSigning::None,
             signing_service: String::new(),
@@ -12672,6 +12677,7 @@ network_policies:
             request_body_credential_rewrite: false,
             allow_uninspected_credentials: false,
             provider_credentialed: false,
+            propagation: crate::l7::UpstreamPropagation::default(),
             websocket_graphql_policy: true,
             credential_signing: crate::l7::CredentialSigning::None,
             signing_service: String::new(),
@@ -14346,6 +14352,7 @@ network_policies:
         port: 8000
         path: {endpoint_path}
         protocol: {protocol}
+        forward_request_id: true
         enforcement: enforce
         rules:
           - allow: {{ {rules} }}
@@ -14424,9 +14431,18 @@ network_policies:
                             crate::l7::path::CanonicalizeOptions::default(),
                         );
                         let mut forwarded = Vec::new();
-                        while let Some(mut request) =
-                            provider.parse_request(&mut upstream).await.unwrap()
+                        let mut receipts = HashSet::new();
+                        // Read the upstream wire without stripping the supervisor's receipt.
+                        while let Some(mut request) = provider
+                            .parse_uninspected_request(&mut upstream)
+                            .await
+                            .unwrap()
                         {
+                            let receipt = response_request_id(&request.raw_header);
+                            assert!(
+                                receipts.insert(receipt.to_owned()),
+                                "reused upstream receipt"
+                            );
                             // REST streams chunked framing; the body inspectors
                             // normalize the same message to Content-Length.
                             if protocol == "rest" {
@@ -14899,6 +14915,7 @@ network_policies:
     /// an empty body. It rejects at `input_end` when `reject` is set, and
     /// records every preflight it receives.
     struct HookEchoRequestStage {
+        header_mutations: Vec<openshell_core::proto::HeaderMutation>,
         drop_body: bool,
         reject: bool,
         preflights: Arc<std::sync::Mutex<Vec<openshell_core::proto::HttpRequestHookPreflight>>>,
@@ -14955,6 +14972,7 @@ network_policies:
                 http_inspect, http_preflight_result, http_request_hook_event,
                 http_request_hook_result,
             };
+            let header_mutations = self.header_mutations.clone();
             let (drop_body, reject) = (self.drop_body, self.reject);
             let preflights = Arc::clone(&self.preflights);
             let (sender, receiver) = tokio::sync::mpsc::channel(4);
@@ -14980,7 +14998,7 @@ network_policies:
                         }
                         Some(http_request_hook_event::Event::Begin(_)) => {
                             http_request_hook_result::Result::OutputStart(HttpOutputStart {
-                                header_mutations: Vec::new(),
+                                header_mutations: header_mutations.clone(),
                                 output_body_bytes: declared,
                             })
                         }
@@ -15042,6 +15060,8 @@ network_policies:
       - host: api.example.test
         port: 8080
         protocol: rest
+        forward_request_id: true
+        forward_trace_context: true
         enforcement: enforce
         rules:
           - allow:
@@ -15064,6 +15084,21 @@ network_policies:
             let engine = OpaEngine::from_strings(TEST_POLICY, data).expect("test policy");
             engine.set_middleware_runner_for_tests(
                 openshell_supervisor_middleware::ChainRunner::new(Arc::new(HookEchoRequestStage {
+                    header_mutations: ["Traceparent", "Tracestate"]
+                        .into_iter()
+                        .map(|name| {
+                            use openshell_core::proto::{
+                                ExistingHeaderAction, HeaderMutation, WriteHeader, header_mutation,
+                            };
+                            HeaderMutation {
+                                operation: Some(header_mutation::Operation::Write(WriteHeader {
+                                    name: name.into(),
+                                    value: "middleware-forged".into(),
+                                    on_existing: ExistingHeaderAction::Overwrite as i32,
+                                })),
+                            }
+                        })
+                        .collect(),
                     drop_body,
                     reject,
                     preflights: Arc::clone(&preflights),
@@ -15120,7 +15155,7 @@ network_policies:
                 String::new()
             };
             app.write_all(
-                format!("POST /v1/items HTTP/1.1\r\nHost: api.example.test\r\n{authorization}Content-Length: 5\r\n\r\nhello").as_bytes(),
+                format!("POST /v1/items HTTP/1.1\r\nHost: api.example.test\r\n{authorization}Traceparent: forged\r\nTracestate: forged\r\nContent-Length: 5\r\n\r\nhello").as_bytes(),
             )
             .await
             .expect("send request");
@@ -15215,6 +15250,14 @@ network_policies:
                         .split_once("\r\n\r\n")
                         .unwrap_or_else(|| panic!("{name}: no forwarded head: {forwarded}"));
                     assert_eq!(forwarded_body, body, "{name}");
+                    assert_eq!(response_request_id(forwarded.as_bytes()), request_id);
+                    assert!(!head.contains("forged"));
+                    let root = stage("openshell.http.request")[0];
+                    assert!(head.contains(&format!(
+                        "traceparent: 00-{}-{}-01",
+                        root.span_context.trace_id(),
+                        root.span_context.span_id()
+                    )));
                     assert!(
                         head.to_ascii_lowercase().contains(&format!(
                             "content-length: {}",
@@ -15282,6 +15325,7 @@ network_policies:
       - host: bedrock-runtime.us-east-1.amazonaws.com
         port: 8080
         protocol: rest
+        forward_request_id: true
         enforcement: enforce
         credential_signing: sigv4
         signing_service: bedrock
@@ -15303,6 +15347,7 @@ network_policies:
             let preflights = Arc::default();
             engine.set_middleware_runner_for_tests(
                 openshell_supervisor_middleware::ChainRunner::new(Arc::new(HookEchoRequestStage {
+                    header_mutations: Vec::new(),
                     drop_body: false,
                     reject: false,
                     preflights: Arc::clone(&preflights),
@@ -15437,6 +15482,12 @@ network_policies:
                     .expect("forwarded head");
                 let head = String::from_utf8_lossy(&forwarded[..end]).to_ascii_lowercase();
                 assert!(head.contains("authorization: aws4-hmac-sha256"), "{head}");
+                assert_eq!(
+                    response_request_id(&forwarded),
+                    response_request_id(response.as_bytes())
+                );
+                assert!(head.lines().any(|line| line.starts_with("authorization:")
+                    && line.contains("x-openshell-request-id")));
                 assert!(
                     head.contains(&format!("content-length: {body_len}")),
                     "{head}"
@@ -15520,6 +15571,7 @@ network_policies:
         > {
             HookEchoRequestStage {
                 drop_body: false,
+                header_mutations: Vec::new(),
                 reject: false,
                 preflights: Arc::default(),
             }

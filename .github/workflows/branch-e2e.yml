@@ -107,39 +107,6 @@ jobs:
     secrets:
       CACHIX_AUTH_TOKEN: ${{ secrets.CACHIX_AUTH_TOKEN }}
 
-  build-gateway-plain:
-    name: openshell-gateway driver-free (${{ matrix.triple }})
-    needs: [pr_metadata, version]
-    if: needs.pr_metadata.outputs.run_core_e2e == 'true'
-    permissions:
-      contents: read
-    strategy:
-      matrix:
-        include:
-          - triple: x86_64-unknown-linux-gnu
-            runner: ubuntu-24.04
-          - triple: aarch64-unknown-linux-gnu
-            runner: ubuntu-24.04-arm
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-          ref: ${{ needs.pr_metadata.outputs.sha }}
-      - uses: ./.github/actions/setup-nix
-        with:
-          prepare-shell: "true"
-          cachix-auth-token: ${{ secrets.CACHIX_AUTH_TOKEN }}
-      - uses: ./.github/actions/build-rust-binary
-        with:
-          package: openshell-gateway
-          binary: openshell-gateway
-          artifact-name: openshell-gateway-plain-${{ matrix.triple }}
-          triple: ${{ matrix.triple }}
-          cargo-version: ${{ needs.version.outputs.cargo }}
-          extra-cargo-flags: --no-default-features
-
   # The conformance program, built once per architecture for the host lanes.
   # It lives in its own workspace and is not released, so it is not part of
   # build-binaries-linux.yml.
@@ -335,7 +302,7 @@ jobs:
           if-no-files-found: error
 
   prepare-integration:
-    needs: [pr_metadata, build-binaries-linux, build-images, build-tmachine-test-inputs]
+    needs: [pr_metadata, build-binaries-linux, build-images, build-tmachine-test-inputs, build-external-drivers]
     if: needs.pr_metadata.outputs.run_integration == 'true'
     permissions:
       actions: read
@@ -345,6 +312,7 @@ jobs:
     with:
       source-sha: ${{ needs.pr_metadata.outputs.sha }}
       test-inputs-artifact-name: openshell-tmachine-test-inputs
+      kubernetes-driver: true
 
   # Publish this commit's test inputs to ghcr (see publish-test-inputs.yml) so
   # downstream repositories can test a fix from any branch. The token of a fork
@@ -371,6 +339,7 @@ jobs:
     with:
       family: conformance
       prebuilt: true
+      kubernetes-driver: true
       source-sha: ${{ needs.prepare-integration.outputs.source_sha }}
       integration-inputs-artifact-id: ${{ needs.prepare-integration.outputs.integration_inputs_artifact_id }}
     secrets:
@@ -461,10 +430,6 @@ jobs:
             agent_sandbox_version: v0.4.6
             job_name: Kubernetes E2E (Rust smoke, Agent Sandbox v1alpha1)
             test_name: ""
-          - agent_sandbox_api: v1beta1
-            agent_sandbox_version: v0.5.0
-            job_name: Kubernetes E2E (additional destination CA, Agent Sandbox v1beta1)
-            test_name: additional_ca
     permissions:
       actions: read
       contents: read
@@ -478,78 +443,6 @@ jobs:
       agent-sandbox-version: ${{ matrix.agent_sandbox_version }}
       test-name: ${{ matrix.test_name }}
 
-  kubernetes-app-listener-e2e:
-    needs: [pr_metadata, build-binaries-linux, build-conformance, build-images]
-    if: needs.pr_metadata.outputs.should_run == 'true' && needs.pr_metadata.outputs.run_core_e2e == 'true'
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - topology: dedicated
-            delivery: push
-            takeover: graceful
-            name: dedicated push
-          - topology: dedicated
-            delivery: poll
-            takeover: graceful
-            name: dedicated poll
-          - topology: shared
-            delivery: push
-            takeover: graceful
-            name: shared graceful takeover
-          - topology: shared
-            delivery: push
-            takeover: abrupt
-            name: shared abrupt takeover
-    permissions:
-      actions: read
-      contents: read
-      packages: read
-    uses: ./.github/workflows/e2e-kubernetes-test.yml
-    with:
-      checkout-ref: ${{ needs.pr_metadata.outputs.sha }}
-      prebuilt-conformance: true
-      image-tag: ${{ needs.pr_metadata.outputs.sha }}
-      job-name: Kubernetes app listener (${{ matrix.name }})
-      e2e-task: e2e:kubernetes:app-listener
-      enforce-network-policy: true
-      listener-topology: ${{ matrix.topology }}
-      listener-delivery: ${{ matrix.delivery }}
-      listener-takeover: ${{ matrix.takeover }}
-
-  kubernetes-external-driver-e2e:
-    needs: [pr_metadata, build-binaries-linux, build-conformance, build-gateway-plain, build-external-drivers, build-images]
-    if: needs.pr_metadata.outputs.should_run == 'true' && needs.pr_metadata.outputs.run_core_e2e == 'true'
-    permissions:
-      actions: read
-      contents: read
-      packages: read
-    uses: ./.github/workflows/e2e-kubernetes-test.yml
-    with:
-      checkout-ref: ${{ needs.pr_metadata.outputs.sha }}
-      prebuilt-conformance: true
-      image-tag: ${{ needs.pr_metadata.outputs.sha }}
-      job-name: Kubernetes E2E (external compute driver)
-      e2e-task: e2e:kubernetes:external-driver
-      gateway-artifact: openshell-gateway-plain-x86_64-unknown-linux-gnu
-      external-driver-binary: openshell-driver-kubernetes
-      cluster-images: sandbox supervisor
-
-  kubernetes-tracing-e2e:
-    needs: [pr_metadata, build-binaries-linux, build-conformance, build-images]
-    if: needs.pr_metadata.outputs.should_run == 'true' && needs.pr_metadata.outputs.run_core_e2e == 'true'
-    permissions:
-      actions: read
-      contents: read
-      packages: read
-    uses: ./.github/workflows/e2e-kubernetes-test.yml
-    with:
-      checkout-ref: ${{ needs.pr_metadata.outputs.sha }}
-      prebuilt-conformance: true
-      image-tag: ${{ needs.pr_metadata.outputs.sha }}
-      job-name: Kubernetes E2E (trace export)
-      e2e-task: e2e:kubernetes:tracing
-
   core-e2e-result:
     name: Core E2E result
     needs:
@@ -560,9 +453,6 @@ jobs:
       - driver-specific-integration
       - destructive-integration
       - kubernetes-e2e
-      - kubernetes-app-listener-e2e
-      - kubernetes-external-driver-e2e
-      - kubernetes-tracing-e2e
     if: always() && needs.pr_metadata.outputs.should_run == 'true' && needs.pr_metadata.outputs.run_core_e2e == 'true'
     runs-on: ubuntu-latest
     steps:

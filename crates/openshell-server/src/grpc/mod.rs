@@ -18,7 +18,7 @@ pub use sandbox::mint_persisted_authentication;
 mod service;
 pub mod service_advertisement;
 pub mod service_discovery;
-mod validation;
+pub mod validation;
 pub mod workspace;
 
 use openshell_core::extension_protocol::{ExtensionFamily, NegotiatedExtension};

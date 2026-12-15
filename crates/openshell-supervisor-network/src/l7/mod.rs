@@ -34,9 +34,9 @@ use openshell_core::endpoint_status::{
 use openshell_core::mcp::McpProtocolVersion;
 pub use openshell_policy_runtime_interface::l7::{
     CredentialSigning, EndpointCredentialGuard, EnforcementMode, L7Decision, L7EndpointConfig,
-    L7Protocol, L7RequestInfo, TlsMode, access_preset_rules, additional_l7_fields,
-    check_glob_syntax, endpoint_has_graphql_policy, endpoint_path_matches, expand_access_presets,
-    glob_uses_wildcard, graphql_rule_json, has_graphql_persisted_query_mode,
+    L7Protocol, L7RequestInfo, TlsMode, UpstreamPropagation, access_preset_rules,
+    additional_l7_fields, check_glob_syntax, endpoint_has_graphql_policy, endpoint_path_matches,
+    expand_access_presets, glob_uses_wildcard, graphql_rule_json, has_graphql_persisted_query_mode,
     json_endpoint_has_graphql_policy, json_rule_has_graphql_fields,
     json_rule_has_non_empty_path_or_query, json_rule_has_transport_fields, jsonrpc_policy_input,
     jsonrpc_rule_json, l7_request_policy_input, matcher_uses_glob_wildcard,

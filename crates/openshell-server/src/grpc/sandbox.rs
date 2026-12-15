@@ -1915,6 +1915,7 @@ async fn handle_delete_sandbox_inner(
     if !result.sandbox_id.is_empty() {
         state.telemetry.end_sandbox_session(&result.sandbox_id);
     }
+    super::mutation_audit::record_deleted_sandbox_labels(&result.labels);
     info!(sandbox_name = %name, "DeleteSandbox request completed successfully");
     Ok(Response::new(DeleteSandboxResponse {
         outcome: result.outcome.into(),
@@ -2951,12 +2952,12 @@ pub(super) async fn handle_exec_sandbox(
 /// Returns `Some(stream)` on success. On any failure the error is sent on `tx`
 /// and `None` is returned; the caller should then `return` immediately.
 async fn await_relay_stream<T: Send + 'static>(
-    relay_rx: oneshot::Receiver<Result<tokio::io::DuplexStream, Status>>,
+    relay_rx: oneshot::Receiver<Result<crate::supervisor_drain::RelayStream, Status>>,
     tx: &mpsc::Sender<Result<T, Status>>,
     sandbox_id: &str,
     channel_id: &str,
     context: &str,
-) -> Option<tokio::io::DuplexStream> {
+) -> Option<crate::supervisor_drain::RelayStream> {
     match tokio::time::timeout(std::time::Duration::from_secs(10), relay_rx).await {
         Ok(Ok(Ok(stream))) => Some(stream),
         Ok(Ok(Err(status))) => {
@@ -3929,7 +3930,7 @@ async fn stream_exec_over_relay(
     tx: mpsc::Sender<Result<ExecSandboxEvent, Status>>,
     sandbox_id: &str,
     channel_id: &str,
-    relay_stream: tokio::io::DuplexStream,
+    relay_stream: crate::supervisor_drain::RelayStream,
     command: &str,
     stdin_payload: Vec<u8>,
     execution_timeout: Option<std::time::Duration>,
@@ -4007,7 +4008,7 @@ async fn stream_interactive_exec_over_relay(
     tx: mpsc::Sender<Result<ExecSandboxEvent, Status>>,
     sandbox_id: &str,
     channel_id: &str,
-    relay_stream: tokio::io::DuplexStream,
+    relay_stream: crate::supervisor_drain::RelayStream,
     command: &str,
     input_stream: tonic::Streaming<ExecSandboxInput>,
     request_tty: bool,
@@ -4329,7 +4330,7 @@ async fn run_interactive_exec_with_russh(
 /// The supervisor bridges the relay to its Unix-socket SSH daemon; filesystem
 /// permissions on that socket are the only access-control boundary.
 async fn start_single_use_ssh_proxy_over_relay(
-    mut relay_stream: tokio::io::DuplexStream,
+    mut relay_stream: crate::supervisor_drain::RelayStream,
 ) -> Result<(u16, tokio::task::JoinHandle<()>), Box<dyn std::error::Error + Send + Sync>> {
     let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
     let port = listener.local_addr()?.port();

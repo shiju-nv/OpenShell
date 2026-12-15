@@ -52,6 +52,7 @@ mod spiffe_broker;
 mod ssh_identity;
 mod ssh_sessions;
 mod storage_proto;
+mod supervisor_drain;
 mod supervisor_owner;
 mod supervisor_pool;
 pub mod supervisor_session;
@@ -377,6 +378,7 @@ pub struct ServerState {
     /// Set once graceful gateway shutdown begins so stream handlers can
     /// distinguish expected transport closes from runtime failures.
     pub(crate) gateway_shutting_down: AtomicBool,
+    pub(crate) gateway_connections: supervisor_drain::GatewayConnections,
     /// Per-session delivery tasks for supervisor configuration.
     pub(crate) config_delivery: config_delivery::ConfigDelivery,
 
@@ -408,6 +410,7 @@ pub struct ServerState {
 
     /// Which gateway replica serves each shared supervisor, for placing them.
     pub supervisor_spread: Arc<supervisor_spread::SupervisorSpread>,
+    pub(crate) supervisor_session_config: supervisor_drain::SupervisorSessionsConfig,
 
     /// Validated built-in and operator-registered supervisor middleware.
     pub middleware_registry: Arc<MiddlewareRegistry>,
@@ -715,6 +718,7 @@ impl ServerState {
             service_connections_by_sandbox: Mutex::new(HashMap::new()),
             supervisor_sessions,
             gateway_shutting_down: AtomicBool::new(false),
+            gateway_connections: supervisor_drain::GatewayConnections::default(),
             config_delivery,
             replica_id,
             peer_endpoint,
@@ -724,6 +728,7 @@ impl ServerState {
             gateway_ring: Arc::new(std::sync::RwLock::new(gateway_ring::GatewayRing::default())),
             gateway_peers: Arc::new(std::sync::RwLock::new(HashMap::new())),
             supervisor_spread: Arc::default(),
+            supervisor_session_config: supervisor_drain::SupervisorSessionsConfig::default(),
             discovery,
             discovery_watches,
             extension_mint_limiter: auth::extension_mint_limit::ExtensionMintLimiter::default(),
@@ -1046,6 +1051,10 @@ pub(crate) async fn run_server(
         credentials,
     )?;
     state.middleware_registry = middleware_registry;
+    state.supervisor_session_config = config_file
+        .as_ref()
+        .and_then(|file| file.openshell.gateway.supervisor_sessions)
+        .unwrap_or_default();
     state.gateway_interceptors = gateway_interceptors;
     state.provider_profile_sources = provider_profile_sources;
     state.extension_jwt_issuer = extension_jwt_issuer.clone();
@@ -1306,7 +1315,7 @@ pub(crate) async fn run_server(
     // Create the multiplexed service
     let service = MultiplexService::new(state.clone());
 
-    health_listener.serve(store.clone()).await?;
+    health_listener.bind().await?;
 
     // Bind the Prometheus metrics endpoint on a dedicated port when configured.
     if let Some((metrics_bind_address, prometheus_handle)) = metrics_endpoint {
@@ -1444,6 +1453,9 @@ pub(crate) async fn run_server(
         gateway_members::MEMBER_REFRESH_INTERVAL,
         shutdown_rx.clone(),
     );
+    health_listener
+        .serve(store.clone(), Some(state.clone()))
+        .await?;
     ssh_sessions::spawn_session_reaper(store.clone(), Duration::from_hours(1));
     supervisor_session::spawn_relay_reaper(state.clone(), Duration::from_secs(30));
     grpc::service_advertisement::spawn_cleanup(state.clone(), shutdown_rx.clone());
@@ -1480,6 +1492,23 @@ pub(crate) async fn run_server(
         .await;
     if let Err(err) = &session_cleanup {
         warn!(error = %err, "Gateway supervisor session cleanup incomplete");
+    }
+    // Relays own their transport independently of the control session. Keep
+    // this runtime alive while the old streams finish on the departing pod.
+    let drain_timeout = Duration::from_secs(u64::from(
+        state.supervisor_session_config.drain_timeout_secs,
+    ));
+    let drain_deadline = tokio::time::Instant::now() + drain_timeout;
+    // Pending reverse handshakes still need an HTTP/2 stream. Send GOAWAY
+    // only after the admitted relays finish, then flush their final bytes
+    // within the same deadline.
+    let relays_drained = state.supervisor_sessions.drain_relays(drain_timeout).await;
+    let connections_drained = state
+        .gateway_connections
+        .drain(drain_deadline.saturating_duration_since(tokio::time::Instant::now()))
+        .await;
+    if !relays_drained || !connections_drained {
+        warn!("Gateway relay drain deadline expired; closing remaining streams");
     }
     compute_cleanup
         .map_err(|err| Error::execution(format!("gateway shutdown cleanup failed: {err}")))?;
@@ -1665,8 +1694,11 @@ fn spawn_gateway_connection(
     tls_acceptor: Option<TlsAcceptor>,
     enable_loopback_service_http: bool,
 ) {
+    // Register before spawning so even an unfinished TLS handshake is included.
+    let connection = service.track_connection();
     if let Some(acceptor) = tls_acceptor {
         tokio::spawn(async move {
+            let _connection = connection;
             match classify_connection_protocol(&stream).await {
                 Ok(ConnectionProtocol::PlainHttp)
                     if allow_plaintext_service_http(
@@ -1740,6 +1772,7 @@ fn spawn_gateway_connection(
         });
     } else {
         tokio::spawn(async move {
+            let _connection = connection;
             if let Err(e) = service.serve(stream, ConnectionSource::Peer(addr)).await {
                 if is_benign_connection_close(e.as_ref()) {
                     debug!(error = %e, client = %addr, "Connection closed");
@@ -1812,13 +1845,15 @@ async fn connect_store(
 struct HealthListener {
     address: Option<SocketAddr>,
     state: Option<watch::Sender<readiness::HealthState>>,
+    ready: watch::Sender<bool>,
 }
 
 impl HealthListener {
-    const fn new(address: Option<SocketAddr>) -> Self {
+    fn new(address: Option<SocketAddr>) -> Self {
         Self {
             address,
             state: None,
+            ready: watch::Sender::new(false),
         }
     }
 
@@ -1836,7 +1871,7 @@ impl HealthListener {
             .map_err(|e| Error::transport(format!("failed to bind health port {address}: {e}")))?;
         info!(address = %address, "Health server listening");
         let (sender, receiver) = watch::channel(readiness::HealthState::Initializing);
-        let router = http::health_router_from_receiver(receiver);
+        let router = http::health_router_with_readiness(receiver, Some(self.ready.subscribe()));
         tokio::spawn(async move {
             if let Err(e) = axum::serve(listener, router.into_make_service()).await {
                 error!("Health server error: {e}");
@@ -1847,10 +1882,30 @@ impl HealthListener {
     }
 
     /// Bind if not yet serving and publish `store`'s health from now on.
-    async fn serve(mut self, store: Arc<Store>) -> Result<()> {
+    async fn serve(mut self, store: Arc<Store>, gateway: Option<Arc<ServerState>>) -> Result<()> {
         self.bind().await?;
         if let Some(sender) = self.state {
             readiness::DatabaseHealthMonitor::spawn_into(store, sender);
+            self.ready.send_replace(gateway.is_none());
+            if let Some(gateway) = gateway {
+                tokio::spawn(async move {
+                    let mut tick = tokio::time::interval(Duration::from_millis(100));
+                    loop {
+                        let stopping = gateway.gateway_shutting_down.load(Ordering::Acquire);
+                        let member_ready = gateway.store.is_single_replica()
+                            || gateway.peer_endpoint.is_none()
+                            || gateway
+                                .gateway_ring
+                                .read()
+                                .is_ok_and(|ring| ring.contains(&gateway.replica_id));
+                        self.ready.send_replace(!stopping && member_ready);
+                        if stopping {
+                            break;
+                        }
+                        tick.tick().await;
+                    }
+                });
+            }
         } else {
             info!("Health server disabled");
         }
@@ -1893,8 +1948,7 @@ async fn terminate_signal() {
 
 pub use compute::{
     AcquiredRemoteDriverEndpoint, DriverProcessState, DriverWatchStream, GracefulStop,
-    ManagedDriverProcess, SharedComputeDriver, SharedComputeDriverAppEndpoints,
-    SharedComputeDriverConfigurationUpdates,
+    ManagedDriverProcess, SharedComputeDriver, SharedComputeDriverConfigurationUpdates,
 };
 
 /// Driver instance returned by a compiled compute-driver factory.
@@ -2482,7 +2536,6 @@ pub struct ComputeDriverBuildContext<'a> {
     shutdown_rx: watch::Receiver<bool>,
     shared_supervision: &'a OnceLock<openshell_supervisor_control::SharedSupervision>,
     dedicated_warm_supervision: &'a OnceLock<openshell_supervisor_control::SharedSupervision>,
-    app_endpoint_resolver: &'a OnceLock<SharedComputeDriverAppEndpoints>,
     /// Recovery deadline from `[openshell.gateway.supervisor_pool]`, when
     /// configured.
     supervisor_recovery_timeout_secs: Option<u32>,
@@ -2521,14 +2574,6 @@ impl ComputeDriverBuildContext<'_> {
                 None
             }
         }
-    }
-
-    /// Register an optional in-process application endpoint resolver during build.
-    /// Existing factories need not provide this extension.
-    pub fn register_app_endpoints(&self, resolver: SharedComputeDriverAppEndpoints) -> Result<()> {
-        self.app_endpoint_resolver
-            .set(resolver)
-            .map_err(|_| Error::config("application endpoint resolver already registered"))
     }
 
     /// Whether this gateway can mint authenticated runtime launch material.
@@ -2706,7 +2751,6 @@ async fn build_compute_runtime(
         ConfiguredComputeDriver::Registered(registration) => {
             let shared_supervision = OnceLock::new();
             let dedicated_warm_supervision = OnceLock::new();
-            let app_endpoint_resolver = OnceLock::new();
             let build_context = ComputeDriverBuildContext {
                 config: ComputeDriverConfigContext {
                     driver_name: &registration.name,
@@ -2718,7 +2762,6 @@ async fn build_compute_runtime(
                 shutdown_rx,
                 shared_supervision: &shared_supervision,
                 dedicated_warm_supervision: &dedicated_warm_supervision,
-                app_endpoint_resolver: &app_endpoint_resolver,
                 gateway_launch_signing_enabled: config.gateway_jwt.is_some(),
                 supervisor_recovery_timeout_secs: supervisor_pool
                     .and_then(|pool| pool.recovery_timeout_secs),
@@ -2755,8 +2798,7 @@ async fn build_compute_runtime(
                 })?
                 .with_dedicated_warm_supervision(dedicated_warm_supervision.into_inner())
                 .with_supervisor_host(supervisor_host)
-                .with_image_update_driver(image_updates)
-                .with_app_endpoint_resolver(app_endpoint_resolver.into_inner()),
+                .with_image_update_driver(image_updates),
                 ComputeDriverInstance::ManagedRemote(_) if supervisor_host.is_some() => {
                     return Err(Error::config(
                         "only an in-process compute driver can use the gateway's shared supervision",
@@ -3422,7 +3464,6 @@ mod tests {
                 detected: crate::DetectedSlot::default(),
                 image_preparation_timeout: Duration::from_mins(30),
                 dedicated_warm_supervision: &std::sync::OnceLock::new(),
-                app_endpoint_resolver: &std::sync::OnceLock::new(),
                 supervisor_recovery_timeout_secs: configured,
                 supervisor_pool_limits: limits,
                 gateway_launch_signing_enabled: false,
@@ -5158,7 +5199,7 @@ mod tests {
         store.ping().await.expect("ping the connected store");
 
         health
-            .serve(Arc::new(store))
+            .serve(Arc::new(store), None)
             .await
             .expect("keep serving the bound health listener");
         wait_for_http_status(health_address, "/readyz", 200).await;

@@ -57,6 +57,16 @@ pub enum EnforcementMode {
     Enforce,
 }
 
+/// Controls which correlation data the supervisor sends upstream.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct UpstreamPropagation {
+    /// Send the supervisor's request ID in `X-OpenShell-Request-ID`.
+    pub request_id: bool,
+    /// Replace `traceparent` and `tracestate` with the supervisor request span's
+    /// W3C trace context. Omit both headers if the span has no valid context.
+    pub trace_context: bool,
+}
+
 /// L7 configuration for an endpoint, extracted from policy data.
 #[allow(
     clippy::struct_excessive_bools,
@@ -64,6 +74,7 @@ pub enum EnforcementMode {
 )]
 #[derive(Debug, Clone)]
 pub struct L7EndpointConfig {
+    pub propagation: UpstreamPropagation,
     pub protocol: L7Protocol,
     /// Opaque endpoint identity derived from the matched policy endpoint.
     ///
@@ -270,6 +281,10 @@ pub fn parse_l7_config(config: &EndpointConfig) -> Option<L7EndpointConfig> {
     }
 
     Some(L7EndpointConfig {
+        propagation: UpstreamPropagation {
+            request_id: config.forward_request_id,
+            trace_context: config.forward_trace_context,
+        },
         protocol,
         endpoint_id: config.endpoint_id.clone(),
         policy_hash: config.policy_hash.clone(),

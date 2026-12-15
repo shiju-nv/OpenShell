@@ -167,6 +167,7 @@ async fn forward_inspection_retains_installation_through_guarded_write() {
         &mut client,
         &mut upstream,
         ForwardRelayOptions {
+            propagation: crate::l7::UpstreamPropagation::default(),
             graphql_post_policy: None,
             generation_guard: engine.generation_guard(),
             credential_generation: Some(guard),

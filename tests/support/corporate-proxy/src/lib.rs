@@ -18,7 +18,8 @@
 //! | `OPENSHELL_TEST_CORPORATE_PROXY_LOG` | The path of the proxy's log, readable by the tests |
 //!
 //! Under `openshell-test-runner`, the tmachine `<base>-corporate-proxy`
-//! environments do that (`tests/tmachine/ansible/playbooks/corporate-proxy.yaml`).
+//! environments (`tests/tmachine/ansible/playbooks/corporate-proxy.yaml`) and
+//! the `k3s-corporate-proxy` installer (`k3s-corporate-proxy.yaml`) do that.
 //! A missing variable fails the test; it never skips it.
 //!
 //! The log has one JSON line per CONNECT and lasts as long as the

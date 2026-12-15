@@ -15,7 +15,14 @@ Load this skill from `.agents/agents/gator/skills/gator-gate/SKILL.md`, or its [
 
 ## Prerequisites
 
-- The `gh` CLI must be able to call GitHub APIs (`gh api repos/ai-openshell/openshell --jq .full_name`)
+- Set `REPO` to the assigned repository (`OWNER/NAME`) before running any command below, and use it everywhere, including `review-feedback-ledger` and review submission:
+
+  ```bash
+  REPO="$OPENSHELL_AGENT_OPTION_REPO"   # or the private advisory fork the operator scoped this run to
+  ```
+
+  Never fall back to the public repository during a private advisory run.
+- The `gh` CLI must be able to call GitHub APIs (`gh api "repos/$REPO" --jq .full_name`)
 - You must be in the OpenShell repository root
 - GitHub write permissions are required to apply labels, comment, close issues/PRs, or approve workflow runs
 
@@ -36,9 +43,9 @@ Use REST-backed `gh api` for GitHub write actions inside gator sandboxes. Do not
 
 ```bash
 jq -Rs '{body:.}' comment.md > /tmp/comment.json
-gh api --method POST repos/ai-openshell/openshell/issues/<number>/comments --input /tmp/comment.json --jq .html_url
-gh api --method POST repos/ai-openshell/openshell/issues/<number>/labels -f labels[]="gator:<state>"
-gh api --method DELETE repos/ai-openshell/openshell/issues/<number>/labels/gator%3Ablocked --silent || true
+gh api --method POST repos/$REPO/issues/<number>/comments --input /tmp/comment.json --jq .html_url
+gh api --method POST repos/$REPO/issues/<number>/labels -f labels[]="gator:<state>"
+gh api --method DELETE repos/$REPO/issues/<number>/labels/gator%3Ablocked --silent || true
 ```
 
 If a required GitHub REST read or write fails with `EOF`, `Empty reply from server`, or a sandbox `NET:FAIL` after the current policy shows the endpoint was allowed, treat it as a transient transport or provider failure. Do not convert the PR or issue to `gator:blocked`, do not report it as a rate-limit/auth failure, and do not keep probing optional endpoints such as `/rate_limit`. In supervised watch mode, finish with `OPENSHELL_AGENT_RESULT {"status":"transient_failure","next_poll_seconds":120,"reason":"github_transport_eof","notes":"GitHub transport failed after policy allowed the request. The supervisor should retry without changing the PR state."}` so the supervisor retries soon.
@@ -70,7 +77,7 @@ Use these checks where needed:
 
 ```bash
 gh api user --jq '.login'
-gh api repos/ai-openshell/openshell/collaborators/<user>/permission --jq '{permission,role_name}'
+gh api repos/$REPO/collaborators/<user>/permission --jq '{permission,role_name}'
 gh api orgs/ai-openshell/teams/maintainers/members --jq '.[].login'
 ```
 
@@ -133,7 +140,7 @@ state, viewer resolution permission, resolver, stable finding IDs, and
 review-head context:
 
 ```bash
-review-feedback-ledger ai-openshell openshell <pr-number> \
+review-feedback-ledger "${REPO%/*}" "${REPO#*/}" <pr-number> \
   > /tmp/gator-review-feedback-ledger.json
 jq -e '
   .schema_version == 5 and
@@ -271,9 +278,9 @@ When changing state, remove all existing `gator:*` labels first, then add the ne
 
 ```bash
 for label in gator%3Afollow-up-needed gator%3Ablocked gator%3Avalidated gator%3Ain-review gator%3Awatch-pipeline gator%3Aapproval-needed gator%3Amerge-ready; do
-  gh api --method DELETE repos/ai-openshell/openshell/issues/<number>/labels/$label --silent || true
+  gh api --method DELETE repos/$REPO/issues/<number>/labels/$label --silent || true
 done
-gh api --method POST repos/ai-openshell/openshell/issues/<number>/labels -f labels[]="gator:<state>"
+gh api --method POST repos/$REPO/issues/<number>/labels -f labels[]="gator:<state>"
 ```
 
 Pull requests are also GitHub issues for label operations, so the REST issue label endpoints are valid for PR labels.
@@ -319,7 +326,7 @@ for label in \
   gator:watch-pipeline \
   gator:approval-needed \
   gator:merge-ready; do
-  gh pr list --repo ai-openshell/openshell --author "$author" --state closed \
+  gh pr list --repo "$REPO" --author "$author" --state closed \
     --search "label:$label" \
     --json number,title,state,mergedAt,closedAt,labels,url,updatedAt
 done | jq -s 'add | unique_by(.number)'
@@ -513,10 +520,10 @@ For newer issues and PRs, check for duplicates before deciding validity. Duplica
 Search for existing issues and PRs using the title, subsystem labels, changed files, key error strings, and important feature terms:
 
 ```bash
-gh search issues --repo ai-openshell/openshell "<keywords>" --state open --json number,title,state,url,labels,updatedAt
-gh search issues --repo ai-openshell/openshell "<keywords>" --state closed --json number,title,state,url,labels,updatedAt
-gh search prs --repo ai-openshell/openshell "<keywords>" --state open --json number,title,state,url,labels,updatedAt
-gh search prs --repo ai-openshell/openshell "<keywords>" --state closed --json number,title,state,url,labels,updatedAt
+gh search issues --repo "$REPO" "<keywords>" --state open --json number,title,state,url,labels,updatedAt
+gh search issues --repo "$REPO" "<keywords>" --state closed --json number,title,state,url,labels,updatedAt
+gh search prs --repo "$REPO" "<keywords>" --state open --json number,title,state,url,labels,updatedAt
+gh search prs --repo "$REPO" "<keywords>" --state closed --json number,title,state,url,labels,updatedAt
 ```
 
 Treat items as duplicate candidates when they share the same user-visible problem, requested capability, affected subsystem, or implementation approach. Do not rely on title similarity alone.
@@ -967,7 +974,7 @@ Build the batch as one REST request. Verify every requested line appears in the 
 
 ```bash
 gh api --method POST \
-  repos/ai-openshell/openshell/pulls/<pr-number>/reviews \
+  repos/$REPO/pulls/<pr-number>/reviews \
   --input review.json
 ```
 
@@ -1143,7 +1150,7 @@ Use the exact reviewed head SHA for the approval:
 jq -n --arg head "<reviewed-head-sha>" \
   '{event:"APPROVE", commit_id:$head, body:"> **gator-agent**\n\n## Gator Approval\n\nCode review is clear. GitHub enforces CI and merge requirements."}' \
   > approval.json
-gh api --method POST repos/ai-openshell/openshell/pulls/<number>/reviews --input approval.json
+gh api --method POST repos/$REPO/pulls/<number>/reviews --input approval.json
 ```
 
 The App approval is separate from the code-review disposition. If the App

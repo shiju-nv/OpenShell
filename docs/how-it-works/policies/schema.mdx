@@ -165,6 +165,33 @@ the gateway host.
 | `rules` | list | None | Allow rules. |
 | `deny_rules` | list | None | Deny rules, which take precedence over allow rules. |
 | `allow_encoded_slash` | bool | `false` | Accepts `%2F` in request paths, as used by npm scoped packages. |
+| `forward_request_id` | bool | `false` | Sends the same `X-OpenShell-Request-ID` that the workload receives and OCSF records as `metadata.correlation_uid`. |
+| `forward_trace_context` | bool | `false` | Replaces `traceparent` and `tracestate` with the supervisor request span's W3C trace context. |
+
+Enable either option only for an upstream you trust with these identifiers.
+Both options work on inspected HTTP requests, including REST and MCP. For
+example, this endpoint lets an operator join upstream logs and spans with
+OpenShell decisions.
+
+```yaml showLineNumbers={false}
+network_policies:
+  reports:
+    endpoints:
+      - host: reports.example.com
+        port: 443
+        protocol: rest
+        enforcement: enforce
+        access: read-only
+        forward_request_id: true
+        forward_trace_context: true
+```
+
+OpenShell strips workload-supplied request IDs on inspected requests.
+With trace forwarding enabled, OpenShell links a valid workload trace to its
+own request span. Upstream spans can use that request span as their parent.
+If the supervisor has no valid span context, it omits both trace headers.
+With trace forwarding disabled, OpenShell leaves trace headers to the workload
+and middleware.
 
 #### Credential Fields
 

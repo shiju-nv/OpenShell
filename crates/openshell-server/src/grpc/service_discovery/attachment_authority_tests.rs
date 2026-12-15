@@ -7,70 +7,25 @@ use crate::grpc::service_advertisement::{
 };
 use crate::supervisor_owner::{OWNER_TTL, OwnerGuard, SupervisorOwnerIndex};
 use openshell_core::proto::SupervisorServiceAdvertisement;
-use openshell_core::proto::compute::v1::{
-    ResolveSupervisorAppEndpointRequest, ResolveSupervisorAppEndpointResponse,
-    SupervisorAppEndpoint, compute_driver_app_endpoints_server::ComputeDriverAppEndpoints,
-};
 use openshell_supervisor_control::proto::{HostHello, PoolMember};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-
-#[derive(Default)]
-struct EndpointProbe {
-    unavailable: AtomicBool,
-    absent: AtomicBool,
-    calls: AtomicUsize,
-}
-
-#[tonic::async_trait]
-impl ComputeDriverAppEndpoints for EndpointProbe {
-    async fn resolve_supervisor_app_endpoint(
-        &self,
-        request: Request<ResolveSupervisorAppEndpointRequest>,
-    ) -> Result<Response<ResolveSupervisorAppEndpointResponse>, Status> {
-        self.calls.fetch_add(1, Ordering::SeqCst);
-        if self.unavailable.load(Ordering::SeqCst) {
-            return Err(Status::unavailable("injected registration outage"));
-        }
-        let request = request.into_inner();
-        Ok(Response::new(ResolveSupervisorAppEndpointResponse {
-            member_id: request.member_id,
-            runtime_address: request.runtime_address,
-            endpoint: (!self.absent.load(Ordering::SeqCst)).then(|| SupervisorAppEndpoint {
-                host: "10.0.0.7".into(),
-                port: 9443,
-            }),
-        }))
-    }
-}
-
-async fn fixture() -> (
-    Arc<ServerState>,
-    OwnerGuard,
-    SupervisorServiceAdvertisement,
-    Arc<EndpointProbe>,
-) {
-    let (mut state, owner, report) = installed_fixture().await;
-    let probe = Arc::new(EndpointProbe::default());
-    let inner = Arc::get_mut(&mut state).unwrap();
-    inner.compute = inner
-        .compute
-        .clone()
-        .with_app_endpoint_resolver(Some(probe.clone()));
+async fn fixture() -> (Arc<ServerState>, OwnerGuard, SupervisorServiceAdvertisement) {
+    let (state, owner, report) = installed_fixture().await;
     state
         .store
         .delete("supervisor_pool_member", "supervisor-pool-member:host")
         .await
         .unwrap();
-    (state, owner, report, probe)
+    (state, owner, report)
 }
 
 fn hello() -> HostHello {
     HostHello {
         instance_id: "host-process".into(),
+        app_listener_port: 9443,
         connection_epoch: 1,
         member: Some(PoolMember {
             member_id: "host".into(),
-            runtime_address: "10.0.9.9:5500".into(),
+            runtime_address: "10.0.0.7:5500".into(),
         }),
         ..Default::default()
     }
@@ -87,53 +42,69 @@ async fn register_host(state: &ServerState) {
 }
 
 #[tokio::test]
-async fn first_publication_requires_successful_host_registration() {
-    let (state, owner, report, probe) = fixture().await;
-    probe.unavailable.store(true, Ordering::SeqCst);
-    assert_eq!(
-        crate::supervisor_pool::app_registration::register(&state, &hello())
-            .await
-            .unwrap_err()
-            .code(),
-        tonic::Code::Unavailable
-    );
+async fn host_registration_uses_advertised_ip_and_configured_listener_port() {
+    let (state, owner, report) = fixture().await;
     assert_eq!(
         accept(&state, &owner, &report).await.unwrap_err().code(),
         tonic::Code::FailedPrecondition
     );
-    assert!(snapshot(&state, "default").await.unwrap().routes.is_empty());
-    assert_eq!(probe.calls.load(Ordering::SeqCst), 1);
-    probe.unavailable.store(false, Ordering::SeqCst);
+    let endpoint = crate::supervisor_pool::app_registration::register(&state, &hello())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(endpoint.host, "10.0.0.7");
+    assert_eq!(endpoint.port, 9443);
     register_host(&state).await;
     accept(&state, &owner, &report).await.unwrap();
     assert_eq!(snapshot(&state, "default").await.unwrap().routes.len(), 1);
-    assert_eq!(probe.calls.load(Ordering::SeqCst), 2);
 }
 
 #[tokio::test]
-async fn missing_listener_remains_retryable_and_does_not_publish() {
-    let (state, owner, report, probe) = fixture().await;
-    probe.absent.store(true, Ordering::SeqCst);
-    assert_eq!(
-        crate::supervisor_pool::app_registration::register(&state, &hello())
+async fn host_registration_requires_a_usable_runtime_address() {
+    let (state, _, _) = fixture().await;
+    for address in [
+        "not-an-address",
+        "0.0.0.0:5500",
+        "[::]:5500",
+        "224.0.0.1:5500",
+        "[ff02::1]:5500",
+        "127.0.0.1:5500",
+        "127.42.0.1:5500",
+        "[::1]:5500",
+        "169.254.169.254:5500",
+        "[fe80::1]:5500",
+        "[febf::1]:5500",
+        "[::ffff:127.0.0.1]:5500",
+        "[::ffff:169.254.1.1]:5500",
+        "10.0.0.7:0",
+    ] {
+        let mut greeting = hello();
+        greeting.member.as_mut().unwrap().runtime_address = address.into();
+        assert_eq!(
+            crate::supervisor_pool::app_registration::register(&state, &greeting)
+                .await
+                .unwrap_err()
+                .code(),
+            tonic::Code::FailedPrecondition,
+            "{address}"
+        );
+    }
+    for (address, ip) in [("[fd00::7]:5500", "fd00::7"), ("10.0.0.8:5500", "10.0.0.8")] {
+        let mut greeting = hello();
+        greeting.member.as_mut().unwrap().runtime_address = address.into();
+        let endpoint = crate::supervisor_pool::app_registration::register(&state, &greeting)
             .await
-            .unwrap_err()
-            .code(),
-        tonic::Code::FailedPrecondition
-    );
-    assert!(snapshot(&state, "default").await.unwrap().routes.is_empty());
-    probe.absent.store(false, Ordering::SeqCst);
-    register_host(&state).await;
-    accept(&state, &owner, &report).await.unwrap();
-    assert_eq!(snapshot(&state, "default").await.unwrap().routes.len(), 1);
-    assert_eq!(probe.calls.load(Ordering::SeqCst), 2);
+            .unwrap()
+            .unwrap();
+        assert_eq!(endpoint.host, ip);
+        assert_eq!(endpoint.port, 9443);
+    }
 }
 
 #[tokio::test]
-async fn registered_host_publishes_and_changes_routes_during_a_driver_outage() {
-    let (state, owner, mut report, probe) = fixture().await;
+async fn registered_host_publishes_and_changes_routes_without_a_driver_extension() {
+    let (state, owner, mut report) = fixture().await;
     register_host(&state).await;
-    probe.unavailable.store(true, Ordering::SeqCst);
     accept(&state, &owner, &report).await.unwrap();
     let initial = index::Index::default()
         .refresh(&state, "default")
@@ -172,15 +143,13 @@ async fn registered_host_publishes_and_changes_routes_during_a_driver_outage() {
         initial.routes[0].installation_version,
         rebuilt.routes[0].installation_version
     );
-    assert_eq!(probe.calls.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test]
-async fn same_host_process_reconnect_reuses_registration_but_replacement_revalidates() {
-    let (state, owner, report, probe) = fixture().await;
+async fn same_host_process_reconnect_preserves_address_and_replacement_registers_again() {
+    let (state, owner, report) = fixture().await;
     register_host(&state).await;
     accept(&state, &owner, &report).await.unwrap();
-    probe.unavailable.store(true, Ordering::SeqCst);
     let mut greeting = hello();
     greeting.connection_epoch = 2;
     crate::supervisor_pool::app_registration::register(&state, &greeting)
@@ -210,7 +179,6 @@ async fn same_host_process_reconnect_reuses_registration_but_replacement_revalid
             .len(),
         1
     );
-    assert_eq!(probe.calls.load(Ordering::SeqCst), 1);
     greeting.member.as_mut().unwrap().runtime_address = "10.0.9.10:5500".into();
     assert_eq!(
         crate::supervisor_pool::app_registration::register(&state, &greeting)
@@ -219,21 +187,23 @@ async fn same_host_process_reconnect_reuses_registration_but_replacement_revalid
             .code(),
         tonic::Code::FailedPrecondition
     );
-    greeting.member.as_mut().unwrap().runtime_address = "10.0.9.9:5500".into();
     greeting.instance_id = "replacement-process".into();
-    assert_eq!(
-        crate::supervisor_pool::app_registration::register(&state, &greeting)
-            .await
-            .unwrap_err()
-            .code(),
-        tonic::Code::Unavailable
-    );
-    assert_eq!(probe.calls.load(Ordering::SeqCst), 2);
+    let replacement = crate::supervisor_pool::app_registration::register(&state, &greeting)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(replacement.host, "10.0.9.10");
+    // Deriving a replacement endpoint does not overwrite the old process's record.
+    let original = crate::supervisor_pool::app_registration::cached(&state, &hello())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(original.host, "10.0.0.7");
 }
 
 #[tokio::test]
 async fn shared_reports_require_a_registered_assignment() {
-    let (state, owner, report, probe) = fixture().await;
+    let (state, owner, report) = fixture().await;
     assert_eq!(
         accept(&state, &owner, &report).await.unwrap_err().code(),
         tonic::Code::FailedPrecondition
@@ -265,7 +235,6 @@ async fn shared_reports_require_a_registered_assignment() {
         accept(&state, &owner, &report).await.unwrap_err().code(),
         tonic::Code::FailedPrecondition
     );
-    assert_eq!(probe.calls.load(Ordering::SeqCst), 1);
     register_host(&state).await;
     accept(&state, &owner, &report).await.unwrap();
     let row = state
@@ -300,7 +269,7 @@ async fn shared_reports_require_a_registered_assignment() {
 
 #[tokio::test]
 async fn a_disabled_app_listener_does_not_register_host_endpoints() {
-    let (mut state, _, _, probe) = fixture().await;
+    let (mut state, _, _) = fixture().await;
     Arc::get_mut(&mut state)
         .unwrap()
         .config
@@ -312,12 +281,11 @@ async fn a_disabled_app_listener_does_not_register_host_endpoints() {
             .unwrap()
             .is_none()
     );
-    assert_eq!(probe.calls.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]
 async fn removing_an_assignment_withdraws_its_registered_route() {
-    let (state, owner, report, _) = fixture().await;
+    let (state, owner, report) = fixture().await;
     register_host(&state).await;
     accept(&state, &owner, &report).await.unwrap();
     assert_eq!(

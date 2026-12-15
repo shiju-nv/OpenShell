@@ -8,6 +8,7 @@ set -euo pipefail
 GATOR_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 SCRIPT_DIR="$GATOR_DIR/bin"
 WRAPPER="$SCRIPT_DIR/gh"
+export OPENSHELL_AGENT_OPTION_REPO=ai-openshell/openshell
 
 assert_status() {
     local expected="$1"

@@ -98,6 +98,10 @@ images must match the local manifest's agent ID and payload version and support
 the runtime task contract; legacy baked-task images fail startup. See
 `.agents/agents/gator/README.md` for examples and option compatibility.
 
+Each Gator works in one repository, set with `--option repo=OWNER/NAME`. Only
+the default, `ai-openshell/openshell`, is accepted until provider profiles are
+generated per repository (#6553).
+
 ### Step 5: Verify Gateway Is Registered And Alive
 
 Use the target gateway from the operator request or current session context. Do not assume a gateway name. If the operator did not specify one, list registered gateways and ask before launching when the correct target is ambiguous.

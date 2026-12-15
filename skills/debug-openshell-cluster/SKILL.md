@@ -51,6 +51,17 @@ Use `openshell --help` and nested `--help` output as the authority for the insta
 
 ## Workflow
 
+For gateway rollout skew, compare per-pod supervisor session and host counts.
+Idle sessions rebalance gradually after scale-out. Gateway Deployments default
+to one surge pod, zero unavailable pods, and ten seconds of stable readiness;
+check `workload.rollout` overrides and spare scheduling/database capacity.
+Shutdown transfers control ownership, then drains existing relays for up to
+`gatewayConfig."openshell.gateway.supervisor_sessions".drain_timeout_secs`
+(default 30). The chart's default pod termination grace is 60 seconds. Streams
+still open at the deadline must reconnect. StatefulSet updates do not surge.
+The chart omits the supervisor-session table unless values explicitly override
+it; supported gateway binaries supply the rebalancing and drain defaults.
+
 Run diagnostics in order and stop once the root cause is clear.
 
 ### Step 1: Check CLI Reachability
@@ -1961,9 +1972,10 @@ change and reconnect and retried until acknowledged. `service installation
 acceptance timed out; supervisor will retry` does not expire an earlier accepted
 attachment. Unacknowledged reports retry with exponential backoff from two to
 30 seconds; a changed installation is sent immediately and resets the backoff.
-Endpoint resolution still comes from the trusted compute driver;
-new acceptance checks live member authority, current session and declarations.
-No application backend address is accepted from the supervisor.
+The authenticated shared host registers its runtime IP; the gateway supplies the
+configured application-listener port. New acceptance checks live member authority,
+current session and declarations. Workload compute drivers do not resolve shared
+supervisor application endpoints.
 
 `Configuration gateway connection failed; retrying` retains the configuration
 receiver while reconnecting, with ten-second attempts and backoff capped at four
@@ -1994,18 +2006,30 @@ records referenced by its installations. An edit to one service does not
 withdraw unrelated services. For shared pools, check assignment generation,
 owner epoch and the acknowledged ready report against the returned Pod IP/app
 port. A missing member/session heartbeat alone does not withdraw the location.
-Shared hosts register their app endpoint against the supervisor Pod and Service
-through `ResolveSupervisorAppEndpoint(member_id, runtime_address)` when a new
-process attaches. Reconnects of that process reuse its persisted
-registration. Installation reports then validate against gateway assignment and
-attachment records without looking up individual Kubernetes Sandbox resources.
-The gateway selects the assignment through a durable lookup by immutable sandbox
-ID and runtime generation; the supervisor report supplies no assignment handle.
-For a host missing application discovery, check the Pod's app port, listener environment,
-runtime address and configured Service selector. Kubernetes API availability is
-required to register a new process's listener, not to attach the host or accept
-sandbox assignments. The gateway retries listener registration in the background;
-the endpoint becomes publishable after verification.
+In the shared topology, hosts register supervisor application endpoints through
+their authenticated assignment stream. The gateway combines the IP in
+`PoolMember.runtime_address` with its configured application-listener port. Both listeners must be reachable
+on that IP. The host hello must confirm the configured bound app port. During
+a port change, old or unconfirmed supervisors keep managing sandboxes but do
+not register new application routes; check the supervisor rollout and
+`OPENSHELL_APP_LISTEN_ADDRESS`. Loopback and link-local addresses, including
+IPv4-mapped IPv6 forms, cannot be application backends; advertise a reachable
+private or public supervisor IP. There is no endpoint-resolution RPC to the workload compute driver
+and no Kubernetes Pod/Service lookup for listener registration. Supervisor
+credentials authorize the address claim; keep them outside workloads and restrict
+ingress connectivity to the intended supervisor network.
+Reconnects of the same process reuse its persisted registration and reject a
+changed runtime address. Replacement processes register again. Installation
+reports validate against gateway assignment and attachment records. New admission
+requires the member process's persisted bound-port confirmation. Reconnects reuse
+that confirmation for the same process and configured port; connection timestamps
+need not match. Existing acknowledged routes survive control-stream interruptions.
+After a port-changing supervisor rollout, verify that discovery publishes the new
+port once the replacement registers and reports ready.
+The gateway selects the assignment through a durable lookup by immutable sandbox ID and runtime
+generation; the supervisor report supplies no assignment handle. For missing
+application discovery, check the advertised runtime IP, configured listener port,
+listener TLS configuration, NetworkPolicy, and current assignment/attachment.
 A confirmed takeover fences previous-owner boundary connections; sockets are not
 migrated. Verify unchanged workload identity and successful reconnection.
 

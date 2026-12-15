@@ -1688,6 +1688,7 @@ impl EtwEventProcessor {
             product_version: env!("CARGO_PKG_VERSION").to_string(),
             proxy_ip: std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
             proxy_port: 0,
+            container_tags: openshell_ocsf::SandboxTags::default(),
         }
     }
 }

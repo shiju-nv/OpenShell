@@ -831,7 +831,9 @@ async fn proxy_to_endpoint(
             err
         })?;
         let upgrade_state = state.clone();
+        let connection = state.gateway_connections.track();
         tokio::spawn(async move {
+            let _connection = connection;
             match (downstream_upgrade.await, upstream_upgrade.await) {
                 (Ok(downstream), Ok(upstream)) => {
                     let mut downstream = TokioIo::new(downstream);

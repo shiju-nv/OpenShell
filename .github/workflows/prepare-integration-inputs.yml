@@ -21,6 +21,11 @@ on:
         required: false
         type: string
         default: ""
+      kubernetes-driver:
+        description: Include the standalone Kubernetes compute driver (the openshell-driver-kubernetes artifact) for the installers that run it as an external driver
+        required: false
+        type: boolean
+        default: false
     outputs:
       source_sha:
         description: Source revision of the candidate artifacts
@@ -75,6 +80,15 @@ jobs:
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
           name: openshell-gateway-x86_64-unknown-linux-gnu
+          path: artifacts/binaries/x86_64-unknown-linux-gnu
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs['artifact-run-id'] || github.run_id }}
+
+      - name: Download Kubernetes driver artifact
+        if: inputs['kubernetes-driver']
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: openshell-driver-kubernetes-x86_64-unknown-linux-gnu
           path: artifacts/binaries/x86_64-unknown-linux-gnu
           github-token: ${{ github.token }}
           run-id: ${{ inputs['artifact-run-id'] || github.run_id }}

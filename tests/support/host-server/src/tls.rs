@@ -14,7 +14,8 @@
 //!   publishes the paths of its PEM certificate and key in
 //!   `OPENSHELL_TEST_ADDITIONAL_CA_CERT` and `OPENSHELL_TEST_ADDITIONAL_CA_KEY`.
 //!   tmachine environments do that
-//!   (`tests/tmachine/ansible/playbooks/additional-ca.yaml`).
+//!   (`tests/tmachine/ansible/playbooks/additional-ca.yaml`) and the
+//!   `k3s-additional-ca` installer.
 
 use std::path::Path;
 use std::sync::Arc;

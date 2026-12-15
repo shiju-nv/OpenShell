@@ -85,16 +85,12 @@ pub const COMPUTE_RUNTIME_IDENTITY_ANNOTATION: &str =
 /// can never turn a later start into a resume.
 const RESUME_INTENT_ANNOTATION: &str = "internal.openshell.ai/resume-intent";
 
-#[cfg(test)]
-use openshell_core::proto::compute::v1::compute_driver_app_endpoints_server::ComputeDriverAppEndpoints as _;
 #[cfg(any(unix, windows))]
 use tower::service_fn;
 use tracing::{Instrument as _, debug, info, warn};
 
 pub type DriverWatchStream =
     Pin<Box<dyn Stream<Item = Result<WatchSandboxesEvent, Status>> + Send>>;
-/// Optional application endpoint resolver, independent of the baseline driver.
-pub type SharedComputeDriverAppEndpoints = Arc<dyn openshell_core::proto::compute::v1::compute_driver_app_endpoints_server::ComputeDriverAppEndpoints + Send + Sync>;
 
 pub type SharedComputeDriver =
     Arc<dyn ComputeDriver<WatchSandboxesStream = DriverWatchStream> + Send + Sync>;
@@ -362,6 +358,8 @@ pub struct SandboxDeletePreconditions {
 pub struct DeleteSandboxResult {
     pub sandbox_id: String,
     pub outcome: openshell_core::proto::DeletionOutcome,
+    /// Labels of the deleted sandbox, when this request found it stored.
+    pub labels: HashMap<String, String>,
 }
 
 #[cfg(test)]
@@ -1095,7 +1093,6 @@ impl AcquiredRemoteDriverEndpoint {
 #[derive(Debug, Clone)]
 struct RemoteComputeDriver {
     client: RemoteComputeDriverClient,
-    app_endpoints_client: openshell_core::proto::compute::v1::compute_driver_app_endpoints_client::ComputeDriverAppEndpointsClient<tonic::service::interceptor::InterceptedService<Channel, TraceContextInterceptor>>,
     configuration_updates_client: openshell_core::proto::compute::v1::compute_driver_configuration_updates_client::ComputeDriverConfigurationUpdatesClient<tonic::service::interceptor::InterceptedService<Channel, TraceContextInterceptor>>,
     admission_acknowledgement: Arc<StdMutex<Option<String>>>,
 }
@@ -1108,7 +1105,6 @@ impl RemoteComputeDriver {
     fn new(channel: Channel) -> Self {
         Self {
             client: ComputeDriverClient::with_interceptor(channel.clone(), TraceContextInterceptor),
-            app_endpoints_client: openshell_core::proto::compute::v1::compute_driver_app_endpoints_client::ComputeDriverAppEndpointsClient::with_interceptor(channel.clone(), TraceContextInterceptor),
             configuration_updates_client: openshell_core::proto::compute::v1::compute_driver_configuration_updates_client::ComputeDriverConfigurationUpdatesClient::with_interceptor(channel, TraceContextInterceptor),
             admission_acknowledgement: Arc::new(StdMutex::new(None)),
         }
@@ -1317,17 +1313,6 @@ impl ComputeDriver for RemoteComputeDriver {
     }
 }
 
-#[tonic::async_trait]
-impl openshell_core::proto::compute::v1::compute_driver_app_endpoints_server::ComputeDriverAppEndpoints for RemoteComputeDriver {
-    async fn resolve_supervisor_app_endpoint(
-        &self,
-        request: Request<openshell_core::proto::compute::v1::ResolveSupervisorAppEndpointRequest>,
-    ) -> Result<tonic::Response<openshell_core::proto::compute::v1::ResolveSupervisorAppEndpointResponse>, Status> {
-        self.app_endpoints_client.clone().resolve_supervisor_app_endpoint(request).await
-    }
-
-}
-
 type LifecycleChanged = Box<dyn Fn(&str) + Send + Sync>;
 
 #[derive(Clone)]
@@ -1337,7 +1322,6 @@ pub struct ComputeRuntime {
     admission_acknowledgement: String,
     driver: TracedDriver,
     image_update_driver: Option<SharedComputeDriverConfigurationUpdates>,
-    app_endpoint_resolver: Option<SharedComputeDriverAppEndpoints>,
     driver_info: ComputeDriverInfoSnapshot,
     telemetry_compute_driver: TelemetryComputeDriver,
     driver_process: Option<Arc<ManagedDriverProcess>>,
@@ -1468,7 +1452,6 @@ impl ComputeRuntime {
             isolation_backend: None,
             driver: TracedDriver::new(driver, driver_name),
             image_update_driver: None,
-            app_endpoint_resolver: None,
             admission: openshell_core::resource_admission::DriverAdmissionConfig::default(),
             admission_acknowledgement: capabilities.resource_admission_policy,
             driver_info,
@@ -1671,19 +1654,7 @@ impl ComputeRuntime {
             supervisor_sessions,
         )
         .await
-        .map(|runtime| {
-            runtime
-                .with_image_update_driver(Some(driver.clone()))
-                .with_app_endpoint_resolver(Some(driver))
-        })
-    }
-
-    pub(crate) fn with_app_endpoint_resolver(
-        mut self,
-        resolver: Option<SharedComputeDriverAppEndpoints>,
-    ) -> Self {
-        self.app_endpoint_resolver = resolver;
-        self
+        .map(|runtime| runtime.with_image_update_driver(Some(driver)))
     }
 
     pub(crate) fn with_image_update_driver(
@@ -3919,6 +3890,7 @@ impl ComputeRuntime {
                 return Ok(DeleteSandboxResult {
                     sandbox_id: String::new(),
                     outcome: openshell_core::proto::DeletionOutcome::AlreadyAbsent,
+                    labels: HashMap::new(),
                 });
             }
             return Err(Status::not_found("sandbox not found"));
@@ -4009,8 +3981,14 @@ impl ComputeRuntime {
             return Ok(DeleteSandboxResult {
                 sandbox_id: target.sandbox_id,
                 outcome: openshell_core::proto::DeletionOutcome::Completed,
+                labels: HashMap::new(),
             });
         };
+        let labels = current
+            .metadata
+            .as_ref()
+            .map(|metadata| metadata.labels.clone())
+            .unwrap_or_default();
         if current.object_name() != target.sandbox_name {
             return Err(Status::aborted(
                 "sandbox name changed while the delete request was waiting; retry explicitly",
@@ -4045,6 +4023,7 @@ impl ComputeRuntime {
                 return Ok(DeleteSandboxResult {
                     sandbox_id: target.sandbox_id,
                     outcome: openshell_core::proto::DeletionOutcome::Accepted,
+                    labels,
                 });
             }
             BeginDelete::Started(transition) => *transition,
@@ -4101,6 +4080,7 @@ impl ComputeRuntime {
                     } else {
                         openshell_core::proto::DeletionOutcome::Accepted
                     },
+                    labels,
                 })
             }
             Err(err) => {
@@ -6178,7 +6158,8 @@ impl ComputeRuntime {
         // state. When the driver re-read fails or reports nothing and the fresh
         // record's phase is outside those three (Provisioning, Error, Deleting,
         // Unknown), the original event snapshot proceeds to
-        // `apply_sandbox_update_locked` exactly as on a first attempt.
+        // `apply_sandbox_update_locked` exactly as on a first attempt, unless
+        // `snapshot_needs_live_check` still holds for it.
         for attempt in 1..=WATCH_UPDATE_CAS_RETRY_LIMIT {
             match self.apply_sandbox_update_once(&incoming, attempt > 1).await {
                 Ok(()) => return Ok(()),
@@ -6244,35 +6225,20 @@ impl ComputeRuntime {
                 SandboxPhase::try_from(sandbox.phase()).unwrap_or(SandboxPhase::Unknown)
             });
 
-        let ready_container_exit = existing_phase == SandboxPhase::Ready
-            && (driver_snapshot_confirms_stopped(incoming)
-                || driver_snapshot_reports_runtime_restart(incoming));
-        let stopped_bootstrap =
-            existing_phase == SandboxPhase::Stopped && driver_snapshot_confirms_starting(incoming);
-        if !revalidate
-            && existing_phase != SandboxPhase::Starting
-            && !ready_container_exit
-            && !stopped_bootstrap
-        {
+        if !revalidate && !snapshot_needs_live_check(existing_phase, incoming) {
             // Boxed so this update's future stays small for its callers.
             return Box::pin(self.apply_sandbox_update_locked(incoming, existing)).await;
         }
 
-        // Any snapshot can already be queued when StartSandbox moves the
-        // durable phase to Starting. In particular, an old-generation Ready
-        // event followed by its terminal event can otherwise promote and then
-        // stop the new generation before the replacement supervisor connects.
-        // The replacement may already be Ready when the old exit arrives, so
-        // terminal container snapshots need the same check after readiness.
-        // A bootstrap event queued before Stop reached Stopped must also be
-        // revalidated so it cannot undo the completed stop.
-        // Release this sandbox's local mutation lock, wait for that lifecycle
-        // operation, and then reread both the driver and store before applying
-        // an authoritative observation. A first-attempt ambiguous snapshot
-        // waits on the per-sandbox gate as before. A retry only tries the gate
-        // without blocking: the sequential watch loop must never stall behind a
-        // lifecycle operation that holds the gate across a slow driver RPC, so
-        // a busy gate defers the stale retry to reconciliation instead.
+        // The snapshot may describe a previous runtime generation
+        // (`snapshot_needs_live_check`). Release this sandbox's local mutation
+        // lock, wait for that lifecycle operation, and then reread both the
+        // driver and store before applying an authoritative observation. A
+        // first-attempt ambiguous snapshot waits on the per-sandbox gate as
+        // before. A retry only tries the gate without blocking: the sequential
+        // watch loop must never stall behind a lifecycle operation that holds
+        // the gate across a slow driver RPC, so a busy gate defers the stale
+        // retry to reconciliation instead.
         let existing_name = existing_sandbox.as_ref().map_or_else(
             || incoming.name.clone(),
             |sandbox| sandbox.object_name().to_string(),
@@ -6308,7 +6274,9 @@ impl ComputeRuntime {
 
         // Only an authoritative live read replaces the event snapshot; every
         // other outcome keeps it, so a retry re-enters with the original
-        // snapshot and revalidates it against the fresh record.
+        // snapshot and revalidates it against the fresh record. A snapshot
+        // that could not be verified is never applied over Starting, Ready or
+        // Stopped, nor where it still needs a live check.
         let replacement;
         let incoming = match observed {
             Ok(Some(live)) if live.id == incoming.id && live.status.is_some() => {
@@ -6316,10 +6284,8 @@ impl ComputeRuntime {
                 &replacement
             }
             Ok(Some(_) | None) | Err(_)
-                if matches!(
-                    current_phase,
-                    SandboxPhase::Starting | SandboxPhase::Ready | SandboxPhase::Stopped
-                ) =>
+                if snapshot_needs_live_check(current_phase, incoming)
+                    || matches!(current_phase, SandboxPhase::Ready | SandboxPhase::Stopped) =>
             {
                 warn!(
                     sandbox_id = %incoming.id,
@@ -7704,44 +7670,6 @@ impl ComputeRuntime {
         self.spawn_driver_sandbox_cleanup(&sandbox_id, &sandbox_name);
         self.apply_deleted_if_version_locked(&sandbox, expected_resource_version)
             .await
-    }
-
-    /// Resolve app endpoints independently of ordinary sandbox observation.
-    pub(crate) async fn supervisor_app_endpoint(
-        &self,
-        member_id: &str,
-        runtime_address: &str,
-    ) -> Result<Option<openshell_core::proto::compute::v1::SupervisorAppEndpoint>, Status> {
-        let Some(resolver) = self.app_endpoint_resolver.clone() else {
-            return Ok(None);
-        };
-        let request = openshell_core::proto::compute::v1::ResolveSupervisorAppEndpointRequest {
-            member_id: member_id.to_string(),
-            runtime_address: runtime_address.to_string(),
-        };
-        let response = match self
-            .driver
-            .call(
-                openshell_otel::rpc::RESOLVE_SUPERVISOR_APP_ENDPOINT,
-                None,
-                |_driver| async move {
-                    resolver
-                        .resolve_supervisor_app_endpoint(Request::new(request))
-                        .await
-                },
-            )
-            .await
-        {
-            Ok(response) => response.into_inner(),
-            Err(status) if status.code() == Code::Unimplemented => return Ok(None),
-            Err(status) => return Err(status),
-        };
-        if response.member_id != member_id || response.runtime_address != runtime_address {
-            return Err(Status::failed_precondition(
-                "driver returned a different supervisor host",
-            ));
-        }
-        Ok(response.endpoint)
     }
 
     async fn get_driver_sandbox(
@@ -9184,6 +9112,56 @@ pub fn apply_configuration_readiness(sandbox: &mut Sandbox) {
     provisioning_deadline::reconcile_readiness(sandbox, openshell_core::time::now_ms());
 }
 
+/// Whether `incoming` may describe a previous runtime generation, and must be
+/// checked against the live driver before it is applied over a sandbox in
+/// `phase`. A snapshot that cannot be checked is dropped, so an out-of-band
+/// stop of a Ready or Provisioning sandbox is applied only once the live
+/// driver confirms it.
+fn snapshot_needs_live_check(phase: SandboxPhase, incoming: &DriverSandbox) -> bool {
+    match phase {
+        // Any snapshot can already be queued when StartSandbox moves the
+        // durable phase to Starting. An old-generation Ready event followed by
+        // its terminal event could promote and then stop the new generation.
+        SandboxPhase::Starting => true,
+        // The replacement may already be Ready when the old generation's exit
+        // or stop arrives (#6551).
+        SandboxPhase::Ready => {
+            driver_snapshot_confirms_stopped(incoming)
+                || driver_snapshot_reports_runtime_restart(incoming)
+                || driver_snapshot_reports_suspended(incoming)
+        }
+        // The stop that preceded a restart can arrive while the replacement
+        // awaits configuration admission (#6551).
+        SandboxPhase::Provisioning => driver_snapshot_reports_suspended(incoming),
+        // A bootstrap event queued before Stop completed must not undo it.
+        SandboxPhase::Stopped => driver_snapshot_confirms_starting(incoming),
+        _ => false,
+    }
+}
+
+/// Whether the driver reports the runtime suspended, which the gateway reads as
+/// `Stopped`, such as a Kubernetes stop's `Ready=False` with `Suspended=True`.
+fn driver_snapshot_reports_suspended(incoming: &DriverSandbox) -> bool {
+    incoming
+        .status
+        .as_ref()
+        .is_some_and(|status| !status.deleting && driver_status_is_suspended(status))
+}
+
+/// `Ready=True` wins over `Suspended=True`: Agent Sandbox v1beta1 sets
+/// `Suspended=True (PodTerminated)` on stop and does not clear it on resume, so
+/// a resumed CR carries both (issue #2932). A genuine stop leaves `Ready`
+/// unset or False.
+fn driver_status_is_suspended(status: &DriverSandboxStatus) -> bool {
+    let condition_true = |kind: &str| {
+        status.conditions.iter().any(|condition| {
+            condition.r#type.eq_ignore_ascii_case(kind)
+                && condition.status.eq_ignore_ascii_case("true")
+        })
+    };
+    !condition_true("Ready") && condition_true("Suspended")
+}
+
 fn driver_snapshot_confirms_stopped(incoming: &DriverSandbox) -> bool {
     incoming.status.as_ref().is_some_and(|status| {
         status.conditions.iter().any(|condition| {
@@ -9380,24 +9358,9 @@ fn derive_phase(status: Option<&DriverSandboxStatus>) -> SandboxPhase {
             return SandboxPhase::Deleting;
         }
 
-        // `Ready=True` means the sandbox is usable through this gateway and must
-        // win over a `Suspended=True` condition. Agent Sandbox v1beta1 sets
-        // `Suspended=True (PodTerminated)` on stop and does not clear it on resume,
-        // so a resumed CR carries both `Ready=True` and a stale `Suspended=True`.
-        // Treating any `Suspended=True` as Stopped would pin the resumed sandbox at
-        // Starting forever (issue #2932). A genuine stop leaves `Ready` unset or
-        // False, so `Suspended` still resolves to Stopped in that case.
-        let ready = status.conditions.iter().any(|condition| {
-            condition.r#type.eq_ignore_ascii_case("Ready")
-                && condition.status.eq_ignore_ascii_case("true")
-        });
-
-        if !ready
-            && status.conditions.iter().any(|condition| {
-                condition.r#type.eq_ignore_ascii_case("Suspended")
-                    && condition.status.eq_ignore_ascii_case("true")
-            })
-        {
+        // Treating any `Suspended=True` as Stopped would pin a resumed sandbox
+        // at Starting forever (`driver_status_is_suspended`).
+        if driver_status_is_suspended(status) {
             return SandboxPhase::Stopped;
         }
 
@@ -9647,7 +9610,6 @@ fn is_terminal_failure_reason(reason: &str) -> bool {
 #[cfg(any(test, feature = "test-support"))]
 #[derive(Debug)]
 pub struct NoopTestDriver {
-    app_endpoint: Option<openshell_core::proto::compute::v1::SupervisorAppEndpoint>,
     workspace_delete_failures: std::sync::atomic::AtomicUsize,
     sandbox_authentication: Option<Result<(String, String), (Code, String)>>,
 }
@@ -9655,19 +9617,8 @@ pub struct NoopTestDriver {
 #[cfg(any(test, feature = "test-support"))]
 impl NoopTestDriver {
     #[cfg(test)]
-    pub fn with_app_endpoint(
-        endpoint: openshell_core::proto::compute::v1::SupervisorAppEndpoint,
-    ) -> Self {
-        Self {
-            app_endpoint: Some(endpoint),
-            ..Self::default()
-        }
-    }
-
-    #[cfg(test)]
     pub fn failing_workspace_deletes(count: usize) -> Self {
         Self {
-            app_endpoint: None,
             workspace_delete_failures: std::sync::atomic::AtomicUsize::new(count),
             sandbox_authentication: None,
         }
@@ -9676,7 +9627,6 @@ impl NoopTestDriver {
     #[cfg(test)]
     pub fn authenticating_sandbox(sandbox_id: impl Into<String>) -> Self {
         Self {
-            app_endpoint: None,
             workspace_delete_failures: std::sync::atomic::AtomicUsize::new(0),
             sandbox_authentication: Some(Ok((sandbox_id.into(), "test-runtime".to_string()))),
         }
@@ -9688,7 +9638,6 @@ impl NoopTestDriver {
         runtime_identity: impl Into<String>,
     ) -> Self {
         Self {
-            app_endpoint: None,
             workspace_delete_failures: std::sync::atomic::AtomicUsize::new(0),
             sandbox_authentication: Some(Ok((sandbox_id.into(), runtime_identity.into()))),
         }
@@ -9697,7 +9646,6 @@ impl NoopTestDriver {
     #[cfg(test)]
     pub fn failing_sandbox_authentication(code: Code, message: impl Into<String>) -> Self {
         Self {
-            app_endpoint: None,
             workspace_delete_failures: std::sync::atomic::AtomicUsize::new(0),
             sandbox_authentication: Some(Err((code, message.into()))),
         }
@@ -9708,7 +9656,6 @@ impl NoopTestDriver {
 impl Default for NoopTestDriver {
     fn default() -> Self {
         Self {
-            app_endpoint: None,
             workspace_delete_failures: std::sync::atomic::AtomicUsize::new(0),
             sandbox_authentication: None,
         }
@@ -9903,22 +9850,6 @@ impl ComputeDriver for NoopTestDriver {
 }
 
 #[cfg(any(test, feature = "test-support"))]
-#[tonic::async_trait]
-impl openshell_core::proto::compute::v1::compute_driver_app_endpoints_server::ComputeDriverAppEndpoints for NoopTestDriver {
-    async fn resolve_supervisor_app_endpoint(
-        &self,
-        request: Request<openshell_core::proto::compute::v1::ResolveSupervisorAppEndpointRequest>,
-    ) -> Result<tonic::Response<openshell_core::proto::compute::v1::ResolveSupervisorAppEndpointResponse>, Status> {
-        let request = request.into_inner();
-        Ok(tonic::Response::new(openshell_core::proto::compute::v1::ResolveSupervisorAppEndpointResponse {
-            member_id: request.member_id, runtime_address: request.runtime_address,
-            endpoint: self.app_endpoint.as_ref().map(|endpoint| openshell_core::proto::compute::v1::SupervisorAppEndpoint { host: endpoint.host.clone(), port: endpoint.port }),
-        }))
-    }
-
-}
-
-#[cfg(any(test, feature = "test-support"))]
 pub async fn new_test_runtime(store: Arc<Store>) -> ComputeRuntime {
     new_test_runtime_for_driver(store, "test").await
 }
@@ -9956,7 +9887,6 @@ pub fn new_test_runtime_with_driver(
         isolation_backend: None,
         driver: TracedDriver::new(driver, "test".to_string()),
         image_update_driver: None,
-        app_endpoint_resolver: None,
         admission: openshell_core::resource_admission::DriverAdmissionConfig {
             allow_driver_config: true,
             ..Default::default()
@@ -10201,6 +10131,7 @@ mod sandbox_update_conflict_hook {
 #[cfg(test)]
 mod tests {
     mod error_recovery;
+    mod stale_snapshots;
     mod suspend_resume;
 
     use super::*;
@@ -11050,9 +10981,6 @@ mod tests {
 
     #[derive(Debug, Default)]
     struct TestDriver {
-        endpoint_resolution: Option<
-            Result<openshell_core::proto::compute::v1::ResolveSupervisorAppEndpointResponse, Code>,
-        >,
         listed_sandboxes: Vec<DriverSandbox>,
         current_sandboxes: Vec<DriverSandbox>,
         workspace_rpcs_unimplemented: bool,
@@ -11243,20 +11171,6 @@ mod tests {
         }
     }
 
-    #[tonic::async_trait]
-    impl openshell_core::proto::compute::v1::compute_driver_app_endpoints_server::ComputeDriverAppEndpoints for TestDriver {
-        async fn resolve_supervisor_app_endpoint(
-            &self,
-            _request: Request<openshell_core::proto::compute::v1::ResolveSupervisorAppEndpointRequest>,
-        ) -> Result<tonic::Response<openshell_core::proto::compute::v1::ResolveSupervisorAppEndpointResponse>, Status> {
-            match self.endpoint_resolution.clone() {
-                Some(Ok(response)) => Ok(tonic::Response::new(response)),
-                Some(Err(code)) => Err(Status::new(code, "endpoint lookup failed")),
-                None => Err(Status::unimplemented("endpoint resolution unsupported")),
-            }
-        }
-    }
-
     #[tokio::test]
     async fn workspace_lifecycle_allows_legacy_driver_without_workspace_rpcs() {
         let runtime = test_runtime(Arc::new(TestDriver {
@@ -11267,75 +11181,6 @@ mod tests {
 
         runtime.ensure_workspace("legacy").await.unwrap();
         runtime.delete_workspace("legacy").await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn app_endpoint_resolution_is_independent_of_sandbox_observation() {
-        use openshell_core::proto::compute::v1::{
-            ResolveSupervisorAppEndpointResponse, SupervisorAppEndpoint,
-        };
-        let endpoint = SupervisorAppEndpoint {
-            host: "10.0.0.7".into(),
-            port: 9443,
-        };
-        let cases = [
-            (None, Ok(None)),
-            (Some(Err(Code::Unimplemented)), Ok(None)),
-            (Some(Err(Code::Unavailable)), Err(Code::Unavailable)),
-            (
-                Some(Ok(ResolveSupervisorAppEndpointResponse {
-                    member_id: "member".into(),
-                    runtime_address: "10.0.9.9:5500".into(),
-                    endpoint: None,
-                })),
-                Ok(None),
-            ),
-            (
-                Some(Ok(ResolveSupervisorAppEndpointResponse {
-                    member_id: "other-member".into(),
-                    runtime_address: "10.0.9.9:5500".into(),
-                    endpoint: Some(endpoint.clone()),
-                })),
-                Err(Code::FailedPrecondition),
-            ),
-            (
-                Some(Ok(ResolveSupervisorAppEndpointResponse {
-                    member_id: "member".into(),
-                    runtime_address: "10.0.9.9:5500".into(),
-                    endpoint: Some(endpoint.clone()),
-                })),
-                Ok(Some(endpoint)),
-            ),
-        ];
-        for (resolution, expected) in cases {
-            let driver = Arc::new(TestDriver {
-                endpoint_resolution: resolution,
-                current_sandboxes: vec![DriverSandbox {
-                    id: "sandbox".into(),
-                    name: "demo".into(),
-                    ..Default::default()
-                }],
-                ..Default::default()
-            });
-            let runtime = test_runtime(driver.clone())
-                .await
-                .with_app_endpoint_resolver(Some(driver));
-            assert_eq!(
-                runtime
-                    .supervisor_app_endpoint("member", "10.0.9.9:5500")
-                    .await
-                    .map_err(|s| s.code()),
-                expected
-            );
-            // An unsupported, failed, or invalid endpoint lookup must never fail
-            // ordinary sandbox observation.
-            let observed = runtime
-                .get_driver_sandbox("sandbox", "demo")
-                .await
-                .unwrap()
-                .unwrap();
-            assert_eq!(observed.id, "sandbox");
-        }
     }
 
     #[derive(Clone)]
@@ -11948,7 +11793,6 @@ mod tests {
             isolation_backend: None,
             driver: TracedDriver::new(driver, "test-driver".to_string()),
             image_update_driver: None,
-            app_endpoint_resolver: None,
             admission: openshell_core::resource_admission::DriverAdmissionConfig {
                 allow_driver_config: true,
                 ..Default::default()
@@ -14385,6 +14229,25 @@ mod tests {
             .unwrap();
         assert_eq!(identity.reason, "DriverResolved");
         assert_eq!(identity.message, "Resolved workload UID:GID is 1000:1001");
+    }
+
+    /// A Kubernetes stop: `Ready=False` with `Suspended=True (PodTerminated)`.
+    fn suspended_driver_sandbox(id: &str, name: &str) -> DriverSandbox {
+        let mut status = make_driver_status(make_driver_condition(
+            "SandboxSuspended",
+            "Sandbox is suspended",
+        ));
+        status.conditions.push(DriverCondition {
+            r#type: "Suspended".to_string(),
+            status: "True".to_string(),
+            reason: "PodTerminated".to_string(),
+            message: "Pod terminated".to_string(),
+            transition_time: None,
+        });
+        DriverSandbox {
+            status: Some(status),
+            ..ready_driver_sandbox(id, name)
+        }
     }
 
     fn ready_driver_sandbox(id: &str, name: &str) -> DriverSandbox {
@@ -21165,16 +21028,6 @@ mod tests {
                 }))
                 .await
                 .unwrap();
-            let error = remote
-                .resolve_supervisor_app_endpoint(Request::new(
-                    openshell_core::proto::compute::v1::ResolveSupervisorAppEndpointRequest {
-                        member_id: "member".into(),
-                        runtime_address: "10.0.9.9:5500".into(),
-                    },
-                ))
-                .await
-                .unwrap_err();
-            assert_eq!(error.code(), Code::Unimplemented);
             remote
                 .list_sandboxes(Request::new(ListSandboxesRequest {}))
                 .await
@@ -21222,7 +21075,7 @@ mod tests {
         let traceparents = driver.traceparents();
         assert_eq!(
             traceparents.len(),
-            13,
+            12,
             "the client interceptor should cover every RPC"
         );
         assert!(

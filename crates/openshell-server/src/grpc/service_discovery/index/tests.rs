@@ -545,21 +545,16 @@ async fn a_declaration_label_change_invalidates_its_previous_sandbox() {
 }
 
 #[tokio::test]
-async fn driver_endpoint_changes_do_not_replace_a_registered_process_address() {
+async fn compute_driver_changes_do_not_replace_a_registered_process_address() {
     let (mut state, owner, mut report) = installed_fixture().await;
     accept(&state, &owner, &report).await.unwrap();
     let first = snapshot(&state, "default").await.unwrap();
-    let driver = Arc::new(crate::compute::NoopTestDriver::with_app_endpoint(
-        openshell_core::proto::compute::v1::SupervisorAppEndpoint {
-            host: "10.0.0.99".into(),
-            port: 9443,
-        },
-    ));
     let inner = Arc::get_mut(&mut state).unwrap();
-    inner.compute = inner
-        .compute
-        .clone()
-        .with_app_endpoint_resolver(Some(driver));
+    inner.compute = crate::compute::new_test_runtime_with_driver(
+        inner.store.clone(),
+        "different-driver",
+        Arc::new(crate::compute::NoopTestDriver::default()),
+    );
     report.lease_sequence += 1;
     accept(&state, &owner, &report).await.unwrap();
     let next = snapshot(&state, "default").await.unwrap();
