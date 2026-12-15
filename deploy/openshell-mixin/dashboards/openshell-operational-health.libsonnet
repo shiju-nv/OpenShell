@@ -2,16 +2,19 @@
 // SPDX-License-Identifier: Apache-2.0
 
 local queries = import '../queries.libsonnet';
+local database = import 'database-metrics.libsonnet';
 local g = import 'github.com/grafana/grafonnet/gen/grafonnet-latest/main.libsonnet';
+local supervisor = import 'supervisor-metrics.libsonnet';
 {
   local c = self._config.openshell,
   local q = queries.new(c),
+  local supervisorTargetQuery = 'label_values(openshell_supervisor_app_listener_services_registered{' + q.supervisorMetricsClusterScope + '}, ' + q.metricsInstanceLabel + ')',
   grafanaDashboards+:: {
     'openshell-operational-health.json':
       g.dashboard.new('OpenShell / Operational health')
       + {
         id: null,
-        description: 'Gateway readiness, request rates and latency, supervisor sessions, routing, relay capacity, and mutation locks from OpenShell metrics. Select a Prometheus datasource, cluster, and gateway target. Optional gateway trace search uses Tempo and the selected cluster. Missing observations do not establish health; latency panels show means unless labeled p95.',
+        description: 'Gateway readiness, request rates and latency, routing, relay capacity, and mutation locks, plus supervisor app-listener inventory and discovery reporting. Select a Prometheus datasource, cluster, and targets. Optional gateway trace search uses Tempo and the selected cluster. Missing observations do not establish health; latency panels show means unless labeled p95.',
         schemaVersion: 40,
         version: 1,
         editable: true,
@@ -95,6 +98,27 @@ local g = import 'github.com/grafana/grafonnet/gen/grafonnet-latest/main.libsonn
           },
           options: [],
         },
+        g.dashboard.variable.query.new('supervisor', {
+          query: supervisorTargetQuery,
+          refId: 'supervisorVariableQuery',
+        }) + {
+          label: 'Supervisor target',
+          datasource: {
+            type: 'prometheus',
+            uid: '${metrics}',
+          },
+          definition: supervisorTargetQuery,
+          refresh: 1,
+          sort: 1,
+          multi: true,
+          includeAll: true,
+          allValue: '.*',
+          current: {
+            text: 'All',
+            value: '$__all',
+          },
+          options: [],
+        },
       ] if c.tracesEnabled || v.name != 'traces'])
       + g.dashboard.withPanels([
         (g.panel.text.new('Read this dashboard') + { datasource:: null }
@@ -103,7 +127,7 @@ local g = import 'github.com/grafana/grafonnet/gen/grafonnet-latest/main.libsonn
            id: 1,
            options: {
              mode: 'markdown',
-             content: '**OpenShell operational health**  \nOpenShell-emitted health metrics: database readiness, completed RPC/HTTP throughput and latency, routed attempt outcomes, supervisor sessions, relay pressure, and mutation locks. **No observations is not a healthy zero.** RPC counts represent completed requests; streaming calls contribute when they end. Routed retries count as separate attempts. No collector, backend, scrape-generated availability, or Kubernetes metrics are included. The tracing section searches gateway spans in the selected datasource and cluster; click a trace ID to inspect it. Gateway target filters apply only to metrics.',
+             content: '**OpenShell operational health**  \nGateway panels report readiness, completed RPC/HTTP traffic, routed attempts, supervisor sessions, relay capacity, and mutation locks. Supervisor panels report service inventory, registration changes, and discovery attempts. Select gateway and supervisor targets independently. An empty panel means no observations. Streaming calls contribute when they end. Retries count as separate attempts. The optional trace table searches gateway spans by cluster.',
            },
          }),
         (g.panel.stat.new('Mean database probe latency')
@@ -1385,6 +1409,6 @@ local g = import 'github.com/grafana/grafonnet/gen/grafonnet-latest/main.libsonn
                   ],
                 },
               }),
-           ] else []), setPanelIDs=false),
+           ] else []) + supervisor.panels(q, if c.tracesEnabled then 73 else 62) + database.panels(q, if c.tracesEnabled then 104 else 93), setPanelIDs=false),
   },
 }

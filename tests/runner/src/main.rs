@@ -8,6 +8,8 @@
 //! provides the guest cross-compilation toolchain, QEMU, Ansible, and the
 //! tmachine configuration.
 
+use std::ffi::OsString;
+use std::num::{NonZeroU64, NonZeroUsize};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -17,7 +19,9 @@ use clap::{Args, Parser, Subcommand};
 use crate::execute::{Run, Status};
 
 mod bundle;
+mod disruption;
 mod execute;
+mod matrix;
 mod test_env;
 
 #[derive(Parser)]
@@ -34,14 +38,17 @@ enum Command {
     Build(BuildArgs),
     /// Boot a tmachine environment with OpenShell installed, run a test
     /// family in it, and check the results.
-    Run(RunArgs),
+    Run(Box<RunArgs>),
+    /// Print the rows of a matrix file as the JSON a GitHub Actions job's
+    /// `strategy.matrix` reads.
+    Matrix(MatrixArgs),
 }
 
 /// The tests to build or run.
 #[derive(Args)]
 struct Selection {
     /// The test family: the path of a workspace under `tests/suites/`, e.g.
-    /// `conformance` or `drivers/podman`.
+    /// `conformance` or `drivers/kubernetes`.
     #[arg(long)]
     family: String,
     /// Only these packages of the family [default: every package].
@@ -60,14 +67,32 @@ struct BuildArgs {
 
 #[derive(Args)]
 struct RunArgs {
-    /// The tmachine environment to boot, e.g. `ubuntu-docker-rootful`.
+    /// The tmachine environment to boot, e.g. `ubuntu-k3s`.
     #[arg(long)]
     environment: String,
-    /// The tmachine installer that installs OpenShell, e.g. `deb`.
+    /// The tmachine installer that installs OpenShell, e.g. `k3s`.
     #[arg(long)]
     installer: String,
-    #[command(flatten)]
-    selection: Selection,
+    /// Run `--suite` from this matrix file, such as
+    /// `tests/suites/ci-matrix.yaml`: its family, package, disruption, test
+    /// threads and test timeout, as if they were given as flags.
+    #[arg(long, value_name = "FILE", requires = "suite")]
+    matrix: Option<PathBuf>,
+    /// A name under `suites` in the `--matrix` file, e.g. `features/cdi`.
+    #[arg(long, requires = "matrix")]
+    suite: Option<String>,
+    /// The test family: the path of a workspace under `tests/suites/`, e.g.
+    /// `conformance` or `drivers/kubernetes`.
+    #[arg(long, required_unless_present = "matrix", conflicts_with = "matrix")]
+    family: Option<String>,
+    /// Only these packages of the family [default: every package].
+    #[arg(
+        long = "package",
+        short = 'p',
+        value_name = "PACKAGE",
+        conflicts_with = "matrix"
+    )]
+    packages: Vec<String>,
     /// Narrow the tests that run; repeat to run the tests that match any
     /// filter. Without `--program` a filter is a nextest filterset, e.g.
     /// `test(/^smoke::/)`. With it, a filter is a part of a test's name, e.g.
@@ -83,10 +108,33 @@ struct RunArgs {
     /// the guest's architecture (a `*-unknown-linux-musl` build).
     #[arg(long, value_name = "PATH", conflicts_with = "packages")]
     program: Option<PathBuf>,
-    /// The gateway name the installer registers with the CLI. The packaged
-    /// installers register `openshell`.
+    /// Maximum number of tests nextest runs at once [default: 1].
+    #[arg(long, value_name = "N", conflicts_with = "matrix")]
+    test_threads: Option<NonZeroUsize>,
+    /// Terminate each test after this many seconds instead of two minutes. It
+    /// applies to every test in the run, so put slow tests in rows of their
+    /// own. It must be shorter than the whole run's limit.
+    #[arg(
+        long,
+        value_name = "SECS",
+        conflicts_with_all = ["program", "matrix"],
+        value_parser = clap::value_parser!(u64).range(1..execute::RUN_TIMEOUT.as_secs())
+    )]
+    test_timeout: Option<u64>,
+    /// The gateway name the installer registers with the CLI. The k3s and
+    /// `binaries` installers register `openshell`.
     #[arg(long, default_value = "openshell")]
     gateway: String,
+    /// For a continuity family: run each scenario's `seed` test, apply this
+    /// disruption to the environment, and then run each `verify` test, e.g.
+    /// `gateway-restart`.
+    #[arg(
+        long,
+        value_name = "NAME",
+        value_parser = disruption::find,
+        conflicts_with_all = ["filter", "program", "matrix"]
+    )]
+    disruption: Option<&'static disruption::Disruption>,
     /// Keep the VM running after the tests until Enter is pressed.
     #[arg(long)]
     keep: bool,
@@ -96,13 +144,29 @@ struct RunArgs {
     results: PathBuf,
 }
 
+#[derive(Args)]
+struct MatrixArgs {
+    /// The matrix file, such as `tests/suites/ci-matrix.yaml`.
+    #[arg(long, value_name = "FILE")]
+    file: PathBuf,
+    /// Only the suites whose path is this workspace or under it, e.g.
+    /// `drivers` for `drivers/kubernetes`.
+    #[arg(long)]
+    family: Option<String>,
+    /// Include the rows whose installer runs the standalone Kubernetes
+    /// compute driver, which needs its binary in the integration inputs.
+    #[arg(long)]
+    kubernetes_driver: bool,
+}
+
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> ExitCode {
     let cli = Cli::parse();
     // A SIGTERM from CI cancellation must not leave QEMU holding the SSH port.
     let result = match cli.command {
         Command::Build(args) => tmachine::until_signal(build(args)).await,
-        Command::Run(args) => tmachine::until_signal(run(args)).await,
+        Command::Run(args) => tmachine::until_signal(run(*args)).await,
+        Command::Matrix(args) => Ok(print_matrix(&args)),
     };
     match result {
         // Exit at once: a blocking build or stdin read would otherwise hold
@@ -133,9 +197,76 @@ async fn build(args: BuildArgs) -> Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
+fn print_matrix(args: &MatrixArgs) -> Result<ExitCode> {
+    let matrix = matrix::Matrix::load(&args.file)?;
+    check_suites(&matrix)?;
+    let select = matrix::Select {
+        family: args.family.as_deref(),
+        kubernetes_driver: args.kubernetes_driver,
+    };
+    let jobs = matrix.jobs(&select)?;
+    println!("{}", serde_json::json!({ "include": jobs }));
+    Ok(ExitCode::SUCCESS)
+}
+
+/// Check every suite's flags, so a bad value fails before any job starts.
+fn check_suites(matrix: &matrix::Matrix) -> Result<()> {
+    for (name, suite) in matrix.suites() {
+        let argv = ["runner", "run", "--environment", "-", "--installer", "-"]
+            .map(String::from)
+            .into_iter()
+            .chain(suite.flags());
+        parse_run(argv).with_context(|| format!("suite {name}"))?;
+    }
+    Ok(())
+}
+
+/// `argv`, a `run` command line, with the `--matrix` suite's flags in place
+/// of `--matrix` and `--suite`, parsed again so they get the checks typed
+/// flags get.
+fn with_suite(
+    argv: impl IntoIterator<Item = OsString>,
+    file: &Path,
+    name: &str,
+) -> Result<RunArgs> {
+    let matrix = matrix::Matrix::load(file)?;
+    let flags = matrix.suite(name)?.flags();
+    let mut argv = argv.into_iter();
+    let mut kept = Vec::new();
+    while let Some(arg) = argv.next() {
+        match arg.to_str() {
+            Some("--matrix" | "--suite") => {
+                argv.next();
+            }
+            Some(arg) if arg.starts_with("--matrix=") || arg.starts_with("--suite=") => {}
+            _ => kept.push(arg),
+        }
+    }
+    kept.extend(flags.into_iter().map(OsString::from));
+    parse_run(kept).with_context(|| format!("suite {name} in {}", file.display()))
+}
+
+fn parse_run<T: Into<OsString> + Clone>(argv: impl IntoIterator<Item = T>) -> Result<RunArgs> {
+    // Keep clap's first line, without its usage and help hint.
+    let cli = Cli::try_parse_from(argv).map_err(|error| {
+        let message = error.to_string();
+        let line = message.lines().next().unwrap_or_default();
+        anyhow::anyhow!("{}", line.trim_start_matches("error: "))
+    })?;
+    match cli.command {
+        Command::Run(args) => Ok(*args),
+        _ => unreachable!("the command line is a run"),
+    }
+}
+
 async fn run(args: RunArgs) -> Result<ExitCode> {
+    let args = match (&args.matrix, &args.suite) {
+        (Some(file), Some(suite)) => with_suite(std::env::args_os(), file, suite)?,
+        _ => args,
+    };
     let root = repo_root()?;
-    let Selection { family, packages } = &args.selection;
+    let family = args.family.as_deref().context("--family is required")?;
+    let packages = &args.packages;
     family_workspace(&root, family)?;
     // Absolute, because `load_tmachine` changes the working directory.
     let results = std::path::absolute(&args.results)
@@ -154,7 +285,7 @@ async fn run(args: RunArgs) -> Result<ExitCode> {
         // The builds block, so they run off the runtime thread to keep the
         // signal handlers responsive.
         tokio::task::spawn_blocking({
-            let (root, family, packages) = (root.clone(), family.clone(), packages.clone());
+            let (root, family, packages) = (root.clone(), family.to_string(), packages.clone());
             move || bundle::build_temp(&root, &family, &packages)
         })
         .await
@@ -170,8 +301,11 @@ async fn run(args: RunArgs) -> Result<ExitCode> {
             gateway: &args.gateway,
             bundle: &bundle,
             filters: &filters,
+            test_threads: args.test_threads,
+            test_timeout: args.test_timeout.and_then(NonZeroU64::new),
             results: &results,
             keep: args.keep,
+            disruption: args.disruption,
         },
     )
     .await;
@@ -188,7 +322,7 @@ async fn run(args: RunArgs) -> Result<ExitCode> {
 }
 
 /// The workspace directory of `family`, a relative path under
-/// `tests/suites/` such as `drivers/podman`. Each part of the path must be a
+/// `tests/suites/` such as `drivers/kubernetes`. Each part of the path must be a
 /// plain name, so it can't be absolute or leave `tests/suites/`.
 fn family_workspace(root: &Path, family: &str) -> Result<PathBuf> {
     let plain = |part: &str| {
@@ -199,7 +333,7 @@ fn family_workspace(root: &Path, family: &str) -> Result<PathBuf> {
     };
     ensure!(
         family.split('/').all(plain),
-        "--family must be the path of a workspace under tests/suites/, such as conformance or drivers/podman, got {family:?}"
+        "--family must be the path of a workspace under tests/suites/, such as conformance or drivers/kubernetes, got {family:?}"
     );
     Ok(root.join("tests/suites").join(family))
 }
@@ -244,6 +378,67 @@ fn repo_root() -> Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_threads_accepts_a_positive_count_for_programs_and_bundles() {
+        let args = [
+            "runner",
+            "run",
+            "--environment",
+            "ubuntu-k3s",
+            "--installer",
+            "k3s",
+            "--family",
+            "conformance",
+            "--test-threads",
+        ];
+        assert!(Cli::try_parse_from(args.into_iter().chain(["0", "--program", "p"])).is_err());
+        for source in ["--program", "--bundle"] {
+            let cli = Cli::try_parse_from(args.into_iter().chain(["4", source, "p"])).unwrap();
+            let Command::Run(run) = cli.command else {
+                panic!("not run")
+            };
+            assert_eq!(run.test_threads.map(NonZeroUsize::get), Some(4));
+        }
+    }
+
+    #[test]
+    fn test_timeout_is_seconds_below_the_run_limit_for_nextest_bundles() {
+        let args = [
+            "runner",
+            "run",
+            "--environment",
+            "ubuntu-k3s",
+            "--installer",
+            "k3s-ha",
+            "--family",
+            "drivers/kubernetes",
+            "--test-timeout",
+        ];
+        let parse = |extra: &[&str]| Cli::try_parse_from(args.iter().chain(extra));
+        let Command::Run(run) = parse(&["1200", "--bundle", "b"]).unwrap().command else {
+            panic!("not run")
+        };
+        assert_eq!(run.test_timeout, Some(1200));
+        assert!(parse(&["2699"]).is_ok());
+        for bad in ["0", "2700", "1.5", "20m"] {
+            assert!(parse(&[bad]).is_err(), "{bad}");
+        }
+        assert!(parse(&["1200", "--program", "p"]).is_err());
+    }
+
+    /// The repository's matrix file reads and every suite's flags parse.
+    /// Branch Checks runs this; the Nix build, which sees only the runner's
+    /// sources, skips it.
+    #[test]
+    fn the_ci_matrix_is_valid() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../suites/ci-matrix.yaml");
+        if path.exists()
+            && let Err(error) = matrix::Matrix::load(&path).and_then(|m| check_suites(&m))
+        {
+            panic!("{error:#}");
+        }
+    }
 
     #[test]
     fn family_is_a_path_under_tests_suites() {

@@ -24,7 +24,10 @@ mod config_runtime;
 mod denial_aggregator;
 mod endpoint_status;
 mod mechanistic_mapper;
+pub mod metrics;
 mod otlp_relay;
+mod policy_runtime;
+mod process_activity;
 mod provider_readiness;
 pub mod sandbox_instance_host;
 pub mod shared_host;
@@ -417,6 +420,10 @@ impl SuspendSignal {
         Ok(Self)
     }
 
+    #[expect(
+        clippy::needless_pass_by_ref_mut,
+        reason = "matches the Unix receiver, which polls its signal stream"
+    )]
     async fn recv(&mut self) {
         std::future::pending::<()>().await;
     }
@@ -497,7 +504,9 @@ use openshell_core::policy::{NetworkMode, NetworkPolicy, ProxyPolicy, SandboxPol
 use openshell_core::proposals::AgentProposals;
 use openshell_core::proto::ProviderReadinessReason;
 use openshell_core::provider_credentials::ProviderCredentialState;
-use openshell_supervisor_network::opa::{OpaEngine, PolicyGenerationGuard};
+use openshell_supervisor_network::opa::OpaEngine;
+use openshell_supervisor_network::policy_engine::PolicyEngine;
+use openshell_supervisor_network::policy_types::PolicyGenerationGuard;
 use openshell_supervisor_network::proxy::ProxyHandle;
 use openshell_supervisor_process::supervisor_session::ConfigApplyRequest;
 use provider_readiness::{EnvironmentIdentity, Tracker as ProviderReadinessTracker};
@@ -683,6 +692,7 @@ pub async fn run_network_proxy(
     tls_dir: Option<std::path::PathBuf>,
     upstream_proxy_args: openshell_supervisor_network::upstream_proxy::UpstreamProxyArgs,
     additional_ca_bundle: Option<String>,
+    nat64_prefixes: Vec<openshell_supervisor_network::run::Nat64Prefix>,
 ) -> Result<i32> {
     if !listen.ip().is_loopback() {
         return Err(miette::miette!(
@@ -699,17 +709,24 @@ pub async fn run_network_proxy(
         sandbox_name: "network-proxy".to_string(),
         container_image: String::new(),
         container_image_uid: None,
+        workload_user: Arc::default(),
         hostname,
         product_version: openshell_core::VERSION.to_string(),
         proxy_ip: listen.ip(),
         proxy_port: listen.port(),
         origin: openshell_ocsf::EventOrigin::Supervisor,
+        container_tags: openshell_ocsf::SandboxTags::default(),
     }) {
         debug!("OCSF context already initialized, keeping existing");
     }
 
     let extension_credentials = openshell_extension_core::ExtensionCredentialStore::new();
-    let (mut policy, opa_engine, _, _, _, initial_agent_proposals_enabled, _, _) = load_policy(
+    let LoadedPolicy {
+        mut policy,
+        network_engine,
+        agent_proposals_enabled: initial_agent_proposals_enabled,
+        ..
+    } = load_policy(
         None,
         None,
         None,
@@ -739,7 +756,7 @@ pub async fn run_network_proxy(
     let mut networking = openshell_supervisor_network::run::run_networking(
         &policy,
         None,
-        opa_engine.as_ref(),
+        network_engine.as_ref(),
         None,
         Arc::new(AtomicU32::new(0)),
         false,
@@ -756,6 +773,9 @@ pub async fn run_network_proxy(
         workspace_rx,
         &upstream_proxy_args,
         additional_ca_bundle.as_deref(),
+        // No isolation boundary is attached, so mediated policy DNS is off.
+        openshell_supervisor_network::run::PolicyDnsIpv6Egress::Disabled,
+        nat64_prefixes,
         None,
         #[cfg(target_os = "linux")]
         None,
@@ -874,11 +894,13 @@ pub fn sandbox_instance_event_context(
         sandbox_name: sandbox.unwrap_or_default().to_string(),
         container_image,
         container_image_uid: None,
+        workload_user: Arc::default(),
         hostname,
         product_version: openshell_core::VERSION.to_string(),
         proxy_ip: std::net::IpAddr::from([127, 0, 0, 1]),
         proxy_port: 3128,
         origin: openshell_ocsf::EventOrigin::Supervisor,
+        container_tags: openshell_ocsf::SandboxTags::default(),
     }
 }
 
@@ -929,6 +951,8 @@ pub struct SandboxInstanceConfig {
     pub shared_ssh_socket: bool,
     pub upstream_proxy_args: openshell_supervisor_network::upstream_proxy::UpstreamProxyArgs,
     pub additional_ca_bundle: Option<String>,
+    pub policy_dns_ipv6_egress: openshell_supervisor_network::run::PolicyDnsIpv6Egress,
+    pub nat64_prefixes: Vec<openshell_supervisor_network::run::Nat64Prefix>,
     pub backend_descriptor: openshell_isolation_interface::contract::BackendDescriptor,
     pub auth_bundle: openshell_core::jwt::SupervisorAuthBundle,
     pub admitted_isolation_backend: Option<String>,
@@ -937,8 +961,8 @@ pub struct SandboxInstanceConfig {
     pub attach_request_timeout: Duration,
     /// Parent of the startup span.
     pub trace_context: Option<RegistrationTraceContext>,
-    /// SPIFFE Workload API socket for provider token grants; absent fails closed.
-    pub provider_workload_api_socket: Option<std::path::PathBuf>,
+    /// How this instance obtains provider access tokens.
+    pub provider_identity: openshell_supervisor_network::run::ProviderIdentitySource,
     pub proxy_tls: openshell_supervisor_network::run::ProxyTlsFiles,
     /// Gateway-granted authority to replace the generation's current owner.
     /// The instance then adopts the running workload instead of starting it.
@@ -1014,8 +1038,8 @@ pub struct SandboxInstanceControls {
     /// Completes when the owner asks the instance to stop its workload. It is
     /// first polled once the workload has started.
     pub shutdown: Pin<Box<dyn Future<Output = ()> + Send>>,
-    /// True when `shutdown` also ends this process, so its boundary may be
-    /// stopping too and a lost connection is not worth recovering.
+    /// True when `shutdown` also ends this process, so the whole stop must
+    /// finish within the process shutdown deadline.
     pub shutdown_ends_process: bool,
     /// Requests to suspend only this instance. A failed suspension can be
     /// retried by sending another request. Closing the stream disables it.
@@ -1106,13 +1130,15 @@ pub async fn run_sandbox_instance(
         shared_ssh_socket,
         upstream_proxy_args,
         additional_ca_bundle,
+        policy_dns_ipv6_egress,
+        nat64_prefixes,
         backend_descriptor,
         auth_bundle,
         admitted_isolation_backend,
         main_exit_marker,
         attach_request_timeout,
         trace_context,
-        provider_workload_api_socket,
+        provider_identity,
         proxy_tls,
         takeover,
         supervisor_recovery_timeout_secs,
@@ -1120,9 +1146,10 @@ pub async fn run_sandbox_instance(
         otlp_agent_protocol,
     } = config;
     // The owner binds the event context and log sink to the instance's
-    // threads; the instance itself uses the rest.
+    // threads.
     let SandboxInstanceBindings {
         gateway_credentials,
+        event_context,
         ocsf_json,
         denial_log,
         ..
@@ -1161,12 +1188,23 @@ pub async fn run_sandbox_instance(
         sandbox_id.as_deref(),
         &auth_bundle,
     )?;
+    let identity = selected_backend.workload_identity();
+    let recorded = event_context.set_workload_user(openshell_ocsf::User::workload(
+        identity.uid,
+        identity.gid,
+        identity.supplementary_gids.iter().copied(),
+    ));
+    debug_assert!(
+        recorded,
+        "a sandbox instance records its workload user once"
+    );
     let sandbox_bearer = gateway_credentials.sandbox_bearer().ok_or_else(|| {
         miette::miette!("supervisor gateway credentials carry no Sandbox Protocol credential")
     })?;
     // Every gateway client of this instance uses its own credentials.
     let gateway = openshell_endpoint.as_deref().map(|endpoint| {
         openshell_core::grpc_client::GatewayEndpoint::new(endpoint, gateway_credentials.clone())
+            .with_supported_capabilities(supported_policy_capabilities())
     });
     #[cfg(unix)]
     let ssh_host_key = if ssh_socket_path.is_some() {
@@ -1219,16 +1257,16 @@ pub async fn run_sandbox_instance(
 
     // Load policy and initialize OPA engine
     let sandbox_name_for_agg = sandbox.clone();
-    let (
+    let LoadedPolicy {
         policy,
-        opa_engine,
-        retained_proto,
+        network_engine,
+        proto: retained_proto,
         middleware_registry_status,
-        loaded_policy_origin,
-        initial_agent_proposals_enabled,
-        initial_extension_authentication_enabled,
+        origin: loaded_policy_origin,
+        agent_proposals_enabled: initial_agent_proposals_enabled,
+        extension_authentication_enabled: initial_extension_authentication_enabled,
         captured_provider_environment,
-    ) = load_policy_with_gateway(
+    } = load_policy_with_gateway(
         sandbox_id.clone(),
         sandbox.clone(),
         gateway.clone(),
@@ -1463,7 +1501,7 @@ pub async fn run_sandbox_instance(
         openshell_supervisor_network::run::run_networking(
             &policy,
             None,
-            opa_engine.as_ref(),
+            network_engine.as_ref(),
             retained_proto.as_ref(),
             entrypoint_pid.clone(),
             // The sandbox supplies already-resolved identities across the
@@ -1476,7 +1514,7 @@ pub async fn run_sandbox_instance(
                 sandbox_id: sandbox_id.clone(),
                 sandbox_name: sandbox_name_for_agg.clone(),
                 gateway: gateway.clone(),
-                provider_workload_api_socket,
+                provider_identity,
                 denial_log,
                 proxy_tls,
             },
@@ -1487,6 +1525,8 @@ pub async fn run_sandbox_instance(
             workspace_rx.clone(),
             &upstream_proxy_args,
             additional_ca_bundle.as_deref(),
+            policy_dns_ipv6_egress,
+            nat64_prefixes,
             remote_host_gateway_ip,
             #[cfg(target_os = "linux")]
             None,
@@ -1652,7 +1692,7 @@ pub async fn run_sandbox_instance(
         sandbox_id.as_deref(),
         sandbox.as_deref(),
         gateway.as_ref(),
-        opa_engine.as_ref(),
+        network_engine.as_ref(),
     ) {
         let poll_id = id.to_string();
         let poll_sandbox = sandbox.to_string();
@@ -1676,7 +1716,7 @@ pub async fn run_sandbox_instance(
             gateway: poll_gateway,
             sandbox_id: poll_id,
             sandbox: poll_sandbox,
-            opa_engine: poll_engine,
+            engine: poll_engine,
             loaded_policy_origin,
             vm_identity: vm_policy_identity,
             entrypoint_pid: poll_pid,
@@ -1706,6 +1746,7 @@ pub async fn run_sandbox_instance(
                 return;
             }
             if let Err(e) = Box::pin(run_policy_poll_loop(poll_ctx)).await {
+                tracing::error!(error = %e, "Configuration task stopped");
                 ocsf_emit!(
                     AppLifecycleBuilder::new(ocsf_ctx())
                         .activity(ActivityId::Fail)
@@ -1760,6 +1801,7 @@ pub async fn run_sandbox_instance(
         }
         let _app_listener =
             app_instance.map(|instance| instance.start(running.loopback_connector()));
+        let mut process_activity = running.process_events().map(process_activity::start);
         let agent = running.agent();
         let boundary_access = openshell_supervisor_process::delegated::start_boundary_access(
             sandbox_id.as_deref(),
@@ -1775,6 +1817,7 @@ pub async fn run_sandbox_instance(
             Some(supervisor_session_updates),
             config_apply_tx,
             config_push_updates,
+            supported_policy_capabilities(),
             ssh_host_key,
             gateway_home,
             app_routes
@@ -1822,20 +1865,28 @@ pub async fn run_sandbox_instance(
                     ));
                 }
                 () = &mut shutdown_requested => {
+                    // A workload that is already gone must not hold the stop
+                    // until a reconnect to it times out.
+                    running.begin_stop();
                     if shutdown_ends_process {
                         shutdown_deadline = Some(tokio::time::Instant::now() + SHUTDOWN_TIMEOUT);
-                        running.begin_stop();
                     }
                     let wait = async {
                         let _ = agent
                             .signal(openshell_isolation_interface::contract::BoundarySignal::Term)
                             .await;
-                        if let Ok(result) = timeout(WORKLOAD_TERM_GRACE, agent.wait()).await {
-                            result
-                        } else {
-                            let _ = agent.terminate().await;
-                            agent.wait().await
+                        let result =
+                            if let Ok(result) = timeout(WORKLOAD_TERM_GRACE, agent.wait()).await {
+                                result
+                            } else {
+                                let _ = agent.terminate().await;
+                                agent.wait().await
+                            };
+                        // Report the workload's exit before the boundary goes.
+                        if let Some(relay) = process_activity.take() {
+                            relay.finish(process_activity::FINISH_TIMEOUT).await;
                         }
+                        result
                     };
                     let exit_code =
                         Box::pin(stop_workload(wait, || running.terminate(), shutdown_deadline))
@@ -1862,6 +1913,7 @@ pub async fn run_sandbox_instance(
             // TerminateBoundary or publish a main-process exit. Dropping the
             // access plane closes this supervisor's gateway session.
             instance_readiness.release();
+            drop(process_activity);
             drop(running);
             drop(boundary_access);
             // The workload is frozen, so no new spans arrive. Export what the
@@ -1947,6 +1999,9 @@ pub async fn run_sandbox_instance(
         // flush those too before the relay goes away.
         if let Some(relay) = otlp_relay.take() {
             relay.shutdown(otlp_relay::FLUSH_TIMEOUT).await;
+        }
+        if let Some(relay) = process_activity {
+            relay.finish(process_activity::FINISH_TIMEOUT).await;
         }
         drop(instance_readiness);
         drop(running);
@@ -2215,6 +2270,14 @@ async fn flush_activity_to_gateway(
 // Baseline filesystem path enrichment
 // ============================================================================
 
+/// Versioned policy capabilities compiled into this supervisor.
+fn supported_policy_capabilities() -> Vec<String> {
+    openshell_core::extension_protocol::capabilities_if(
+        openshell_core::extension_protocol::POLICY_CEDAR_V1,
+        cfg!(feature = "experimental"),
+    )
+}
+
 /// Minimum read-only paths required for a proxy-mode sandbox child process to
 /// function: dynamic linker, shared libraries, DNS resolution, CA certs,
 /// Python venv, openshell logs, process info, and random bytes.
@@ -2440,6 +2503,19 @@ mod baseline_tests {
         assert!(rw.contains(&"/tmp".to_string()));
         assert!(rw.contains(&"/dev/null".to_string()));
         assert!(!rw.contains(&"/sandbox".to_string()));
+    }
+
+    #[test]
+    fn baseline_read_only_omits_cgroup() {
+        let (ro, rw) = proxy_baseline_paths();
+        assert!(
+            !ro.contains(&"/sys/fs/cgroup".to_string()),
+            "baseline read_only must not implicitly add /sys/fs/cgroup"
+        );
+        assert!(
+            !rw.contains(&"/sys/fs/cgroup".to_string()),
+            "baseline read_write must not include /sys/fs/cgroup"
+        );
     }
 
     #[test]
@@ -2872,6 +2948,21 @@ impl CapturedProviderEnvironment {
     }
 }
 
+/// Policy state produced by [`load_policy`] at supervisor startup.
+struct LoadedPolicy {
+    policy: SandboxPolicy,
+    /// The authoritative network policy engine: OPA for a YAML policy,
+    /// Cedar for a Cedar-authored one. A Cedar sandbox builds no OPA engine.
+    network_engine: Option<PolicyEngine>,
+    /// The gateway-delivered policy, retained for reload comparison.
+    proto: Option<openshell_core::proto::SandboxPolicy>,
+    middleware_registry_status: MiddlewareRegistryStatus,
+    origin: LoadedPolicyOrigin,
+    agent_proposals_enabled: bool,
+    extension_authentication_enabled: bool,
+    captured_provider_environment: Option<CapturedProviderEnvironment>,
+}
+
 async fn load_policy(
     sandbox_id: Option<String>,
     sandbox: Option<String>,
@@ -2880,16 +2971,7 @@ async fn load_policy(
     policy_data: Option<String>,
     extension_credentials: &openshell_extension_core::ExtensionCredentialStore,
     local_policy_identity: LocalPolicyIdentity,
-) -> Result<(
-    SandboxPolicy,
-    Option<Arc<OpaEngine>>,
-    Option<openshell_core::proto::SandboxPolicy>,
-    MiddlewareRegistryStatus,
-    LoadedPolicyOrigin,
-    bool,
-    bool,
-    Option<CapturedProviderEnvironment>,
-)> {
+) -> Result<LoadedPolicy> {
     load_policy_with_gateway(
         sandbox_id,
         sandbox,
@@ -2922,16 +3004,7 @@ async fn load_policy_with_gateway(
     vm_identity: Option<VmPolicyIdentity>,
     image_discovery: Option<ImagePolicyDiscovery>,
     gateway: &impl StartupGateway,
-) -> Result<(
-    SandboxPolicy,
-    Option<Arc<OpaEngine>>,
-    Option<openshell_core::proto::SandboxPolicy>,
-    MiddlewareRegistryStatus,
-    LoadedPolicyOrigin,
-    bool,
-    bool,
-    Option<CapturedProviderEnvironment>,
-)> {
+) -> Result<LoadedPolicy> {
     use openshell_core::proto::ConfigurationAdmissionState;
     // File mode: load OPA engine from rego rules + YAML data (dev override)
     if let (Some(policy_file), Some(data_file)) = (&policy_rules, &policy_data) {
@@ -2988,16 +3061,16 @@ async fn load_policy_with_gateway(
         };
         enrich_sandbox_baseline_paths(&mut policy);
         // File mode has no operator-registered middleware to connect.
-        return Ok((
+        return Ok(LoadedPolicy {
             policy,
-            Some(Arc::new(engine)),
-            None,
-            MiddlewareRegistryStatus::Synchronized,
-            LoadedPolicyOrigin::LocalOverride,
-            false,
-            false,
-            None,
-        ));
+            network_engine: Some(PolicyEngine::from(Arc::new(engine))),
+            proto: None,
+            middleware_registry_status: MiddlewareRegistryStatus::Synchronized,
+            origin: LoadedPolicyOrigin::LocalOverride,
+            agent_proposals_enabled: false,
+            extension_authentication_enabled: false,
+            captured_provider_environment: None,
+        });
     }
 
     // gRPC mode: fetch typed proto policy, construct OPA engine from baked rules + proto data
@@ -3013,6 +3086,16 @@ async fn load_policy_with_gateway(
         // rebase this fence and displace a newer supervisor instance.
         let registration_snapshot =
             grpc_retry("Startup configuration fetch", || gateway.snapshot(sandbox)).await?;
+        // Labels change only while the sandbox is stopped, so the first
+        // snapshot's hold for this instance's life.
+        ocsf_ctx()
+            .container_tags
+            .set(openshell_ocsf::KeyValue::tags(
+                registration_snapshot
+                    .captured_labels
+                    .iter()
+                    .map(|(key, value)| (key.as_str(), value.as_str())),
+            ));
         grpc_retry("Supervisor registration", || {
             gateway.report(
                 id,
@@ -3137,7 +3220,11 @@ async fn load_policy_with_gateway(
             // a sandbox-sourced policy is written back. The gateway refuses
             // every sandbox policy write while a global policy is active, so a
             // global policy keeps the added paths in this process only.
-            let enriched = enrich_proto_baseline_paths(&mut proto_policy);
+            // A Cedar-authored policy's Landlock grants come from the Cedar
+            // text, not `filesystem`, so its baseline paths are added after
+            // extraction in `prepare_startup_configuration` instead.
+            let enriched =
+                !proto_policy.is_cedar() && enrich_proto_baseline_paths(&mut proto_policy);
             let sync_policy = proto_sync_payload_for_enriched_policy(&proto_policy, enriched)
                 .filter(|_| snapshot.policy_source == openshell_core::proto::PolicySource::Sandbox);
             if let Some(sync_policy) = sync_policy {
@@ -3233,7 +3320,7 @@ async fn load_policy_with_gateway(
                     .await;
                 continue;
             }
-            debug!("Creating OPA engine from proto policy data");
+            debug!("Creating policy engine from proto policy data");
             let (engine, policy, captured_provider_credentials) =
                 match prepare_startup_configuration(&snapshot, &proto_policy, &provider) {
                     Ok(prepared) => prepared,
@@ -3259,7 +3346,6 @@ async fn load_policy_with_gateway(
                         continue;
                     }
                 };
-            let engine = Arc::new(engine);
 
             // Install the in-process catalog before any external connection can
             // fail. A newly started sandbox must always be able to resolve built-in
@@ -3322,7 +3408,7 @@ async fn load_policy_with_gateway(
         } else {
             MiddlewareRegistryStatus::Synchronized
         };
-            let opa_engine = Some(engine);
+            let network_engine = Some(engine);
 
             // The gateway compares the entire tuple again. A concurrent repair or
             // provider rotation invalidates this candidate before any workload
@@ -3356,22 +3442,22 @@ async fn load_policy_with_gateway(
                         .build()
                 );
             }
-            return Ok((
+            return Ok(LoadedPolicy {
                 policy,
-                opa_engine,
-                Some(proto_policy),
+                network_engine,
+                proto: Some(proto_policy),
                 middleware_registry_status,
-                LoadedPolicyOrigin::Gateway {
+                origin: LoadedPolicyOrigin::Gateway {
                     revision: loaded_policy_revision,
                     has_last_valid_policy,
                 },
-                agent_proposals_enabled_from_settings(&snapshot.settings),
-                snapshot.extension_authentication_enabled,
-                Some(CapturedProviderEnvironment::new(
+                agent_proposals_enabled: agent_proposals_enabled_from_settings(&snapshot.settings),
+                extension_authentication_enabled: snapshot.extension_authentication_enabled,
+                captured_provider_environment: Some(CapturedProviderEnvironment::new(
                     captured_provider_credentials,
                     &provider,
                 )),
-            ));
+            });
         }
     }
 
@@ -3420,7 +3506,7 @@ fn prepare_startup_configuration(
     snapshot: &openshell_core::grpc_client::SettingsPollResult,
     policy: &openshell_core::proto::SandboxPolicy,
     provider: &openshell_core::grpc_client::ProviderEnvironmentResult,
-) -> Result<(OpaEngine, SandboxPolicy, ProviderCredentialState)> {
+) -> Result<(PolicyEngine, SandboxPolicy, ProviderCredentialState)> {
     if !snapshot.configuration_admitted {
         return Err(miette::miette!(
             "Effective configuration admission rejected"
@@ -3436,8 +3522,21 @@ fn prepare_startup_configuration(
             "Provider environment revision changed during configuration preparation"
         ));
     }
-    let engine = OpaEngine::from_proto(policy)?;
-    let process_policy = SandboxPolicy::try_from(policy.clone())?;
+    // The policy's format selects its engine, which validates the policy as
+    // it builds, as a reload validates while staging. A Cedar policy builds
+    // no OPA engine (see `openshell_supervisor_network::policy_engine`), and
+    // a build without Cedar support rejects it here.
+    let engine = policy_runtime::from_proto(policy)?;
+    let mut process_policy = SandboxPolicy::try_from(policy.clone())?;
+    let filesystem = engine.effective_filesystem(policy)?;
+    process_policy.filesystem = filesystem.filesystem.map(Into::into).unwrap_or_default();
+    // Same baseline a YAML policy gets, under the same condition: YAML adds
+    // it to its own `filesystem` section only when the policy has network
+    // rules (`enrich_proto_baseline_paths`), and derived grants get it only
+    // when the policy can permit `NetworkConnect`.
+    if filesystem.needs_proxy_baseline {
+        enrich_sandbox_baseline_paths(&mut process_policy);
+    }
     let credentials = prepare_provider_environment(provider)?;
     Ok((engine, process_policy, credentials))
 }
@@ -3672,17 +3771,24 @@ struct MiddlewareReloadContext<'a> {
 
 #[cfg(test)]
 async fn reload_gateway_policy_runtime(
-    engine: &OpaEngine,
+    engine: &Arc<OpaEngine>,
     policy: Option<&openshell_core::proto::SandboxPolicy>,
     entrypoint_pid: u32,
     middleware: MiddlewareReloadContext<'_>,
 ) -> std::result::Result<PolicyGenerationGuard, GatewayRuntimeReloadError> {
-    reload_gateway_configuration_runtime(engine, policy, entrypoint_pid, middleware, None, || {})
-        .await
+    reload_gateway_configuration_runtime(
+        &PolicyEngine::from(Arc::clone(engine)),
+        policy,
+        entrypoint_pid,
+        middleware,
+        None,
+        || {},
+    )
+    .await
 }
 
 async fn reload_gateway_configuration_runtime(
-    engine: &OpaEngine,
+    engine: &PolicyEngine,
     policy: Option<&openshell_core::proto::SandboxPolicy>,
     entrypoint_pid: u32,
     middleware: MiddlewareReloadContext<'_>,
@@ -3696,38 +3802,43 @@ async fn reload_gateway_configuration_runtime(
             .validate(policy)
             .map_err(GatewayRuntimeReloadError::PolicyValidation)?;
     }
-    match policy {
-        Some(policy) if middleware.registry_changed => {
-            let registry = (middleware.connector)(
-                middleware.desired_services.to_vec(),
-                middleware.authentication.clone(),
-            )
-            .await
-            .map_err(GatewayRuntimeReloadError::MiddlewareRegistry)?;
-            engine
-                .reload_configuration_from_proto_with_pid(
-                    policy,
-                    entrypoint_pid,
-                    Some(registry),
-                    commit_credentials,
-                )
-                .map_err(GatewayRuntimeReloadError::PolicyValidation)
-        }
-        // Policy-only change: the installed registry already matches the
-        // delivered service set, so swap the engine alone. This must not
-        // require middleware reachability.
-        Some(policy) => engine
-            .reload_configuration_from_proto_with_pid(
-                policy,
-                entrypoint_pid,
-                None,
-                commit_credentials,
-            )
-            .map_err(GatewayRuntimeReloadError::PolicyValidation),
-        None => Err(GatewayRuntimeReloadError::PolicyValidation(
+    // The authoritative engine is chosen once at startup from the policy
+    // format, so a reload cannot switch formats. Accepting one would leave
+    // the previous engine enforcing a stale policy while reporting success.
+    let Some(policy) = policy else {
+        return Err(GatewayRuntimeReloadError::PolicyValidation(
             miette::miette!("runtime reload requires a policy payload but none was returned"),
-        )),
-    }
+        ));
+    };
+    let staged = engine
+        .stage(policy, entrypoint_pid)
+        .map_err(GatewayRuntimeReloadError::PolicyValidation)?;
+    let registry = if middleware.registry_changed {
+        Some(connect_reload_middleware(&middleware).await?)
+    } else {
+        None
+    };
+    let mut commit_credentials = Some(commit_credentials);
+    staged
+        .commit(registry, &mut || {
+            commit_credentials.take().expect("commit runs once")();
+        })
+        .map_err(GatewayRuntimeReloadError::PolicyValidation)
+}
+
+/// Connects the middleware services a reload delivers.
+async fn connect_reload_middleware(
+    middleware: &MiddlewareReloadContext<'_>,
+) -> std::result::Result<
+    openshell_supervisor_middleware::MiddlewareRegistry,
+    GatewayRuntimeReloadError,
+> {
+    (middleware.connector)(
+        middleware.desired_services.to_vec(),
+        middleware.authentication.clone(),
+    )
+    .await
+    .map_err(GatewayRuntimeReloadError::MiddlewareRegistry)
 }
 
 /// True when the installed middleware registry no longer matches the desired
@@ -3839,18 +3950,27 @@ struct PolicyStatusUpdate {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum PolicyStatusSuccessEvent {
-    InitialAcknowledgement { policy_hash: String },
-    UnchangedAcknowledgement { policy_hash: String },
+    /// `active_generation` is the policy engine generation pinned when startup
+    /// installed the acknowledged policy. Decision events carry the same value
+    /// in `firewall_rule.version`.
+    InitialAcknowledgement {
+        policy_hash: String,
+        active_generation: u64,
+    },
+    UnchangedAcknowledgement {
+        policy_hash: String,
+    },
 }
 
 impl PolicyStatusUpdate {
-    fn initial_loaded(ack: &InitialPolicyAck) -> Self {
+    fn initial_loaded(ack: &InitialPolicyAck, active_generation: u64) -> Self {
         Self {
             version: ack.version,
             loaded: true,
             error: String::new(),
             success_event: Some(PolicyStatusSuccessEvent::InitialAcknowledgement {
                 policy_hash: ack.policy_hash.clone(),
+                active_generation,
             }),
         }
     }
@@ -4241,34 +4361,41 @@ async fn run_policy_status_reporter<C: PolicyGatewayClient>(
         }
 
         if let Some(event) = update.success_event {
-            let (policy_hash, message) = match event {
-                PolicyStatusSuccessEvent::InitialAcknowledgement { policy_hash } => (
-                    policy_hash,
-                    format!(
-                        "Acknowledged initial policy revision as loaded [version:{}]",
-                        update.version
-                    ),
-                ),
-                PolicyStatusSuccessEvent::UnchangedAcknowledgement { policy_hash } => (
-                    policy_hash,
-                    format!(
-                        "Acknowledged unchanged policy revision as loaded [version:{}]",
-                        update.version
-                    ),
-                ),
-            };
-            ocsf_emit!(
-                ConfigStateChangeBuilder::new(ocsf_ctx())
-                    .severity(SeverityId::Informational)
-                    .status(StatusId::Success)
-                    .state(StateId::Enabled, "loaded")
-                    .unmapped("version", serde_json::json!(update.version))
-                    .unmapped("policy_hash", serde_json::json!(policy_hash))
-                    .message(message)
-                    .build()
-            );
+            ocsf_emit!(policy_status_success_event(update.version, event));
         }
     }
+}
+
+/// Build the CONFIG event recorded when the gateway acknowledges a policy
+/// revision as loaded. The initial acknowledgement also records the policy
+/// engine generation that startup installed, so decision events can be joined
+/// to this policy hash by `firewall_rule.version`.
+fn policy_status_success_event(version: u32, event: PolicyStatusSuccessEvent) -> OcsfEvent {
+    let (policy_hash, active_generation, message) = match event {
+        PolicyStatusSuccessEvent::InitialAcknowledgement {
+            policy_hash,
+            active_generation,
+        } => (
+            policy_hash,
+            Some(active_generation),
+            format!("Acknowledged initial policy revision as loaded [version:{version}]"),
+        ),
+        PolicyStatusSuccessEvent::UnchangedAcknowledgement { policy_hash } => (
+            policy_hash,
+            None,
+            format!("Acknowledged unchanged policy revision as loaded [version:{version}]"),
+        ),
+    };
+    let mut builder = ConfigStateChangeBuilder::new(ocsf_ctx())
+        .severity(SeverityId::Informational)
+        .status(StatusId::Success)
+        .state(StateId::Enabled, "loaded")
+        .unmapped("version", serde_json::json!(version))
+        .unmapped("policy_hash", serde_json::json!(policy_hash));
+    if let Some(active_generation) = active_generation {
+        builder = builder.unmapped("active_generation", serde_json::json!(active_generation));
+    }
+    builder.message(message).build()
 }
 
 fn enqueue_policy_status(sender: &UnboundedSender<PolicyStatusUpdate>, update: PolicyStatusUpdate) {
@@ -4337,8 +4464,10 @@ struct PolicyPollLoopContext {
     sandbox_id: String,
     /// Canonical sandbox reference used by name-scoped configuration APIs.
     sandbox: String,
-    opa_engine: Arc<OpaEngine>,
-    /// Source of the policy currently loaded into OPA. This distinguishes an
+    /// The sandbox's authoritative policy engine, chosen once at startup
+    /// from the policy format (see `openshell_supervisor_network::policy_engine`).
+    engine: PolicyEngine,
+    /// Source of the policy currently loaded into the engine. This distinguishes an
     /// explicit local-file override from an unbound gateway revision so the
     /// former is never replaced by policy polling.
     loaded_policy_origin: LoadedPolicyOrigin,
@@ -4421,13 +4550,13 @@ async fn connect_middleware_registry(
     }
 }
 
-async fn install_builtin_middleware_registry(opa_engine: &OpaEngine) -> Result<()> {
+async fn install_builtin_middleware_registry(engine: &PolicyEngine) -> Result<()> {
     let registry = openshell_supervisor_middleware::MiddlewareRegistry::connect_services(
         openshell_supervisor_middleware_builtins::services(),
         Vec::new(),
     )
     .await?;
-    opa_engine.replace_middleware_registry(registry)
+    engine.replace_middleware_registry(registry).map(|_| ())
 }
 
 /// Wait the configured poll interval, but never past the point at which an
@@ -4473,8 +4602,28 @@ struct MiddlewareRegistryReconciliation<'a> {
     status: &'a mut MiddlewareRegistryStatus,
 }
 
+/// Build the CONFIG event recorded when a new middleware registry is
+/// installed. It records the policy generation in force afterwards; engines
+/// that advance the generation on a registry swap (OPA) record the generation
+/// the swap activated, and Cedar records its unchanged generation.
+fn middleware_registry_reloaded_event(service_count: usize, active_generation: u64) -> OcsfEvent {
+    ConfigStateChangeBuilder::new(ocsf_ctx())
+        .severity(SeverityId::Informational)
+        .status(StatusId::Success)
+        .state(StateId::Enabled, "loaded")
+        .unmapped(
+            "supervisor_middleware_service_count",
+            serde_json::json!(service_count),
+        )
+        .unmapped("active_generation", serde_json::json!(active_generation))
+        .message(format!(
+            "Supervisor middleware registry reloaded [service_count:{service_count}]"
+        ))
+        .build()
+}
+
 async fn reconcile_middleware_registry(
-    opa_engine: &OpaEngine,
+    engine: &PolicyEngine,
     middleware_connector: &MiddlewareConnector,
     reconciliation: MiddlewareRegistryReconciliation<'_>,
 ) {
@@ -4487,9 +4636,9 @@ async fn reconcile_middleware_registry(
         reconciliation.authentication.clone(),
     )
     .await
-    .and_then(|registry| opa_engine.replace_middleware_registry(registry))
+    .and_then(|registry| engine.replace_middleware_registry(registry))
     {
-        Ok(()) => {
+        Ok(active_generation) => {
             retain_extension_credentials(
                 reconciliation.extension_credentials,
                 reconciliation.desired_services,
@@ -4500,21 +4649,10 @@ async fn reconcile_middleware_registry(
                 .current_services
                 .extend_from_slice(reconciliation.desired_services);
             *reconciliation.status = MiddlewareRegistryStatus::Synchronized;
-            ocsf_emit!(
-                ConfigStateChangeBuilder::new(ocsf_ctx())
-                    .severity(SeverityId::Informational)
-                    .status(StatusId::Success)
-                    .state(StateId::Enabled, "loaded")
-                    .unmapped(
-                        "supervisor_middleware_service_count",
-                        serde_json::json!(reconciliation.current_services.len())
-                    )
-                    .message(format!(
-                        "Supervisor middleware registry reloaded [service_count:{}]",
-                        reconciliation.current_services.len()
-                    ))
-                    .build()
-            );
+            ocsf_emit!(middleware_registry_reloaded_event(
+                reconciliation.current_services.len(),
+                active_generation,
+            ));
         }
         Err(error) => {
             // Emit only on the transition into the failed state to avoid
@@ -4562,7 +4700,7 @@ enum GatewayRuntimeFailureDisposition {
 }
 
 fn apply_gateway_runtime_reload_failure(
-    engine: &OpaEngine,
+    engine: &PolicyEngine,
     failure: GatewayRuntimeReloadError,
     configured_mode: PolicyValidationFailureMode,
     has_last_valid_policy: bool,
@@ -4588,8 +4726,11 @@ fn apply_gateway_runtime_reload_failure(
     }
 }
 
+/// Quarantines or retains the policy on `engine`, the sandbox's
+/// authoritative engine, so a rejected candidate never leaves network
+/// decisions on a policy the operator chose not to keep.
 fn apply_policy_validation_failure(
-    engine: &OpaEngine,
+    engine: &PolicyEngine,
     configured_mode: PolicyValidationFailureMode,
     has_last_valid_policy: bool,
     version: u32,
@@ -4786,6 +4927,9 @@ mod tests {
             upstream_proxy_args:
                 openshell_supervisor_network::upstream_proxy::UpstreamProxyArgs::default(),
             additional_ca_bundle: None,
+            policy_dns_ipv6_egress:
+                openshell_supervisor_network::run::PolicyDnsIpv6Egress::Disabled,
+            nat64_prefixes: Vec::new(),
             backend_descriptor: openshell_isolation_interface::contract::BackendDescriptor {
                 backend_name: "in-process-test".to_string(),
                 payload: b"in-process-only-launch-data".to_vec(),
@@ -4795,7 +4939,7 @@ mod tests {
             main_exit_marker: None,
             attach_request_timeout: Duration::from_mins(5),
             trace_context: None,
-            provider_workload_api_socket: None,
+            provider_identity: openshell_supervisor_network::run::ProviderIdentitySource::default(),
             proxy_tls: openshell_supervisor_network::run::ProxyTlsFiles::default(),
             takeover: None,
             supervisor_recovery_timeout_secs: None,
@@ -4919,11 +5063,8 @@ mod tests {
 
     #[test]
     fn tcp_readiness_listener_accepts_ipv4_regardless_of_bindv6only() {
-        let port = std::net::TcpListener::bind("127.0.0.1:0")
-            .and_then(|reserved| reserved.local_addr())
-            .expect("reserve loopback port")
-            .port();
-        let listener = bind_readiness_tcp(port).expect("bind readiness listener");
+        let listener = bind_readiness_tcp(0).expect("bind readiness listener");
+        let port = listener.local_addr().expect("readiness address").port();
         if listener.local_addr().expect("local address").is_ipv6() {
             assert!(
                 !socket2::SockRef::from(&listener)
@@ -5339,6 +5480,7 @@ network_policies:
             configuration_error: String::new(),
             configuration_instance_id: String::new(),
             settings_revision: 0,
+            captured_labels: std::collections::HashMap::new(),
         }
     }
 
@@ -5518,6 +5660,65 @@ network_policies:
             .expect("matching repair should permit startup");
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn startup_tags_the_sandbox_container_with_its_captured_labels() {
+        use openshell_core::proto::PolicySource;
+        let mut policy = proto_policy_fixture();
+        enrich_proto_baseline_paths(&mut policy);
+        policy.process = Some(openshell_core::proto::ProcessPolicy {
+            run_as_user: "sandbox".into(),
+            run_as_group: "1001".into(),
+        });
+        let mut desired = settings_poll_result(Some(policy), 1, PolicySource::Sandbox);
+        desired.captured_labels = std::collections::HashMap::from([
+            ("team".to_string(), "agents".to_string()),
+            ("run".to_string(), "r-42".to_string()),
+        ]);
+        let (reports, _reported) = tokio::sync::mpsc::unbounded_channel();
+        let gateway = TestStartupGateway {
+            desired: Arc::new(std::sync::Mutex::new(desired)),
+            reports,
+            reject_next_accept: Arc::new(AtomicBool::new(false)),
+            snapshot_error: None,
+            report_error: None,
+            pending_snapshot: false,
+            pending_acceptance: false,
+        };
+        let context = Arc::new(sandbox_instance_event_context(
+            Some("sandbox-id"),
+            Some("sandbox"),
+            String::new(),
+        ));
+        openshell_ocsf::ctx::bind_thread_ctx(Some(context.clone()));
+
+        let loaded = load_policy_with_gateway(
+            Some("sandbox-id".into()),
+            Some("sandbox".into()),
+            Some(test_gateway()),
+            None,
+            None,
+            &openshell_extension_core::ExtensionCredentialStore::new(),
+            LocalPolicyIdentity::Required,
+            Some(VmPolicyIdentity {
+                uid: 1000,
+                gid: 1001,
+            }),
+            Some(ImagePolicyDiscovery::Missing),
+            &gateway,
+        )
+        .await;
+        openshell_ocsf::ctx::bind_thread_ctx(None);
+
+        loaded.expect("startup configuration accepted");
+        assert_eq!(
+            context.container().unwrap().tags,
+            Some(openshell_ocsf::KeyValue::tags([
+                ("run", "r-42"),
+                ("team", "agents")
+            ]))
+        );
+    }
+
     #[test]
     fn vm_startup_identity_validates_selectors_independently() {
         let identity = VmPolicyIdentity {
@@ -5550,7 +5751,7 @@ network_policies:
     #[tokio::test]
     async fn vm_identity_conflict_prevents_runtime_policy_and_credential_commit() {
         let mut policy = proto_policy_fixture();
-        let engine = OpaEngine::from_proto(&policy).unwrap();
+        let engine = Arc::new(OpaEngine::from_proto(&policy).unwrap());
         let before = engine.current_generation();
         policy.process = Some(openshell_core::proto::ProcessPolicy {
             run_as_user: "sandbox".into(),
@@ -5558,7 +5759,7 @@ network_policies:
         });
         let committed = AtomicBool::new(false);
         let result = reload_gateway_configuration_runtime(
-            &engine,
+            &PolicyEngine::from(Arc::clone(&engine)),
             Some(&policy),
             0,
             MiddlewareReloadContext {
@@ -5789,7 +5990,7 @@ network_policies:
             .unwrap()
             .expect("repair returns one launch bundle");
         assert!(
-            bundle.7.is_some(),
+            bundle.captured_provider_environment.is_some(),
             "launch bundle retains matching provider state"
         );
     }
@@ -6115,7 +6316,7 @@ network_policies:
                 .unwrap()
                 .expect("the repaired configuration returns one launch bundle");
             assert_eq!(
-                bundle.2,
+                bundle.proto,
                 Some(repaired),
                 "startup must install the repaired policy"
             );
@@ -6268,7 +6469,7 @@ network_policies:
             ],
             "startup must discard the obsolete rejection and validate the repair"
         );
-        assert_eq!(bundle.2, Some(repaired));
+        assert_eq!(bundle.proto, Some(repaired));
     }
 
     #[tokio::test(start_paused = true)]
@@ -6588,14 +6789,14 @@ network_policies:
             "startup must not write a global policy back as a sandbox policy"
         );
         assert_eq!(
-            bundle.2,
+            bundle.proto,
             Some(enriched),
             "startup installs the global policy with the baseline paths added"
         );
         let LoadedPolicyOrigin::Gateway {
             revision: Some(revision),
             ..
-        } = bundle.4
+        } = bundle.origin
         else {
             panic!("startup must bind the global policy to its gateway revision");
         };
@@ -6859,7 +7060,7 @@ network_policies:
         allowed_host: &str,
         generation: u64,
     ) {
-        use openshell_supervisor_network::opa::{NetworkAction, NetworkInput};
+        use openshell_supervisor_network::policy_types::{NetworkAction, NetworkInput};
 
         assert_eq!(engine.current_generation(), generation);
         for host in ["allowed.example.com", "repaired.example.com"] {
@@ -6895,7 +7096,8 @@ network_policies:
     async fn assert_gateway_reload_rejects_and_repairs(registry_changed: bool) {
         let policy = proto_provenance_policy_fixture();
         let engine = OpaEngine::from_proto(&policy).expect("build initial gateway policy");
-        install_builtin_middleware_registry(&engine)
+        let engine = Arc::new(engine);
+        install_builtin_middleware_registry(&PolicyEngine::from(Arc::clone(&engine)))
             .await
             .expect("install initial registry");
         let generation = engine.current_generation();
@@ -6930,7 +7132,7 @@ network_policies:
             GatewayRuntimeReloadError::PolicyValidation(_)
         ));
         let disposition = apply_gateway_runtime_reload_failure(
-            &engine,
+            &PolicyEngine::from(Arc::clone(&engine)),
             failure,
             PolicyValidationFailureMode::RetainLastValid,
             true,
@@ -6944,6 +7146,11 @@ network_policies:
         ));
         assert!(engine.fail_closed_reason().is_none());
         assert_gateway_policy_authorization(&engine, "allowed.example.com", generation);
+        assert_eq!(
+            connections.load(Ordering::Relaxed),
+            0,
+            "invalid policy must be rejected before connecting middleware"
+        );
 
         // Repair only the rejected scalar: the endpoint change must now install
         // with both runtime provenance flags and one new generation.
@@ -6954,7 +7161,7 @@ network_policies:
         assert_gateway_policy_authorization(&engine, "repaired.example.com", generation + 1);
         assert_eq!(
             connections.load(Ordering::Relaxed),
-            if registry_changed { 2 } else { 0 }
+            usize::from(registry_changed)
         );
     }
 
@@ -6971,7 +7178,7 @@ network_policies:
 
     #[tokio::test]
     async fn local_file_startup_normalizes_matchers_and_rejects_malformed_policy() {
-        use openshell_supervisor_network::opa::NetworkInput;
+        use openshell_supervisor_network::policy_types::NetworkInput;
 
         let files = tempfile::tempdir().expect("policy directory");
         let rules_path = files.path().join("policy.rego");
@@ -7010,22 +7217,23 @@ network_policies:
                 LocalPolicyIdentity::Required,
             )
         };
-        let (
-            _,
-            engine,
+        let LoadedPolicy {
+            network_engine: engine,
             proto,
-            registry,
+            middleware_registry_status: registry,
             origin,
-            proposals,
+            agent_proposals_enabled: proposals,
             extension_authentication_enabled,
-            provider_credentials,
-        ) = startup().await.expect("load valid local policy");
+            captured_provider_environment: provider_credentials,
+            ..
+        } = startup().await.expect("load valid local policy");
         assert!(provider_credentials.is_none());
         assert!(proto.is_none());
         assert!(matches!(origin, LoadedPolicyOrigin::LocalOverride));
         assert!(matches!(registry, MiddlewareRegistryStatus::Synchronized));
         assert!(!proposals && !extension_authentication_enabled);
-        let engine = engine.expect("local startup installs OPA");
+        let engine = engine.expect("local startup installs a policy engine");
+        assert_eq!(engine.label(), "opa");
         assert!(engine.binary_identity_required());
         // Installing the built-in registry creates the first active generation.
         assert_eq!(engine.current_generation(), 1);
@@ -7038,30 +7246,53 @@ network_policies:
             ancestors: vec![],
             cmdline_paths: vec![],
         };
+        let decision = engine.authorize_egress(&input).expect("allowed binary");
+        assert!(matches!(
+            decision.action,
+            openshell_supervisor_network::policy_types::NetworkAction::Allow { .. }
+        ));
+        let tunnel = engine
+            .tunnel_engine(decision.generation)
+            .expect("startup tunnel");
+        let ctx = openshell_policy_runtime_interface::L7PolicyContext {
+            host: input.host.clone(),
+            port: input.port,
+            binary_path: input.binary_path.to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        let mut request = openshell_supervisor_network::l7::L7RequestInfo {
+            action: "GET".into(),
+            target: "/".into(),
+            query_params: std::collections::HashMap::from([(
+                "scope".into(),
+                vec!["public-a".into()],
+            )]),
+            graphql: None,
+            jsonrpc: None,
+        };
         assert!(
-            engine
-                .evaluate_network(&input)
-                .expect("allowed binary")
+            tunnel
+                .evaluate_request(&ctx, &request)
+                .expect("public scope")
                 .allowed
         );
-        let endpoint = engine
-            .query_endpoint_config(&input)
-            .expect("query startup endpoint")
-            .expect("startup endpoint must exist");
-        let endpoint: serde_json::Value =
-            serde_json::from_str(&endpoint.to_json_str().expect("serialize endpoint"))
-                .expect("endpoint JSON");
-        assert_eq!(
-            endpoint["rules"][0]["allow"]["query"]["scope"],
-            serde_json::json!({ "glob": "public-*" }),
+        request
+            .query_params
+            .insert("scope".into(), vec!["private-a".into()]);
+        assert!(
+            !tunnel
+                .evaluate_request(&ctx, &request)
+                .expect("private scope")
+                .allowed
         );
         input.binary_path = "/usr/bin/unlisted".into();
-        assert!(
-            !engine
-                .evaluate_network(&input)
+        assert!(matches!(
+            engine
+                .authorize_egress(&input)
                 .expect("unlisted binary")
-                .allowed
-        );
+                .action,
+            openshell_supervisor_network::policy_types::NetworkAction::Deny { .. }
+        ));
 
         // A malformed new startup must fail before returning an active evaluator.
         std::fs::write(&data_path, "network_policies: []\n").expect("write malformed policy");
@@ -7077,8 +7308,9 @@ network_policies:
 
     #[tokio::test]
     async fn failed_external_startup_registry_build_preserves_installed_builtins() {
-        let engine = OpaEngine::from_proto(&proto_policy_fixture()).expect("build OPA engine");
-        install_builtin_middleware_registry(&engine)
+        let engine =
+            Arc::new(OpaEngine::from_proto(&proto_policy_fixture()).expect("build OPA engine"));
+        install_builtin_middleware_registry(&PolicyEngine::from(Arc::clone(&engine)))
             .await
             .expect("install built-in middleware registry");
         let builtins_generation = engine.current_generation();
@@ -7100,7 +7332,8 @@ network_policies:
     #[tokio::test]
     async fn unavailable_middleware_reload_keeps_last_known_good_runtime_active() {
         let engine = OpaEngine::from_proto(&proto_policy_fixture()).expect("build OPA engine");
-        install_builtin_middleware_registry(&engine)
+        let engine = Arc::new(engine);
+        install_builtin_middleware_registry(&PolicyEngine::from(Arc::clone(&engine)))
             .await
             .expect("install built-in middleware registry");
         let active_generation = engine.current_generation();
@@ -7125,7 +7358,7 @@ network_policies:
         .await
         .expect_err("unavailable middleware must fail candidate preparation");
         let disposition = apply_gateway_runtime_reload_failure(
-            &engine,
+            &PolicyEngine::from(Arc::clone(&engine)),
             failure,
             PolicyValidationFailureMode::FailClosed,
             true,
@@ -7141,6 +7374,364 @@ network_policies:
         assert!(engine.fail_closed_reason().is_none());
     }
 
+    pub const CEDAR_RELOAD_POLICY: &str = r#"
+permit (principal, action == Sandbox::Action::"NetworkConnect",
+        resource == Sandbox::NetworkEndpoint::"pypi.org:443");
+"#;
+
+    pub fn cedar_proto_policy(source: &str) -> openshell_core::proto::SandboxPolicy {
+        openshell_core::proto::SandboxPolicy {
+            version: 1,
+            cedar_policy: Some(openshell_core::proto::CedarPolicy {
+                source: source.to_string(),
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[cfg(feature = "experimental")]
+    pub fn cedar_engine() -> Arc<openshell_policy_cedar_runtime::CedarOnlyEngine> {
+        Arc::new(
+            openshell_policy_cedar_runtime::CedarOnlyEngine::from_proto(&cedar_proto_policy(
+                CEDAR_RELOAD_POLICY,
+            ))
+            .expect("build Cedar engine"),
+        )
+    }
+
+    async fn reload_with_cedar(
+        engine: &PolicyEngine,
+        policy: &openshell_core::proto::SandboxPolicy,
+    ) -> std::result::Result<PolicyGenerationGuard, GatewayRuntimeReloadError> {
+        reload_gateway_configuration_runtime(
+            engine,
+            Some(policy),
+            0,
+            MiddlewareReloadContext {
+                desired_services: &[],
+                authentication: &MiddlewareAuthentication::default(),
+                registry_changed: false,
+                connector: &default_middleware_connector(),
+            },
+            None,
+            || {},
+        )
+        .await
+    }
+
+    #[cfg(feature = "experimental")]
+    #[tokio::test]
+    async fn yaml_reload_of_a_cedar_sandbox_is_rejected_and_keeps_previous_policy() {
+        let cedar = cedar_engine();
+        let engine = PolicyEngine::from(Arc::clone(&cedar));
+        let middleware_generation = engine.middleware_generation();
+        let cedar_generation = cedar.current_generation();
+
+        let failure = reload_with_cedar(&engine, &proto_policy_fixture())
+            .await
+            .expect_err("format switch must be rejected");
+
+        assert!(
+            matches!(failure, GatewayRuntimeReloadError::PolicyValidation(_)),
+            "{failure:?}"
+        );
+        assert_eq!(engine.middleware_generation(), middleware_generation);
+        assert_eq!(cedar.current_generation(), cedar_generation);
+    }
+
+    #[tokio::test]
+    async fn cedar_reload_of_a_yaml_sandbox_is_rejected_and_keeps_previous_policy() {
+        let engine =
+            Arc::new(OpaEngine::from_proto(&proto_policy_fixture()).expect("build OPA engine"));
+        let opa_generation = engine.current_generation();
+
+        let failure = reload_with_cedar(
+            &PolicyEngine::from(Arc::clone(&engine)),
+            &cedar_proto_policy(CEDAR_RELOAD_POLICY),
+        )
+        .await
+        .expect_err("format switch must be rejected");
+
+        assert!(
+            matches!(failure, GatewayRuntimeReloadError::PolicyValidation(_)),
+            "{failure:?}"
+        );
+        assert_eq!(engine.current_generation(), opa_generation);
+    }
+
+    #[cfg(feature = "experimental")]
+    #[tokio::test]
+    async fn invalid_cedar_reload_leaves_the_previous_configuration_active() {
+        let cedar = cedar_engine();
+        let engine = PolicyEngine::from(Arc::clone(&cedar));
+        let middleware_generation = engine.middleware_generation();
+        let cedar_generation = cedar.current_generation();
+
+        reload_with_cedar(&engine, &cedar_proto_policy("not cedar {{{"))
+            .await
+            .expect_err("invalid Cedar policy must be rejected");
+
+        assert_eq!(engine.middleware_generation(), middleware_generation);
+        assert_eq!(cedar.current_generation(), cedar_generation);
+    }
+
+    /// A Cedar policy's middleware gets the same validation a YAML policy's
+    /// does; a rejected candidate commits no policy, middleware, or
+    /// credentials.
+    #[cfg(feature = "experimental")]
+    #[tokio::test]
+    async fn invalid_cedar_middleware_reload_commits_nothing() {
+        let cedar = cedar_engine();
+        let engine = PolicyEngine::from(Arc::clone(&cedar));
+        let middleware_generation = engine.middleware_generation();
+        let cedar_generation = cedar.current_generation();
+        let mut candidate = cedar_proto_policy(CEDAR_RELOAD_POLICY);
+        candidate.network_middlewares.insert(
+            "redactor".to_string(),
+            openshell_core::proto::NetworkMiddlewareConfig {
+                middleware: "openshell/regex".to_string(),
+                on_error: "maybe".to_string(),
+                order: 10,
+                endpoints: Some(openshell_core::proto::MiddlewareEndpointSelector {
+                    include: vec!["pypi.org".to_string()],
+                    exclude: Vec::new(),
+                }),
+                ..Default::default()
+            },
+        );
+        let committed = AtomicBool::new(false);
+
+        let failure = reload_gateway_configuration_runtime(
+            &engine,
+            Some(&candidate),
+            0,
+            MiddlewareReloadContext {
+                desired_services: &[],
+                authentication: &MiddlewareAuthentication::default(),
+                registry_changed: false,
+                connector: &default_middleware_connector(),
+            },
+            None,
+            || committed.store(true, Ordering::SeqCst),
+        )
+        .await
+        .expect_err("invalid middleware must be rejected");
+
+        assert!(
+            matches!(&failure, GatewayRuntimeReloadError::PolicyValidation(error)
+                if error.to_string().contains("invalid middleware configuration")),
+            "{failure:?}"
+        );
+        assert!(!committed.load(Ordering::SeqCst));
+        assert_eq!(engine.middleware_generation(), middleware_generation);
+        assert_eq!(cedar.current_generation(), cedar_generation);
+    }
+
+    /// Registry reconciliation with unchanged configs keeps the Cedar
+    /// generation, so inspected tunnels stay open; a middleware-only change
+    /// publishes a new configuration generation and advances Cedar's, so
+    /// tunnels close before they run the old chain again, as for YAML.
+    #[cfg(feature = "experimental")]
+    #[tokio::test]
+    async fn cedar_middleware_only_reload_advances_the_cedar_generation() {
+        let cedar = cedar_engine();
+        let engine = PolicyEngine::from(Arc::clone(&cedar));
+        let cedar_generation = cedar.current_generation();
+        reload_gateway_configuration_runtime(
+            &engine,
+            Some(&cedar_proto_policy(CEDAR_RELOAD_POLICY)),
+            0,
+            MiddlewareReloadContext {
+                desired_services: &[],
+                authentication: &MiddlewareAuthentication::default(),
+                registry_changed: true,
+                connector: &default_middleware_connector(),
+            },
+            None,
+            || {},
+        )
+        .await
+        .expect("registry reconciliation commits");
+        assert_eq!(cedar.current_generation(), cedar_generation);
+
+        let initial = engine
+            .configuration_generation_guard()
+            .expect("configuration guard");
+        let mut candidate = cedar_proto_policy(CEDAR_RELOAD_POLICY);
+        candidate.network_middlewares.insert(
+            "redactor".to_string(),
+            openshell_core::proto::NetworkMiddlewareConfig {
+                middleware: "openshell/regex".to_string(),
+                order: 10,
+                endpoints: Some(openshell_core::proto::MiddlewareEndpointSelector {
+                    include: vec!["pypi.org".to_string()],
+                    exclude: Vec::new(),
+                }),
+                ..Default::default()
+            },
+        );
+
+        let guard = reload_with_cedar(&engine, &candidate)
+            .await
+            .expect("middleware-only reload commits");
+
+        assert!(initial.is_stale());
+        assert!(!guard.is_stale());
+        assert_eq!(cedar.current_generation(), cedar_generation + 1);
+        let input = openshell_supervisor_network::policy_types::NetworkInput {
+            host: "pypi.org".to_string(),
+            port: 443,
+            binary_path: std::path::PathBuf::from("/usr/bin/curl"),
+            binary_sha256: String::new(),
+            ancestors: Vec::new(),
+            cmdline_paths: Vec::new(),
+        };
+        let (chain, generation) = engine
+            .query_middleware_chain_with_generation(&input)
+            .expect("middleware chain");
+        assert_eq!(generation, guard.captured_generation());
+        assert_eq!(
+            chain
+                .iter()
+                .map(|entry| entry.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["redactor"]
+        );
+    }
+
+    #[cfg(feature = "experimental")]
+    #[tokio::test]
+    async fn valid_cedar_reload_commits_cedar_and_ends_its_quarantine() {
+        let cedar = cedar_engine();
+        let engine = PolicyEngine::from(Arc::clone(&cedar));
+        engine
+            .enter_fail_closed("invalid candidate")
+            .expect("quarantine");
+        let quarantined_generation = cedar.current_generation();
+
+        let widened = format!(
+            "{CEDAR_RELOAD_POLICY}\npermit (principal, action == Sandbox::Action::\"NetworkConnect\", \
+             resource == Sandbox::NetworkEndpoint::\"files.pythonhosted.org:443\");"
+        );
+        reload_with_cedar(&engine, &cedar_proto_policy(&widened))
+            .await
+            .expect("valid Cedar policy reloads");
+
+        assert!(cedar.fail_closed_reason().is_none());
+        assert!(cedar.current_generation() > quarantined_generation);
+    }
+
+    #[cfg(feature = "experimental")]
+    /// A Cedar sandbox's startup configuration is the Cedar engine alone; no
+    /// OPA engine is built for it.
+    #[test]
+    fn cedar_startup_configuration_builds_no_opa_engine() {
+        let policy = cedar_proto_policy(CEDAR_RELOAD_POLICY);
+        let snapshot = settings_poll_result(
+            Some(policy.clone()),
+            1,
+            openshell_core::proto::PolicySource::Sandbox,
+        );
+        let (engine, _, _) =
+            prepare_startup_configuration(&snapshot, &policy, &startup_provider(0))
+                .expect("Cedar startup configuration");
+        assert_eq!(engine.label(), "cedar");
+    }
+
+    /// A supervisor built without Cedar refuses a Cedar policy at startup.
+    #[cfg(not(feature = "experimental"))]
+    #[test]
+    fn cedar_startup_configuration_fails_without_cedar_support() {
+        let policy = cedar_proto_policy(CEDAR_RELOAD_POLICY);
+        let snapshot = settings_poll_result(
+            Some(policy.clone()),
+            1,
+            openshell_core::proto::PolicySource::Sandbox,
+        );
+        let error = prepare_startup_configuration(&snapshot, &policy, &startup_provider(0))
+            .expect_err("Cedar policy is unsupported");
+        assert!(
+            error
+                .to_string()
+                .contains("not enabled in this supervisor build"),
+            "{error}"
+        );
+    }
+
+    #[cfg(feature = "experimental")]
+    /// As YAML adds baseline paths only to a policy with network rules, a
+    /// Cedar policy gets them only when it can permit `NetworkConnect`.
+    #[test]
+    #[cfg_attr(
+        target_os = "windows",
+        ignore = "the baseline runtime paths are Unix paths that do not exist on a Windows host"
+    )]
+    fn cedar_baseline_paths_follow_network_permits() {
+        let landlock_paths = |source: &str| {
+            let policy = cedar_proto_policy(source);
+            let snapshot = settings_poll_result(
+                Some(policy.clone()),
+                1,
+                openshell_core::proto::PolicySource::Sandbox,
+            );
+            let (_, process_policy, _) =
+                prepare_startup_configuration(&snapshot, &policy, &startup_provider(0))
+                    .expect("Cedar startup configuration");
+            process_policy.filesystem
+        };
+        let tmp = std::path::PathBuf::from("/tmp");
+        let file_only = r#"permit (
+            principal is Sandbox::Process,
+            action == Sandbox::Action::"ReadFile",
+            resource in Sandbox::FilesystemPath::"/srv"
+        );"#;
+
+        let filesystem = landlock_paths(file_only);
+        assert_eq!(filesystem.read_only, [std::path::PathBuf::from("/srv")]);
+        assert!(!filesystem.read_write.contains(&tmp), "{filesystem:?}");
+
+        let filesystem = landlock_paths(&format!("{file_only}\n{CEDAR_RELOAD_POLICY}"));
+        assert!(filesystem.read_write.contains(&tmp), "{filesystem:?}");
+    }
+
+    #[cfg(feature = "experimental")]
+    #[test]
+    fn policy_rejection_quarantines_the_cedar_engine_of_a_cedar_sandbox() {
+        let cedar = cedar_engine();
+        let input = openshell_supervisor_network::policy_types::NetworkInput {
+            host: "pypi.org".to_string(),
+            port: 443,
+            binary_path: std::path::PathBuf::from("/usr/bin/curl"),
+            binary_sha256: String::new(),
+            ancestors: Vec::new(),
+            cmdline_paths: Vec::new(),
+        };
+        assert!(matches!(
+            cedar.authorize_egress(&input).unwrap().action,
+            openshell_supervisor_network::policy_types::NetworkAction::Allow { .. }
+        ));
+
+        let disposition = apply_gateway_runtime_reload_failure(
+            &PolicyEngine::from(Arc::clone(&cedar)),
+            GatewayRuntimeReloadError::PolicyValidation(miette::miette!("invalid candidate")),
+            PolicyValidationFailureMode::FailClosed,
+            true,
+            7,
+        )
+        .unwrap();
+
+        assert!(matches!(
+            disposition,
+            GatewayRuntimeFailureDisposition::PolicyRejected { .. }
+        ));
+        assert!(cedar.fail_closed_reason().is_some());
+        assert!(matches!(
+            cedar.authorize_egress(&input).unwrap().action,
+            openshell_supervisor_network::policy_types::NetworkAction::Deny { .. }
+        ));
+        assert!(cedar.policy_dns_eligibility_snapshot().unwrap().fail_closed);
+    }
+
     #[test]
     fn policy_rejection_after_middleware_outage_is_not_deduplicated() {
         let engine = OpaEngine::from_strings(
@@ -7148,12 +7739,13 @@ network_policies:
             "network_policies: {}\n",
         )
         .unwrap();
+        let engine = Arc::new(engine);
         let middleware_failure = GatewayRuntimeReloadError::MiddlewareRegistry(miette::miette!(
             "middleware service unavailable"
         ));
         let first_failure = FailedRuntimeRevision::new(42, "sha256:candidate", &middleware_failure);
         let middleware_disposition = apply_gateway_runtime_reload_failure(
-            &engine,
+            &PolicyEngine::from(Arc::clone(&engine)),
             middleware_failure,
             PolicyValidationFailureMode::FailClosed,
             true,
@@ -7177,7 +7769,7 @@ network_policies:
         );
 
         let policy_disposition = apply_gateway_runtime_reload_failure(
-            &engine,
+            &PolicyEngine::from(Arc::clone(&engine)),
             policy_failure,
             PolicyValidationFailureMode::FailClosed,
             true,
@@ -7606,10 +8198,11 @@ network_policies:
             "network_policies: {}\n",
         )
         .unwrap();
+        let engine = Arc::new(engine);
         let previous_generation = engine.current_generation();
 
         let disposition = apply_policy_validation_failure(
-            &engine,
+            &PolicyEngine::from(Arc::clone(&engine)),
             PolicyValidationFailureMode::FailClosed,
             true,
             7,
@@ -7634,10 +8227,11 @@ network_policies:
             "network_policies: {}\n",
         )
         .unwrap();
+        let engine = Arc::new(engine);
         let previous_generation = engine.current_generation();
 
         let quarantined = apply_policy_validation_failure(
-            &engine,
+            &PolicyEngine::from(Arc::clone(&engine)),
             PolicyValidationFailureMode::FailClosed,
             true,
             6,
@@ -7647,7 +8241,7 @@ network_policies:
         assert!(!quarantined.previous_policy_active);
 
         let disposition = apply_policy_validation_failure(
-            &engine,
+            &PolicyEngine::from(Arc::clone(&engine)),
             PolicyValidationFailureMode::RetainLastValid,
             true,
             7,
@@ -7668,9 +8262,10 @@ network_policies:
             "network_policies: {}\n",
         )
         .unwrap();
+        let engine = Arc::new(engine);
 
         let disposition = apply_policy_validation_failure(
-            &engine,
+            &PolicyEngine::from(Arc::clone(&engine)),
             PolicyValidationFailureMode::RetainLastValid,
             false,
             1,
@@ -7770,6 +8365,51 @@ network_policies:
                 .as_str()
                 .unwrap()
                 .contains("previous policy IS active")
+        );
+    }
+
+    #[test]
+    fn initial_policy_acknowledgement_records_active_generation() {
+        let ack = InitialPolicyAck {
+            version: 4,
+            policy_hash: "sha256:initial".to_string(),
+            config_revision: 11,
+        };
+        let update = PolicyStatusUpdate::initial_loaded(&ack, 3);
+        let event = policy_status_success_event(
+            update.version,
+            update.success_event.expect("initial acknowledgement event"),
+        );
+        let json = event.to_json().unwrap();
+        assert_eq!(json["unmapped"]["policy_hash"], "sha256:initial");
+        assert_eq!(json["unmapped"]["version"], 4);
+        assert_eq!(json["unmapped"]["active_generation"], 3);
+    }
+
+    #[test]
+    fn unchanged_policy_acknowledgement_omits_active_generation() {
+        let update = PolicyStatusUpdate::unchanged_loaded(5, "sha256:same".to_string());
+        let event = policy_status_success_event(
+            update.version,
+            update
+                .success_event
+                .expect("unchanged acknowledgement event"),
+        );
+        let json = event.to_json().unwrap();
+        assert_eq!(json["unmapped"]["policy_hash"], "sha256:same");
+        assert!(json["unmapped"].get("active_generation").is_none());
+    }
+
+    #[test]
+    fn middleware_registry_reload_records_active_generation() {
+        let json = middleware_registry_reloaded_event(2, 7).to_json().unwrap();
+        assert_eq!(json["unmapped"]["supervisor_middleware_service_count"], 2);
+        assert_eq!(json["unmapped"]["active_generation"], 7);
+        assert!(
+            json["message"]
+                .as_str()
+                .unwrap()
+                .contains("Supervisor middleware registry reloaded [service_count:2]")
         );
     }
 }

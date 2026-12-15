@@ -28,9 +28,6 @@ def test_exact_tag_versions_are_stable_release_versions() -> None:
     assert versions.python == "0.0.37"
     assert versions.cargo == "0.0.37"
     assert versions.docker == "0.0.37"
-    assert versions.deb == "0.0.37-1"
-    assert versions.rpm_version == "0.0.37"
-    assert versions.rpm_release == "1"
 
 
 def test_dev_versions_share_one_build_identity() -> None:
@@ -39,9 +36,6 @@ def test_dev_versions_share_one_build_identity() -> None:
     assert versions.python == "0.0.38.dev108+g152d05940"
     assert versions.cargo == "0.0.38-dev.108+g152d05940"
     assert versions.docker == "0.0.38-dev.108-g152d05940"
-    assert versions.deb == "0.0.38~dev.108+g152d05940-1"
-    assert versions.rpm_version == "0.0.38"
-    assert versions.rpm_release == "0.dev.108.g152d05940"
 
 
 def test_prerelease_versions_share_tag_identity() -> None:
@@ -53,10 +47,6 @@ def test_prerelease_versions_share_tag_identity() -> None:
     assert versions.cargo == "0.1.0-pre.1"
     assert versions.npm == "0.1.0-pre.1"
     assert versions.docker == "0.1.0-pre.1"
-    assert versions.deb == "0.1.0~pre.1-1"
-    assert versions.snap == "0.1.0-pre.1"
-    assert versions.rpm_version == "0.1.0"
-    assert versions.rpm_release == "0.pre.1"
 
 
 def test_semver_tag_parser_excludes_vm_tags() -> None:

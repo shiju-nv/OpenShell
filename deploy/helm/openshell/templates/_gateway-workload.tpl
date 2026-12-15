@@ -9,7 +9,8 @@ Gateway pod template shared by the StatefulSet and Deployment workload shapes.
 {{- $oidcRuntimeConfig := get $gatewayConfig "openshell.gateway.oidc" | default dict -}}
 {{- if not (get $oidcRuntimeConfig "issuer") -}}{{- $oidcRuntimeConfig = .Values.server.oidc | default dict -}}{{- end -}}
 {{- $kubernetesRuntimeConfig := include "openshell.effectiveKubernetesConfig" . | fromYaml -}}
-{{- $spiffeSocketPath := get $kubernetesRuntimeConfig "provider_spiffe_workload_api_socket_path" -}}
+{{- $broker := get $gatewayConfig "openshell.gateway.spiffe_broker" | default dict -}}
+{{- $spiffeSocketPath := get $broker "workload_api_socket_path" | default (get $kubernetesRuntimeConfig "provider_spiffe_workload_api_socket_path") -}}
 {{- $hasExternalCredentialDriver := or (eq (include "openshell.credentialDriverEnabled" (list . "kubernetes-secrets")) "true") (eq (include "openshell.credentialDriverEnabled" (list . "vault")) "true") -}}
 {{- $vaultCredentialDriverEnabled := eq (include "openshell.credentialDriverEnabled" (list . "vault")) "true" -}}
 {{- $credentialDrivers := .Values.credentialDrivers | default dict -}}
@@ -18,6 +19,10 @@ Gateway pod template shared by the StatefulSet and Deployment workload shapes.
 {{- $legacyVaultResources := get $legacyCredentialDrivers "vault" | default dict -}}
 {{- $vaultCaConfigMapName := get $vaultResources "caConfigMapName" | default (get $legacyVaultResources "caConfigMapName") -}}
 {{- $supervisorNetwork := .Values.supervisor.network | default dict -}}
+{{- $hasTmpMount := false -}}
+{{- range .Values.server.extraVolumeMounts -}}
+{{- if eq .mountPath "/tmp" -}}{{- $hasTmpMount = true -}}{{- end -}}
+{{- end -}}
 metadata:
   annotations:
     # Roll the gateway workload when the rendered gateway TOML changes - the
@@ -66,6 +71,12 @@ spec:
         - {{ .Values.server.dbUrl | quote }}
         {{- end }}
       env:
+        {{- if hasKey $broker "node_local_port" }}
+        - name: OPENSHELL_NODE_IP
+          valueFrom:
+            fieldRef:
+              fieldPath: status.hostIP
+        {{- end }}
         - name: OPENSHELL_REPLICA_ID
           valueFrom:
             fieldRef:
@@ -218,6 +229,10 @@ spec:
         {{- end }}
         - name: gateway-state
           mountPath: /var/lib/openshell-state
+        {{- if not $hasTmpMount }}
+        - name: gateway-tmp
+          mountPath: /tmp
+        {{- end }}
       ports:
         - name: grpc
           containerPort: {{ .Values.service.port }}
@@ -349,6 +364,10 @@ spec:
     {{- end }}
     - name: gateway-state
       emptyDir: {}
+    {{- if not $hasTmpMount }}
+    - name: gateway-tmp
+      emptyDir: {}
+    {{- end }}
   {{- with .Values.priorityClassName }}
   priorityClassName: {{ . }}
   {{- end }}

@@ -36,7 +36,7 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from collections.abc import Iterable
 
-REPO = "NVIDIA/OpenShell"
+REPO = "ai-openshell/openshell"
 
 WORKFLOWS: list[str] = [
     "branch-checks.yml",
@@ -46,14 +46,9 @@ WORKFLOWS: list[str] = [
     "build-runtime-binaries.yml",
     "ci-image.yml",
     "docker-build.yml",
-    "e2e-docker-test.yml",
-    "e2e-podman-test.yml",
-    "e2e-vm-test.yml",
     "package-release-binaries.yml",
-    "release-canary.yml",
     "release-dev.yml",
     "release-prerelease.yml",
-    "release-vm-kernel.yml",
     "release.yml",
 ]
 
@@ -66,9 +61,6 @@ REUSABLE_WORKFLOWS: set[str] = {
     "build-gateway-binaries.yml",
     "build-runtime-binaries.yml",
     "docker-build.yml",
-    "e2e-docker-test.yml",
-    "e2e-podman-test.yml",
-    "e2e-vm-test.yml",
     "package-release-binaries.yml",
 }
 

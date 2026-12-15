@@ -1,0 +1,156 @@
+# SPDX-License-Identifier: Apache-2.0
+
+# A k3s installer fixture: the standalone Kubernetes compute driver
+# (openshell-driver-kubernetes), run on the node as a system service, for a
+# gateway that reaches it over a Unix socket as its `external` compute driver
+# (ansible/playbooks/files/k3s-values-external-driver.yaml mounts the socket's
+# directory into the gateway Pod). It starts before the gateway, which
+# connects to it as it starts.
+#
+# The driver accepts only a peer with its own UID, so it runs as the gateway
+# container's UID (the chart's securityContext.runAsUser), and the driver
+# settings below match what the chart gives its in-process driver for the
+# release openshell/openshell that openshell-k3s.yaml installs.
+#
+# Inputs:
+#   openshell_k3s_external_driver_binary  the openshell-driver-kubernetes binary
+---
+- name: Run the Kubernetes compute driver as an external service
+  hosts: all
+  become: true
+  gather_facts: false
+  vars:
+    driver_uid: "1000"
+    driver_socket_dir: /run/openshell-driver-kubernetes
+    driver_kubeconfig: /etc/openshell/driver-kubernetes.kubeconfig
+  tasks:
+    - name: Wait for SSH
+      ansible.builtin.wait_for_connection:
+
+    - name: Create the OpenShell namespace
+      ansible.builtin.include_tasks: k3s-namespace.yaml
+      vars:
+        k3s_namespace: openshell
+
+    # The driver refuses to start without the Agent Sandbox API, which
+    # openshell-k3s.yaml installs only after the fixtures. Applying the
+    # staged manifest (k3s.yaml) here first is idempotent.
+    - name: Install Agent Sandbox
+      ansible.builtin.command:
+        argv: [/usr/local/bin/k3s, kubectl, apply, --filename, /var/lib/openshell/k3s/agent-sandbox.yaml]
+      changed_when: true
+
+    # kubectl wait fails at once while the new CRD has no status yet.
+    - name: Wait for the Agent Sandbox CRD
+      ansible.builtin.command:
+        argv:
+          - /usr/local/bin/k3s
+          - kubectl
+          - wait
+          - --for=condition=Established
+          - crd/sandboxes.agents.x-k8s.io
+          - --timeout=120s
+      register: agent_sandbox_crd
+      until: agent_sandbox_crd.rc == 0
+      retries: 10
+      delay: 2
+      changed_when: false
+
+    - name: Install the driver binary
+      ansible.builtin.copy:
+        src: "{{ openshell_k3s_external_driver_binary }}"
+        dest: /usr/local/bin/openshell-driver-kubernetes
+        mode: "0755"
+
+    - name: Create the driver configuration directory
+      ansible.builtin.file:
+        path: /etc/openshell
+        state: directory
+        mode: "0755"
+
+    - name: Give the driver the cluster's kubeconfig
+      ansible.builtin.copy:
+        src: /etc/rancher/k3s/k3s.yaml
+        remote_src: true
+        dest: "{{ driver_kubeconfig }}"
+        owner: "{{ driver_uid }}"
+        group: "{{ driver_uid }}"
+        mode: "0600"
+
+    # As openshell-k3s.yaml does for server.hostGatewayIP.
+    - name: Discover the K3s node address
+      ansible.builtin.command:
+        argv:
+          - /usr/local/bin/k3s
+          - kubectl
+          - --request-timeout=10s
+          - get
+          - nodes
+          - --output=jsonpath={.items[0].status.addresses[?(@.type=="InternalIP")].address}
+      register: k3s_node_address
+      changed_when: false
+      until: >-
+        k3s_node_address.rc == 0
+        and k3s_node_address.stdout.split() | length > 0
+      retries: 30
+      delay: 2
+
+    - name: Install the driver service
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/openshell-driver-kubernetes.service
+        mode: "0644"
+        content: |
+          [Unit]
+          Description=OpenShell Kubernetes compute driver (external)
+          After=k3s.service
+          Requires=k3s.service
+
+          [Service]
+          User={{ driver_uid }}
+          Group={{ driver_uid }}
+          RuntimeDirectory=openshell-driver-kubernetes
+          RuntimeDirectoryMode=0755
+          # The gateway Pod bind-mounts the directory, so a driver restart
+          # must keep it rather than create a new one.
+          RuntimeDirectoryPreserve=yes
+          Environment=KUBECONFIG={{ driver_kubeconfig }}
+          ExecStart=/usr/local/bin/openshell-driver-kubernetes \
+            --bind-socket {{ driver_socket_dir }}/compute.sock \
+            --gateway-id openshell \
+            --sandbox-namespace openshell \
+            --sandbox-service-account openshell-sandbox \
+            --grpc-endpoint http://openshell.openshell.svc.cluster.local:8080 \
+            --host-gateway-ip {{ k3s_node_address.stdout.split()[0] }} \
+            --sandbox-image nvcr.io/nvidia/base/ubuntu:24.04 \
+            --sandbox-runtime-image openshell/sandbox:tmachine \
+            --sandbox-runtime-image-pull-policy never \
+            --supervisor-image openshell/supervisor:tmachine \
+            --supervisor-image-pull-policy never
+          Restart=on-failure
+
+          [Install]
+          WantedBy=multi-user.target
+
+    - name: Start the driver service
+      ansible.builtin.systemd_service:
+        name: openshell-driver-kubernetes.service
+        daemon_reload: true
+        enabled: true
+        state: started
+
+    - name: Wait for the driver socket
+      block:
+        - name: Wait for the socket
+          ansible.builtin.wait_for:
+            path: "{{ driver_socket_dir }}/compute.sock"
+            timeout: 60
+      rescue:
+        - name: Read the driver logs
+          ansible.builtin.command:
+            argv: [journalctl, -u, openshell-driver-kubernetes.service, --no-pager, -n, "60"]
+          register: driver_logs
+          changed_when: false
+
+        - name: Report the driver's startup failure
+          ansible.builtin.fail:
+            msg: "The external driver socket did not appear:\n{{ driver_logs.stdout }}"

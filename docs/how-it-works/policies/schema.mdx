@@ -165,6 +165,33 @@ the gateway host.
 | `rules` | list | None | Allow rules. |
 | `deny_rules` | list | None | Deny rules, which take precedence over allow rules. |
 | `allow_encoded_slash` | bool | `false` | Accepts `%2F` in request paths, as used by npm scoped packages. |
+| `forward_request_id` | bool | `false` | Sends the same `X-OpenShell-Request-ID` that the workload receives and OCSF records as `metadata.correlation_uid`. |
+| `forward_trace_context` | bool | `false` | Replaces `traceparent` and `tracestate` with the supervisor request span's W3C trace context. |
+
+Enable either option only for an upstream you trust with these identifiers.
+Both options work on inspected HTTP requests, including REST and MCP. For
+example, this endpoint lets an operator join upstream logs and spans with
+OpenShell decisions.
+
+```yaml showLineNumbers={false}
+network_policies:
+  reports:
+    endpoints:
+      - host: reports.example.com
+        port: 443
+        protocol: rest
+        enforcement: enforce
+        access: read-only
+        forward_request_id: true
+        forward_trace_context: true
+```
+
+OpenShell strips workload-supplied request IDs on inspected requests.
+With trace forwarding enabled, OpenShell links a valid workload trace to its
+own request span. Upstream spans can use that request span as their parent.
+If the supervisor has no valid span context, it omits both trace headers.
+With trace forwarding disabled, OpenShell leaves trace headers to the workload
+and middleware.
 
 #### Credential Fields
 
@@ -224,10 +251,14 @@ OpenShell rejects an endpoint that breaks these rules:
 - `protocol: tcp` requires a hostname and a port. It accepts no request fields,
   such as `path`, `enforcement`, `access`, `rules`, credential rewriting or
   signing, or protocol options.
-- Endpoints whose hosts can match the same name on the same port, including
-  through wildcards, must use the same `tls` and `allowed_ips` values.
-  Inspected endpoints that can match the same request must also agree on
-  `protocol`, `enforcement`, and credential settings.
+- Equally specific endpoints whose hosts can match the same name on the same
+  port, including through wildcards, must use the same `tls`, `allowed_ips`,
+  `protocol`, `enforcement`, and credential settings. An endpoint that names a
+  host takes precedence over one without `host` (using its own `allowed_ips` or
+  hostname resolution), and a more specific `path` takes precedence over a
+  broader one, provided the narrower endpoint does not weaken the broader
+  endpoint's TLS, inspection, enforcement, parser, or credential restrictions.
+  Refer to [Overlapping Rules](/how-it-works/policies/network-rules#overlapping-rules).
 
 Without `protocol`, `access` and `rules` have no effect.
 
@@ -337,6 +368,36 @@ For GraphQL over WebSocket, use `protocol: websocket` with a `GET` rule for the
 upgrade and GraphQL rules for operations. Do not mix WebSocket and GraphQL
 matcher fields in one rule.
 
+Use the exact names `query`, `operationName`, `extensions`, `id`, `documentId`,
+and `queryId` in HTTP and WebSocket operations. The WebSocket wrapper uses
+`type`, `id`, and `payload`. A nonempty GET `extensions` parameter must contain
+one JSON value. Apollo APQ uses `extensions.persistedQuery.sha256Hash`.
+
+For GraphQL POST requests, put `query`, `operationName`, `variables`,
+`extensions`, `id`, `documentId`, and `queryId` in the JSON body. OpenShell
+rejects these names in the URL query string regardless of ASCII casing.
+Other URL parameters are forwarded on allowed requests.
+
+OpenShell inspects POST bodies as UTF-8 JSON. Use `Content-Type: application/json`
+or an application media type with a `+json` suffix. If you specify a charset,
+use `charset=utf-8`. OpenShell rejects requests with a missing or duplicate
+`Content-Type` or a non-JSON media type such as `application/x-www-form-urlencoded`.
+Use the plain `charset` parameter. OpenShell rejects parameter names starting
+with `charset*`, including numbered continuations. It also rejects a backslash
+immediately before a double quote in this header because servers can disagree
+about where the quoted parameter ends.
+
+OpenShell denies repeated protocol fields and case aliases, including in audit
+mode. A second `extensions` key in one object or a lone `Query` field causes a
+denial. OpenShell rejects ASCII case variants in GET parameter names and also
+rejects Unicode aliases such as `extenſions` (long s) in JSON. Keys inside
+`variables` and WebSocket control payloads may use any casing.
+
+For a saved document, send one nonempty string in `id`, `documentId`, or
+`queryId`. Combining it with another identifier, a document, or
+`extensions.persistedQuery` is denied even in audit mode. Apollo APQ clients
+can send the document and hash together to register a query.
+
 ### MCP Rules
 
 | Field | Type | Required | Description |
@@ -382,6 +443,10 @@ but the request's revision does not, such as `server/discover` under
 `2025-11-25`. A request that fails these checks returns `400` with the error
 `invalid_mcp_request`, even on an endpoint that uses `enforcement: audit`. These
 type checks are not complete JSON Schema validation.
+
+Use the exact spelling of inspected MCP fields such as `method` and
+`params.name`. Aliases are rejected even in audit mode. Application fields,
+including keys in tool `arguments`, may use any casing.
 
 #### Allow Core MCP Methods
 
@@ -500,7 +565,10 @@ and `Mcp-Name` to match the new body.
 
 An extension notification needs `MCP-Protocol-Version: 2026-07-28` and an allow
 rule that names its `method` exactly, such as `method: vendor/notice`. It does
-not need `params._meta`, `Mcp-Method`, or `Mcp-Name`.
+not need `params._meta`, `Mcp-Method`, or `Mcp-Name`. Application metadata on an
+extension notification may use its own field names. If the notification declares a
+protocol version, `_meta` and `io.modelcontextprotocol/protocolVersion` must be
+unambiguous and the declared version must match the selected revision.
 
 OpenShell forwards `Mcp-Param-*` headers without comparing them with tool
 arguments.
@@ -512,7 +580,10 @@ arguments.
 | `method` | string | Yes | Exact method name, or `*` for all methods. Other globs are rejected. |
 
 Parameters are not matched. One denied call denies an entire batched request.
-OpenShell rejects a body that repeats a key within any JSON object.
+OpenShell rejects a body that repeats a key within any JSON object. It also
+rejects noncanonical aliases of the envelope field names `jsonrpc`, `id`,
+`method`, `params`, `result`, and `error`, such as `Method`, even on an endpoint
+that uses `enforcement: audit`.
 
 ```yaml showLineNumbers={false}
 rules:

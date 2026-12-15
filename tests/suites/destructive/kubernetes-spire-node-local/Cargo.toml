@@ -1,0 +1,24 @@
+# SPDX-License-Identifier: Apache-2.0
+
+[package]
+name = "kubernetes-spire-node-local"
+description = "Destructive suite: the gateway reaches the SPIRE agent on its own node as it moves between nodes"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.95"
+license = "Apache-2.0"
+repository = "https://github.com/ai-openshell/openshell"
+publish = false
+
+[[test]]
+name = "kubernetes-spire-node-local"
+path = "tests/kubernetes_spire_node_local.rs"
+harness = false
+
+[dependencies]
+kube-support = { path = "../../../support/kube" }
+shared-supervisor-support = { path = "../../../support/shared-supervisor" }
+spire-support = { path = "../../../support/spire" }
+openshell-testkit = { path = "../../../testkit/testkit" }
+serde_json = "1"
+tokio = { version = "1.43", features = ["macros", "rt", "time"] }

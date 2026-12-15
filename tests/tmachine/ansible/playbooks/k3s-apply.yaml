@@ -1,0 +1,11 @@
+# SPDX-License-Identifier: Apache-2.0
+
+# Apply `k3s_apply_manifest`, a Kubernetes object given as a mapping, in
+# namespace `k3s_apply_namespace`. Fixtures include it for objects they
+# build from values they read at install time.
+---
+- name: Apply a {{ k3s_apply_manifest.kind }} in {{ k3s_apply_namespace }}
+  become: true
+  ansible.builtin.command:
+    argv: [/usr/local/bin/k3s, kubectl, --namespace, "{{ k3s_apply_namespace }}", apply, --filename, "-"]
+    stdin: "{{ k3s_apply_manifest | to_nice_yaml }}"

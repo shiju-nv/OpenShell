@@ -39,6 +39,11 @@ const values = {
   POLL_INTERVAL_SECONDS: process.env.OPENSHELL_AGENT_POLL_INTERVAL_SECONDS || "900",
   USER_PROMPT: process.env.OPENSHELL_AGENT_TASK,
 };
+for (const [name, value] of Object.entries(process.env)) {
+  if (name.startsWith("OPENSHELL_AGENT_OPTION_")) {
+    values[name.slice("OPENSHELL_AGENT_".length)] = value;
+  }
+}
 const template = fs.readFileSync(process.argv[2], "utf8");
 const prompt = template.replace(/\{\{([A-Z0-9_]+)\}\}/g, (_, key) => {
   if (!Object.hasOwn(values, key) || !values[key]) {
