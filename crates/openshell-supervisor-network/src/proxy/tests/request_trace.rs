@@ -18,6 +18,8 @@ enum Outcome {
     MalformedQueryPolicyDenied,
     AuditDenied,
     UnresolvedCredential,
+    UnboundCredential,
+    InjectedCredential,
     UpstreamClosed,
 }
 
@@ -131,7 +133,7 @@ network_policies:
     let proxy = ProxyHandle::start_with_bind_addr(
         &ProxyPolicy { http_addr: None },
         Some(([127, 0, 0, 1], 0).into()),
-        engine,
+        engine.into(),
         Arc::new(BinaryIdentityCache::new()),
         Arc::new(AtomicU32::new(0)),
         Some(tls.clone()),
@@ -152,6 +154,7 @@ network_policies:
             },
             ancestors: Vec::new(),
             cmdline_paths: Vec::new(),
+            process: None,
         }),
         None,
         None,
@@ -188,14 +191,14 @@ network_policies:
                 let request = read_http_headers(&mut upstream).await;
                 assert!(String::from_utf8_lossy(&request).starts_with("GET /allowed HTTP/1.1\r\n"));
                 upstream
-                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\n")
+                    .write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n")
                     .await
                     .unwrap();
                 upstream.flush().await.unwrap();
                 released.await.unwrap();
-                upstream.write_all(b"ok").await.unwrap();
-                // Clean TLS EOF too: the HTTP declared-length failure must
-                // reach the non-benign outer relay-error callsite.
+                upstream.write_all(b"invalid\r\n").await.unwrap();
+                // Invalid chunk framing reaches the non-benign outer error
+                // callsite; transport EOF is handled by the relay itself.
                 upstream.shutdown().await.unwrap();
             };
             let exchange = async {
@@ -244,7 +247,10 @@ network_policies:
                 // The downstream TLS stream may omit close_notify when its
                 // failed HTTP relay drops it. The captured event is the oracle.
                 let _ = client.read_to_end(&mut body).await;
-                assert_eq!(body, b"ok");
+                assert!(
+                    body.is_empty(),
+                    "malformed chunk framing must not be forwarded"
+                );
                 receipt
             };
             let ((), receipt) = tokio::join!(serve, exchange);
@@ -294,7 +300,7 @@ network_policies:
                 terminal["message"]
                     .as_str()
                     .unwrap()
-                    .contains("2 bytes remaining")
+                    .contains("Invalid HTTP chunk size token")
             );
             assert_eq!(terminal["class_uid"], 4001);
             assert_eq!(terminal["unmapped"]["http_event_kind"], "connection");
@@ -334,15 +340,30 @@ async fn forward_case(ip: Ipv4Addr, outcome: Outcome, sampler: Option<Sampler>) 
         outcome,
         Outcome::PolicyDenied | Outcome::MalformedQueryPolicyDenied
     );
-    let credential_failure = matches!(outcome, Outcome::UnresolvedCredential);
-    let secret_resolver = credential_failure.then(|| {
-        let (_, resolver) = SecretResolver::from_provider_env(
-            [("OTHER_KEY".into(), "inert-test-value".into())]
+    let credential_failure = matches!(
+        outcome,
+        Outcome::UnresolvedCredential | Outcome::UnboundCredential
+    );
+    let credential_injected = matches!(outcome, Outcome::InjectedCredential);
+    let forward_trace = matches!(outcome, Outcome::Allowed | Outcome::InjectedCredential);
+    let tracing_enabled = sampler.is_some();
+    let mut forwarded_headers = String::new();
+    let (credential_env, secret_resolver) = if matches!(
+        outcome,
+        Outcome::UnresolvedCredential | Outcome::InjectedCredential
+    ) {
+        let (env, resolver) = SecretResolver::from_provider_env(
+            [("API_KEY".into(), "injected-test-value".into())]
                 .into_iter()
                 .collect(),
         );
-        Arc::new(resolver.expect("test credential resolver"))
-    });
+        (
+            env,
+            Some(Arc::new(resolver.expect("test credential resolver"))),
+        )
+    } else {
+        (std::collections::HashMap::new(), None)
+    };
     let mode = if matches!(outcome, Outcome::AuditDenied) {
         "audit"
     } else {
@@ -367,6 +388,8 @@ network_policies:
         allowed_ips: ["{ip}/32"]
         protocol: rest
         enforcement: {mode}
+        forward_request_id: {credential_injected}
+        forward_trace_context: {forward_trace}
         rules:
           - allow: {{ method: GET, path: /allowed }}
     binaries:
@@ -376,6 +399,8 @@ network_policies:
         )
         .unwrap(),
     );
+    // Move past the initial generation so a zero default cannot pass.
+    let policy_generation = engine.publish_credential_change().unwrap().to_string();
     let identity = Ok(ContractBinaryIdentity {
         executable: ContractExecutableIdentity {
             path: executable_path("/usr/bin/python3"),
@@ -383,6 +408,7 @@ network_policies:
         },
         ancestors: Vec::new(),
         cmdline_paths: vec![executable_path("/workspace/investigate.py")],
+        process: None,
     });
     let expect_export = matches!(sampler, Some(Sampler::AlwaysOn));
     let capture = RequestTracing::new(sampler);
@@ -398,9 +424,11 @@ network_policies:
     };
     let target = format!("http://{ip}:{port}{path}?{query}");
     let credential_header = if credential_failure {
-        "Authorization: Bearer openshell:resolve:env:MISSING\r\n"
+        "Authorization: Bearer openshell:resolve:env:MISSING\r\n".to_string()
+    } else if credential_injected {
+        format!("Authorization: Bearer {}\r\n", credential_env["API_KEY"])
     } else {
-        ""
+        String::new()
     };
     let request = format!(
         "GET {target} HTTP/1.1\r\nHost: {ip}:{port}\r\ntraceparent: 00-{WORKLOAD_TRACE_ID}-{WORKLOAD_SPAN_ID}-01\r\ntracestate: vendor=SENTINEL-VENDOR\r\nx-openshell-request-id: forged-receipt\r\n{credential_header}Connection: close\r\n\r\n"
@@ -419,7 +447,7 @@ network_policies:
                         "192.0.2.20:42123".parse().unwrap(),
                         "192.0.2.10:3128".parse().unwrap(),
                     )),
-                    engine,
+                    engine.into(),
                     Arc::new(BinaryIdentityCache::new()),
                     Arc::new(AtomicU32::new(0)),
                     None,
@@ -457,7 +485,12 @@ network_policies:
                         String::from_utf8_lossy(&bytes)
                             .starts_with(&format!("GET {path}?token=SENTINEL-QUERY HTTP/1.1\r\n"))
                     );
-                    assert!(!String::from_utf8_lossy(&bytes).contains("forged-receipt"));
+                    forwarded_headers = String::from_utf8(bytes).unwrap();
+                    assert!(!forwarded_headers.contains("forged-receipt"));
+                    assert_eq!(
+                        forwarded_headers.contains("Authorization: Bearer injected-test-value\r\n"),
+                        credential_injected
+                    );
                     if !matches!(outcome, Outcome::UpstreamClosed) {
                         upstream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok").await.unwrap();
                     }
@@ -477,17 +510,22 @@ network_policies:
             .unwrap();
     result.unwrap();
     let spans = capture.spans();
-    let expected = (!matches!(outcome, Outcome::UpstreamClosed)).then_some(if policy_denied {
+    let upstream_failure = matches!(outcome, Outcome::UpstreamClosed);
+    let expected = if policy_denied {
         403
     } else if credential_failure {
         500
+    } else if upstream_failure {
+        502
     } else {
         200
-    });
+    };
     let response = String::from_utf8(response).unwrap();
     let records = capture.events.json_events();
     let expected_records = if policy_denied || credential_failure {
         1
+    } else if upstream_failure {
+        3
     } else {
         2
     };
@@ -497,7 +535,11 @@ network_policies:
     let decision = match outcome {
         Outcome::PolicyDenied | Outcome::MalformedQueryPolicyDenied => "deny",
         Outcome::AuditDenied => "audit",
-        Outcome::Allowed | Outcome::UnresolvedCredential | Outcome::UpstreamClosed => "allow",
+        Outcome::Allowed
+        | Outcome::UnresolvedCredential
+        | Outcome::UnboundCredential
+        | Outcome::InjectedCredential
+        | Outcome::UpstreamClosed => "allow",
     };
     assert!(
         record["message"]
@@ -506,14 +548,23 @@ network_policies:
             .starts_with(&format!("FORWARD_L7 {decision} GET "))
     );
     assert_eq!(record["firewall_rule"]["type"], "l7");
+    assert_eq!(record["firewall_rule"]["version"], policy_generation);
     assert!(record.get("status_id").is_none());
     assert!(record.get("status_detail").is_none());
-    for control in &records {
-        assert_eq!(control["http_request"]["url"]["path"], path);
-        assert!(control.get("http_response").is_none());
+    for (index, control) in records.iter().enumerate() {
+        if upstream_failure && index == 1 {
+            assert_eq!(control["status_detail"], "upstream_http_transport_failure");
+            assert_eq!(control["status_id"], 2);
+            assert_eq!(control["http_request"]["http_method"], "GET");
+            assert!(control["http_request"].get("url").is_none());
+            assert_eq!(control["http_response"]["code"], 502);
+        } else {
+            assert_eq!(control["http_request"]["url"]["path"], path);
+            assert!(control.get("http_response").is_none());
+        }
     }
     if !policy_denied && !credential_failure {
-        let forwarded = &records[1];
+        let forwarded = records.last().unwrap();
         assert!(
             forwarded["message"]
                 .as_str()
@@ -526,33 +577,69 @@ network_policies:
     }
     let receipt = record["metadata"]["correlation_uid"].as_str().unwrap();
     assert!(uuid::Uuid::parse_str(receipt).is_ok());
+    if forward_trace {
+        assert!(!forwarded_headers.contains("SENTINEL-VENDOR"));
+        assert!(!forwarded_headers.contains(WORKLOAD_TRACE_ID));
+        let parents = forwarded_headers
+            .lines()
+            .filter_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("traceparent")
+                    .then(|| value.trim())
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(parents.len(), usize::from(tracing_enabled));
+        if expect_export {
+            let root = spans
+                .iter()
+                .find(|span| span.name == "openshell.http.request")
+                .unwrap();
+            assert_eq!(
+                parents[0],
+                format!(
+                    "00-{}-{}-01",
+                    root.span_context.trace_id(),
+                    root.span_context.span_id()
+                )
+            );
+        }
+    } else if !forwarded_headers.is_empty() {
+        assert!(forwarded_headers.contains(WORKLOAD_TRACE_ID));
+        assert!(forwarded_headers.contains("SENTINEL-VENDOR"));
+    }
+    if credential_injected {
+        assert_eq!(response_request_id(forwarded_headers.as_bytes()), receipt);
+    } else {
+        assert!(
+            !forwarded_headers
+                .to_ascii_lowercase()
+                .contains("x-openshell-request-id:")
+        );
+    }
+    if upstream_failure {
+        assert_eq!(records[1]["unmapped"]["request_id"], receipt);
+        assert!(response.contains("Connection: close\r\n"));
+    }
     assert_request_record_sequence(&records, receipt);
     assert!(!format!("{records:?}").contains("SENTINEL"));
     assert!(!format!("{records:?}").contains("forged-receipt"));
     assert!(!format!("{records:?}").contains("%ff"));
-    if let Some(expected) = expected {
+    assert!(
+        response.starts_with(&format!("HTTP/1.1 {expected} ")),
+        "{response}"
+    );
+    assert_eq!(response_request_id(response.as_bytes()), receipt);
+    if policy_denied {
+        let (_, body) = response.split_once("\r\n\r\n").unwrap();
+        let body: serde_json::Value = serde_json::from_str(body).unwrap();
+        assert_eq!(body["error"], "policy_denied");
         assert!(
-            response.starts_with(&format!("HTTP/1.1 {expected} ")),
-            "{response}"
+            body["detail"]
+                .as_str()
+                .unwrap()
+                .starts_with(&format!("GET {ip}:{port}{path} denied by L7 policy: "))
         );
-        assert_eq!(response_request_id(response.as_bytes()), receipt);
-        if policy_denied {
-            let (_, body) = response.split_once("\r\n\r\n").unwrap();
-            let body: serde_json::Value = serde_json::from_str(body).unwrap();
-            assert_eq!(body["error"], "policy_denied");
-            assert!(
-                body["detail"]
-                    .as_str()
-                    .unwrap()
-                    .starts_with(&format!("GET {ip}:{port}{path} denied by L7 policy: "))
-            );
-            assert_eq!(body.as_object().unwrap().len(), 2);
-        }
-    } else {
-        assert!(
-            response.is_empty(),
-            "upstream EOF must not synthesize a response"
-        );
+        assert_eq!(body.as_object().unwrap().len(), 2);
     }
     assert_eq!(record["action_id"], if policy_denied { 2 } else { 1 });
     let created = capture.created_span_names();
@@ -606,18 +693,10 @@ network_policies:
                 root.span_context.trace_id().to_string()
             );
         }
-        if let Some(expected) = expected {
-            assert!(root.attributes.iter().any(|attribute| {
-                attribute.key.as_str() == "http.response.status_code"
-                    && attribute.value == opentelemetry::Value::I64(expected)
-            }));
-        } else {
-            assert!(
-                root.attributes
-                    .iter()
-                    .all(|attribute| attribute.key.as_str() != "http.response.status_code")
-            );
-        }
+        assert!(root.attributes.iter().any(|attribute| {
+            attribute.key.as_str() == "http.response.status_code"
+                && attribute.value == opentelemetry::Value::I64(expected)
+        }));
         assert!(root.attributes.iter().any(|attribute| {
             attribute.key.as_str() == "openshell.request.id" && attribute.value.as_str() == receipt
         }));
@@ -646,7 +725,9 @@ network_policies:
             matches!(root.status, opentelemetry::trace::Status::Error { .. }),
             matches!(
                 outcome,
-                Outcome::UpstreamClosed | Outcome::UnresolvedCredential
+                Outcome::UpstreamClosed
+                    | Outcome::UnresolvedCredential
+                    | Outcome::UnboundCredential
             ),
             "a policy refusal is an outcome, not an operational tracing failure"
         );
@@ -669,8 +750,34 @@ network_policies:
                 span_attribute(preparation, "openshell.request.failure_reason")
                     .unwrap()
                     .as_str(),
-                "credential_resolution_refused",
+                "credential_resolution_failed",
             );
+            assert_eq!(
+                span_attribute(preparation, "openshell.credential.preparation")
+                    .unwrap()
+                    .as_str(),
+                "failed",
+            );
+            assert!(span_attribute(preparation, "openshell.credential.mechanism").is_none());
+        }
+        if credential_injected {
+            let preparation = stages
+                .iter()
+                .find(|span| span.name == "openshell.credential.prepare")
+                .expect("credential preparation stage");
+            assert_eq!(preparation.status, opentelemetry::trace::Status::Ok);
+            for (name, value) in [
+                ("openshell.credential.preparation", "prepared"),
+                ("openshell.credential.mechanism", "static"),
+                ("openshell.credential.placement", "header"),
+            ] {
+                assert_eq!(
+                    span_attribute(preparation, name).unwrap().as_str(),
+                    value,
+                    "{name}"
+                );
+            }
+            assert!(!format!("{spans:?}").contains("injected-test-value"));
         }
         assert!(
             stages
@@ -692,6 +799,8 @@ async fn inspected_forward_traces_all_outcomes_without_sampling_or_export_depend
         Outcome::PolicyDenied,
         Outcome::AuditDenied,
         Outcome::UnresolvedCredential,
+        Outcome::UnboundCredential,
+        Outcome::InjectedCredential,
         Outcome::UpstreamClosed,
     ] {
         for sampler in [Some(Sampler::AlwaysOn), Some(Sampler::AlwaysOff), None] {
@@ -807,6 +916,8 @@ network_policies:
         )
         .unwrap(),
     );
+    // Move past the initial generation so a zero default cannot pass.
+    let policy_generation = engine.publish_credential_change().unwrap().to_string();
     let capture = RequestTracing::new(Some(Sampler::AlwaysOn));
     let subscriber = capture
         .subscriber()
@@ -825,6 +936,7 @@ network_policies:
                 },
                 ancestors: Vec::new(),
                 cmdline_paths: Vec::new(),
+                process: None,
             });
             let mut proxy: ProxyClient = tokio::io::BufReader::new(Box::new(proxy));
             Box::pin(handle_forward_proxy(
@@ -838,7 +950,7 @@ network_policies:
                     "192.0.2.20:42123".parse().unwrap(),
                     "192.0.2.10:3128".parse().unwrap(),
                 )),
-                engine,
+                engine.into(),
                 Arc::new(BinaryIdentityCache::new()),
                 Arc::new(AtomicU32::new(0)),
                 None,
@@ -1003,6 +1115,7 @@ network_policies:
                 })
         );
         assert_eq!(records[3]["firewall_rule"]["type"], "l7-websocket");
+        assert_eq!(records[3]["firewall_rule"]["version"], policy_generation);
         assert_eq!(records[3]["action_id"], if allow_frame { 1 } else { 2 });
         for record in &records[3..] {
             assert!(record["metadata"].get("correlation_uid").is_none());

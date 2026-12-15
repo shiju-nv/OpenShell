@@ -1,0 +1,38 @@
+# SPDX-License-Identifier: Apache-2.0
+
+---
+# Install the compute driver for the detected engine where the gateway in
+# /usr/local/bin launches it: <prefix>/libexec/openshell. Core builds no Docker
+# or Podman driver; ai-openshell/desktop stages the ones it builds at the
+# installer's openshell_driver_<driver>_binary input. Without the driver the
+# gateway can't start, so a missing file fails here.
+- name: Select the compute driver binary
+  ansible.builtin.set_fact:
+    openshell_gateway_driver_binary: >-
+      {{ lookup('ansible.builtin.vars', 'openshell_driver_' ~ openshell_gateway_driver ~ '_binary', default='') }}
+
+- name: Require the compute driver binary
+  ansible.builtin.assert:
+    that:
+      - openshell_gateway_driver_binary is file
+    fail_msg: >-
+      The {{ openshell_gateway_driver }} gateway needs
+      openshell-driver-{{ openshell_gateway_driver }} at
+      {{ openshell_gateway_driver_binary | default('(no openshell_driver_' ~ openshell_gateway_driver ~ '_binary input)', true) }}.
+      Core builds no Docker or Podman driver: build it in ai-openshell/desktop
+      and stage it at artifacts/drivers/<target>/openshell-driver-{{ openshell_gateway_driver }}.
+    quiet: true
+
+- name: Create the OpenShell driver directory
+  become: true
+  ansible.builtin.file:
+    path: /usr/local/libexec/openshell
+    state: directory
+    mode: "0755"
+
+- name: Install the compute driver
+  become: true
+  ansible.builtin.copy:
+    src: "{{ openshell_gateway_driver_binary }}"
+    dest: "/usr/local/libexec/openshell/openshell-driver-{{ openshell_gateway_driver }}"
+    mode: "0755"

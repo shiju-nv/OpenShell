@@ -9,6 +9,9 @@ placeholders and signs requests on the fly.
 
 - AWS CLI authenticated (`aws sts get-caller-identity` succeeds)
 - Podman running (`podman info` succeeds)
+- The Podman compute driver (`openshell-driver-podman`) from
+  [ai-openshell/desktop](https://github.com/ai-openshell/desktop), installed
+  where the gateway finds it, such as `/usr/local/libexec/openshell`
 - OpenShell built from source with AWS STS refresh and SigV4 signing support
 
 ## 1. Create AWS test resources
@@ -78,8 +81,7 @@ Export them before starting:
 eval "$(aws configure export-credentials --format env)"
 ```
 
-The gateway must use the locally built supervisor image. The `mise run gateway`
-script places `supervisor_image` in the wrong TOML section, so start the gateway
+The gateway must use the locally built supervisor image, so start the gateway
 binary directly with a hand-written config.
 
 Write `.cache/gateway-podman/gateway.toml` in the repo root (adjust JWT paths
@@ -110,8 +112,11 @@ image_pull_policy = "if_not_present"
 health_check_interval_secs = 10
 ```
 
-If the JWT key files do not exist yet, run `mise run gateway` once to generate
-them, then stop the gateway and restart with the config above.
+If the JWT key files do not exist yet, generate them:
+
+```shell
+./target/debug/openshell-gateway generate-certs --output-dir .cache/gateway-podman/tls
+```
 
 Start the gateway:
 
@@ -273,4 +278,4 @@ aws iam delete-role --role-name openshell-sts-test-role
 | `Policy discovery sync failed: invalid wire type` | Supervisor image doesn't have updated proto | Rebuild: `CONTAINER_ENGINE=podman IMAGE_TAG=dev mise run build:docker:supervisor` |
 | `CONNECT ... not permitted by policy` | Binary not in profile's `binaries` list | Use curl (in the list) or add your binary path to the policy |
 | `403 AccessDenied` from S3 | IAM role missing permissions, or STS creds expired | Check `openshell provider refresh status`; re-rotate if expired |
-| Supervisor uses wrong image | `mise run gateway` places `supervisor_image` in wrong TOML section | Use the hand-written config from step 3 instead of `mise run gateway` |
+| Supervisor uses wrong image | `supervisor_image` is not in the `[openshell.drivers.podman]` table | Use the hand-written config from step 3 |

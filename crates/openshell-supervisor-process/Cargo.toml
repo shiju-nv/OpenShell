@@ -11,6 +11,7 @@ repository.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+metrics = { workspace = true }
 openshell-sandbox-backend = { path = "../openshell-sandbox-backend" }
 openshell-core = { path = "../openshell-core", features = ["jwt"] }
 openshell-isolation-interface = { path = "../openshell-isolation-interface" }
@@ -38,6 +39,7 @@ libc = "0.2"
 rustix = { workspace = true, features = ["termios"] }
 
 [dev-dependencies]
+metrics-exporter-prometheus = { workspace = true }
 openshell-sandbox-backend = { path = "../openshell-sandbox-backend", features = ["test-support"] }
 
 openshell-ocsf = { path = "../openshell-ocsf", features = ["test-support"] }

@@ -9,7 +9,6 @@ use std::sync::Arc;
 
 use rustls::pki_types::pem::PemObject as _;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
-use tonic::transport::{Certificate, ClientTlsConfig, Identity};
 use zeroize::Zeroizing;
 
 /// Largest TLS file read. Launch credentials carry each distinct file, and
@@ -168,23 +167,6 @@ impl OtlpTls {
         self.client
             .as_ref()
             .map(|client| (client.cert_pem.as_slice(), client.key_pem.as_slice()))
-    }
-
-    /// The settings as a tonic channel TLS configuration.
-    #[must_use]
-    pub fn grpc_config(&self) -> ClientTlsConfig {
-        // Tonic trusts nothing by default, so enable the platform roots.
-        let config = self.ca_pem.as_ref().map_or_else(
-            || ClientTlsConfig::new().with_enabled_roots(),
-            |ca_pem| ClientTlsConfig::new().ca_certificate(Certificate::from_pem(ca_pem)),
-        );
-        match &self.client {
-            Some(client) => config.identity(Identity::from_pem(
-                &client.cert_pem,
-                client.key_pem.as_slice(),
-            )),
-            None => config,
-        }
     }
 
     /// A Rustls client configuration for an `https://` collector, or, with

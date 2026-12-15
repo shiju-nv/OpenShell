@@ -7,31 +7,34 @@ on:
       - 'deploy/docker/Dockerfile.ci'
       - 'mise.toml'
       - 'mise.lock'
+      - 'rust-toolchain.toml'
       - 'tasks/**'
       - '.github/workflows/ci-image.yml'
   workflow_dispatch:
 
 env:
   REGISTRY: ghcr.io
-  CI_IMAGE: ghcr.io/nvidia/openshell/ci
+  CI_IMAGE: ghcr.io/ai-openshell/openshell/ci
 
 permissions:
   contents: read
-  packages: write
 
 jobs:
   build-ci-image:
     name: Build (${{ matrix.arch }})
+    permissions:
+      contents: read
+      packages: write
     strategy:
       fail-fast: false
       matrix:
         include:
           - arch: amd64
             platform: linux/amd64
-            runner: linux-amd64-cpu8
+            runner: ubuntu-24.04
           - arch: arm64
             platform: linux/arm64
-            runner: linux-arm64-cpu8
+            runner: ubuntu-24.04-arm
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
     steps:
@@ -44,19 +47,8 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Resolve BuildKit config
-        id: buildkit
-        run: |
-          if [[ -r /etc/buildkit/buildkitd.toml ]]; then
-            echo "config=/etc/buildkit/buildkitd.toml" >> "$GITHUB_OUTPUT"
-          else
-            echo "config=" >> "$GITHUB_OUTPUT"
-          fi
-
       - name: Set up Docker Buildx
         uses: ./.github/actions/setup-buildx
-        with:
-          buildkitd-config: ${{ steps.buildkit.outputs.config }}
 
       - name: Build and push CI image
         env:
@@ -83,12 +75,16 @@ jobs:
           docker run --rm --platform "${{ matrix.platform }}" "$ARCH_IMAGE" mise --version
           docker run --rm --platform "${{ matrix.platform }}" "$ARCH_IMAGE" gh --version
           docker run --rm --platform "${{ matrix.platform }}" "$ARCH_IMAGE" docker buildx version
+          docker run --rm --platform "${{ matrix.platform }}" "$ARCH_IMAGE" sh -c 'cd /opt/mise && rustc --version'
 
   merge-ci-image:
     name: Merge manifest
     needs: build-ci-image
-    runs-on: linux-amd64-cpu8
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
+    permissions:
+      contents: read
+      packages: write
     steps:
       - name: Log in to GitHub Container Registry
         uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0

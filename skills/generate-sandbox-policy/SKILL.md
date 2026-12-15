@@ -234,6 +234,13 @@ Add `network_middlewares` only when the user asks to inspect, transform, redact,
 - Match the narrowest destination hosts possible with `endpoints.include`; use `exclude` when a broad selector has trusted exceptions.
 - Do not select fail-closed middleware for `tls: skip` endpoints because the supervisor cannot inspect that traffic.
 
+### Upstream request correlation
+
+When the user wants to correlate an inspected upstream with OpenShell events,
+set `forward_request_id: true` for OCSF correlation or `forward_trace_context: true`
+for distributed tracing on the requested endpoint. Leave both off by default.
+Check the published policy schema for support in the installed version.
+
 ### Mapping Paths to Glob Patterns (when building explicit rules)
 
 Only needed for the **Moderate** and **Full** tiers. Translate API path parameters to glob patterns:
@@ -360,6 +367,8 @@ Use `allowed_ips` to pin the addresses an endpoint may reach. When it is set, ev
 - **Host + allowlist**: `host` + `allowed_ips` — domain must resolve to an IP in the allowlist
 - **Hostless allowlist**: `allowed_ips` only (no `host`) — any domain on the port is allowed if it resolves to an IP in the allowlist
 
+When a host endpoint overlaps a hostless allowlist, the host endpoint uses its own `allowed_ips` (or hostname resolution if omitted) and must preserve the broader endpoint's TLS, inspection, and enforcement restrictions. More specific paths must also preserve overlapping broader restrictions. Overrides may specialize a broader `rest` endpoint to another HTTP-inspected protocol (`graphql`, `json-rpc`, `mcp`, `websocket`), must otherwise keep the same parser and protocol options, and must keep signing and credential rewrite settings equal when both endpoints inspect requests. Host precedence applies before path selection; an uncovered path on a hosted connection is denied. See [network rules](https://docs.nvidia.com/openshell/latest/how-it-works/policies/network-rules).
+
 The supervisor resolver is authoritative for hostname-only authorization. When a Linux explicit-proxy deployment exposes the workload process namespace to the supervisor, a sandbox `/etc/hosts` entry such as a Kubernetes `hostAliases` mapping is honored for an ordinary endpoint only if it sets `allowed_ips` to the exact IP or a narrow CIDR. OpenShell's driver-managed host-gateway aliases use a separate trusted IP pin.
 
 Loopback (`127.0.0.0/8`), link-local (`169.254.0.0/16`), unspecified, and cloud metadata addresses are **always blocked** as upstream destinations regardless of `allowed_ips`.
@@ -392,7 +401,10 @@ If the user needs access to multiple hosts or the same host with different rules
 
 ## Step 6: Validate and Warn
 
-Before presenting the policy to the user, verify correctness **and** flag breadth concerns.
+Before presenting the policy to the user, run `openshell policy lint policy.yaml`
+to validate the authored file offline, then flag breadth concerns. Provider
+attachments, external middleware registrations, images and drivers still need
+gateway checks.
 
 ### Hard Errors (would block sandbox startup)
 
@@ -478,7 +490,7 @@ The policy needs to go somewhere. Determine which mode applies:
 
 2. **Check for conflicts**:
    - Does a policy with the same key already exist? If so, ask the user whether to **replace** it, **merge** new endpoints/binaries into it, or use a different key.
-   - Does an existing endpoint selector overlap the new selector? Compatible overlaps are allowed and can intentionally aggregate allow and deny rules. Reject or revise equally specific overlaps that disagree on connection or request-processing metadata, including TLS, destination constraints, protocol/parser behavior, enforcement, or credential handling. A more-specific path selector may override broader request-processing metadata.
+   - Does an existing endpoint selector overlap the new selector? Compatible overlaps are allowed and can intentionally aggregate allow and deny rules. Reject or revise equally specific overlaps that disagree on connection or request-processing metadata, including TLS, destination constraints, protocol/parser behavior, enforcement, or credential handling. A more-specific path selector may override broader request-processing metadata. Its selected protocol limits which matching endpoints contribute allow rules; same-protocol allows combine, and matching denies retain precedence. A broader REST allow does not authorize a request routed to JSON-RPC inspection. Preserve the documented restrictions on mixing MCP with other protocols.
    - If the sandbox uses an attached provider credential, confirm the provider
      profile also declares the intended host, port, and path. A sandbox policy
      allow cannot expand the profile's static credential binding.

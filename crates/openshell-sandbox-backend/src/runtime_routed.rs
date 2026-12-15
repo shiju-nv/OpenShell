@@ -18,23 +18,26 @@
 //!
 //! In a supervisor pool one member hosts each route, but a runtime reaches
 //! an arbitrary member. A version 2 preface is answered before any TLS: the
-//! member that hosts the route accepts, naming itself, and the TLS handshake
-//! follows, while any other member names the owner from its gateway-provided
-//! route directory, or reports the route unknown, and closes. The directory
-//! wins over a local registration it no longer agrees with, which is being
-//! released. Replies are hints like the handle itself: the owner must still
-//! complete the pinned TLS handshake, and every request still carries the
-//! bearer token.
+//! member that owns the route accepts, naming itself, and the TLS handshake
+//! follows, while any other member asks its [`ResolveRoute`] for the owner
+//! and names it, or reports the route unknown, and closes. A local
+//! registration of a route the member no longer owns is being released, so
+//! the owner it resolves wins over it. Replies are hints like the handle
+//! itself: the owner must still complete the pinned TLS handshake, and every
+//! request still carries the bearer token.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use tracing::instrument::WithSubscriber as _;
+
+use async_trait::async_trait;
 
 use openshell_isolation_interface::contract::{BackendError, BoundaryDuplexStream};
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, oneshot};
 
 use crate::boundary_protocol::SandboxTlsClientConfig;
 
@@ -63,6 +66,13 @@ const MAX_PENDING_HANDSHAKES: usize = 64;
 const MAX_PENDING_HANDSHAKES_PER_ROUTE: usize = 4;
 /// Bound on reading the preface and completing TLS for one socket.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long a runtime waits on one supervisor address to connect, send its
+/// preface, and read the reply.
+pub const ROUTE_HOP_TIMEOUT: Duration = Duration::from_secs(2);
+/// Bound on resolving the owner of a route this listener does not own. Half
+/// the runtime's hop budget, so a stalled lookup still leaves time to fall
+/// back and reply before the runtime gives up on this address.
+const ROUTE_LOOKUP_TIMEOUT: Duration = Duration::from_secs(1);
 /// Authenticated connections queued for a sandbox instance but not yet claimed.
 const MAX_QUEUED_CONNECTIONS: usize = 2;
 
@@ -140,8 +150,8 @@ async fn read_route_preface<S: AsyncRead + Unpin>(stream: &mut S) -> std::io::Re
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RouteReply {
     /// This supervisor hosts the route; the TLS handshake follows on the same
-    /// connection. Names the member's runtime listener as its route directory
-    /// does, when it has one; unauthenticated, like everything before TLS.
+    /// connection. Names the member's runtime listener, when it knows it;
+    /// unauthenticated, like everything before TLS.
     Accept(Option<SocketAddr>),
     /// Another pool member hosts the route, at this runtime listener address.
     /// Unauthenticated, like the handle that selected it.
@@ -219,61 +229,106 @@ fn redirect_reply(owner: SocketAddr) -> Result<Vec<u8>, String> {
     address_reply(ROUTE_REPLY_REDIRECT, Some(owner))
 }
 
+/// Finds which pool member's runtime listener hosts a route.
+#[async_trait]
+pub trait ResolveRoute: Send + Sync {
+    /// The owner's runtime listener, or `None` when no member is known to
+    /// host `route`.
+    async fn owner(&self, route: &str) -> Option<SocketAddr>;
+}
+
+/// A fixed map of route owners.
+#[async_trait]
+impl<S: std::hash::BuildHasher + Send + Sync> ResolveRoute for HashMap<String, SocketAddr, S> {
+    async fn owner(&self, route: &str) -> Option<SocketAddr> {
+        self.get(route).copied()
+    }
+}
+
 struct Route {
     /// Distinguishes a re-registered handle from the registration it replaced.
     id: u64,
     tls: SandboxTlsClientConfig,
-    spares: mpsc::Sender<BoundaryDuplexStream>,
+    spares: std::sync::Weak<SpareQueue>,
+    parked: Arc<AtomicUsize>,
     pending: Arc<Semaphore>,
+}
+
+impl Drop for Route {
+    fn drop(&mut self) {
+        if let Some(spares) = self.spares.upgrade() {
+            let mut queue = spares
+                .queue
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            spares.closed.store(true, Ordering::Release);
+            queue.clear();
+            spares.changed.notify_one();
+        }
+    }
 }
 
 #[derive(Default)]
 struct Routes {
     next_id: u64,
     by_handle: HashMap<String, Route>,
-    /// This listener's address, as the route directory names it.
+    /// This listener's address, as other members name it.
     own_address: Option<SocketAddr>,
-    /// Runtime listener of the pool member that hosts each route.
-    owners: HashMap<String, SocketAddr>,
+    /// Routes this pool member owns; `None` outside a pool, where every
+    /// registration is owned.
+    owned: Option<HashSet<String>>,
+    resolver: Option<Arc<dyn ResolveRoute>>,
+}
+
+/// A sandbox instance registered on this listener, which other members name
+/// as `own`.
+struct LocalRoute {
+    tls: SandboxTlsClientConfig,
+    spares: std::sync::Weak<SpareQueue>,
+    parked: Arc<AtomicUsize>,
+    pending: Arc<Semaphore>,
+    own: Option<SocketAddr>,
 }
 
 /// Where a routing preface's handle leads.
 enum Destination {
-    /// A sandbox instance registered on this listener, which the directory
-    /// names as `own`.
-    Local {
-        tls: SandboxTlsClientConfig,
-        spares: mpsc::Sender<BoundaryDuplexStream>,
-        pending: Arc<Semaphore>,
+    Local(LocalRoute),
+    /// Another member may own the route; `local` serves it when none does.
+    Resolve {
+        resolver: Arc<dyn ResolveRoute>,
         own: Option<SocketAddr>,
+        local: Option<LocalRoute>,
     },
-    /// Another pool member's runtime listener.
-    Owner(SocketAddr),
     Unknown,
 }
 
 impl Routes {
-    /// The directory never sends a runtime back to this listener. For a
-    /// runtime that follows redirects, the directory also wins over a local
-    /// registration naming another owner: the gateway moved the route, and
-    /// the registration is being released. A runtime that cannot follow one
-    /// reaches the registration, as before pools existed.
+    /// Only a runtime that follows redirects is sent to another member, and
+    /// only for a route this member does not own: either one registered
+    /// elsewhere, or a local registration being released after the gateway
+    /// moved its route. A runtime that cannot follow a redirect reaches the
+    /// registration, as before pools existed.
     fn destination(&self, handle: &str, follows_redirects: bool) -> Destination {
-        let owner = self
-            .owners
-            .get(handle)
-            .copied()
-            .filter(|owner| Some(*owner) != self.own_address);
-        match (self.by_handle.get(handle), owner) {
-            (Some(_), Some(owner)) if follows_redirects => Destination::Owner(owner),
-            (Some(route), _) => Destination::Local {
-                tls: route.tls.clone(),
-                spares: route.spares.clone(),
-                pending: route.pending.clone(),
+        let local = self.by_handle.get(handle).map(|route| LocalRoute {
+            tls: route.tls.clone(),
+            spares: route.spares.clone(),
+            parked: route.parked.clone(),
+            pending: route.pending.clone(),
+            own: self.own_address,
+        });
+        let owned = self
+            .owned
+            .as_ref()
+            .is_none_or(|owned| owned.contains(handle));
+        match (local, &self.resolver) {
+            (Some(local), _) if owned || !follows_redirects => Destination::Local(local),
+            (local, Some(resolver)) if follows_redirects => Destination::Resolve {
+                resolver: resolver.clone(),
                 own: self.own_address,
+                local,
             },
-            (None, Some(owner)) => Destination::Owner(owner),
-            (None, None) => Destination::Unknown,
+            (Some(local), _) => Destination::Local(local),
+            (None, _) => Destination::Unknown,
         }
     }
 }
@@ -310,7 +365,7 @@ impl RuntimeRouter {
         })?;
         let routes = Arc::new(Mutex::new(Routes::default()));
         let accept_task = runtime
-            .spawn(accept_loop(listener, routes.clone()))
+            .spawn(accept_loop(listener, routes.clone()).with_current_subscriber())
             .abort_handle();
         tracing::info!(%local_addr, "Routed runtime-initiated Sandbox Protocol listener ready");
         Ok(Arc::new(Self {
@@ -342,13 +397,15 @@ impl RuntimeRouter {
         }
         routes.next_id += 1;
         let id = routes.next_id;
-        let (sender, spares) = mpsc::channel(MAX_QUEUED_CONNECTIONS);
+        let spares = Arc::new(SpareQueue::default());
+        let parked = Arc::new(AtomicUsize::new(0));
         routes.by_handle.insert(
             handle.to_string(),
             Route {
                 id,
                 tls: tls.clone(),
-                spares: sender,
+                spares: Arc::downgrade(&spares),
+                parked: parked.clone(),
                 pending: Arc::new(Semaphore::new(MAX_PENDING_HANDSHAKES_PER_ROUTE)),
             },
         );
@@ -357,21 +414,36 @@ impl RuntimeRouter {
             handle: handle.to_string(),
             id,
             tls: tls.clone(),
-            spares: tokio::sync::Mutex::new(spares),
-            connected: AtomicBool::new(false),
+            spares,
+            parked,
         }))
     }
 
-    /// Replace the route directory of a supervisor pool: the runtime listener
-    /// of the member that hosts each route. A runtime whose version 2 preface
-    /// names a route not registered here is redirected to that member. `own`
-    /// is this listener's address as the directory names it; an entry naming
-    /// it reports the route unknown instead, so a runtime is never redirected
-    /// back here.
-    pub fn set_directory(&self, own: Option<SocketAddr>, owners: HashMap<String, SocketAddr>) {
+    /// Join a supervisor pool: a runtime whose version 2 preface names a route
+    /// this member does not own is redirected to the member `resolver` names.
+    pub fn set_resolver(&self, resolver: Arc<dyn ResolveRoute>) {
+        lock(&self.routes).resolver = Some(resolver);
+    }
+
+    /// Replace the routes this pool member owns. `own` is this listener's
+    /// address as other members name it; an owner resolved to it reports the
+    /// route unknown instead, so a runtime is never redirected back here.
+    pub fn set_owned(&self, own: Option<SocketAddr>, owned: HashSet<String>) {
         let mut routes = lock(&self.routes);
         routes.own_address = own;
-        routes.owners = owners;
+        routes.owned = Some(owned);
+    }
+
+    /// Serve a fixed route directory: the runtime listener of the member that
+    /// hosts each route. This member owns the routes it names as `own`.
+    pub fn set_directory(&self, own: Option<SocketAddr>, owners: HashMap<String, SocketAddr>) {
+        let owned = owners
+            .iter()
+            .filter(|(_, owner)| Some(**owner) == own)
+            .map(|(route, _)| route.clone())
+            .collect();
+        self.set_owned(own, owned);
+        self.set_resolver(Arc::new(owners));
     }
 }
 
@@ -388,9 +460,8 @@ pub struct RouteRegistration {
     handle: String,
     id: u64,
     tls: SandboxTlsClientConfig,
-    spares: tokio::sync::Mutex<mpsc::Receiver<BoundaryDuplexStream>>,
-    /// The runtime has delivered at least one authenticated connection.
-    connected: AtomicBool,
+    spares: Arc<SpareQueue>,
+    parked: Arc<AtomicUsize>,
 }
 
 impl std::fmt::Debug for RouteRegistration {
@@ -419,20 +490,36 @@ impl RouteRegistration {
                 "runtime route is registered for a different sandbox instance".to_string(),
             ));
         }
-        let stream = self
-            .spares
-            .lock()
-            .await
-            .recv()
-            .await
-            .ok_or_else(|| BackendError::Unavailable("runtime router stopped".to_string()))?;
-        self.connected.store(true, Ordering::Relaxed);
-        Ok(stream)
+        let _accept = self.spares.accept.lock().await;
+        loop {
+            let notified = self.spares.changed.notified();
+            if self.spares.closed.load(Ordering::Acquire) {
+                return Err(BackendError::Unavailable("runtime router stopped".into()));
+            }
+            let parked = self
+                .spares
+                .queue
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .pop_front();
+            let Some(parked) = parked else {
+                notified.await;
+                continue;
+            };
+            let (send, receive) = oneshot::channel();
+            if parked.claim.send(send).is_ok()
+                && let Ok(stream) = receive.await
+            {
+                return Ok(stream);
+            }
+        }
     }
 
-    /// Whether the runtime has connected for this sandbox instance before.
-    pub(crate) fn has_connected(&self) -> bool {
-        self.connected.load(Ordering::Relaxed)
+    /// A TLS-authenticated connection is parked and has not reported EOF or an
+    /// I/O error. This is an observation, not a guarantee against later failure.
+    #[must_use]
+    pub fn has_parked_connection(&self) -> bool {
+        self.parked.load(Ordering::Acquire) != 0
     }
 }
 
@@ -498,7 +585,7 @@ async fn accept_loop(listener: tokio::net::TcpListener, routes: Arc<Mutex<Routes
                     if let Err(error) = route_connection(stream, &routes, permit).await {
                         tracing::debug!(%error, "rejected routed runtime connection");
                     }
-                });
+                }.with_current_subscriber());
             }
             Some(_) = handshakes.join_next(), if !handshakes.is_empty() => {}
         }
@@ -520,24 +607,40 @@ async fn route_connection(
     // The handle only selects which pinned identity to expect, or which pool
     // member to name.
     let destination = lock(routes).destination(&handle, negotiated);
-    let (tls, spares, route_pending, own) = match destination {
-        Destination::Local {
-            tls,
-            spares,
-            pending,
+    let local = match destination {
+        Destination::Local(local) => Some(local),
+        Destination::Resolve {
+            resolver,
             own,
-        } => (tls, spares, pending, own),
-        Destination::Owner(owner) if negotiated => {
-            send_reply(&mut stream, deadline, &redirect_reply(owner)?).await?;
-            tracing::debug!(%owner, "redirected routed runtime connection to the route's owner");
-            return Ok(());
-        }
-        Destination::Owner(_) | Destination::Unknown => {
-            if negotiated {
-                send_reply(&mut stream, deadline, &[ROUTE_REPLY_UNKNOWN]).await?;
+            local,
+        } => {
+            let lookup_deadline = deadline.min(tokio::time::Instant::now() + ROUTE_LOOKUP_TIMEOUT);
+            let owner = tokio::time::timeout_at(lookup_deadline, resolver.owner(&handle))
+                .await
+                .ok()
+                .flatten()
+                .filter(|owner| Some(*owner) != own);
+            if let Some(owner) = owner {
+                send_reply(&mut stream, deadline, &redirect_reply(owner)?).await?;
+                tracing::debug!(%owner, "redirected routed runtime connection to the route's owner");
+                return Ok(());
             }
-            return Err("unknown or retired runtime route handle".to_string());
+            local
         }
+        Destination::Unknown => None,
+    };
+    let Some(LocalRoute {
+        tls,
+        spares,
+        parked,
+        pending: route_pending,
+        own,
+    }) = local
+    else {
+        if negotiated {
+            send_reply(&mut stream, deadline, &[ROUTE_REPLY_UNKNOWN]).await?;
+        }
+        return Err("unknown or retired runtime route handle".to_string());
     };
     let Ok(_route_permit) = route_pending.try_acquire_owned() else {
         return Err("runtime route handshake limit reached".to_string());
@@ -561,9 +664,123 @@ async fn route_connection(
     .map_err(|error| error.to_string())?;
     // A sender captured before its registration was removed or replaced has
     // no receiver, so the stream cannot reach another generation.
-    spares
-        .try_send(authenticated)
-        .map_err(|_| "runtime route has no free spare slot".to_string())
+    let spares = spares.upgrade().ok_or("runtime route was removed")?;
+    let mut queue = spares
+        .queue
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if spares.closed.load(Ordering::Acquire) {
+        return Err("runtime route was removed".into());
+    }
+    queue.retain(|connection| !connection.claim.is_closed());
+    if queue.len() >= MAX_QUEUED_CONNECTIONS {
+        return Err("runtime route has no free spare slot".into());
+    }
+    let (claim, receive) = oneshot::channel();
+    let guard = ParkedGuard::new(parked);
+    queue.push_back(ParkedConnection { claim });
+    drop(queue);
+    spares.changed.notify_one();
+    tokio::spawn(monitor_parked(authenticated, receive, guard).with_current_subscriber());
+    Ok(())
+}
+
+#[derive(Default)]
+struct SpareQueue {
+    queue: Mutex<VecDeque<ParkedConnection>>,
+    changed: Notify,
+    accept: tokio::sync::Mutex<()>,
+    closed: AtomicBool,
+}
+
+struct ParkedConnection {
+    claim: oneshot::Sender<oneshot::Sender<BoundaryDuplexStream>>,
+}
+
+struct ParkedGuard(Arc<AtomicUsize>);
+
+impl ParkedGuard {
+    fn new(count: Arc<AtomicUsize>) -> Self {
+        count.fetch_add(1, Ordering::Release);
+        Self(count)
+    }
+}
+
+impl Drop for ParkedGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Release);
+    }
+}
+
+/// Read TLS while idle so disconnects invalidate readiness. Preserve any HTTP/2
+/// settings bytes for the eventual consumer, with a strict per-connection bound.
+async fn monitor_parked(
+    mut stream: BoundaryDuplexStream,
+    mut claim: oneshot::Receiver<oneshot::Sender<BoundaryDuplexStream>>,
+    _guard: ParkedGuard,
+) {
+    let mut prefix = Vec::new();
+    let mut buffer = [0; 4096];
+    loop {
+        tokio::select! {
+            receiver = &mut claim => {
+                if let Ok(receiver) = receiver {
+                    let _ = receiver.send(Box::new(PrefixedStream {
+                        prefix: std::io::Cursor::new(prefix), stream,
+                    }));
+                }
+                return;
+            }
+            result = stream.read(&mut buffer) => {
+                match result {
+                    Ok(0) | Err(_) => return,
+                    Ok(count) if prefix.len() + count <= 64 * 1024 => prefix.extend_from_slice(&buffer[..count]),
+                    Ok(_) => return,
+                }
+            }
+        }
+    }
+}
+
+struct PrefixedStream {
+    prefix: std::io::Cursor<Vec<u8>>,
+    stream: BoundaryDuplexStream,
+}
+
+impl AsyncRead for PrefixedStream {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        if self.prefix.position() < self.prefix.get_ref().len() as u64 {
+            std::pin::Pin::new(&mut self.prefix).poll_read(cx, buf)
+        } else {
+            std::pin::Pin::new(&mut self.stream).poll_read(cx, buf)
+        }
+    }
+}
+
+impl AsyncWrite for PrefixedStream {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut self.stream).poll_write(cx, buf)
+    }
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.stream).poll_flush(cx)
+    }
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.stream).poll_shutdown(cx)
+    }
 }
 
 /// Write one version 2 reply within the handshake deadline.
@@ -583,6 +800,52 @@ mod tests {
     use super::*;
     use crate::boundary_protocol::{SandboxTlsMaterial, generate_sandbox_tls_material};
     use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn router_worker_diagnostics_keep_the_scoped_subscriber() {
+        use tracing_subscriber::layer::SubscriberExt as _;
+        #[derive(Clone)]
+        struct Capture(Arc<AtomicBool>);
+        impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Capture {
+            fn on_event(
+                &self,
+                event: &tracing::Event<'_>,
+                _: tracing_subscriber::layer::Context<'_, S>,
+            ) {
+                struct Message<'a>(&'a AtomicBool);
+                impl tracing::field::Visit for Message<'_> {
+                    fn record_debug(
+                        &mut self,
+                        field: &tracing::field::Field,
+                        value: &dyn std::fmt::Debug,
+                    ) {
+                        if field.name() == "message"
+                            && format!("{value:?}").contains("rejected routed runtime connection")
+                        {
+                            self.0.store(true, Ordering::Release);
+                        }
+                    }
+                }
+                event.record(&mut Message(&self.0));
+            }
+        }
+        let captured = Arc::new(AtomicBool::new(false));
+        let subscriber = tracing_subscriber::registry().with(Capture(captured.clone()));
+        let router = tracing::subscriber::with_default(subscriber, || {
+            RuntimeRouter::bind("127.0.0.1:0".parse().unwrap()).unwrap()
+        });
+        let stream = openshell_core::net::connect_tcp_nodelay_best_effort(router.local_addr())
+            .await
+            .unwrap();
+        drop(stream);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !captured.load(Ordering::Acquire) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
 
     /// A runtime: dial the router, name `route`, and serve `identity`'s TLS.
     async fn runtime_dial(
@@ -644,6 +907,91 @@ mod tests {
         tokio::time::timeout(Duration::from_millis(300), registration.accept(tls))
             .await
             .is_ok_and(|accepted| accepted.is_ok())
+    }
+
+    async fn wait_parked(registration: &RouteRegistration, expected: bool) {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while registration.has_parked_connection() != expected {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn parked_readiness_tracks_tls_disconnects_and_preserves_early_bytes() {
+        let router = RuntimeRouter::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let identity =
+            generate_sandbox_tls_material(openshell_core::SandboxSessionId::new()).unwrap();
+        let tls = client_tls(&identity);
+        let route = new_route_handle();
+        let registration = router.register(&route, &tls).unwrap();
+        assert!(!registration.has_parked_connection());
+        // Dead spares must not fill the queue and prevent a reconnect.
+        for _ in 0..4 {
+            let mut runtime = runtime_dial(router.local_addr(), &route, &identity)
+                .await
+                .unwrap();
+            wait_parked(&registration, true).await;
+            runtime.shutdown().await.unwrap();
+            drop(runtime);
+            wait_parked(&registration, false).await;
+        }
+        let mut runtime = runtime_dial(router.local_addr(), &route, &identity)
+            .await
+            .unwrap();
+        runtime.write_all(b"early HTTP/2 settings").await.unwrap();
+        wait_parked(&registration, true).await;
+        let mut accepted = registration.accept(&tls).await.unwrap();
+        let mut bytes = [0; 21];
+        accepted.read_exact(&mut bytes).await.unwrap();
+        assert_eq!(&bytes, b"early HTTP/2 settings");
+        wait_parked(&registration, false).await;
+        accepted.write_all(b"claim").await.unwrap();
+        let mut bytes = [0; 5];
+        runtime.read_exact(&mut bytes).await.unwrap();
+        assert_eq!(&bytes, b"claim");
+    }
+
+    #[tokio::test]
+    async fn idle_input_is_bounded_and_route_withdrawal_closes_parked_streams() {
+        let router = RuntimeRouter::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let identity =
+            generate_sandbox_tls_material(openshell_core::SandboxSessionId::new()).unwrap();
+        let route = new_route_handle();
+        let registration = router.register(&route, &client_tls(&identity)).unwrap();
+        let mut runtime = runtime_dial(router.local_addr(), &route, &identity)
+            .await
+            .unwrap();
+        wait_parked(&registration, true).await;
+        let _ = runtime.write_all(&vec![1; 65 * 1024]).await;
+        wait_parked(&registration, false).await;
+        let mut runtime = runtime_dial(router.local_addr(), &route, &identity)
+            .await
+            .unwrap();
+        wait_parked(&registration, true).await;
+        drop(registration);
+        let result = tokio::time::timeout(Duration::from_secs(3), runtime.read(&mut [0; 1]))
+            .await
+            .unwrap();
+        assert!(result.is_err() || result.unwrap() == 0);
+    }
+
+    #[tokio::test]
+    async fn router_shutdown_wakes_an_accept_waiter() {
+        let router = RuntimeRouter::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let identity =
+            generate_sandbox_tls_material(openshell_core::SandboxSessionId::new()).unwrap();
+        let tls = client_tls(&identity);
+        let registration = router.register(&new_route_handle(), &tls).unwrap();
+        drop(router);
+        assert!(
+            tokio::time::timeout(Duration::from_secs(3), registration.accept(&tls))
+                .await
+                .unwrap()
+                .is_err()
+        );
     }
 
     #[tokio::test]
@@ -778,6 +1126,112 @@ mod tests {
         );
         assert_eq!(negotiate(address, &elsewhere).await.1, RouteReply::Unknown);
         assert!(!delivered(&registration, &tls).await);
+    }
+
+    #[tokio::test]
+    async fn only_routes_this_member_does_not_own_are_resolved() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct Counting {
+            lookups: AtomicUsize,
+            owner: Mutex<Option<SocketAddr>>,
+        }
+        #[async_trait]
+        impl ResolveRoute for Counting {
+            async fn owner(&self, _route: &str) -> Option<SocketAddr> {
+                self.lookups.fetch_add(1, Ordering::SeqCst);
+                *self.owner.lock().unwrap()
+            }
+        }
+
+        let router = RuntimeRouter::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let address = router.local_addr();
+        let identity =
+            generate_sandbox_tls_material(openshell_core::SandboxSessionId::new()).unwrap();
+        let tls = client_tls(&identity);
+        let hosted = new_route_handle();
+        let _registration = router.register(&hosted, &tls).unwrap();
+        let owner: SocketAddr = "10.0.0.2:7443".parse().unwrap();
+        let resolver = Arc::new(Counting {
+            lookups: AtomicUsize::new(0),
+            owner: Mutex::new(Some(owner)),
+        });
+        router.set_resolver(resolver.clone());
+        router.set_owned(Some(address), HashSet::from([hosted.clone()]));
+
+        // An owned route is accepted without asking anyone.
+        assert_eq!(
+            negotiate(address, &hosted).await.1,
+            RouteReply::Accept(Some(address))
+        );
+        assert_eq!(resolver.lookups.load(Ordering::SeqCst), 0);
+
+        // A route owned elsewhere, and a registration this member no longer
+        // owns, are resolved and redirected.
+        assert_eq!(
+            negotiate(address, &new_route_handle()).await.1,
+            RouteReply::Redirect(owner)
+        );
+        router.set_owned(Some(address), HashSet::new());
+        assert_eq!(
+            negotiate(address, &hosted).await.1,
+            RouteReply::Redirect(owner)
+        );
+        assert_eq!(resolver.lookups.load(Ordering::SeqCst), 2);
+
+        // When no other owner is known, the registration still serves its
+        // runtime and an unregistered route is unknown.
+        *resolver.owner.lock().unwrap() = None;
+        assert_eq!(
+            negotiate(address, &hosted).await.1,
+            RouteReply::Accept(Some(address))
+        );
+        assert_eq!(
+            negotiate(address, &new_route_handle()).await.1,
+            RouteReply::Unknown
+        );
+    }
+
+    #[tokio::test]
+    async fn a_stalled_lookup_answers_within_the_runtime_hop_budget() {
+        struct Stalled;
+        #[async_trait]
+        impl ResolveRoute for Stalled {
+            async fn owner(&self, _route: &str) -> Option<SocketAddr> {
+                std::future::pending().await
+            }
+        }
+
+        let router = RuntimeRouter::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let address = router.local_addr();
+        let identity =
+            generate_sandbox_tls_material(openshell_core::SandboxSessionId::new()).unwrap();
+        let tls = client_tls(&identity);
+        let registered = new_route_handle();
+        let _registration = router.register(&registered, &tls).unwrap();
+        router.set_resolver(Arc::new(Stalled));
+        router.set_owned(Some(address), HashSet::new());
+
+        // Connecting, sending the preface, and reading the reply all fit in
+        // the runtime's per-hop budget even though the gateway never answers.
+        let hop = |route: String| {
+            tokio::time::timeout(ROUTE_HOP_TIMEOUT, async move {
+                let mut stream = openshell_core::net::connect_tcp_nodelay_best_effort(address)
+                    .await
+                    .unwrap();
+                negotiate_route(&mut stream, &route).await.unwrap()
+            })
+        };
+        assert_eq!(
+            hop(registered).await.expect("reply within the hop budget"),
+            RouteReply::Accept(Some(address))
+        );
+        assert_eq!(
+            hop(new_route_handle())
+                .await
+                .expect("reply within the hop budget"),
+            RouteReply::Unknown
+        );
     }
 
     #[tokio::test]

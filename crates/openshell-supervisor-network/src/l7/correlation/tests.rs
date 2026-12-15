@@ -86,6 +86,39 @@ fn unused_request_scope_does_not_create_an_audit_record() {
 }
 
 #[test]
+fn inspection_results_are_independent_of_trace_failures() {
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new()
+        .set_buckets(&[0.001, 0.01])
+        .unwrap()
+        .build_recorder();
+    let _guard = ::metrics::set_default_local_recorder(&recorder);
+    crate::metrics::describe_latency_histograms();
+    let timeout = RequestCorrelation::new(&request(), &context());
+    timeout.record_failure(HttpOutcome::PlatformError, "earlier_stage_failed");
+    timeout.reject_inspection(408, HttpOutcome::PlatformError, Some("request_timeout"));
+    timeout.record_failure(HttpOutcome::UpstreamError, "later_stage_failed");
+    drop(timeout);
+
+    drop(RequestCorrelation::new(&request(), &context()));
+    let rendered = recorder.handle().render();
+    let counts: Vec<_> = rendered
+        .lines()
+        .filter(|line| {
+            line.starts_with("openshell_supervisor_request_inspection_duration_seconds_count{")
+        })
+        .collect();
+    assert_eq!(counts.len(), 2, "{rendered}");
+    for result in ["timeout", "incomplete"] {
+        assert!(
+            counts
+                .iter()
+                .any(|line| line.contains(&format!("result=\"{result}\"")) && line.ends_with(" 1")),
+            "{rendered}"
+        );
+    }
+}
+
+#[test]
 fn request_join_does_not_depend_on_export_and_never_creates_denial_spans() {
     use opentelemetry_sdk::trace::Sampler;
     for sampler in [Some(Sampler::AlwaysOn), Some(Sampler::AlwaysOff), None] {
@@ -689,6 +722,12 @@ fn an_unscoped_terminal_error_does_not_borrow_a_finished_request() {
 async fn nested_connection_scopes_share_the_active_request_with_a_sibling_watcher() {
     let capture = OcsfCapture::default();
     let _subscriber = capture.install();
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new()
+        .set_buckets(&[0.001, 0.01])
+        .unwrap()
+        .build_recorder();
+    let _guard = ::metrics::set_default_local_recorder(&recorder);
+    crate::metrics::describe_latency_histograms();
     scope_connection(async {
         let (ready, started) = tokio::sync::oneshot::channel();
         let relay = scope_connection(async {
@@ -703,7 +742,7 @@ async fn nested_connection_scopes_share_the_active_request_with_a_sibling_watche
         let watcher = async {
             started.await.unwrap();
             assert!(is_inspected_request());
-            record_current_failure(HttpOutcome::Denied, "policy_reloaded");
+            record_policy_reload();
             crate::telemetry::emit_decision([deny()], None);
         };
         tokio::select! {
@@ -719,4 +758,16 @@ async fn nested_connection_scopes_share_the_active_request_with_a_sibling_watche
     assert_eq!(records[0]["metadata"]["correlation_uid"], "active-request");
     assert_eq!(records[0]["unmapped"]["request_sequence"], 1);
     assert!(records[1]["metadata"]["correlation_uid"].is_null());
+    let rendered = recorder.handle().render();
+    let counts: Vec<_> = rendered
+        .lines()
+        .filter(|line| {
+            line.starts_with("openshell_supervisor_request_inspection_duration_seconds_count{")
+        })
+        .collect();
+    assert_eq!(counts.len(), 1, "{rendered}");
+    assert!(
+        counts[0].contains("result=\"cancelled\"") && counts[0].ends_with(" 1"),
+        "{rendered}"
+    );
 }

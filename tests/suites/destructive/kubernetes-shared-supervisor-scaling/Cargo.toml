@@ -1,0 +1,24 @@
+# SPDX-License-Identifier: Apache-2.0
+
+[package]
+name = "kubernetes-shared-supervisor-scaling"
+description = "Destructive suite: scaling the shared supervisor pool with Helm hands sandboxes off without restarting them"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.95"
+license = "Apache-2.0"
+repository = "https://github.com/ai-openshell/openshell"
+publish = false
+
+[[test]]
+name = "kubernetes-shared-supervisor-scaling"
+path = "tests/kubernetes_shared_supervisor_scaling.rs"
+harness = false
+
+[dependencies]
+futures = "0.3"
+kube-support = { path = "../../../support/kube" }
+shared-supervisor-support = { path = "../../../support/shared-supervisor" }
+openshell-testkit = { path = "../../../testkit/testkit" }
+serde_json = "1"
+tokio = { version = "1.43", features = ["macros", "process", "rt", "sync", "time"] }

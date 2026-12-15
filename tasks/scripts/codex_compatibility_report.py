@@ -10,8 +10,6 @@ from pathlib import Path
 
 SURFACES = (
     "rust-sdk",
-    "python-sdk",
-    "typescript-sdk",
     "api-behavior",
     "cli",
     "configuration",

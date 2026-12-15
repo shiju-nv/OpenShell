@@ -3,15 +3,21 @@
 
 //! Shared gRPC tracing adapters.
 
-use futures::Stream;
+use std::future::Future;
+use std::pin::Pin;
+
+use futures::{FutureExt as _, Stream};
 use http::Request;
 use opentelemetry::propagation::TextMapPropagator as _;
 use opentelemetry::trace::TraceContextExt as _;
 use opentelemetry_sdk::propagation::TraceContextPropagator;
 use tower_http::classify::GrpcFailureClass;
 use tower_http::trace::{GrpcMakeClassifier, MakeSpan, OnEos, OnFailure, OnResponse, TraceLayer};
-use tracing::Span;
+use tracing::{Instrument as _, Span};
 use tracing_opentelemetry::OpenTelemetrySpanExt as _;
+
+/// A boxed gRPC response stream.
+pub type BoxGrpcStream<T> = Pin<Box<dyn Stream<Item = Result<T, tonic::Status>> + Send + 'static>>;
 
 /// Keeps a gRPC server span alive for a response stream and records its outcome.
 pub struct TracedGrpcStream<S> {
@@ -38,13 +44,13 @@ where
     type Item = Result<T, tonic::Status>;
 
     fn poll_next(
-        self: std::pin::Pin<&mut Self>,
+        self: Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<Option<Self::Item>> {
         let this = self.get_mut();
         let span = this.span.clone();
         let _entered = span.enter();
-        let result = std::pin::Pin::new(&mut this.inner).poll_next(cx);
+        let result = Pin::new(&mut this.inner).poll_next(cx);
         if !this.finished {
             match &result {
                 std::task::Poll::Ready(Some(Err(status))) => {
@@ -60,6 +66,104 @@ where
         }
         result
     }
+}
+
+/// Opens a client span for one outbound gRPC call named `operation`.
+///
+/// The span declares the status fields [`record_grpc_status`] fills in.
+#[must_use]
+pub fn client_rpc_span(operation: &'static str) -> Span {
+    tracing::info_span!(
+        "grpc_client_rpc",
+        otel.name = operation,
+        otel.kind = "client",
+        otel.status_code = tracing::field::Empty,
+        rpc.system.name = "grpc",
+        rpc.method = operation,
+        rpc.response.status_code = tracing::field::Empty,
+        error.type = tracing::field::Empty,
+    )
+}
+
+/// Runs a unary call inside `span` and records its gRPC status.
+///
+/// The span's trace context is written into the request metadata, so the
+/// callee's server span is a child of `span`. Use a span from
+/// [`client_rpc_span`], or one with the same declared fields.
+pub async fn trace_client_unary<Req, Res, Fut>(
+    span: Span,
+    mut request: tonic::Request<Req>,
+    call: impl FnOnce(tonic::Request<Req>) -> Fut,
+) -> Result<tonic::Response<Res>, tonic::Status>
+where
+    Fut: Future<Output = Result<tonic::Response<Res>, tonic::Status>>,
+{
+    crate::propagation::inject_span_context(&span, request.metadata_mut());
+    trace_rpc(span, call(request)).await
+}
+
+/// Starts a streaming call inside `span` and keeps the span open until the
+/// response stream ends, fails, or is dropped.
+///
+/// Propagates trace context like [`trace_client_unary`].
+pub async fn trace_client_stream<Req, Res, S, Fut>(
+    span: Span,
+    mut request: tonic::Request<Req>,
+    call: impl FnOnce(tonic::Request<Req>) -> Fut,
+) -> Result<BoxGrpcStream<Res>, tonic::Status>
+where
+    Res: 'static,
+    S: Stream<Item = Result<Res, tonic::Status>> + Unpin + Send + 'static,
+    Fut: Future<Output = Result<tonic::Response<S>, tonic::Status>>,
+{
+    crate::propagation::inject_span_context(&span, request.metadata_mut());
+    trace_rpc_stream(span, async {
+        call(request).await.map(tonic::Response::into_inner)
+    })
+    .await
+}
+
+/// Runs `future` inside `span` and records its gRPC status.
+///
+/// For callers that build the span and the call themselves, such as ones that
+/// add attributes or have no [`tonic::Request`] to carry trace context.
+pub fn trace_rpc<T>(
+    span: Span,
+    future: impl Future<Output = Result<T, tonic::Status>>,
+) -> impl Future<Output = Result<T, tonic::Status>> {
+    let recorded = span.clone();
+    future.instrument(span).inspect(move |result| {
+        record_grpc_status(
+            &recorded,
+            result
+                .as_ref()
+                .map_or_else(tonic::Status::code, |_| tonic::Code::Ok),
+        );
+    })
+}
+
+/// Starts a streaming call inside `span` and keeps the span open until the
+/// response stream ends, fails, or is dropped. A failure to start the stream
+/// is recorded on `span` at once.
+pub fn trace_rpc_stream<S, T>(
+    span: Span,
+    future: impl Future<Output = Result<S, tonic::Status>>,
+) -> impl Future<Output = Result<BoxGrpcStream<T>, tonic::Status>>
+where
+    S: Stream<Item = Result<T, tonic::Status>> + Unpin + Send + 'static,
+    T: 'static,
+{
+    let recorded = span.clone();
+    future.instrument(span).map(move |result| match result {
+        Ok(stream) => {
+            let stream: BoxGrpcStream<T> = Box::pin(TracedGrpcStream::new(stream, recorded));
+            Ok(stream)
+        }
+        Err(status) => {
+            record_grpc_status(&recorded, status.code());
+            Err(status)
+        }
+    })
 }
 
 pub const COMPUTE_DRIVER_RPC_SERVICE: &str = "openshell.compute.v1.ComputeDriver";
@@ -111,11 +215,6 @@ pub mod rpc {
         "GetSandbox",
         "openshell.compute.v1.ComputeDriver/GetSandbox",
     );
-    pub const RESOLVE_SUPERVISOR_APP_ENDPOINT: ComputeDriverRpc = ComputeDriverRpc {
-        service: "openshell.compute.v1.ComputeDriverAppEndpoints",
-        method: "ResolveSupervisorAppEndpoint",
-        operation: "openshell.compute.v1.ComputeDriverAppEndpoints/ResolveSupervisorAppEndpoint",
-    };
     pub const LIST_SANDBOXES: ComputeDriverRpc = ComputeDriverRpc::new(
         "ListSandboxes",
         "openshell.compute.v1.ComputeDriver/ListSandboxes",
@@ -206,7 +305,6 @@ pub fn compute_driver_rpc_operation(path: &str) -> Option<ComputeDriverRpc> {
         Some("CreateSandbox") => Some(rpc::CREATE_SANDBOX),
         Some("UpdateSandboxConfiguration") => Some(rpc::UPDATE_SANDBOX_CONFIGURATION),
         Some("GetSandbox") => Some(rpc::GET_SANDBOX),
-        Some("ResolveSupervisorAppEndpoint") => Some(rpc::RESOLVE_SUPERVISOR_APP_ENDPOINT),
         Some("ListSandboxes") => Some(rpc::LIST_SANDBOXES),
         Some("StopSandbox") => Some(rpc::STOP_SANDBOX),
         Some("StartSandbox") => Some(rpc::START_SANDBOX),
@@ -331,7 +429,6 @@ mod tests {
             rpc::CREATE_SANDBOX,
             rpc::UPDATE_SANDBOX_CONFIGURATION,
             rpc::GET_SANDBOX,
-            rpc::RESOLVE_SUPERVISOR_APP_ENDPOINT,
             rpc::LIST_SANDBOXES,
             rpc::STOP_SANDBOX,
             rpc::START_SANDBOX,
@@ -375,7 +472,7 @@ mod tests {
                 futures::stream::iter([Err::<(), _>(tonic::Status::cancelled("peer cancelled"))]);
             let mut stream = TracedGrpcStream::new(inner, span);
             let mut cx = std::task::Context::from_waker(futures::task::noop_waker_ref());
-            let result = std::pin::Pin::new(&mut stream).poll_next(&mut cx);
+            let result = Pin::new(&mut stream).poll_next(&mut cx);
             assert!(matches!(
                 result,
                 std::task::Poll::Ready(Some(Err(status)))
