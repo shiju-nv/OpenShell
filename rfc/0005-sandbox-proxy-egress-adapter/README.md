@@ -3,16 +3,16 @@ authors:
   - "@johntmyers"
 state: review
 links:
-  - https://github.com/NVIDIA/OpenShell/issues/1107
-  - https://github.com/NVIDIA/OpenShell/pull/2155
-  - https://github.com/NVIDIA/OpenShell/pull/1083
-  - https://github.com/NVIDIA/OpenShell/pull/1151
-  - https://github.com/NVIDIA/OpenShell/pull/1286
-  - https://github.com/NVIDIA/OpenShell/pull/1511
-  - https://github.com/NVIDIA/OpenShell/pull/1738
-  - https://github.com/NVIDIA/OpenShell/pull/2027
-  - https://github.com/NVIDIA/OpenShell/pull/1865
-  - https://github.com/NVIDIA/OpenShell/pull/1938
+  - https://github.com/ai-openshell/openshell/issues/1107
+  - https://github.com/ai-openshell/openshell/pull/2155
+  - https://github.com/ai-openshell/openshell/pull/1083
+  - https://github.com/ai-openshell/openshell/pull/1151
+  - https://github.com/ai-openshell/openshell/pull/1286
+  - https://github.com/ai-openshell/openshell/pull/1511
+  - https://github.com/ai-openshell/openshell/pull/1738
+  - https://github.com/ai-openshell/openshell/pull/2027
+  - https://github.com/ai-openshell/openshell/pull/1865
+  - https://github.com/ai-openshell/openshell/pull/1938
 ---
 
 # RFC 0005 - Sandbox Proxy Egress Adapter Model
@@ -89,7 +89,7 @@ authorization or relay logic.
 - Use eBPF connect hooks for transparent capture. Native TCP capture needs a
   userland proxy in the byte stream for TLS termination and protocol parsing.
 - Add policy-declared supervisor-proxied host-local endpoints. Issue
-  [#1633](https://github.com/NVIDIA/OpenShell/issues/1633) can consume these
+  [#1633](https://github.com/ai-openshell/openshell/issues/1633) can consume these
   boundaries in separate feature work.
 - Change the existing endpoint-only runtime's process-identity semantics during
   the compatibility refactor. Future identity-less deployment modes require an
@@ -565,6 +565,21 @@ adapter wire middleware separately.
 1. Should overlapping endpoint metadata be rejected at policy load time, or
    should one documented policy/endpoint precedence key select the complete
    decision? The initial compatibility refactor does not choose between them.
+   **Resolved ([#4662](https://github.com/NVIDIA/OpenShell/issues/4662)):**
+   both, by specificity. Among endpoints whose host, port, and binary match,
+   an endpoint that names a host takes precedence over a hostless endpoint for
+   the connection, before path selection. Among the remaining endpoints, the
+   more specific matching path takes precedence. Binaries filter
+   but do not rank. Equally specific endpoints must agree on metadata, or
+   policy load rejects them. An endpoint that names a host owns its host's
+   `allowed_ips` and must not drop TLS termination, L7 inspection, or
+   enforcement below an overlapping hostless endpoint. More specific paths
+   must also preserve broader restrictions. Overriding endpoints may specialize
+   a broader `rest` endpoint to another HTTP-inspected protocol (`graphql`,
+   `json-rpc`, `mcp`, `websocket`) but must otherwise preserve the parser and
+   protocol-specific options, and overlapping L7 endpoints must agree on
+   signing and rewrite settings. Local YAML loads and reloads run the same
+   ambiguity checks as protobuf loads.
 2. What mismatch-free observation window is sufficient before the
    deterministic decision replaces the legacy endpoint queries?
 3. Should metadata loopback be modeled as an adapter inside

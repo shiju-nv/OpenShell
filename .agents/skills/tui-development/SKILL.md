@@ -615,12 +615,6 @@ Follow Choose Verification for the Change in `CONTRIBUTING.md`. Select format, l
 
 If you change sandbox or server code that affects the backend, restart or redeploy the gateway for the compute platform you are using.
 
-For Docker-backed local development:
-
-```bash
-mise run gateway:docker
-```
-
 For Kubernetes Helm deployments:
 
 ```bash

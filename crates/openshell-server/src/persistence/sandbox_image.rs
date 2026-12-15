@@ -7,7 +7,7 @@
 //! and rewriting that public message must not erase an accepted update. Every
 //! transaction locks the sandbox first, then its independent image-state row.
 
-use super::{PersistenceError, PersistenceResult, Store, current_time_ms, map_db_error};
+use super::{PersistenceError, PersistenceResult, Store, current_time_ms, map_db_error, metrics};
 use crate::storage_proto::{StoredSandboxImageState, StoredSandboxImageUpdate};
 use openshell_core::SetResourceVersion;
 use openshell_core::proto::{Sandbox, SandboxPhase, SandboxProvisioning};
@@ -313,42 +313,52 @@ impl Store {
         after: Option<&str>,
         limit: u32,
     ) -> PersistenceResult<Vec<String>> {
-        let after = after.map_or_else(String::new, state_id);
-        let ids = match self {
-            Self::Sqlite(store) => {
-                sqlx::query_scalar::<_, String>(
-                    "SELECT id FROM objects
+        metrics::observe(
+            self.backend_name(),
+            "list_pending_sandbox_update_ids",
+            IMAGE_STATE_OBJECT_TYPE,
+            async {
+                let after = after.map_or_else(String::new, state_id);
+                let ids = match self {
+                    Self::Sqlite(store) => {
+                        sqlx::query_scalar::<_, String>(
+                            "SELECT id FROM objects
 WHERE object_type = 'sandbox_image_state' AND status = 'pending' AND id > ?1
 ORDER BY id LIMIT ?2",
-                )
-                .bind(&after)
-                .bind(i64::from(limit))
-                .fetch_all(&store.pool)
-                .await
-            }
-            Self::Postgres(store) => {
-                sqlx::query_scalar::<_, String>(
-                    "SELECT id FROM objects
+                        )
+                        .bind(&after)
+                        .bind(i64::from(limit))
+                        .fetch_all(&store.pool)
+                        .await
+                    }
+                    Self::Postgres(store) => {
+                        sqlx::query_scalar::<_, String>(
+                            "SELECT id FROM objects
 WHERE object_type = 'sandbox_image_state' AND status = 'pending' AND id > $1
 ORDER BY id LIMIT $2",
-                )
-                .bind(&after)
-                .bind(i64::from(limit))
-                .fetch_all(&store.pool)
-                .await
-            }
-        }
-        .map_err(|error| map_db_error(&error))?;
-        ids.into_iter()
-            .map(|id| {
-                id.strip_prefix(IMAGE_STATE_ID_PREFIX)
-                    .filter(|sandbox_id| !sandbox_id.is_empty())
-                    .map(str::to_owned)
-                    .ok_or_else(|| {
-                        PersistenceError::Database("invalid sandbox image state identity".into())
+                        )
+                        .bind(&after)
+                        .bind(i64::from(limit))
+                        .fetch_all(&store.pool)
+                        .await
+                    }
+                }
+                .map_err(|error| map_db_error(&error))?;
+                ids.into_iter()
+                    .map(|id| {
+                        id.strip_prefix(IMAGE_STATE_ID_PREFIX)
+                            .filter(|sandbox_id| !sandbox_id.is_empty())
+                            .map(str::to_owned)
+                            .ok_or_else(|| {
+                                PersistenceError::Database(
+                                    "invalid sandbox image state identity".into(),
+                                )
+                            })
                     })
-            })
-            .collect()
+                    .collect()
+            },
+        )
+        .await
     }
 
     /// Remove a sandbox and its private update state in the same transaction.
@@ -359,43 +369,51 @@ ORDER BY id LIMIT $2",
         sandbox_id: &str,
         expected_resource_version: u64,
     ) -> PersistenceResult<bool> {
-        let mut tx = ImageTransaction::begin(self).await?;
-        let sandbox = match tx.lock_sandbox(sandbox_id).await {
-            Ok(sandbox) => sandbox,
-            Err(PersistenceError::Conflict {
-                current_resource_version: None,
-            }) => return Ok(false),
-            Err(error) => return Err(error),
-        };
-        if resource_version(&sandbox) != expected_resource_version {
-            return Err(conflict(Some(resource_version(&sandbox))));
-        }
-        let image_state_id = state_id(sandbox_id);
-        for (object_type, id) in [
-            ("sandbox", sandbox_id),
-            (IMAGE_STATE_OBJECT_TYPE, image_state_id.as_str()),
-        ] {
-            match &mut tx {
-                ImageTransaction::Sqlite(tx) => {
-                    sqlx::query("DELETE FROM objects WHERE object_type = ?1 AND id = ?2")
-                        .bind(object_type)
-                        .bind(id)
-                        .execute(&mut **tx)
-                        .await
-                        .map_err(|error| map_db_error(&error))?;
+        metrics::observe(
+            self.backend_name(),
+            "delete_sandbox_with_image_state_if",
+            "mixed",
+            async {
+                let mut tx = ImageTransaction::begin(self).await?;
+                let sandbox = match tx.lock_sandbox(sandbox_id).await {
+                    Ok(sandbox) => sandbox,
+                    Err(PersistenceError::Conflict {
+                        current_resource_version: None,
+                    }) => return Ok(false),
+                    Err(error) => return Err(error),
+                };
+                if resource_version(&sandbox) != expected_resource_version {
+                    return Err(conflict(Some(resource_version(&sandbox))));
                 }
-                ImageTransaction::Postgres(tx) => {
-                    sqlx::query("DELETE FROM objects WHERE object_type = $1 AND id = $2")
-                        .bind(object_type)
-                        .bind(id)
-                        .execute(&mut **tx)
-                        .await
-                        .map_err(|error| map_db_error(&error))?;
+                let image_state_id = state_id(sandbox_id);
+                for (object_type, id) in [
+                    ("sandbox", sandbox_id),
+                    (IMAGE_STATE_OBJECT_TYPE, image_state_id.as_str()),
+                ] {
+                    match &mut tx {
+                        ImageTransaction::Sqlite(tx) => {
+                            sqlx::query("DELETE FROM objects WHERE object_type = ?1 AND id = ?2")
+                                .bind(object_type)
+                                .bind(id)
+                                .execute(&mut **tx)
+                                .await
+                                .map_err(|error| map_db_error(&error))?;
+                        }
+                        ImageTransaction::Postgres(tx) => {
+                            sqlx::query("DELETE FROM objects WHERE object_type = $1 AND id = $2")
+                                .bind(object_type)
+                                .bind(id)
+                                .execute(&mut **tx)
+                                .await
+                                .map_err(|error| map_db_error(&error))?;
+                        }
+                    }
                 }
-            }
-        }
-        tx.commit().await?;
-        Ok(true)
+                tx.commit().await?;
+                Ok(true)
+            },
+        )
+        .await
     }
 
     /// Remove private image state independently to exercise recovery fixtures.
@@ -413,31 +431,37 @@ ORDER BY id LIMIT $2",
         &self,
         sandbox_id: &str,
     ) -> PersistenceResult<Option<StoredSandboxImageState>> {
-        let id = state_id(sandbox_id);
-        let payload = match self {
-            Self::Sqlite(store) => {
-                sqlx::query_scalar::<_, Vec<u8>>(
-                    r#"SELECT "payload" FROM "objects" WHERE "object_type" = ?1 AND "id" = ?2"#,
-                )
-                .bind(IMAGE_STATE_OBJECT_TYPE)
-                .bind(&id)
-                .fetch_optional(&store.pool)
-                .await
-            }
-            Self::Postgres(store) => {
-                sqlx::query_scalar::<_, Vec<u8>>(
-                    "SELECT payload FROM objects WHERE object_type = $1 AND id = $2",
-                )
-                .bind(IMAGE_STATE_OBJECT_TYPE)
-                .bind(&id)
-                .fetch_optional(&store.pool)
-                .await
-            }
-        }
-        .map_err(|error| map_db_error(&error))?;
-        payload
-            .map(|payload| decode_state(sandbox_id, &payload))
-            .transpose()
+        metrics::observe(
+            self.backend_name(),
+            "get_sandbox_image_state",
+            IMAGE_STATE_OBJECT_TYPE,
+            async {
+                let id = state_id(sandbox_id);
+                let payload = match self {
+                    Self::Sqlite(store) => sqlx::query_scalar::<_, Vec<u8>>(
+                        r#"SELECT "payload" FROM "objects" WHERE "object_type" = ?1 AND "id" = ?2"#,
+                    )
+                    .bind(IMAGE_STATE_OBJECT_TYPE)
+                    .bind(&id)
+                    .fetch_optional(&store.pool)
+                    .await,
+                    Self::Postgres(store) => {
+                        sqlx::query_scalar::<_, Vec<u8>>(
+                            "SELECT payload FROM objects WHERE object_type = $1 AND id = $2",
+                        )
+                        .bind(IMAGE_STATE_OBJECT_TYPE)
+                        .bind(&id)
+                        .fetch_optional(&store.pool)
+                        .await
+                    }
+                }
+                .map_err(|error| map_db_error(&error))?;
+                payload
+                    .map(|payload| decode_state(sandbox_id, &payload))
+                    .transpose()
+            },
+        )
+        .await
     }
 
     /// Atomically accept a stopped-sandbox image change and its private intent.
@@ -448,21 +472,29 @@ ORDER BY id LIMIT $2",
         expected_revision: u64,
         intent: &StoredSandboxImageUpdate,
     ) -> PersistenceResult<Sandbox> {
-        let mut tx = ImageTransaction::begin(self).await?;
-        let sandbox = tx.lock_sandbox(sandbox_id).await?;
-        let state = tx.lock_state(sandbox_id).await?;
-        let previous_version = resource_version(&sandbox);
-        let (sandbox, state) = project_begin(
-            sandbox,
-            state,
-            expected_sandbox_resource_version,
-            expected_revision,
-            intent,
-        )?;
-        tx.write_projection(sandbox_id, previous_version, &sandbox, &state)
-            .await?;
-        tx.commit().await?;
-        Ok(sandbox)
+        metrics::observe(
+            self.backend_name(),
+            "begin_sandbox_image_update",
+            "mixed",
+            async {
+                let mut tx = ImageTransaction::begin(self).await?;
+                let sandbox = tx.lock_sandbox(sandbox_id).await?;
+                let state = tx.lock_state(sandbox_id).await?;
+                let previous_version = resource_version(&sandbox);
+                let (sandbox, state) = project_begin(
+                    sandbox,
+                    state,
+                    expected_sandbox_resource_version,
+                    expected_revision,
+                    intent,
+                )?;
+                tx.write_projection(sandbox_id, previous_version, &sandbox, &state)
+                    .await?;
+                tx.commit().await?;
+                Ok(sandbox)
+            },
+        )
+        .await
     }
 
     /// Retire only the exact pending intent, retaining its monotonic revision.
@@ -471,19 +503,27 @@ ORDER BY id LIMIT $2",
         sandbox_id: &str,
         intent: &StoredSandboxImageUpdate,
     ) -> PersistenceResult<Sandbox> {
-        let mut tx = ImageTransaction::begin(self).await?;
-        let sandbox = tx.lock_sandbox(sandbox_id).await?;
-        let state = tx.lock_state(sandbox_id).await?;
-        let previous_version = resource_version(&sandbox);
-        let (sandbox, state) = project_complete(sandbox, state, intent)?;
-        if resource_version(&sandbox) == previous_version {
-            tx.commit().await?;
-            return Ok(sandbox);
-        }
-        tx.write_projection(sandbox_id, previous_version, &sandbox, &state)
-            .await?;
-        tx.commit().await?;
-        Ok(sandbox)
+        metrics::observe(
+            self.backend_name(),
+            "complete_sandbox_image_update",
+            "mixed",
+            async {
+                let mut tx = ImageTransaction::begin(self).await?;
+                let sandbox = tx.lock_sandbox(sandbox_id).await?;
+                let state = tx.lock_state(sandbox_id).await?;
+                let previous_version = resource_version(&sandbox);
+                let (sandbox, state) = project_complete(sandbox, state, intent)?;
+                if resource_version(&sandbox) == previous_version {
+                    tx.commit().await?;
+                    return Ok(sandbox);
+                }
+                tx.write_projection(sandbox_id, previous_version, &sandbox, &state)
+                    .await?;
+                tx.commit().await?;
+                Ok(sandbox)
+            },
+        )
+        .await
     }
 }
 

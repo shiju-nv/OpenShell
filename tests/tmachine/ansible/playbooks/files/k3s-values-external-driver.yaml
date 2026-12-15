@@ -1,0 +1,20 @@
+# SPDX-License-Identifier: Apache-2.0
+
+# The gateway uses the Kubernetes compute driver that
+# playbooks/k3s-external-driver.yaml runs on the node, over its Unix socket,
+# instead of the driver built into the gateway. A built-in driver's name
+# can't be selected over a socket, so it is registered as `external`.
+gatewayConfig:
+  openshell.gateway:
+    compute_driver: external
+  openshell.drivers.external:
+    socket_path: /run/openshell-driver-kubernetes/compute.sock
+server:
+  extraVolumes:
+    - name: compute-driver
+      hostPath:
+        path: /run/openshell-driver-kubernetes
+        type: DirectoryOrCreate
+  extraVolumeMounts:
+    - name: compute-driver
+      mountPath: /run/openshell-driver-kubernetes

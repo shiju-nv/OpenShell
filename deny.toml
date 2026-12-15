@@ -14,11 +14,13 @@ yanked = "warn"
 unmaintained = "workspace"
 maximum-db-staleness = "P30D"
 ignore = [
-    # chrono 0.4.45 is unmaintained with no patched release. Replacing the
-    # logging/time APIs and the Kubernetes, OAuth2, and OCI dependency paths
-    # requires a coordinated migration beyond a compatible dependency update.
-    # https://github.com/chronotope/chrono/issues/1768
-    { id = "RUSTSEC-2026-0543", reason = "chrono is unmaintained; remove after first-party time APIs and all covered dependency graphs migrate to maintained alternatives and pass validation" },
+    # OpenShell uses Jiff for timestamps. oauth2 5.0.0 requires chrono ^0.4.31
+    # in the root and test workspaces. cedar-policy-core, russh-sftp
+    # and russh-util also depend on chrono. Tests use quick-junit 0.8.0, which
+    # requires chrono ^0.4.45.
+    # The resolved chrono 0.4.45 is unmaintained and has no patched release.
+    # https://rustsec.org/advisories/RUSTSEC-2026-0543.html
+    { id = "RUSTSEC-2026-0543", reason = "Remove when all covered workspaces resolve without an affected chrono version and pass validation" },
 ]
 
 # -- Licenses ------------------------------------------------------------------
@@ -68,6 +70,11 @@ external-default-features = "allow"
 name = "ring"
 wrappers = ["rustls", "rustls-webpki"]
 reason = "Use the selected crypto backend instead. These wrappers are allowed for z3-sys's prebuilt archive downloader."
+
+[[bans.deny]]
+name = "stacker"
+deny-multiple-versions = true
+reason = "Cedar's stack checks read the thread-local of the stacker that openshell-policy-cedar grows the stack with; a second version would not share it."
 
 [[bans.deny]]
 name = "aws-lc-rs"
@@ -157,14 +164,10 @@ wrappers = [
     "jsonwebtoken",
     "lzma-rust2",
     "oauth2",
-    "oci-client",
     "openshell-core",
-    "openshell-driver-docker",
     "openshell-driver-kubernetes",
     "openshell-driver-kubernetes-secrets",
-    "openshell-driver-podman",
     "openshell-driver-vault",
-    "openshell-driver-vm",
     "openshell-gateway-interceptors",
     "openshell-isolation-interface",
     "openshell-server",
@@ -189,6 +192,7 @@ wrappers = [
 name = "sha3"
 reason = "Use openshell-crypto; exceptions are classified in CRYPTO.md."
 wrappers = [
+    "lalrpop",
     "ml-kem",
     "russh",
 ]
@@ -408,4 +412,5 @@ reason = "SSH ciphers are dependency-owned."
 unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
-allow-git = []
+# OpenShell's Cedar (ai-openshell), pinned by commit in Cargo.toml.
+allow-git = ["https://github.com/ai-openshell/cedar.git"]

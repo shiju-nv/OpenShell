@@ -10,9 +10,10 @@
 use openshell_ocsf::{
     ActionId, ActivityId, ApiActivityBuilder, AuthProtocolId, AuthenticationBuilder, ConfidenceId,
     DetectionFindingBuilder, DispositionId, Endpoint, EventContext, FindingInfo, HttpMethod,
-    HttpRequest, ResourceDetails, Service, SeverityId, StatusId, Url, User, UserTypeId, ocsf_emit,
+    HttpRequest, KeyValue, ResourceDetails, Service, SeverityId, StatusId, Url, User, UserTypeId,
+    ocsf_emit,
 };
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -20,11 +21,11 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 use tonic::{Code, Status};
 
+use super::descriptor_authz;
 use super::identity::IdentityProvider;
 use super::principal::{Principal, SandboxIdentitySource};
 use crate::grpc::mutation_replay::REPLAYED_HEADER;
 
-pub mod catalog;
 #[cfg(test)]
 pub mod test_support;
 
@@ -219,17 +220,19 @@ fn authenticated(principal: &Principal) -> bool {
     match principal {
         Principal::User(user) => user.identity.provider != IdentityProvider::LocalDev,
         Principal::Anonymous => false,
-        Principal::Operator(_)
+        Principal::Discovery(_)
+        | Principal::Operator(_)
         | Principal::Sandbox(_)
         | Principal::Peer(_)
-        | Principal::Supervisor(_) => true,
+        | Principal::Supervisor(_)
+        | Principal::SupervisorRegistration(_) => true,
     }
 }
 
 /// The mechanism that established `principal`, when it has an audit label.
 fn mechanism(principal: &Principal) -> Option<AuthMechanism> {
     match principal {
-        Principal::Operator(_) => Some(AuthMechanism::Mtls),
+        Principal::Discovery(_) | Principal::Operator(_) => Some(AuthMechanism::Mtls),
         Principal::User(user) => match user.identity.provider {
             IdentityProvider::Oidc => Some(AuthMechanism::Oidc),
             IdentityProvider::Mtls => Some(AuthMechanism::Mtls),
@@ -241,6 +244,7 @@ fn mechanism(principal: &Principal) -> Option<AuthMechanism> {
         }),
         Principal::Peer(_) => Some(AuthMechanism::GatewayPeer),
         Principal::Supervisor(_) => Some(AuthMechanism::SupervisorToken),
+        Principal::SupervisorRegistration(_) => Some(AuthMechanism::ComputeDriver),
         Principal::Anonymous => None,
     }
 }
@@ -256,6 +260,7 @@ fn credential_digest(
     peer_certificate_sha256: Option<&str>,
 ) -> Option<[u8; 32]> {
     let credential = match principal {
+        Principal::Discovery(reader) => reader.certificate_sha256.as_str(),
         Principal::Operator(operator) => operator.certificate_sha256.as_str(),
         Principal::User(user) if user.identity.provider == IdentityProvider::Mtls => {
             peer_certificate_sha256.unwrap_or_default()
@@ -380,6 +385,8 @@ struct RequestContext {
     /// Set once a handler has emitted the request's authorization denial.
     denied: Arc<AtomicBool>,
     mutation: Arc<Mutex<Mutation>>,
+    /// Keys of the sandbox labels its records capture.
+    captured_labels: Arc<[String]>,
 }
 
 impl RequestContext {
@@ -389,6 +396,7 @@ impl RequestContext {
             origin,
             denied: Arc::default(),
             mutation: Arc::default(),
+            captured_labels: Arc::default(),
         }
     }
 }
@@ -428,6 +436,14 @@ pub fn record_outcome(outcome: Outcome) {
     let _ = REQUEST.try_with(|request| lock(&request.mutation).outcome = Some(outcome));
 }
 
+/// Tags for the sandbox `labels` the current request's records capture.
+pub fn sandbox_tags(labels: &HashMap<String, String>) -> Option<Vec<KeyValue>> {
+    REQUEST
+        .try_with(|request| crate::gateway_ocsf::sandbox_tags(&request.captured_labels, labels))
+        .ok()
+        .flatten()
+}
+
 /// A resource of `type_label` named by the caller, bounded in length.
 pub fn requested(type_label: &str, name: &str) -> ResourceDetails {
     ResourceDetails::named(type_label, bounded(name))
@@ -457,17 +473,21 @@ pub async fn with_audited_request<E, F>(
     path: String,
     origin: RequestOrigin,
     principal: &Principal,
+    captured_labels: Arc<[String]>,
     handler: F,
 ) -> Result<http::Response<tonic::body::Body>, E>
 where
     F: Future<Output = Result<http::Response<tonic::body::Body>, E>>,
 {
     let audited = matches!(principal, Principal::User(_) | Principal::Operator(_))
-        && catalog::lookup(&path).is_some();
+        && audited_activity(&path).is_some();
     if !audited {
         return with_request(path, origin, handler).await;
     }
-    let request = RequestContext::new(path, origin);
+    let request = RequestContext {
+        captured_labels,
+        ..RequestContext::new(path, origin)
+    };
     let pending = PendingMutation {
         request: request.clone(),
         principal: principal.clone(),
@@ -488,7 +508,7 @@ where
             Ok(pending.follow(response))
         }
         Err(error) => {
-            pending.record(Some(Code::Unknown));
+            pending.record(Some(Ending::code(Code::Unknown)));
             Err(error)
         }
     }
@@ -510,11 +530,11 @@ impl PendingMutation {
         response: http::Response<tonic::body::Body>,
     ) -> http::Response<tonic::body::Body> {
         if let Some(status) = Status::from_header_map(response.headers()) {
-            self.record(Some(status.code()));
+            self.record(Some(Ending::of(&status)));
             return response;
         }
         if http_body::Body::is_end_stream(response.body()) {
-            self.record(Some(Code::Ok));
+            self.record(Some(Ending::code(Code::Ok)));
             return response;
         }
         response.map(|body| {
@@ -525,15 +545,15 @@ impl PendingMutation {
         })
     }
 
-    fn record(mut self, code: Option<Code>) {
-        self.record_once(code);
+    fn record(mut self, ending: Option<Ending>) {
+        self.record_once(ending);
     }
 
-    fn record_once(&mut self, code: Option<Code>) {
+    fn record_once(&mut self, ending: Option<Ending>) {
         if !std::mem::replace(&mut self.recorded, true)
             && !self.request.denied.load(Ordering::Relaxed)
         {
-            emit_mutation(&self.request, &self.principal, code);
+            emit_mutation(&self.request, &self.principal, ending);
         }
     }
 }
@@ -551,9 +571,9 @@ struct AuditedBody {
 }
 
 impl AuditedBody {
-    fn record(&mut self, code: Code) {
+    fn record(&mut self, ending: Ending) {
         if let Some(pending) = self.pending.take() {
-            pending.record(Some(code));
+            pending.record(Some(ending));
         }
     }
 }
@@ -567,17 +587,17 @@ impl http_body::Body for AuditedBody {
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
         let polled = std::pin::Pin::new(&mut self.inner).poll_frame(cx);
-        let code = match &polled {
+        let ending = match &polled {
             std::task::Poll::Ready(Some(Ok(frame))) => frame
                 .trailers_ref()
                 .and_then(Status::from_header_map)
-                .map(|status| status.code()),
-            std::task::Poll::Ready(Some(Err(status))) => Some(status.code()),
-            std::task::Poll::Ready(None) => Some(Code::Ok),
+                .map(|status| Ending::of(&status)),
+            std::task::Poll::Ready(Some(Err(status))) => Some(Ending::of(status)),
+            std::task::Poll::Ready(None) => Some(Ending::code(Code::Ok)),
             std::task::Poll::Pending => None,
         };
-        if let Some(code) = code {
-            self.record(code);
+        if let Some(ending) = ending {
+            self.record(ending);
         }
         polled
     }
@@ -594,7 +614,7 @@ impl http_body::Body for AuditedBody {
 impl Drop for AuditedBody {
     fn drop(&mut self) {
         if http_body::Body::is_end_stream(&self.inner) {
-            self.record(Code::Ok);
+            self.record(Ending::code(Code::Ok));
         }
     }
 }
@@ -625,6 +645,10 @@ pub enum AuthzDenial<'a> {
     /// The principal type may not call the method, or may not call it with
     /// these arguments.
     MethodNotPermitted,
+    /// A discovery-only principal lacks its administrator-managed grant.
+    DiscoveryGrantRequired,
+    /// The discovery grant does not authorize the selected workspace.
+    DiscoveryWorkspaceNotGranted { workspace: &'a str },
     /// The method is not one the gateway knows, for example one added by a
     /// newer client.
     UnknownMethod,
@@ -653,6 +677,8 @@ impl AuthzDenial<'_> {
     fn category(self) -> &'static str {
         match self {
             Self::MethodNotPermitted => "method_not_permitted",
+            Self::DiscoveryGrantRequired => "discovery_grant_required",
+            Self::DiscoveryWorkspaceNotGranted { .. } => "discovery_workspace_not_granted",
             Self::UnknownMethod => "unknown_method",
             Self::MissingRole => "missing_role",
             Self::MissingScope => "missing_scope",
@@ -673,7 +699,8 @@ impl AuthzDenial<'_> {
             Self::CrossSandboxName { name } => {
                 Some(ResourceDetails::named("sandbox", bounded(name)))
             }
-            Self::NotWorkspaceMember { workspace }
+            Self::DiscoveryWorkspaceNotGranted { workspace }
+            | Self::NotWorkspaceMember { workspace }
             | Self::InsufficientWorkspaceRole { workspace } => {
                 Some(ResourceDetails::named("workspace", bounded(workspace)))
             }
@@ -699,10 +726,10 @@ impl AuthzDenial<'_> {
     }
 }
 
-/// Longest identifier recorded on an event.
+/// Longest identifier or value recorded on an event.
 const MAX_ID_LEN: usize = 128;
 
-/// Cap an identifier so a caller cannot inflate events.
+/// Cap a value so a caller cannot inflate events.
 fn bounded(value: &str) -> String {
     if value.len() <= MAX_ID_LEN {
         return value.to_string();
@@ -721,9 +748,13 @@ fn principal_user(principal: &Principal) -> User {
         Principal::Operator(operator) => User::new(&operator.identity.subject, UserTypeId::Admin),
         Principal::Sandbox(sandbox) => User::other(&sandbox.sandbox_id, "Sandbox"),
         Principal::Peer(peer) => User::other(&peer.replica_id, "Gateway Peer"),
+        Principal::SupervisorRegistration(identity) => {
+            User::other(&identity.route, "Supervisor registration")
+        }
         Principal::Supervisor(supervisor) => {
             User::other(&supervisor.identity.subject, "Supervisor")
         }
+        Principal::Discovery(reader) => User::other(&reader.certificate_sha256, "Discovery Reader"),
         Principal::Anonymous => User::unidentified(),
     }
 }
@@ -775,16 +806,20 @@ fn emit_denial(
         .request_id
         .clone()
         .or_else(|| finding.then(|| uuid::Uuid::new_v4().to_string()));
+    if let Some(resource) = denial.resource().filter(|r| !resources.contains(r)) {
+        resources.push(resource);
+    }
+    let (resources, omitted) = limited_resources(resources);
     let mut builder = api_activity(&ctx, path, origin, principal)
         .action(ActionId::Denied)
         .disposition(DispositionId::Blocked)
         .severity(SeverityId::Medium)
         .status(StatusId::Failure)
         .status_detail(category)
-        .message(format!("authorization denied: {category}"));
-    if let Some(resource) = denial.resource().filter(|r| !resources.contains(r)) {
-        resources.push(resource);
-    }
+        .message(with_omitted(
+            format!("authorization denied: {category}"),
+            omitted,
+        ));
     for resource in resources {
         builder = builder.resource(resource);
     }
@@ -841,6 +876,12 @@ fn emit_denial(
     }
 }
 
+/// The activity a method declares with `audit` in its authorization option,
+/// if the gateway audits it.
+fn audited_activity(path: &str) -> Option<ActivityId> {
+    descriptor_authz::lookup(path).and_then(|entry| entry.audit)
+}
+
 /// An API Activity event for `principal`'s request to `path` from `origin`,
 /// naming the activity of a cataloged method.
 fn api_activity<'a>(
@@ -864,38 +905,75 @@ fn api_activity<'a>(
             .api_service(Service::new(service))
             .http_request(post(path));
     }
-    if let Some(activity) = catalog::lookup(path) {
+    if let Some(activity) = audited_activity(path) {
         builder = builder.activity(activity);
     }
     builder
 }
 
-/// Most resources one mutation record lists.
+/// Most resources one record lists: the first ones recorded and the last,
+/// which is what the change produced.
 const MAX_RECORDED_RESOURCES: usize = 16;
 
-/// Emit the record of a mutation that ended with `code`, or that never
-/// finished when `code` is `None`.
-fn emit_mutation(request: &RequestContext, principal: &Principal, code: Option<Code>) {
+/// `data` with every string in it bounded.
+fn bounded_data(data: serde_json::Value) -> serde_json::Value {
+    use serde_json::Value;
+    match data {
+        Value::String(value) => Value::String(bounded(&value)),
+        Value::Array(values) => values.into_iter().map(bounded_data).collect(),
+        Value::Object(fields) => fields
+            .into_iter()
+            .map(|(key, value)| (bounded(&key), bounded_data(value)))
+            .collect(),
+        scalar => scalar,
+    }
+}
+
+/// At most [`MAX_RECORDED_RESOURCES`] of `resources`, every field but the
+/// already bounded tags bounded, and how many were left out.
+fn limited_resources(mut resources: Vec<ResourceDetails>) -> (Vec<ResourceDetails>, usize) {
+    let omitted = resources.len().saturating_sub(MAX_RECORDED_RESOURCES);
+    if omitted > 0 {
+        resources.drain(MAX_RECORDED_RESOURCES - 1..resources.len() - 1);
+    }
+    let resources = resources
+        .into_iter()
+        .map(|resource| ResourceDetails {
+            name: resource.name.as_deref().map(bounded),
+            uid: resource.uid.as_deref().map(bounded),
+            type_label: resource.type_label,
+            data: resource.data.map(bounded_data),
+            tags: resource.tags,
+        })
+        .collect();
+    (resources, omitted)
+}
+
+/// `message`, noting the `omitted` resources a record does not list.
+fn with_omitted(message: String, omitted: usize) -> String {
+    if omitted == 0 {
+        message
+    } else {
+        format!("{message}; {omitted} more resources not listed")
+    }
+}
+
+/// Emit the record of a mutation that ended as `ending` says, or that
+/// never finished when `ending` is `None`.
+fn emit_mutation(request: &RequestContext, principal: &Principal, ending: Option<Ending>) {
     let RequestContext { path, origin, .. } = request;
     let mutation = std::mem::take(&mut *lock(&request.mutation));
     let ctx = crate::gateway_ocsf::context("", "");
     let mut builder = api_activity(&ctx, path, origin, principal);
-    let omitted = mutation
-        .resources
-        .len()
-        .saturating_sub(MAX_RECORDED_RESOURCES);
-    for resource in mutation.resources.into_iter().take(MAX_RECORDED_RESOURCES) {
-        builder = builder.resource(ResourceDetails {
-            name: resource.name.as_deref().map(bounded),
-            uid: resource.uid.as_deref().map(bounded),
-            ..resource
-        });
+    let (resources, omitted) = limited_resources(mutation.resources);
+    for resource in resources {
+        builder = builder.resource(resource);
     }
-    let code = code.map(|code| match mutation.outcome {
-        Some(Outcome::Rejected(rejected)) if code == Code::Ok => rejected,
-        _ => code,
+    let ending = ending.map(|ending| match mutation.outcome {
+        Some(Outcome::Rejected(rejected)) if ending.code == Code::Ok => Ending::code(rejected),
+        _ => ending,
     });
-    let (severity, status, message, detail) = match code.map(failure) {
+    let (severity, status, message, detail) = match ending.map(Ending::failure) {
         None => (
             SeverityId::Medium,
             StatusId::Unknown,
@@ -922,12 +1000,10 @@ fn emit_mutation(request: &RequestContext, principal: &Principal, code: Option<C
             Some(failure),
         ),
     };
-    let message = if omitted == 0 {
-        message
-    } else {
-        format!("{message}; {omitted} more resources not listed")
-    };
-    builder = builder.severity(severity).status(status).message(message);
+    builder = builder
+        .severity(severity)
+        .status(status)
+        .message(with_omitted(message, omitted));
     if let Some(detail) = detail {
         builder = builder.status_detail(detail);
     }
@@ -935,6 +1011,55 @@ fn emit_mutation(request: &RequestContext, principal: &Principal, code: Option<C
         builder = builder.correlation_uid(request_id);
     }
     ocsf_emit!(builder.build());
+}
+
+/// How a call ended: its gRPC code and, on failure, the reason the gateway
+/// gave in its `ErrorInfo`.
+struct Ending {
+    code: Code,
+    reason: Option<String>,
+}
+
+impl Ending {
+    fn code(code: Code) -> Self {
+        Self { code, reason: None }
+    }
+
+    fn of(status: &Status) -> Self {
+        let reason = (status.code() != Code::Ok)
+            .then(|| gateway_reason(status))
+            .flatten();
+        Self {
+            code: status.code(),
+            reason,
+        }
+    }
+
+    /// The failure category, followed by the gateway's reason when it gave one.
+    fn failure(self) -> Option<String> {
+        let failure = failure(self.code)?;
+        Some(match self.reason {
+            Some(reason) => format!("{failure}:{reason}"),
+            None => failure,
+        })
+    }
+}
+
+/// Longest `ErrorInfo` reason recorded.
+const MAX_REASON_LEN: usize = 64;
+
+/// The `ErrorInfo` reason of `status` when it is in the gateway's domain and
+/// shaped like one: `UPPER_SNAKE_CASE`, at most [`MAX_REASON_LEN`] bytes.
+fn gateway_reason(status: &Status) -> Option<String> {
+    let details = openshell_core::rpc_error::decode_details(status)?;
+    let info = details.error_info()?;
+    let reason = info.reason.as_str();
+    let shaped = reason.len() <= MAX_REASON_LEN
+        && reason.starts_with(|c: char| c.is_ascii_uppercase())
+        && reason
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_');
+    (info.domain == openshell_core::rpc_error::ERROR_DOMAIN && shaped).then(|| reason.to_string())
 }
 
 /// The failure category for a gRPC `code`: `rejected:` when the gateway

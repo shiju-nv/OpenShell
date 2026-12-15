@@ -20,10 +20,10 @@ use metrics::{
 };
 use metrics_exporter_prometheus::{BuildError, Matcher, PrometheusBuilder, PrometheusHandle};
 use metrics_util::layers::FanoutBuilder;
+use openshell_supervisor_control::warm_pool::metrics as warm_pool;
 use tonic::{Code, Status};
 
-mod otlp_recorder;
-pub use otlp_recorder::OtlpRecorder;
+pub use openshell_otel::OtlpRecorder;
 
 // Gauges
 pub const SUPERVISOR_SESSIONS: &str = "openshell_server_supervisor_sessions";
@@ -38,6 +38,8 @@ pub const MUTATION_LOCK_CONNECTIONS_CAPACITY: &str =
 // Counters
 pub const RELAY_REJECTED_TOTAL: &str = "openshell_server_relay_rejected_total";
 pub const RELAY_EXPIRED_TOTAL: &str = "openshell_server_relay_expired_total";
+const SERVICE_DISCOVERY_REPORT_FAILURES_TOTAL: &str =
+    "openshell_server_service_discovery_report_failures_total";
 pub const ROUTED_REQUEST_ATTEMPTS_TOTAL: &str = "openshell_server_routed_request_attempts_total";
 pub const MUTATION_LOCK_TIMEOUTS_TOTAL: &str = "openshell_server_mutation_lock_timeouts_total";
 pub const MUTATION_LOCK_ERRORS_TOTAL: &str = "openshell_server_mutation_lock_errors_total";
@@ -62,21 +64,38 @@ const LABEL_ROUTE: &str = "route";
 const LABEL_SCOPE: &str = "scope";
 const LABEL_OVERDUE: &str = "overdue";
 
-/// Buckets for the new latency histograms, 1 ms to 15 s. The top buckets cover the 10 s relay
-/// claim and lock timeouts and the 15 s routed-relay wait.
+/// Buckets from 1 ms to 15 s. The top buckets cover the 10 s relay claim and
+/// lock timeouts and the 15 s routed-relay wait.
 const LATENCY_BUCKETS_SECONDS: [f64; 14] = [
     0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 15.0,
 ];
 
 /// Only these names render as Prometheus histograms. Every existing `*_duration_seconds` metric
 /// keeps its summary format, so current dashboards are unaffected.
-const BUCKETED_HISTOGRAMS: [&str; 6] = [
+const BUCKETED_HISTOGRAMS: [&str; 9] = [
     RELAY_CLAIM_DURATION_SECONDS,
     PEER_REQUEST_DURATION_SECONDS,
     SUPERVISOR_CONFIG_BUILD_DURATION_SECONDS,
     SUPERVISOR_CONFIG_APPLY_DURATION_SECONDS,
     MUTATION_LOCK_WAIT_SECONDS,
     MUTATION_LOCK_HOLD_SECONDS,
+    warm_pool::CLAIM_DURATION_SECONDS,
+    crate::persistence::metrics::OPERATION_DURATION,
+    crate::persistence::metrics::POOL_WAIT,
+];
+
+/// Existing Prometheus summaries that already use explicit OTLP buckets.
+const OTLP_ONLY_BUCKETED_HISTOGRAMS: &[&str] = &[
+    "openshell_server_grpc_request_duration_seconds",
+    "openshell_server_http_request_duration_seconds",
+    "openshell_server_readiness_database_probe_duration_seconds",
+    "openshell_gateway_interceptor_latency_seconds",
+    "openshell_supervisor_config_queue_wait_seconds",
+];
+
+pub const OTLP_HISTOGRAM_BUCKETS: &[openshell_otel::HistogramBuckets] = &[
+    (&BUCKETED_HISTOGRAMS, &LATENCY_BUCKETS_SECONDS),
+    (OTLP_ONLY_BUCKETED_HISTOGRAMS, &LATENCY_BUCKETS_SECONDS),
 ];
 
 /// Protocol the supervisor is asked to relay. Never label metrics with the target address.
@@ -129,6 +148,23 @@ impl RelayRejection {
         match self {
             Self::ReplicaCapacity => "replica_capacity",
             Self::SandboxCapacity => "sandbox_capacity",
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub enum ServiceDiscoveryReportFailure {
+    Rejected,
+    AcceptanceTimeout,
+}
+
+impl ServiceDiscoveryReportFailure {
+    const ALL: [Self; 2] = [Self::Rejected, Self::AcceptanceTimeout];
+
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Rejected => "rejected",
+            Self::AcceptanceTimeout => "acceptance_timeout",
         }
     }
 }
@@ -240,10 +276,8 @@ pub fn configure_exporter(builder: PrometheusBuilder) -> Result<PrometheusBuilde
     BUCKETED_HISTOGRAMS
         .iter()
         .try_fold(builder, |builder, name| {
-            builder.set_buckets_for_metric(
-                Matcher::Full((*name).to_string()),
-                &LATENCY_BUCKETS_SECONDS,
-            )
+            builder
+                .set_buckets_for_metric(Matcher::Full((*name).to_owned()), &LATENCY_BUCKETS_SECONDS)
         })
 }
 
@@ -254,43 +288,51 @@ pub fn install_global_recorder(
     prometheus: bool,
     otlp: Option<OtlpRecorder>,
     relay: RelayCapacity,
+    database_backend: &'static str,
     mutation_lock_connections: Option<u32>,
 ) -> anyhow::Result<Option<PrometheusHandle>> {
     if !prometheus && otlp.is_none() {
         return Ok(None);
     }
-    let recorder = prometheus
+    let prometheus = prometheus
         .then(|| {
             configure_exporter(PrometheusBuilder::new()).map(PrometheusBuilder::build_recorder)
         })
         .transpose()?;
-    let handle = recorder
+    let handle = prometheus
         .as_ref()
         .map(metrics_exporter_prometheus::PrometheusRecorder::handle);
-    match (recorder, otlp) {
+    match (prometheus, otlp) {
         (Some(prometheus), Some(otlp)) => metrics::set_global_recorder(
             FanoutBuilder::default()
                 .add_recorder(prometheus)
                 .add_recorder(otlp)
                 .build(),
         )
-        .map_err(|error| anyhow::anyhow!("{error}"))?,
-        (Some(prometheus), None) => {
-            metrics::set_global_recorder(prometheus).map_err(|error| anyhow::anyhow!("{error}"))?;
-        }
-        (None, Some(otlp)) => {
-            metrics::set_global_recorder(otlp).map_err(|error| anyhow::anyhow!("{error}"))?;
-        }
-        (None, None) => unreachable!(),
+        .map_err(|_| metrics::SetRecorderError(()))?,
+        (Some(prometheus), None) => metrics::set_global_recorder(prometheus)?,
+        (None, Some(otlp)) => metrics::set_global_recorder(otlp)?,
+        (None, None) => {}
     }
-    describe_and_initialize(relay, mutation_lock_connections);
+    describe_and_initialize(relay, database_backend, mutation_lock_connections);
     Ok(handle)
 }
 
 /// Emit HELP metadata, create every fixed-label series at 0, and publish the relay caps and,
 /// with a lock pool, its size. An idle replica then exports 0 instead of "no data", which HPA
 /// and `rate()` need.
-pub fn describe_and_initialize(relay: RelayCapacity, mutation_lock_connections: Option<u32>) {
+pub fn describe_and_initialize(
+    relay: RelayCapacity,
+    database_backend: &'static str,
+    mutation_lock_connections: Option<u32>,
+) {
+    crate::persistence::metrics::describe();
+    describe_gauge!(
+        "openshell_server_database_info",
+        Unit::Count,
+        "Configured database backend; always one for this process."
+    );
+    gauge!("openshell_server_database_info", "backend" => database_backend).set(1.0);
     describe_gauge!(
         SUPERVISOR_SESSIONS,
         Unit::Count,
@@ -330,6 +372,11 @@ pub fn describe_and_initialize(relay: RelayCapacity, mutation_lock_connections: 
         RELAY_EXPIRED_TOTAL,
         Unit::Count,
         "Pending relay channels dropped because the supervisor did not connect back in time."
+    );
+    describe_counter!(
+        SERVICE_DISCOVERY_REPORT_FAILURES_TOTAL,
+        Unit::Count,
+        "Service discovery reports rejected or timed out during gateway acceptance."
     );
     describe_counter!(
         MUTATION_LOCK_TIMEOUTS_TOTAL,
@@ -376,6 +423,33 @@ pub fn describe_and_initialize(relay: RelayCapacity, mutation_lock_connections: 
         Unit::Seconds,
         "Time a mutation lock was held, from acquisition to release, including requests cancelled while holding it."
     );
+    describe_counter!(
+        warm_pool::CLAIMS_TOTAL,
+        Unit::Count,
+        "Sandbox creates that a template warm pool could serve, by whether they claimed a spare, fell back to a cold start, or failed."
+    );
+    describe_histogram!(
+        warm_pool::CLAIM_DURATION_SECONDS,
+        Unit::Seconds,
+        "Time an eligible claim attempt spent selecting, claiming, and arbitrating launch ownership, including recovery and cold fencing."
+    );
+    describe_gauge!(
+        warm_pool::SPARES,
+        Unit::Count,
+        "Unclaimed warm spares across all template pools in the last reconcile pass, by state."
+    );
+    describe_gauge!(
+        warm_pool::SUSPENDED_POOLS,
+        Unit::Count,
+        "Template pools this replica cannot refill because its configuration differs from the recorded pool."
+    );
+
+    describe_gauge!(
+        warm_pool::OBSERVATION_INCOMPLETE,
+        Unit::Count,
+        "Whether journal contention omitted pools from this replica's spare observation."
+    );
+    gauge!(warm_pool::OBSERVATION_INCOMPLETE).increment(0.0);
 
     // `increment(0)` registers a series without overwriting a value recorded earlier.
     gauge!(SUPERVISOR_SESSIONS).increment(0.0);
@@ -400,6 +474,10 @@ pub fn describe_and_initialize(relay: RelayCapacity, mutation_lock_connections: 
         counter!(RELAY_REJECTED_TOTAL, LABEL_REASON => reason.label()).increment(0);
     }
     counter!(RELAY_EXPIRED_TOTAL).increment(0);
+    for reason in ServiceDiscoveryReportFailure::ALL {
+        counter!(SERVICE_DISCOVERY_REPORT_FAILURES_TOTAL, LABEL_REASON => reason.label())
+            .increment(0);
+    }
     for scope in LockScope::ALL {
         counter!(MUTATION_LOCK_TIMEOUTS_TOTAL, LABEL_SCOPE => scope.label()).increment(0);
         counter!(MUTATION_LOCK_ERRORS_TOTAL, LABEL_SCOPE => scope.label()).increment(0);
@@ -408,6 +486,13 @@ pub fn describe_and_initialize(relay: RelayCapacity, mutation_lock_connections: 
         counter!(PROVISIONING_DEADLINE_SKIPS_TOTAL, LABEL_OVERDUE => overdue_label(overdue))
             .increment(0);
     }
+    for outcome in warm_pool::OUTCOMES {
+        counter!(warm_pool::CLAIMS_TOTAL, warm_pool::LABEL_OUTCOME => outcome).increment(0);
+    }
+    for state in warm_pool::STATES {
+        gauge!(warm_pool::SPARES, warm_pool::LABEL_STATE => state).increment(0.0);
+    }
+    gauge!(warm_pool::SUSPENDED_POOLS).increment(0.0);
     if let Some(capacity) = mutation_lock_connections {
         describe_gauge!(
             MUTATION_LOCK_CONNECTIONS_IN_USE,
@@ -486,6 +571,10 @@ pub fn record_supervisor_hosts(hosts: usize, most_instances: usize) {
 
 pub fn record_relay_rejected(reason: RelayRejection) {
     counter!(RELAY_REJECTED_TOTAL, LABEL_REASON => reason.label()).increment(1);
+}
+
+pub fn record_service_discovery_report_failure(reason: ServiceDiscoveryReportFailure) {
+    counter!(SERVICE_DISCOVERY_REPORT_FAILURES_TOTAL, LABEL_REASON => reason.label()).increment(1);
 }
 
 /// `count` pending relays were dropped unclaimed (late claim or reaper).
@@ -686,9 +775,10 @@ mod tests {
     #[test]
     fn describe_and_initialize_exports_capacity_and_zero_series() {
         let metrics = MetricsCapture::install();
-        describe_and_initialize(RelayCapacity { per_replica: 256 }, Some(4));
+        describe_and_initialize(RelayCapacity { per_replica: 256 }, "postgres", Some(4));
 
         for (series, expected) in [
+            ("openshell_server_database_info{backend=\"postgres\"}", 1),
             ("openshell_server_relay_pending_capacity", 256),
             ("openshell_server_mutation_lock_connections_capacity", 4),
             ("openshell_server_mutation_lock_connections_in_use", 0),
@@ -705,6 +795,14 @@ mod tests {
                 0,
             ),
             ("openshell_server_relay_expired_total", 0),
+            (
+                "openshell_server_service_discovery_report_failures_total{reason=\"rejected\"}",
+                0,
+            ),
+            (
+                "openshell_server_service_discovery_report_failures_total{reason=\"acceptance_timeout\"}",
+                0,
+            ),
             (
                 "openshell_server_mutation_lock_timeouts_total{scope=\"global\"}",
                 0,
@@ -737,6 +835,13 @@ mod tests {
                 "openshell_server_provisioning_deadline_skips_total{overdue=\"true\"}",
                 0,
             ),
+            ("openshell_warm_pool_claims_total{outcome=\"warm\"}", 0),
+            ("openshell_warm_pool_claims_total{outcome=\"cold\"}", 0),
+            ("openshell_warm_pool_claims_total{outcome=\"error\"}", 0),
+            ("openshell_warm_pool_spares{state=\"ready\"}", 0),
+            ("openshell_warm_pool_spares{state=\"pending\"}", 0),
+            ("openshell_warm_pool_spares{state=\"retiring\"}", 0),
+            ("openshell_warm_pool_suspended_pools", 0),
         ] {
             assert_eq!(metrics.value(series), Some(expected), "{series}");
         }
@@ -766,10 +871,32 @@ mod tests {
     }
 
     #[test]
+    fn database_info_uses_explicit_backend_independently_of_lock_pool() {
+        let metrics = MetricsCapture::install();
+        describe_and_initialize(RelayCapacity { per_replica: 256 }, "test-backend", Some(4));
+        assert_eq!(
+            metrics.value("openshell_server_database_info{backend=\"test-backend\"}"),
+            Some(1)
+        );
+        assert_eq!(
+            metrics.value("openshell_server_database_info{backend=\"postgres\"}"),
+            None
+        );
+        assert_eq!(
+            metrics.value("openshell_server_database_info{backend=\"sqlite\"}"),
+            None
+        );
+    }
+
+    #[test]
     fn describe_and_initialize_without_a_lock_pool_omits_lock_connection_gauges() {
         let metrics = MetricsCapture::install();
-        describe_and_initialize(RelayCapacity { per_replica: 256 }, None);
+        describe_and_initialize(RelayCapacity { per_replica: 256 }, "sqlite", None);
 
+        assert_eq!(
+            metrics.value("openshell_server_database_info{backend=\"sqlite\"}"),
+            Some(1)
+        );
         assert_eq!(metrics.value(MUTATION_LOCK_CONNECTIONS_IN_USE), None);
         assert_eq!(metrics.value(MUTATION_LOCK_CONNECTIONS_CAPACITY), None);
         assert!(
@@ -792,7 +919,7 @@ mod tests {
             }
         }
         RoutedRequestTimer::relay(RelayKind::Tcp, RelayRoute::Peer).finish(&Ok::<(), Status>(()));
-        describe_and_initialize(RelayCapacity { per_replica: 256 }, None);
+        describe_and_initialize(RelayCapacity { per_replica: 256 }, "sqlite", None);
 
         for kind in ["ssh", "tcp"] {
             for route in ["local", "peer"] {
@@ -861,7 +988,14 @@ mod tests {
         )
         .record(sample);
         histogram!("openshell_gateway_interceptor_latency_seconds").record(sample);
+        histogram!(
+            warm_pool::CLAIM_DURATION_SECONDS,
+            warm_pool::LABEL_OUTCOME => warm_pool::OUTCOME_WARM
+        )
+        .record(sample);
 
+        histogram!(crate::persistence::metrics::OPERATION_DURATION).record(sample);
+        histogram!(crate::persistence::metrics::POOL_WAIT).record(sample);
         let rendered = metrics.render();
         for name in BUCKETED_HISTOGRAMS {
             assert!(
@@ -902,12 +1036,13 @@ mod tests {
                 let provider = SdkMeterProvider::builder()
                     .with_reader(PeriodicReader::builder(exporter.clone()).build())
                     .build();
-                let recorder = otlp.then(|| OtlpRecorder::new(provider.meter("test")));
-                let handle = install_global_recorder(prometheus, recorder, RelayCapacity { per_replica: 256 }, None).unwrap();
+                let recorder = otlp.then(|| OtlpRecorder::new(provider.meter("test"), OTLP_HISTOGRAM_BUCKETS));
+                let handle = install_global_recorder(prometheus, recorder, RelayCapacity { per_replica: 256 }, "sqlite", None).unwrap();
                 let requests = counter!("openshell_server_grpc_requests_total", "method" => "ListSandboxes", "code" => "0");
                 requests.increment(2);
                 requests.absolute(3);
                 requests.absolute(2);
+                record_service_discovery_report_failure(ServiceDiscoveryReportFailure::Rejected);
                 let pending = gauge!(RELAY_PENDING);
                 pending.set(4.0);
                 gauge!(RELAY_PENDING).increment(2.0);
@@ -922,6 +1057,7 @@ mod tests {
                     assert!(request.contains("method=\"ListSandboxes\""));
                     assert!(request.contains("code=\"0\""));
                     assert!(request.ends_with(" 3"), "{request}");
+                    assert!(rendered.contains("openshell_server_service_discovery_report_failures_total{reason=\"rejected\"} 1\n"));
                     assert!(rendered.contains("openshell_server_relay_pending 3"));
                     assert!(rendered.contains("openshell_server_relay_claim_duration_seconds_count 1"));
                     assert!(rendered.contains(&format!("# TYPE {queue_wait_name} summary")));
@@ -939,6 +1075,24 @@ mod tests {
                     let AggregatedMetrics::U64(MetricData::Sum(sum)) = counter.data() else { panic!("expected counter") };
                     assert!(sum.is_monotonic());
                     assert_eq!(sum.data_points().next().unwrap().value(), 3);
+                    let failures = metrics
+                        .iter()
+                        .find(|metric| metric.name() == SERVICE_DISCOVERY_REPORT_FAILURES_TOTAL)
+                        .unwrap();
+                    let AggregatedMetrics::U64(MetricData::Sum(failures)) = failures.data() else {
+                        panic!("expected discovery report failure counter");
+                    };
+                    assert!(failures.is_monotonic());
+                    let rejected = failures
+                        .data_points()
+                        .find(|point| {
+                            point.attributes().any(|attribute| {
+                                attribute.key.as_str() == LABEL_REASON
+                                    && attribute.value == opentelemetry::Value::from("rejected")
+                            })
+                        })
+                        .unwrap();
+                    assert_eq!(rejected.value(), 1);
                     let gauge = metrics.iter().find(|metric| metric.name() == RELAY_PENDING).unwrap();
                     assert_eq!(gauge.unit(), "1");
                     let AggregatedMetrics::F64(MetricData::Gauge(gauge)) = gauge.data() else { panic!("expected gauge") };

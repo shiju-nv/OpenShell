@@ -6,10 +6,10 @@
 #[cfg(test)]
 use openshell_sandbox_backend::test_support as rpc_test;
 
-use crate::opa::OpaEngine;
 use crate::policy_dns::resolver::MAX_DNS_MESSAGE_BYTES;
 use crate::policy_dns::store::{ResolvedEndpointStore, StoreConfig, SyntheticPools};
 use crate::policy_dns::{POLICY_LOCAL_ADDRESS, PolicyDnsService, SocketTrustedResolver, wire};
+use crate::policy_engine::PolicyEngine;
 use futures::{FutureExt as _, StreamExt as _, stream::FuturesUnordered};
 use miette::{IntoDiagnostic, Result, WrapErr};
 use openshell_core::net::set_tcp_nodelay_best_effort;
@@ -49,6 +49,8 @@ pub(crate) struct PolicyDnsRuntimeConfig {
     pub(crate) ipv4_cidr: ipnet::Ipv4Net,
     pub(crate) ipv6_cidr: ipnet::Ipv6Net,
     pools: SyntheticPools,
+    ipv6_egress: bool,
+    trusted_resolver: Option<SocketAddr>,
 }
 
 impl PolicyDnsRuntimeConfig {
@@ -82,7 +84,28 @@ impl PolicyDnsRuntimeConfig {
             ipv4_cidr,
             ipv6_cidr,
             pools,
+            ipv6_egress: false,
+            trusted_resolver: None,
         })
+    }
+
+    /// Answer AAAA queries from the synthetic IPv6 pool instead of returning
+    /// NOERROR/NODATA.
+    #[must_use]
+    pub(crate) fn with_ipv6_egress(mut self, enabled: bool) -> Self {
+        self.ipv6_egress = enabled;
+        self
+    }
+
+    /// Use `server` instead of the resolver chosen by [`trusted_resolver`].
+    #[cfg(test)]
+    pub(crate) fn with_trusted_resolver(mut self, server: SocketAddr) -> Self {
+        self.trusted_resolver = Some(server);
+        self
+    }
+
+    fn upstream(&self) -> Result<SocketAddr> {
+        self.trusted_resolver.map_or_else(trusted_resolver, Ok)
     }
 }
 
@@ -95,13 +118,14 @@ impl PolicyDnsRuntime {
     /// Start policy DNS over an isolation-backend exchange source. No UDP or
     /// TCP listener is bound in the supervisor namespace.
     pub(crate) fn start_mediated(
-        policy: Arc<OpaEngine>,
+        policy: PolicyEngine,
         source: Arc<NetworkMediationSource>,
         trusted_host_gateway: Option<IpAddr>,
         config: PolicyDnsRuntimeConfig,
         mut engine_ready: tokio::sync::watch::Receiver<bool>,
     ) -> Result<Self> {
-        let upstream = trusted_resolver_from_resolv_conf()?;
+        let upstream = config.upstream()?;
+        let ipv6_egress = config.ipv6_egress;
         let store = Arc::new(ResolvedEndpointStore::new(
             StoreConfig::new(config.pools, MAX_MAPPINGS)
                 .map_err(|error| miette::miette!(error.to_string()))?,
@@ -133,10 +157,12 @@ impl PolicyDnsRuntime {
                     let timing = query.timing.clone();
                     let response = match query.transport {
                         DnsTransport::Udp => {
-                            wire::handle_udp_query_with_ipv6(&service, &query.message, false).await
+                            wire::handle_udp_query_with_ipv6(&service, &query.message, ipv6_egress)
+                                .await
                         }
                         DnsTransport::Tcp => {
-                            wire::handle_tcp_query_with_ipv6(&service, &query.message, false).await
+                            wire::handle_tcp_query_with_ipv6(&service, &query.message, ipv6_egress)
+                                .await
                         }
                     }
                     .map_err(|error| {
@@ -175,7 +201,11 @@ impl PolicyDnsRuntime {
                 .severity(SeverityId::Informational)
                 .status(StatusId::Success)
                 .state(StateId::Enabled, "ready")
-                .message("Policy DNS connected to isolation boundary")
+                .unmapped("ipv6_egress", ipv6_egress)
+                .message(format!(
+                    "Policy DNS connected to isolation boundary (IPv6 egress {})",
+                    if ipv6_egress { "enabled" } else { "disabled" }
+                ))
                 .build()
         );
         Ok(Self {
@@ -185,14 +215,15 @@ impl PolicyDnsRuntime {
     }
 
     pub(crate) fn start(
-        policy: Arc<OpaEngine>,
+        policy: PolicyEngine,
         udp: tokio::net::UdpSocket,
         tcp: tokio::net::TcpListener,
         trusted_host_gateway: Option<IpAddr>,
         config: PolicyDnsRuntimeConfig,
         engine_ready: tokio::sync::watch::Receiver<bool>,
     ) -> Result<Self> {
-        let upstream = trusted_resolver_from_resolv_conf()?;
+        let upstream = config.upstream()?;
+        let ipv6_egress = config.ipv6_egress;
         let store = Arc::new(ResolvedEndpointStore::new(
             StoreConfig::new(config.pools, MAX_MAPPINGS)
                 .map_err(|error| miette::miette!(error.to_string()))?,
@@ -226,11 +257,10 @@ impl PolicyDnsRuntime {
                 let udp = udp.clone();
                 tokio::spawn(async move {
                     let _permit = permit;
-                    // Docker and Podman do not currently prove usable IPv6
-                    // egress. Return NOERROR/NODATA for AAAA so dual-stack
-                    // clients can fall back to the usable IPv4 path.
+                    // Without IPv6 egress, AAAA receives NOERROR/NODATA so
+                    // dual-stack clients fall back to the usable IPv4 path.
                     if let Ok(response) =
-                        wire::handle_udp_query_with_ipv6(&service, &request, false).await
+                        wire::handle_udp_query_with_ipv6(&service, &request, ipv6_egress).await
                     {
                         let _ = udp.send_to(&response, peer).await;
                     }
@@ -266,7 +296,7 @@ impl PolicyDnsRuntime {
                             return;
                         }
                         let Ok(response) =
-                            wire::handle_tcp_query_with_ipv6(&service, &frame, false).await
+                            wire::handle_tcp_query_with_ipv6(&service, &frame, ipv6_egress).await
                         else {
                             return;
                         };
@@ -291,6 +321,7 @@ impl PolicyDnsRuntime {
                 .severity(SeverityId::Informational)
                 .status(StatusId::Success)
                 .state(StateId::Enabled, "ready")
+                .unmapped("ipv6_egress", ipv6_egress)
                 .message(format!("Policy DNS listening on {address}"))
                 .build()
         );
@@ -309,7 +340,65 @@ impl Drop for PolicyDnsRuntime {
     }
 }
 
-fn trusted_resolver_from_resolv_conf() -> Result<SocketAddr> {
+/// The resolver policy DNS queries upstream. An explicit launcher setting wins;
+/// otherwise the first literal `/etc/resolv.conf` nameserver is used.
+pub(crate) fn trusted_resolver() -> Result<SocketAddr> {
+    resolve_trusted_resolver(
+        std::env::var_os(openshell_core::sandbox_env::TRUSTED_DNS_SERVER),
+        trusted_resolver_from_resolv_conf,
+    )
+}
+
+/// An explicit setting never falls back: a malformed value is an error. That
+/// includes a variable that is set but empty, so a launcher that exports an empty
+/// `OPENSHELL_TRUSTED_DNS_SERVER` stops the supervisor instead of silently using a
+/// different resolver; unset the variable to get the `/etc/resolv.conf` behaviour.
+fn resolve_trusted_resolver(
+    explicit: Option<std::ffi::OsString>,
+    fallback: impl FnOnce() -> Result<SocketAddr>,
+) -> Result<SocketAddr> {
+    let Some(value) = explicit else {
+        return fallback();
+    };
+    let value = value.into_string().map_err(|_| {
+        miette::miette!(
+            "{} is not valid UTF-8",
+            openshell_core::sandbox_env::TRUSTED_DNS_SERVER
+        )
+    })?;
+    parse_trusted_resolver(&value)
+}
+
+fn parse_trusted_resolver(value: &str) -> Result<SocketAddr> {
+    let value = value.trim();
+    let address = value
+        .parse::<SocketAddr>()
+        .or_else(|_| value.parse::<IpAddr>().map(|ip| SocketAddr::new(ip, 53)))
+        .map_err(|_| {
+            miette::miette!(
+                "{} must be an IP address or IP:port, got {value:?}",
+                openshell_core::sandbox_env::TRUSTED_DNS_SERVER
+            )
+        })?;
+    // An IPv4 address written in IPv6 form (`::ffff:10.0.0.1`) is the IPv4 address it
+    // stands for. Judge it, and return it, in that form: the resolver socket is made for
+    // the returned address's family, and a mapped address would need a dual-stack socket.
+    let address = match address.ip().to_canonical() {
+        ip @ IpAddr::V4(_) => SocketAddr::new(ip, address.port()),
+        IpAddr::V6(_) => address,
+    };
+    let ip = address.ip();
+    let broadcast = matches!(ip, IpAddr::V4(v4) if v4.is_broadcast());
+    if ip.is_unspecified() || ip.is_multicast() || broadcast || address.port() == 0 {
+        return Err(miette::miette!(
+            "{} must name a usable resolver address (not unspecified, multicast or broadcast, and a non-zero port), got {value:?}",
+            openshell_core::sandbox_env::TRUSTED_DNS_SERVER
+        ));
+    }
+    Ok(address)
+}
+
+pub(crate) fn trusted_resolver_from_resolv_conf() -> Result<SocketAddr> {
     let contents = std::fs::read_to_string("/etc/resolv.conf")
         .into_diagnostic()
         .wrap_err("failed to read trusted supervisor resolver configuration")?;
@@ -334,6 +423,139 @@ fn trusted_resolver_from_resolv_conf() -> Result<SocketAddr> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn explicit_resolver_accepts_an_ip_or_an_ip_and_port() {
+        for (value, expected) in [
+            ("10.0.0.1", "10.0.0.1:53"),
+            (" 10.0.0.1 ", "10.0.0.1:53"),
+            ("10.0.0.1:5353", "10.0.0.1:5353"),
+            ("::1", "[::1]:53"),
+            ("[::1]:5353", "[::1]:5353"),
+            ("127.0.0.1", "127.0.0.1:53"),
+        ] {
+            assert_eq!(
+                parse_trusted_resolver(value).unwrap().to_string(),
+                expected,
+                "input {value:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn explicit_resolver_rejects_names_unspecified_addresses_and_port_zero() {
+        for value in [
+            "",
+            "example.com",
+            "example.com:53",
+            "0.0.0.0",
+            "::",
+            "[::]:53",
+            "::ffff:0.0.0.0",
+            "10.0.0.1:0",
+            "10.0.0.1:99999",
+            "10.0.0.1 10.0.0.2",
+            // Addresses that can never be a DNS server.
+            "224.0.0.1",
+            "ff02::1",
+            "[ff02::1]:53",
+            "255.255.255.255",
+            // A bracketed address needs its port, and a bare scoped address is not an IP.
+            "[::1]",
+            "fe80::1%5",
+        ] {
+            assert!(
+                parse_trusted_resolver(value).is_err(),
+                "input {value:?} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn an_ipv4_address_in_ipv6_form_is_used_as_the_ipv4_address() {
+        // The resolver socket is bound for the address family of the returned address,
+        // and a mapped address would need a dual-stack socket (Windows sockets are
+        // IPv6-only by default), so the IPv4 form is what is returned.
+        for (value, expected) in [
+            ("::ffff:10.0.0.1", "10.0.0.1:53"),
+            ("[::ffff:10.0.0.1]:5353", "10.0.0.1:5353"),
+            // Not mapped, so unchanged.
+            ("::1", "[::1]:53"),
+            ("[2001:db8::1]:53", "[2001:db8::1]:53"),
+        ] {
+            assert_eq!(
+                parse_trusted_resolver(value).unwrap().to_string(),
+                expected,
+                "input {value:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_link_local_resolver_is_accepted_only_with_its_scope_and_port() {
+        // The standard library accepts a scope id inside the bracketed form only.
+        let scoped = parse_trusted_resolver("[fe80::1%5]:53").unwrap();
+        assert_eq!(scoped.port(), 53);
+        assert!(scoped.ip().is_ipv6());
+        assert!(parse_trusted_resolver("fe80::1%5").is_err());
+    }
+
+    #[test]
+    fn explicit_resolver_trims_tabs_and_newlines() {
+        assert_eq!(
+            parse_trusted_resolver("\t10.0.0.1\n").unwrap().to_string(),
+            "10.0.0.1:53"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_resolver_that_is_not_utf8_fails_closed_without_falling_back() {
+        use std::os::unix::ffi::OsStringExt;
+        let error =
+            resolve_trusted_resolver(Some(std::ffi::OsString::from_vec(vec![0xff, 0xfe])), || {
+                panic!("a malformed explicit resolver must not fall back to resolv.conf")
+            })
+            .unwrap_err();
+        assert!(error.to_string().contains("UTF-8"), "{error}");
+    }
+
+    #[test]
+    fn an_empty_explicit_resolver_fails_closed_without_falling_back() {
+        resolve_trusted_resolver(Some("".into()), || {
+            panic!("an empty explicit resolver must not fall back to resolv.conf")
+        })
+        .unwrap_err();
+    }
+
+    #[test]
+    fn an_explicit_resolver_overrides_resolv_conf() {
+        let resolved = resolve_trusted_resolver(Some("10.1.2.3".into()), || {
+            panic!("resolv.conf must not be read when a resolver is set")
+        })
+        .unwrap();
+        assert_eq!(resolved.to_string(), "10.1.2.3:53");
+    }
+
+    #[test]
+    fn without_an_explicit_resolver_resolv_conf_is_used() {
+        let resolved =
+            resolve_trusted_resolver(None, || Ok("192.0.2.9:53".parse().unwrap())).unwrap();
+        assert_eq!(resolved.to_string(), "192.0.2.9:53");
+    }
+
+    #[test]
+    fn an_invalid_explicit_resolver_fails_closed_without_falling_back() {
+        let error = resolve_trusted_resolver(Some("not-an-address".into()), || {
+            panic!("an invalid explicit resolver must not fall back to resolv.conf")
+        })
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains(openshell_core::sandbox_env::TRUSTED_DNS_SERVER)
+        );
+    }
 
     #[tokio::test]
     async fn mediated_dns_accept_retries_errors_with_backoff() {
@@ -413,6 +635,13 @@ mod tests {
         for address in [first.ipv4_cidr.network(), second.ipv4_cidr.broadcast()] {
             assert!(parent.contains(&address));
         }
+    }
+
+    #[test]
+    fn runtime_config_keeps_ipv6_egress_disabled_by_default() {
+        let config = PolicyDnsRuntimeConfig::for_epoch(3).unwrap();
+        assert!(!config.ipv6_egress);
+        assert!(config.with_ipv6_egress(true).ipv6_egress);
     }
 
     #[test]

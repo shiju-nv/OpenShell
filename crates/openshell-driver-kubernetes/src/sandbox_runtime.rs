@@ -356,6 +356,7 @@ pub fn supervisor_pod(
     proxy_auth_allow_insecure: bool,
     proxy_connect_by_hostname: bool,
     upstream_proxy_ca_bundle_staged: bool,
+    ipv6_egress_args: &[String],
     provider_spiffe_socket_path: Option<&str>,
     // Name and expected full digest of a gateway-normalized destination trust
     // generation. The ConfigMap is mounted only in this dedicated control Pod;
@@ -524,6 +525,7 @@ pub fn supervisor_pod(
             ADDITIONAL_CA_KEY,
         ));
     }
+    command.extend(ipv6_egress_args.iter().cloned());
     if let Some((secret_name, secret_key)) = proxy_auth_secret {
         let auth_path = Path::new(openshell_core::container_paths::UPSTREAM_PROXY_AUTH_MOUNT_PATH);
         let mount_path = auth_path
@@ -1058,6 +1060,43 @@ mod tests {
             false,
             false,
             false,
+            &[],
+            None,
+            None,
+            owner(),
+            &[],
+            None,
+        )
+        .expect("render supervisor Pod")
+    }
+
+    /// A supervisor Pod whose upstream proxy is `https_proxy`, with
+    /// credentials in `auth_secret` (Secret name, key).
+    fn supervisor_pod_with_upstream_proxy(https_proxy: &str, auth_secret: (&str, &str)) -> Pod {
+        supervisor_pod(
+            "sandbox",
+            &SandboxRuntimeNames::new("pair"),
+            "pair",
+            "demo",
+            "gateway",
+            "supervisor:latest",
+            None,
+            "sandbox-sa",
+            1000,
+            1000,
+            &[],
+            "https://gateway:8080",
+            SupervisorClientTls::Disabled,
+            "{}",
+            "info",
+            600,
+            Some(https_proxy),
+            None,
+            Some(auth_secret),
+            false,
+            false,
+            false,
+            &[],
             None,
             None,
             owner(),
@@ -1138,6 +1177,7 @@ mod tests {
             false,
             false,
             false,
+            &[],
             None,
             None,
             owner(),
@@ -1191,6 +1231,7 @@ mod tests {
                 false,
                 false,
                 false,
+                &[],
                 None,
                 None,
                 owner(),
@@ -1212,6 +1253,47 @@ mod tests {
         assert_eq!(
             env(Some(900))["OPENSHELL_ATTACH_REQUEST_TIMEOUT_SECONDS"],
             "900"
+        );
+    }
+
+    /// A missing or unreadable proxy credential Secret must keep the
+    /// supervisor from starting, never let it run without the credential and
+    /// fall back to connecting directly: the Secret volume is required.
+    #[test]
+    fn supervisor_pod_requires_the_upstream_proxy_auth_secret() {
+        let pod = supervisor_pod_with_upstream_proxy(
+            "https://proxy.example:3128",
+            ("corp-proxy-auth", "proxy-auth"),
+        );
+        let spec = pod.spec.expect("Pod spec");
+        let volume = spec
+            .volumes
+            .expect("volumes")
+            .into_iter()
+            .find(|volume| volume.name == "upstream-proxy-auth")
+            .expect("upstream proxy auth volume");
+        let secret = volume.secret.expect("Secret volume");
+        assert_eq!(secret.secret_name.as_deref(), Some("corp-proxy-auth"));
+        assert_ne!(secret.optional, Some(true));
+        let items = secret.items.expect("Secret items");
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].key, "proxy-auth");
+        let container = &spec.containers[0];
+        assert!(
+            container
+                .volume_mounts
+                .iter()
+                .flatten()
+                .any(|mount| mount.name == "upstream-proxy-auth" && mount.read_only == Some(true))
+        );
+        let command = container.command.as_ref().expect("command");
+        let flag = command
+            .iter()
+            .position(|arg| arg == "--upstream-proxy-auth-file")
+            .expect("--upstream-proxy-auth-file");
+        assert_eq!(
+            command[flag + 1],
+            openshell_core::container_paths::UPSTREAM_PROXY_AUTH_MOUNT_PATH
         );
     }
 
@@ -1316,6 +1398,7 @@ mod tests {
             false,
             false,
             false,
+            &[],
             None,
             None,
             owner(),
@@ -1486,6 +1569,7 @@ mod tests {
                 false,
                 false,
                 false,
+                &[],
                 None,
                 Some(("openshell-additional-ca-gateway-generation", digest)),
                 owner(),
@@ -1679,6 +1763,7 @@ mod tests {
             false,
             false,
             staged,
+            &[],
             None,
             None,
             owner(),
@@ -1686,6 +1771,62 @@ mod tests {
             None,
         )
         .expect("render supervisor Pod")
+    }
+
+    #[test]
+    fn supervisor_pod_passes_ipv6_egress_arguments() {
+        let args = openshell_core::SupervisorIpv6EgressConfig {
+            policy_dns_ipv6_egress: Some(openshell_core::PolicyDnsIpv6Egress::Disabled),
+            nat64_prefixes: vec!["2001:db8:64::/96".to_string()],
+        }
+        .supervisor_args();
+        let pod = supervisor_pod(
+            "sandbox",
+            &SandboxRuntimeNames::new("pair"),
+            "pair",
+            "demo",
+            "gateway",
+            "supervisor:latest",
+            None,
+            "sandbox-sa",
+            1000,
+            1000,
+            &[],
+            "https://gateway:8080",
+            SupervisorClientTls::Secret("client-tls"),
+            "{}",
+            "info",
+            600,
+            None,
+            None,
+            None,
+            false,
+            false,
+            false,
+            &args,
+            None,
+            None,
+            owner(),
+            &[],
+            None,
+        )
+        .expect("render supervisor Pod");
+        let command = pod.spec.as_ref().expect("Pod spec").containers[0]
+            .command
+            .as_ref()
+            .expect("supervisor command");
+        assert!(
+            command
+                .windows(2)
+                .any(|pair| pair == ["--policy-dns-ipv6-egress", "disabled"]),
+            "{command:?}"
+        );
+        assert!(
+            command
+                .windows(2)
+                .any(|pair| pair == ["--nat64-prefix", "2001:db8:64::/96"]),
+            "{command:?}"
+        );
     }
 
     #[test]

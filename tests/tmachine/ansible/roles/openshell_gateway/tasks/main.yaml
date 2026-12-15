@@ -5,6 +5,9 @@
 - name: Detect container runtime
   ansible.builtin.include_tasks: detect.yaml
 
+- name: Install the compute driver
+  ansible.builtin.include_tasks: driver.yaml
+
 - name: Create OpenShell state directory
   become: true
   ansible.builtin.file:

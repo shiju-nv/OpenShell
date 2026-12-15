@@ -16,7 +16,7 @@ version: 1
 # Process identity is omitted so the active compute driver can select it.
 filesystem_policy:
   include_workdir: true
-  read_only: [/bin, /usr, /lib, /proc, /dev/urandom, /app, /etc, /var/log]
+  read_only: [/bin, /usr, /lib, /proc, /dev/urandom, /app, /etc, /var/log, /sys/fs/cgroup]
   read_write: [/sandbox, /tmp, /dev/null]
 landlock:
   compatibility: best_effort

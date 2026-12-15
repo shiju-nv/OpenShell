@@ -24,9 +24,10 @@ use openshell_ocsf::{
     ActionId, ActivityId, DispositionId, Endpoint, HttpActivityBuilder, HttpRequest, SeverityId,
     StatusId, ctx::ctx as ocsf_ctx,
 };
-use tracing::{Instrument as _, warn};
+use tracing::warn;
 
-use crate::l7::correlation::{RequestCorrelation, RequestStage};
+use crate::l7::correlation::RequestCorrelation;
+use crate::l7::credential_preparation::{CredentialPreparation, CredentialStage};
 use crate::l7::provider::L7Request;
 use crate::l7::relay::L7EvalContext;
 
@@ -52,42 +53,6 @@ pub trait TokenGrantResolver: Send + Sync {
         &'a self,
         request: TokenGrantRequest<'a>,
     ) -> Pin<Box<dyn Future<Output = Result<String, TokenGrantFailure>> + Send + 'a>>;
-}
-
-/// Resolves provider tokens through one sandbox instance's authenticated grant flow.
-pub struct SpiffeTokenGrantResolver {
-    grants: crate::token_grant::SandboxInstanceTokenGrants,
-}
-
-impl SpiffeTokenGrantResolver {
-    #[must_use]
-    pub fn new(grants: crate::token_grant::SandboxInstanceTokenGrants) -> Self {
-        Self { grants }
-    }
-}
-
-impl TokenGrantResolver for SpiffeTokenGrantResolver {
-    fn obtain<'a>(
-        &'a self,
-        request: TokenGrantRequest<'a>,
-    ) -> Pin<Box<dyn Future<Output = Result<String, TokenGrantFailure>> + Send + 'a>> {
-        Box::pin(async move {
-            self.grants
-                .obtain_provider_token(crate::token_grant::ObtainProviderTokenRequest {
-                    provider_name: request.provider_key,
-                    token_endpoint: request.token_endpoint,
-                    jwt_svid_audience: request.jwt_svid_audience,
-                    client_assertion_type: request.client_assertion_type,
-                    audience: request.audience,
-                    scopes: request.scopes,
-                    cache_ttl_override: request.cache_ttl,
-                    grant_type: request.grant_type,
-                    requested_token_type: request.requested_token_type,
-                    request_id: request.request_id,
-                })
-                .await
-        })
-    }
 }
 
 /// Token grant headers reapplied after streamed middleware mutations.
@@ -178,6 +143,17 @@ pub fn pin_live_credentials(ctx: &mut L7EvalContext) -> Option<Arc<ProviderCrede
     ctx.provider_credential_revision = Some(snapshot.revision);
     ctx.provider_credential_installation_id = Some(snapshot.installation_id.clone());
     Some(snapshot)
+}
+
+/// Record on the connection which grants it is about to inject, so it closes
+/// when one of them, and only one of them, changes.
+fn record_credential_use(ctx: &L7EvalContext, selected: &[(String, ProviderProfileCredential)]) {
+    let Some(credentials) = ctx.provider_credentials.as_ref() else {
+        return;
+    };
+    for (key, _) in selected {
+        credentials.record_grant_use(key);
+    }
 }
 
 /// Inject the grants whose endpoint selectors match the request.
@@ -322,6 +298,12 @@ async fn inject_or_report(
         // Most requests need no grant; keep that path free of allocation.
         return Ok((req, InjectedHeaders::default()));
     }
+    if let Ok(selected) = &selected {
+        // Record before injecting: a grant that reaches upstream must make the
+        // connection close when that grant changes. Recording a grant that
+        // then fails is harmless; it can only close more connections.
+        record_credential_use(ctx, selected);
+    }
     let method = req.action.clone();
     let request_path = request_path(&req.target).to_string();
     let observation_context = observation_context
@@ -341,17 +323,27 @@ async fn inject_or_report(
     } else {
         Vec::new()
     };
-    let span = correlation.map_or_else(tracing::Span::none, |correlation| {
-        correlation.stage(RequestStage::CredentialPrepare)
-    });
+    let stage = CredentialStage::open(correlation);
     let result = match selected {
         Ok(credentials) => {
-            inject_selected(req, ctx, credentials, request_id, correlation)
-                .instrument(span)
+            stage
+                .instrumented(inject_selected(
+                    req,
+                    ctx,
+                    credentials,
+                    request_id,
+                    correlation,
+                ))
                 .await
         }
-        Err(error) => span.in_scope(|| Err(error)),
+        Err(error) => Err(error),
     };
+    stage.finish(&CredentialPreparation::from_token_grant(
+        result
+            .as_ref()
+            .map(|_| ())
+            .map_err(TokenGrantInjectionError::failure),
+    ));
     if let Err(error) = &result {
         report_refused_grant(ctx, &method, &request_path, request_id, error, correlation);
     }
@@ -1432,6 +1424,73 @@ mod tests {
         assert!(rewritten.contains("Authorization: Bearer grant-token\r\n"));
         fixture.assert_one_request("api.example.com\t443\t/v1/**\tprovider:access_token");
         assert_eq!(fixture.requested_ids(), [REQUEST_ID]);
+    }
+
+    fn tracked_grant_context(fixture: &TokenGrantTestFixture) -> L7EvalContext {
+        L7EvalContext {
+            host: "api.example.com".into(),
+            port: 443,
+            policy_name: "api".into(),
+            binary_path: "/usr/bin/curl".into(),
+            provider_credentials: Some(fixture.provider_credentials().with_use_tracking()),
+            token_grant_resolver: Some(fixture.resolver()),
+            ..Default::default()
+        }
+    }
+
+    fn grant_request_for(target: &str) -> L7Request {
+        L7Request {
+            action: "GET".to_string(),
+            target: target.to_string(),
+            query_params: HashMap::new(),
+            raw_header: format!("GET {target} HTTP/1.1\r\nHost: api.example.com\r\n\r\n")
+                .into_bytes(),
+            body_length: BodyLength::None,
+        }
+    }
+
+    #[tokio::test]
+    async fn injecting_a_grant_records_credential_use_on_the_connection() {
+        let fixture = TokenGrantTestFixture::success(
+            "api.example.com\t443\t/v1/**\tprovider:access_token",
+            "grant-token",
+        );
+        let ctx = tracked_grant_context(&fixture);
+        let credentials = ctx.provider_credentials.clone().unwrap();
+        assert!(credentials.credential_uses().unwrap().is_empty());
+
+        inject_if_needed(grant_request_for("/v1/projects"), &ctx, REQUEST_ID)
+            .await
+            .expect("fake token grant should inject");
+
+        let uses = credentials.credential_uses().unwrap();
+        assert_eq!(
+            uses.grant_versions.keys().collect::<Vec<_>>(),
+            ["provider:access_token"],
+            "the connection must record which grant it carried"
+        );
+        assert!(credentials.credential_uses_current());
+    }
+
+    #[tokio::test]
+    async fn requests_that_select_no_grant_record_no_credential_use() {
+        let fixture = TokenGrantTestFixture::success(
+            "api.example.com\t443\t/v1/**\tprovider:access_token",
+            "grant-token",
+        );
+        let ctx = tracked_grant_context(&fixture);
+
+        inject_if_needed(grant_request_for("/public/status"), &ctx, REQUEST_ID)
+            .await
+            .expect("no grant applies to this path");
+
+        assert!(
+            ctx.provider_credentials
+                .unwrap()
+                .credential_uses()
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[tokio::test]
