@@ -40,10 +40,6 @@ jobs:
         with:
           prepare-shell: "true"
           cachix-auth-token: ${{ secrets.CACHIX_AUTH_TOKEN }}
-      - uses: ./.github/actions/setup-rust
-        with:
-          cache-key: binaries-v2-openshell-conformance-${{ matrix.triple }}
-          save-cache: ${{ github.ref == 'refs/heads/main' }}
       - name: Build openshell-conformance
         shell: nix develop -c bash -euo pipefail {0}
         env:

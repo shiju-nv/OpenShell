@@ -5,6 +5,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use super::KeyValue;
+
 /// OCSF Resource Details object — a resource an event acted on.
 ///
 /// The schema requires at least one of `name` or `uid`; the constructors
@@ -26,6 +28,10 @@ pub struct ResourceDetails {
     /// Additional details about the resource.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub data: Option<serde_json::Value>,
+
+    /// Key-value tags of the resource itself, such as a sandbox's labels.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tags: Option<Vec<KeyValue>>,
 }
 
 impl ResourceDetails {
@@ -37,6 +43,7 @@ impl ResourceDetails {
             name: None,
             type_label: Some(type_label.into()),
             data: None,
+            tags: None,
         }
     }
 
@@ -48,6 +55,7 @@ impl ResourceDetails {
             name: Some(name.into()),
             type_label: Some(type_label.into()),
             data: None,
+            tags: None,
         }
     }
 

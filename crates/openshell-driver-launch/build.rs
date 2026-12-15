@@ -12,14 +12,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
 
     let mut config = tonic_prost_build::Config::new();
-    // A caller-supplied PROTOC is used as-is; otherwise use the vendored one.
+    let mut includes = vec![proto_root.clone()];
+    // A caller-supplied PROTOC is used as-is; otherwise use the vendored one
+    // and its well-known types.
     if std::env::var_os("PROTOC").is_none() {
         config.protoc_executable(protoc_bin_vendored::protoc_bin_path()?);
+        includes.push(protoc_bin_vendored::include_path()?);
     }
     tonic_prost_build::configure().compile_with_config(
         config,
         &[proto_root.join("driver_launch.proto")],
-        &[proto_root],
+        &includes,
     )?;
     Ok(())
 }

@@ -79,6 +79,7 @@ pub enum MiddlewareApplyResult {
         denial: Option<openshell_supervisor_middleware::MiddlewareDenial>,
         /// Why an HTTP hook chain failed closed, when it did.
         failure: Option<MiddlewareFailureDetail>,
+        failure_kind: Option<HttpRequestFailureKind>,
     },
     /// The platform's shared active-work and waiter capacities were both full.
     ///
@@ -1044,6 +1045,7 @@ async fn apply_middleware_chain_for_scheme_with_request_id_and_delivery_correlat
                         config_name: None,
                         code: HttpFailureCode::HookVersionsMixed,
                     }),
+                    failure_kind: Some(HttpRequestFailureKind::InvalidResult),
                 })
             }
             ChainHttpHookVersion::Current => {
@@ -1162,6 +1164,7 @@ async fn apply_protocol1_middleware_chain<C: AsyncRead + AsyncWrite + Unpin + Se
             MiddlewareApplyResult::Denied {
                 denial: outcome.denial,
                 failure: None,
+                failure_kind: outcome.failure_kind,
             }
         });
     };
@@ -1211,6 +1214,7 @@ async fn apply_protocol1_middleware_chain<C: AsyncRead + AsyncWrite + Unpin + Se
         return Ok(MiddlewareApplyResult::Denied {
             denial: outcome.denial,
             failure: None,
+            failure_kind: outcome.failure_kind,
         });
     }
     let rebuilt = crate::l7::rest::rebuild_request_with_buffered_body(
@@ -1276,6 +1280,7 @@ async fn apply_pipeline_middleware_chain<C: AsyncRead + AsyncWrite + Unpin + Sen
         return Ok(MiddlewareApplyResult::Denied {
             denial: preflight.denial,
             failure: preflight.failure,
+            failure_kind: events.terminal_kind,
         });
     }
     let Some(session) = preflight.pipeline.take() else {
@@ -1362,6 +1367,7 @@ async fn apply_pipeline_middleware_chain<C: AsyncRead + AsyncWrite + Unpin + Sen
                     config_name: None,
                     code: HttpFailureCode::BodyOverLimit,
                 }),
+                failure_kind: Some(HttpRequestFailureKind::Capacity),
             });
         }
         (Err(error), _) => return events.body_failed(error, correlation),
@@ -1635,6 +1641,7 @@ impl RequestEvents {
                 Ok(MiddlewareApplyResult::Denied {
                     denial: failure.denial,
                     failure: failure.failure.map(|failure| *failure),
+                    failure_kind: failure.kind,
                 })
             }
             BodyRunError::ClientTimeout => {
@@ -2007,7 +2014,7 @@ pub async fn send_request_timeout_response<C: AsyncRead + AsyncWrite + Unpin>(
     correlation: Option<&super::correlation::RequestCorrelation>,
 ) -> Result<()> {
     if let Some(correlation) = correlation {
-        correlation.record_rejection(
+        correlation.reject_inspection(
             408,
             super::correlation::HttpOutcome::PlatformError,
             Some("request_timeout"),
@@ -2129,6 +2136,7 @@ pub(super) fn resolve_unbuffered_body(
     MiddlewareApplyResult::Denied {
         denial: None,
         failure: None,
+        failure_kind: Some(HttpRequestFailureKind::Capacity),
     }
 }
 
@@ -3093,11 +3101,13 @@ mod tests {
             sandbox_name: "nightly-build".into(),
             container_image: String::new(),
             container_image_uid: None,
+            workload_user: std::sync::Arc::default(),
             hostname: "h".into(),
             product_version: "0".into(),
             proxy_ip: [127, 0, 0, 1].into(),
             proxy_port: 3128,
             origin: openshell_ocsf::EventOrigin::Supervisor,
+            container_tags: openshell_ocsf::SandboxTags::default(),
         };
 
         let eval = L7EvalContext {

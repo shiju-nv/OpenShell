@@ -662,7 +662,11 @@ The gateway reads the current key at each mint. Use `openshell secret update
 github-app-key --value-file /secure/path/replacement.pem` followed by
 `openshell provider refresh rotate repo-reader --credential-key GITHUB_TOKEN`
 to test key rotation without reconfiguring the provider. The allowed endpoint
-must contain the installation ID, not `{installation_id}`.
+must contain the installation ID, not `{installation_id}`. To approve another
+installation for the same key, an operator can run `openshell secret
+update-endpoints github-app-key --add
+https://api.github.com/app/installations/67890/access_tokens` on a gateway with
+`enable_secret_endpoint_updates`.
 
 Configuration stores refresh material and schedules the first mint immediately,
 even if the previous credential has a future expiry. The explicit

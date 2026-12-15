@@ -51,9 +51,7 @@
           cargo-auditable
           cargo-deny
           cargo-nextest
-          # Assemble Debian artifacts on macOS and Linux.
-          dpkg
-          # Build and inspect ext4 images in VM driver tests.
+          # The gateway's e2fsprogs preflight (openshell_core::e2fsprogs).
           e2fsprogs
           git
           # Required to find packages.
@@ -158,18 +156,6 @@
             type = "app";
             program = "${artifacts.binaries}/bin/build-artifacts-binaries";
           };
-          build-artifacts-vm-driver = {
-            type = "app";
-            program = "${artifacts.vmDriver}/bin/build-artifacts-vm-driver";
-          };
-          build-artifacts-deb = {
-            type = "app";
-            program = "${artifacts.deb}/bin/build-artifacts-deb";
-          };
-          build-artifacts-rpm = {
-            type = "app";
-            program = "${artifacts.rpm}/bin/build-artifacts-rpm";
-          };
           build-artifacts-test-archives = {
             type = "app";
             program = "${artifacts.testArchives}/bin/build-artifacts-test-archives";
@@ -177,10 +163,6 @@
           build-artifacts-test-images = {
             type = "app";
             program = "${artifacts.testImages}/bin/build-artifacts-test-images";
-          };
-          generate-podman-e2e-ci-tests = {
-            type = "app";
-            program = "${artifacts.podmanE2eCiTests}/bin/generate-podman-e2e-ci-tests";
           };
           build-artifacts-helm = {
             type = "app";
@@ -205,6 +187,9 @@
           tmachine-config = testMachines.config;
           tmachine-unwrapped = testMachines.unwrapped;
           openshell-test-runner = testMachines.testRunner;
+          # The runner without the VM tools `run` and `build` need, for
+          # `matrix`, which only reads the matrix file.
+          openshell-test-matrix = testMachines.testRunnerUnwrapped;
         };
 
         devShells = {

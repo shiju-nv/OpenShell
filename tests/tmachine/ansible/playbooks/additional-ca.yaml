@@ -1,0 +1,27 @@
+# SPDX-License-Identifier: Apache-2.0
+
+# Create a CA (additional-ca-certificate.yaml) and configure the gateway to
+# trust it for sandbox egress (`additional_ca_bundle`). The settings go to the
+# gateway overrides (the gateway_overrides role), which the binaries installer
+# applies.
+---
+- name: Additional destination CA for tests
+  hosts: all
+  gather_facts: false
+  vars:
+    additional_ca_dir: /etc/openshell-test/additional-ca
+  tasks:
+    - name: Wait for SSH
+      ansible.builtin.wait_for_connection:
+
+    - name: Create the additional CA
+      ansible.builtin.include_tasks: additional-ca-certificate.yaml
+
+    - name: Configure the gateway with the additional CA
+      ansible.builtin.include_role:
+        name: gateway_overrides
+      vars:
+        gateway_overrides_name: additional-ca
+        gateway_overrides_content: |
+          [openshell.supervisor.network]
+          additional_ca_bundle = "{{ additional_ca_dir }}/ca.pem"

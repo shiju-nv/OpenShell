@@ -1,0 +1,50 @@
+# SPDX-License-Identifier: Apache-2.0
+
+# Give the test user the chart's client TLS bundle and make the gateway's
+# Service name, which its server certificate covers, resolve on the node.
+---
+# The chart's server certificate covers the Service DNS name but not its
+# ClusterIP, and the node resolver cannot reach cluster DNS.
+- name: Resolve the gateway Service name to its ClusterIP
+  ansible.builtin.lineinfile:
+    path: /etc/hosts
+    regexp: '\sopenshell\.openshell\.svc\.cluster\.local$'
+    line: "{{ k3s_gateway_ip }} openshell.openshell.svc.cluster.local"
+
+- name: Read chart client TLS Secret
+  ansible.builtin.command:
+    argv: [/usr/local/bin/k3s, kubectl, --namespace, openshell, get, secret, openshell-client-tls, --output, json]
+  register: k3s_client_tls
+  changed_when: false
+  no_log: true
+
+# The client registers the gateway after this, so create every directory
+# it writes to as the test user. The name matches the gateway the
+# openshell_client role registers.
+- name: Create guest mTLS directory
+  ansible.builtin.file:
+    path: "/home/tmachine/{{ item }}"
+    state: directory
+    owner: tmachine
+    group: tmachine
+  loop:
+    - .config
+    - .config/openshell
+    - .config/openshell/gateways
+    - .config/openshell/gateways/{{ openshell_client_gateway_name | default('openshell') }}
+    - .config/openshell/gateways/{{ openshell_client_gateway_name | default('openshell') }}/mtls
+
+- name: Restrict guest mTLS directory
+  ansible.builtin.file:
+    path: "/home/tmachine/.config/openshell/gateways/{{ openshell_client_gateway_name | default('openshell') }}/mtls"
+    mode: "0700"
+
+- name: Write guest client TLS bundle
+  ansible.builtin.copy:
+    content: "{{ (k3s_client_tls.stdout | from_json).data[item] | b64decode }}"
+    dest: "/home/tmachine/.config/openshell/gateways/{{ openshell_client_gateway_name | default('openshell') }}/mtls/{{ item }}"
+    owner: tmachine
+    group: tmachine
+    mode: "0600"
+  loop: [ca.crt, tls.crt, tls.key]
+  no_log: true

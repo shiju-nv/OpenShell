@@ -71,7 +71,9 @@ fails. A killed test process skips cleanup, so names are unique to the run.
   long-running sandbox is `.command(["sleep", "infinity"])`.
   `cx.python_sandbox(suffix, policy)` builds one from
   `testkit::python_image()` with `policy`, for tests that run Python clients
-  in it. The returned
+  in it. `named(name)` overrides the generated name, and `keep()` leaves the
+  sandbox for a later test, such as a continuity `verify`, that adopts it.
+  The returned
   `Sandbox` can wait for ready or finished, stop, start, exec or
   `poll_exec` until the output matches, read its config and draft policy, set
   a setting, read `sandbox get` JSON with `get_json()`, read its policy
@@ -102,8 +104,8 @@ fails. A killed test process skips cleanup, so names are unique to the run.
   `OPENSHELL_TEST_BASE_IMAGE`, or OpenShell's default sandbox image.
 - `testkit::python_image()` for sandboxes that run `python3`, curl, git, or
   openssl: `OPENSHELL_TEST_PYTHON_IMAGE`, or `openshell/e2e-python:dev`
-  (`e2e/workload/Dockerfile`). The tmachine installers load it into
-  every environment; `mise run e2e:python-image:build` builds it locally. An
+  (`tests/workload/Dockerfile`). The tmachine installers load it into
+  every environment; `tasks/scripts/e2e-build-workload.sh` builds it locally. An
   override image must run `python3` from one of `testkit::PYTHON_BINARIES`.
 - `cx.cli([...])` to run the installed CLI against the same gateway, with
   the same `success()`, `failure()` and `expect_stdout()` as exec output,
@@ -152,7 +154,8 @@ fails. A killed test process skips cleanup, so names are unique to the run.
   to set provider config. Build the profile with `testkit::Profile` and
   `testkit::Credential`, whose setters are named after the profile YAML
   fields; `policy::Endpoint` configures its endpoints. `profile.to_yaml()`
-  renders it for these calls.
+  renders it for these calls. `cx.provider_refresh(provider, key)` runs
+  `provider refresh configure`, `rotate` and `status` for one credential.
 - `testkit::YamlFile` for YAML a CLI command reads from a file.
 - `cx.service_get(service_url, headers)` to request an exposed sandbox
   service. It connects to the gateway's endpoint and sends the service URL's
@@ -226,11 +229,6 @@ cargo nextest run --manifest-path <suite>/Cargo.toml --test-threads 1
 `testkit-ready [TIMEOUT_SECS]` exits non-zero if the gateway is not healthy in
 time or the CLI does not report it connected.
 
-`e2e/with-docker-gateway.sh` and `e2e/with-podman-gateway.sh` start an
-ephemeral gateway and export `OPENSHELL_GATEWAY` and `OPENSHELL_BIN`, so a
-suite runs under them unchanged.
-
-`mise run e2e:testkit` does this for the suites in `tests/suites/conformance`.
 In a tmachine VM, the test runner (`tests/runner/`) does the same: it sets
 `OPENSHELL_GATEWAY` to the gateway the installer registered and
 `OPENSHELL_BIN` to the installed CLI, then runs the suites with nextest. See
@@ -313,15 +311,16 @@ the first directory under the last `suites` directory in the crate's path:
 
 ### Unsupported tests
 
-When a conformance, features or drivers test can't pass in one CI environment,
-keep it in the row and skip it there instead of using `#[ignore]` everywhere:
+When a conformance, continuity, features, drivers or destructive test can't pass
+in one CI environment, keep it in the row and skip it there instead of using
+`#[ignore]` everywhere:
 
 1. File an issue for the bug.
 2. Add the test, issue URL and affected environments to the shared
    [`unsupported.yaml`](../suites/unsupported.yaml). Each environment is an
-   [E2E matrix row](../../.github/workflows/e2e-suites.yml)
-   (`<environment>/<installer>`, such as `ubuntu-k3s/k3s-ha`) or a host lane
-   (`docker`, `podman`, `kubernetes` or `vm`).
+   `<environment>/<installer>` pair from the
+   [E2E matrix](../suites/ci-matrix.yaml), such as `ubuntu-k3s/k3s-ha`, or a
+   host lane (`docker`, `podman`, `kubernetes` or `vm`).
 3. Delete the entry in the PR that fixes the bug.
 
 CI validates the entries and passes those for each row as
@@ -332,9 +331,9 @@ entries separated by commas or whitespace:
 export OPENSHELL_TEST_UNSUPPORTED="cdi::read_only_file=https://github.com/ai-openshell/openshell/issues/1234"
 ```
 
-`<test>` is the crate name (`conformance` for conformance, the `[[test]]` target
-name for features and drivers, with `_` for `-`), then `::` and the name listed
-by nextest. Features and drivers integration targets need a unique `[[test]]`
+`<test>` is the crate name (`conformance` or `continuity`, the `[[test]]` target
+name for features, drivers and destructive, with `_` for `-`), then `::` and the
+name listed by nextest. Their integration targets need a unique `[[test]]`
 name, `harness = false`, and a `main` that returns `testkit::main()`.
 
 `cargo test` and nextest treat unsupported tests as ignored. Testkit's `list`

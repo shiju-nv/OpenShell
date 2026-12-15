@@ -263,12 +263,16 @@ mod tests {
     // and the public/durable overlap remain unchanged.
     // The service backend HTTP version is part of both schemas. Legacy
     // endpoint records omit it and continue to use HTTP/1.1.
+    // Installation acknowledgements and peer discovery invalidation extend
+    // control protocols without changing durable schemas or discovery fields.
+    // The unused legacy lease message and envelope field are deprecated.
+    // Peer discovery notifications now carry an explicit workspace selector.
     const PUBLIC_RPC_SCHEMA_SHA256: &str =
-        "16d2845a4e71066b83a12c3789b9be11c009c855cb8fb2eca66c907373f60dc2";
+        "65b886e5e534ac8b1b85dd3b8659939ffe352005374ad77cd666193b7200c682";
     // The storage.v2 refresh root adds retired handles and the first mint's
     // provider revision. All fields from the prior root retain their wire tags.
     const DURABLE_SCHEMA_SHA256: &str =
-        "aac3a31d0a92331f802bcef0ed33a6ec9ebecd72f51313a1491699381c3622dc";
+        "da6bb55f8a9b47db3f4432b09942f8022a61c87820747c8012ce0fbbb85676ee";
     const PUBLIC_DURABLE_OVERLAP_SHA256: &str =
         "448f8d823f123ddf24c7a82e9adb567729bd39b9aa4127687992ba2135d3ea2c";
     // Encoded with the schema that omitted stable_placeholder. Keep these
@@ -789,7 +793,7 @@ mod tests {
         );
         assert_eq!(
             methods.len(),
-            91 + PROVIDER_READINESS_RPC_SIGNATURES.len()
+            92 + PROVIDER_READINESS_RPC_SIGNATURES.len()
                 + PEER_OWNER_RPC_SIGNATURES.len()
                 + PEER_CONFIG_RPC_SIGNATURES.len()
                 + FROZEN_POLICY_RPC_SIGNATURES.len(),
@@ -800,7 +804,7 @@ mod tests {
                 .iter()
                 .filter(|method| method.starts_with("openshell.v1.OpenShell/"))
                 .count(),
-            88 + PROVIDER_READINESS_RPC_SIGNATURES.len()
+            89 + PROVIDER_READINESS_RPC_SIGNATURES.len()
                 + PEER_OWNER_RPC_SIGNATURES.len()
                 + PEER_CONFIG_RPC_SIGNATURES.len()
         );
@@ -851,7 +855,7 @@ mod tests {
                 overlap_hash.as_str(),
             ),
             (
-                (391, 33),
+                (395, 33),
                 (109, 23),
                 (92, 23),
                 PUBLIC_RPC_SCHEMA_SHA256,
@@ -860,6 +864,20 @@ mod tests {
             ),
             "the public/durable schema inventory changed; review API and storage ownership, preserve prior-payload decoding, and update the reviewed fingerprints"
         );
+    }
+
+    #[test]
+    fn legacy_network_endpoint_keeps_upstream_propagation_disabled() {
+        // Encoded with c930a6d3 before NetworkEndpoint fields 28 and 29 existed.
+        let bytes = legacy_bytes("0a0f6170692e6578616d706c652e636f6d10bb031a0472657374");
+        let endpoint = openshell_core::proto::NetworkEndpoint::decode(bytes.as_slice())
+            .expect("stored network endpoint must decode");
+
+        assert_eq!(endpoint.host, "api.example.com");
+        assert_eq!(endpoint.port, 443);
+        assert_eq!(endpoint.protocol, "rest");
+        assert!(!endpoint.forward_request_id);
+        assert!(!endpoint.forward_trace_context);
     }
 
     #[test]

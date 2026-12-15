@@ -660,14 +660,24 @@ mod frozen_policy_tests {
             );
             assert_eq!(fetches.load(Ordering::SeqCst), 0);
 
-            let discovery = DiscoveryConfigInputs::load(&state, "default").await.unwrap();
+            let inputs = load_sandbox_config_inputs(&state, sandbox.clone())
+                .await
+                .unwrap();
             let collection_fetches = fetches.load(Ordering::SeqCst);
-            let discovered = discovery.build(&state, &sandbox).await.unwrap();
+            let discovered = build_sandbox_config_snapshot_from_inputs(&state, &inputs)
+                .await
+                .unwrap();
             assert_eq!(discovered.policy, accepted.policy);
             assert_eq!(discovered.policy_hash, accepted.policy_hash);
-            assert_eq!(discovered.global_policy_version, captured.global_policy_version);
-            assert_eq!(fetches.load(Ordering::SeqCst), collection_fetches,
-                "a frozen sandbox must not reload live catalog inputs per sandbox");
+            assert_eq!(
+                discovered.global_policy_version,
+                captured.global_policy_version
+            );
+            assert_eq!(
+                fetches.load(Ordering::SeqCst),
+                collection_fetches,
+                "a frozen sandbox must not reload live catalog inputs per sandbox"
+            );
 
             let directory = tempfile::tempdir().unwrap();
             let database_url = format!("sqlite://{}", directory.path().join("frozen.db").display());
@@ -1362,7 +1372,11 @@ mod frozen_policy_tests {
         let instance = uuid::Uuid::new_v4().to_string();
         register(&state, &instance, "").await;
         let pending = config(&state).await;
-        assert!(pending.configuration_admitted, "{}", pending.configuration_error);
+        assert!(
+            pending.configuration_admitted,
+            "{}",
+            pending.configuration_error
+        );
         let error = reject(Arc::clone(&state), instance, pending).await;
         assert!(error.contains("global policy"), "{error}");
 

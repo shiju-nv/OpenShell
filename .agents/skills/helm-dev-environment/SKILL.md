@@ -57,6 +57,33 @@ Override with env vars before running `helm:k3s:create`:
   `mcr.microsoft.com/dotnet/aspire-dashboard:latest`)
 - `HELM_K3S_COLLECTOR_HEALTH_TIMEOUT` (default: `120` seconds)
 
+### Gateway rollout validation
+
+Gateway Deployments default to `workload.rollout.maxSurge: 1`,
+`maxUnavailable: 0`, and `minReadySeconds: 10`; each is configurable. StatefulSets
+retain their controller's replacement behavior. Use external PostgreSQL and a
+Deployment to test surge rollouts. Keep spare pod and database connection capacity.
+The default pod termination grace is 60 seconds, including ownership cleanup
+and a 30-second relay drain. Configure transfer pacing and the relay deadline
+through `gatewayConfig."openshell.gateway.supervisor_sessions"`.
+
+Validate scale-out with an established idle fleet and compare per-pod
+`openshell_server_supervisor_sessions` and `openshell_server_supervisor_hosts`;
+API reachability through peer relay alone does not prove redistribution. Keep
+an exec stream open through a rollout and verify its output and workload PID
+survive while the replacement gateway becomes ready and takes ownership.
+Long-lived streams may disconnect when the drain deadline expires.
+
+`mise run e2e:kubernetes:gateway-session-migration` creates twelve sandboxes on
+four shared hosts, scales gateways from one to two to three, and verifies that
+each gateway receives established sessions. It rolls the gateway Deployment
+with active local and peer relays, checks that terminating gateways wait for
+those streams, and verifies unchanged workload PIDs and data-plane Pod UIDs.
+The wrapper owns its release and uses an external PostgreSQL fixture. The
+assertions run through nextest and `#[testkit::test]` in
+`tests/suites/features/gateway-session-migration`; the same package runs in
+the E2E matrix with the `k3s-session-migration` tmachine installer.
+
 ### Gateway metrics
 
 The chart enables its dedicated Prometheus endpoint by default. Set
@@ -91,68 +118,66 @@ key (`server.disableTls` is rejected; the gateway refuses to start without
 `gateway_jwt`). New sandbox generations run as sandbox instances in that
 process. The chart starts `--mode=shared`, sets `--gateway-endpoint` to the
 gateway gRPC URL, mounts the token at `--token-file`, and binds `--address`
-(5501) to a plain TCP health listener for the `tcpSocket` probes; nothing
-dials the supervisor but sandbox runtimes (5500) and the kubelet. Build the gateway, supervisor, and sandbox
-images from the same branch: all three must support the routed runtime
-connection and the assignment stream. `workspace` is reserved and rejected.
-Omit the field to disable it. `mise run
-e2e:kubernetes:shared-supervisor` runs the focused e2e
-(`ci/values-supervisor.yaml`). The task prepends that overlay to any
-colon-separated `OPENSHELL_E2E_KUBE_EXTRA_VALUES` list, so layer a
-workspace-mode overlay to cover managed namespaces:
+(5501) to a plain TCP health listener for the `tcpSocket` probes. Sandbox
+runtimes connect on port 5500.
+Enable `supervisor.metrics.enabled` and allow the scraper through NetworkPolicy
+to collect shared supervisor metrics. The chart sets `OPENSHELL_METRICS_PORT`
+and the listener uses the IP address from `--runtime-listen`. Set
+`OPENSHELL_OTLP_METRICS_ENDPOINT` via `supervisor.extraEnv` for direct OTLP export.
+Build the gateway, supervisor, and sandbox images from the same branch so all
+three support the routed runtime connection and the assignment stream.
+`workspace` is reserved and rejected.
+Omit the field to disable it. The `k3s-shared-supervisor` installer
+(`ci/values-supervisor.yaml`) runs the `drivers/kubernetes` `shared-supervisor`
+package: sandbox instances on the one supervisor keep their own credentials,
+policy and routes.
 
-```bash
-OPENSHELL_E2E_KUBE_EXTRA_VALUES=deploy/helm/openshell/ci/values-workspace-managed.yaml \
-OPENSHELL_E2E_KUBE_IMAGE_PULL_SECRET=e2e-regcred \
-  mise run e2e:kubernetes:shared-supervisor
+The `k3s-spire` installer stages pinned SPIRE charts
+(`ci/values-spire-broker-stack.yaml`) and the `openshell.gateway.spiffe_broker`
+overlay (`ci/values-supervisor-spiffe.yaml`) over TLS, using Sandbox CR UID
+registrations and enforced Kubernetes authorization. Two suites run on it. The
+`drivers/kubernetes` `spire` package checks provider exchange under each
+sandbox's stable SPIFFE identity, acquisition after the fixture's 30-second
+workload X.509-SVIDs rotate, a new identity for a sandbox recreated under the
+same name, that no gateway, supervisor, or sandbox holds SPIFFE material, and
+that the gateway Pod passes Restricted Pod Security admission. The destructive
+`kubernetes-spire` package forces acquisition through each Broker agent and a
+replacement agent without re-registering the sandbox, then kills the owning
+supervisor: the workload generation, Pod, process, and identity survive, the
+new owner acquires a fresh provider token, and the broker rejects the old
+bearer.
+
+```shell
+nix run .#openshell-test-runner -- run --matrix tests/suites/ci-matrix.yaml \
+  --suite drivers/kubernetes/spire \
+  --environment ubuntu-k3s --installer k3s-spire
+
+nix run .#openshell-test-runner -- run --matrix tests/suites/ci-matrix.yaml \
+  --suite destructive/kubernetes-spire \
+  --environment ubuntu-k3s --installer k3s-spire
 ```
 
-`mise run e2e:kubernetes:shared-supervisor-spiffe` installs pinned SPIRE charts
-(`ci/values-spire-broker-stack.yaml`) and the `openshell.gateway.spiffe_broker`
-overlay (`ci/values-supervisor-spiffe.yaml`). It exercises provider exchange and
-abrupt supervisor takeover over TLS, using Sandbox CR UID registrations and
-enforced Kubernetes authorization. Workload generation, Pod, process, and stable
-SPIFFE identity survive; the new owner acquires a fresh provider token and the
-broker rejects the old bearer. The fixture's 30-second workload X.509-SVIDs
-exercise acquisition after credential rotation. The gateway Pod must pass
-Restricted Pod Security admission. The task owns its SPIRE install and cluster.
+The cluster-scoped `server_spiffe_id_prefix` accepts the concrete node
+identities, and a node alias distributes Sandbox registrations to all eligible
+agents. Exact-ID mode remains available for a fixed endpoint. The installed
+SPIRE version and operator must expose the experimental Broker API.
 
-The task creates three nodes (`HELM_K3S_AGENT_COUNT=2` adds two k3d agents) and
-requires three SPIRE agents. Its cluster-scoped `server_spiffe_id_prefix` accepts
-the concrete node identities, and a node alias distributes Sandbox registrations
-to all eligible agents. The test selects each Broker backend in turn and forces
-a new generation's acquisition, then replaces one agent and checks acquisition
-without re-registering the sandbox. Exact-ID mode remains available for a fixed
-endpoint. The installed SPIRE version and operator must expose the experimental
-Broker API.
-
-For remote clusters, set `OPENSHELL_E2E_HOST_GATEWAY_IP` to a host reachable
-from Pods. Optional `OPENSHELL_E2E_SPIFFE_STS_PORT` and
-`OPENSHELL_E2E_SPIFFE_TARGET_PORT` fix the test's host listener ports so an
-operator can forward them through a reverse tunnel. Keep the tunnel available
-through the test and remove it afterward. Use an explicit kubeconfig and context
-to avoid repository environment defaults targeting a local cluster.
-`OPENSHELL_E2E_SPIFFE_DRIVER_CONFIG_JSON` can pass a driver override to test
-sandbox creation, such as a node selector for a Landlock-capable pool. Enable
-`allow_driver_config` in the test gateway when using this override. GKE COS
-nodes may lack Landlock; use compatible Ubuntu nodes for sandbox workloads.
-For remote abrupt-failover coverage, set
-`OPENSHELL_E2E_SUPERVISOR_PROCESS_CONTROL=1`. Before creating sandboxes, the test
-adds an unprivileged process-control sidecar and enables the supervisor Pod's
-shared process namespace. The sidecar sends SIGKILL to the supervisor as the
-same UID; it needs no host PID namespace, capabilities, or runtime socket.
-The default k3d/kind test continues to kill through the node container runtime.
+The destructive `kubernetes-shared-supervisor-node` package (installer
+`k3s-shared-supervisor-node`, `ci/values-supervisor-node.yaml`) covers
+`supervisor_topology: node`. It needs two nodes or more, so CI skips it until
+the tmachine k3s environments run several nodes (#6249).
 
 ### Shared supervisor high availability
 
-`mise run e2e:kubernetes:shared-supervisor-spiffe-node-local` validates direct
-node-local Broker TCP routing. The chart injects `OPENSHELL_NODE_IP` from
-`status.hostIP` for `spiffe_broker.node_local_port`; it creates no Broker Service.
-The task uses an external PostgreSQL fixture and a gateway Deployment, moves
-the gateway across the SPIRE nodes, restricts Broker egress to its current node,
-and forces fresh token acquisition on each node and after local agent replacement.
-The shared-supervisor failover, credential rotation, and identity fencing checks
-also run. Keep gateway/supervisor/sandbox images from the same branch.
+The destructive `kubernetes-spire-node-local` package (installer
+`k3s-spire-node-local`) validates direct node-local Broker TCP routing. The
+chart injects `OPENSHELL_NODE_IP` from `status.hostIP` for
+`spiffe_broker.node_local_port`; it creates no Broker Service. The installer
+uses an external PostgreSQL fixture and a gateway Deployment; the test moves
+the gateway across the SPIRE nodes, restricts Broker egress to its current
+node, and forces fresh token acquisition on each node and after local agent
+replacement. It needs two nodes or more, so it can't run until #6249 adds a
+multi-node tmachine environment; CI skips it.
 
 The shared supervisor is always a pool of `supervisor.replicas` members
 (default 1), or an HPA-managed pool when `supervisor.autoscaling.enabled=true`.
@@ -182,29 +207,31 @@ template: `supervisor.yaml` (Deployment), `supervisor-service.yaml`,
 `supervisor-networkpolicy.yaml`, `supervisor-token-secret.yaml`,
 `supervisor-pdb.yaml`, and `supervisor-hpa.yaml`.
 `ci/values-supervisor-ha.yaml` selects two replicas and a 60-second recovery
-timeout. The topology needs gateway TLS: the e2e harness keeps it on with
-`ci/values-tls-port-forward.yaml` and `OPENSHELL_E2E_KUBE_TLS=1`, which reaches
-the gateway over mTLS through its port-forward. `mise run
-e2e:kubernetes:shared-supervisor-ha` sets both, creates a task-scoped k3d
-cluster, kills the supervisor Pod that owns a sandbox, and checks that the
-sandbox keeps its Pod, generation, main process, and in-memory state.
+timeout. The topology needs gateway TLS. The destructive
+`kubernetes-shared-supervisor` suite kills the supervisor Pod that owns a
+sandbox and checks that the sandbox keeps its Pod, generation, main process,
+and in-memory state:
+
+```shell
+nix run .#openshell-test-runner -- run --matrix tests/suites/ci-matrix.yaml \
+  --suite destructive/kubernetes-shared-supervisor \
+  --environment ubuntu-k3s --installer k3s-shared-supervisor-ha
+```
 
 The rendered gateway configuration and supervisor Pod template do not
 depend on `supervisor.replicas`; `deploy/helm/test-supervisor-pool-scaling.sh`
 (part of `mise run helm:test`) renders a pool at 1, 2, and 3 replicas and
-fails if anything but the replica count differs. `mise run
-e2e:kubernetes:shared-supervisor-scaling` installs a one-member pool
-(`ci/values-supervisor-ha-scaling.yaml`), then the test runs `helm upgrade
+fails if anything but the replica count differs. The destructive
+`kubernetes-shared-supervisor-scaling` suite (installer
+`k3s-shared-supervisor-scaling`) starts from a one-member pool
+(`ci/values-supervisor-ha-scaling.yaml`), then runs `helm upgrade
 --reuse-values --set supervisor.replicas=2` and back to 1 against the chart
-the harness installed (`OPENSHELL_E2E_KUBE_CHART`), probing exec and
+the installer used (`OPENSHELL_TEST_KUBE_CHART`), probing exec and
 policy-mediated networking throughout. It checks that scaling up moves
 nothing, that the member removed by scaling down hands its sandboxes to the
 other (`cause=leaving`), that no workload, gateway Pod, or remaining member
 restarts, and that a new sandbox runs after each step. It upgrades its
-release, so it runs on a release of its own; the two pool tests also share a
-nextest test group that never runs them at once. Against an existing cluster
-whose kubeconfig the shell environment may override, set
-`OPENSHELL_E2E_KUBECONFIG` (passed as `--kubeconfig` to kubectl and helm).
+release, so it runs on a release of its own.
 
 On k3d, deploy the pool with the Skaffold profile, which layers the overlay and
 turns gateway TLS back on over `ci/values-skaffold.yaml`:
@@ -259,9 +286,10 @@ Discovery returns the acknowledged owner's Pod IP and app port; no headless app
 Service is needed. Exercise HTTP/WebSocket reconnection through graceful downscale
 and abrupt loss, preserving workload generation/PID/in-memory state and the public
 hostname. Verify stale-owner rejection independently of the replacement's success.
-Shared serving leases expire within fifteen seconds of issuance and do not renew
-from configuration alone. Do not claim seamless socket migration or infer external
-ingress readiness from an advertisement.
+Installed routes and application streams survive gateway outages. Verify explicit
+withdrawal and sandbox-attachment ownership changes independently of control-session
+liveness. Do not claim seamless socket migration or infer external ingress readiness
+from an advertisement.
 
 ### 2. Deploy OpenShell
 
@@ -336,10 +364,7 @@ Kubernetes compute-driver spans under their distinct service names, along with
 Agent Sandbox controller reconciliation spans linked through the Sandbox
 trace-context annotation. The same command exposes OTLP/gRPC on
 `http://127.0.0.1:4317` and, when deployed, the Kubernetes gateway on
-`http://127.0.0.1:8090`. The local `gateway`, `gateway:docker`,
-`gateway:podman`, and `gateway:vm` tasks enable trace export, OCSF log export,
-and the agent trace relay only when `OPENSHELL_DEV_OTLP_ENDPOINT` is set, for
-example `OPENSHELL_DEV_OTLP_ENDPOINT=http://127.0.0.1:4317`.
+`http://127.0.0.1:8090`.
 Spans an agent exports from inside a sandbox arrive through the supervisor's
 relay with `openshell.telemetry.source=agent` and share `openshell.sandbox.id`
 with that sandbox's supervisor spans.
@@ -355,7 +380,7 @@ KUBECONFIG=../../../kubeconfig skaffold run -p high-availability
 The `high-availability` profile expects a Secret named `openshell-ha-pg` in the `openshell`
 namespace with a `uri` key. For local manual testing, either create your own
 PostgreSQL Secret or use the e2e PostgreSQL fixture manifest in
-`e2e/kubernetes/postgres-fixture.yaml`.
+`tests/support/kube/fixtures/postgres.yaml`.
 
 For the `high-availability` profile, return to the repository root and apply the
 GatewayClass and BackendTrafficPolicy manifest after Skaffold has installed
@@ -491,64 +516,41 @@ above) instead of relying only on `OPENSHELL_GATEWAY_ENDPOINT`; some tests call
 ### Kubernetes E2E Notes
 
 Use `mise run e2e:kubernetes` for the standard Helm-backed Kubernetes suite.
-Set `OPENSHELL_E2E_KUBE_TEST=kubernetes_image_update` to scope the Rust suite to
-combined image, command, environment, and metadata updates with retained sandbox,
-SSH, and PVC identities. The next start verifies the new argv and environment. This target is
-included in both existing Agent Sandbox API-version lanes. Docker separately
-supports image-only updates on stopped, opt-in persistent `/sandbox` workspaces;
-this Kubernetes lane does not qualify that path. Docker requires locally cached
-images, a matching numeric target `USER UID:GID`, and no image-declared volumes.
-Do not treat a skipped Docker lane as live image-replacement coverage.
+The `kubernetes-image-update` test in the `drivers/kubernetes/runtime` suite
+covers combined image, command, environment, and metadata updates with retained
+sandbox, SSH, and PVC identities, and checks the new argv and environment on the
+next start. It runs on the `ubuntu-k3s` rows in `tests/suites/ci-matrix.yaml`.
+Docker separately supports image-only updates on stopped, opt-in persistent
+`/sandbox` workspaces; this Kubernetes test does not qualify that path. Docker
+requires locally cached images, a matching numeric target `USER UID:GID`, and no
+image-declared volumes. Do not treat a skipped Docker lane as live
+image-replacement coverage.
 
-The separate `docker-updates` testkit suite qualifies the full Docker path
-through an owned mTLS gateway, including SSH exec, image replacement, restart,
-credential-publication repair and deletion. Follow
-`tests/suites/features/docker-updates/README.md`; the wrapper's
-`OPENSHELL_E2E_DOCKER_IMAGE_UPDATES=1` opts in only its fresh gateway and refuses
-an existing endpoint. On Docker Desktop without host networking, select the
-documented bridge override rather than changing engine settings.
+The Docker driver's own image-update checks (container replacement, workspace volume,
+runtime descriptor and deletion) live in the `drivers/docker` suite of the desktop
+repository (`ai-openshell/desktop`).
 
-Image updates default to disabled outside test fixtures. The e2e wrapper opts
-in only for a fresh gateway fixture that it owns; set
-`OPENSHELL_E2E_KUBE_IMAGE_UPDATES=0` to prevent that opt-in. Do not propagate
-activation to an existing shared gateway or enable it during a mixed-version
-rollout. For manual testing, follow the retirement and activation checklist in
-`docs/kubernetes/high-availability.mdx` before setting
-`gatewayConfig: {"openshell.gateway": {enable_sandbox_updates: true}}`.
-The gateway process equivalents are `--enable-sandbox-updates true` and
-`OPENSHELL_ENABLE_SANDBOX_UPDATES=true`. Retire every old process and Job,
-settle outstanding driver work, prevent old binaries returning, and do not
-treat PostgreSQL connection markers or membership TTL expiry as retirement
-proof. SQLite testing supports one gateway process only. Image-update clients
-must call the separate `SandboxUpdates` service on the existing gateway
-listener, not add a method to the baseline `OpenShell` service or inspect new
+Sandbox updates do not require a gateway setting. For mixed-version deployments,
+follow the [upgrade and rollback guidance](../../../docs/kubernetes/high-availability.mdx#sandbox-update-upgrades-and-rollbacks).
+Image-update clients must call the separate `SandboxUpdates` service on the
+existing gateway listener, not add a method to the baseline `OpenShell` service or inspect new
 public `SandboxStatus` image fields. Resume a pending operation with
 `SandboxUpdates.UpdateSandbox`, the current resource version, and no selected
 fields, following the documented request-ID semantics.
 
 
-For the opt-in application listener, build/import matching branch images and run
-`mise run e2e:kubernetes:app-listener`; see `e2e/kubernetes/app-listener/README.md`
-for image, topology, delivery-mode and takeover inputs. The task owns an isolated
-Helm release/namespace, temporary TLS material, in-cluster clients, teardown and
-evidence under `results/app-listener/`. It checks policy denial, Pod-IP ingress without app Services, shared-owner takeover, gateway-outage expiry and disabled-listener
-gateway compatibility, without discovery or a proxy. CI runs four cases under
-`test:e2e` and includes them in `Core E2E result`. Its reusable kind setup installs
-pinned Calico only for this lane; other jobs retain kindnet. Local k3s already
-enforces policy. The lower-level `verify.py` can target a predeployed release.
+The opt-in application listener's E2E checks are the
+`tests/suites/drivers/kubernetes/app-listener` suite, which CI runs on the
+tmachine `k3s-app-listener` (dedicated) and `k3s-app-listener-shared` installers.
 The kube e2e wrapper creates only one port-forward, to `svc/openshell`; it no
 longer forwards the unauthenticated health listener or runs a `/readyz` e2e
 target. `/readyz` remains covered by server unit/integration tests.
 
-Use `mise run e2e:kubernetes:ha-rebalancing` for full-suite HA coverage. The
-task creates an external PostgreSQL fixture, installs Envoy Gateway, applies
-`deploy/kube/manifests/envoy-gateway-openshell.yaml`, enables the chart
-`GRPCRoute`, and runs the full Kubernetes e2e suite, including
-`kubernetes_ha_rebalancing`. That coverage validates sandbox create/watch and
-exec through the Envoy proxy while gateway replicas scale up, scale down, and
-rotate. It also keeps a long-running sandbox alive and runs upload/download
-operations while gateway pods roll, so file sync exercises the same relay retry
-path as interactive sessions.
+The destructive `kubernetes-ha` suite (installer `k3s-ha`) covers gateway
+high availability. It validates sandbox create/watch and exec while gateway
+replicas scale up, scale down, and rotate. It also keeps a long-running sandbox
+alive and runs upload/download operations while gateway pods roll, so file sync
+exercises the same relay retry path as interactive sessions.
 
 If you reuse an existing Skaffold cluster for the full kube suite, make sure the
 chart has `server.hostGatewayIP` set so sandbox pods can resolve
@@ -651,8 +653,9 @@ durable sandbox record.
 The `credential-driver-vault` Skaffold profile applies
 `ci/values-credential-driver-vault.yaml`. Its external OpenBao/Vault backend
 must expose HTTPS at the configured service DNS name and publish the issuing CA
-certificate as the `ca.crt` key in the `openbao-ca` ConfigMap. Local e2e uses
-OpenBao dev TLS and an `openbao-0` DNS alias matching its generated certificate.
+certificate as the `ca.crt` key in the `openbao-ca` ConfigMap. The e2e fixture
+(`tests/tmachine/ansible/playbooks/k3s-openbao.yaml`) generates that CA and an
+`openbao-0` DNS alias its certificate covers.
 The Helm value
 `server.credentialDrivers.vault.caConfigMapName` mounts that key into the
 gateway and renders the driver's `ca_bundle` setting. Non-loopback HTTP
@@ -734,21 +737,22 @@ for dependencies still declared in `Chart.yaml`.
 
 ## Sandbox update regression lane
 
-Run `mise run e2e:kubernetes:updates` for the testkit update suite against both
-supported Agent Sandbox APIs with the combined Helm chart and its bundled
-workspace resources. It verifies stopped-only updates, retained CR/PVC
-identity and contents, command/environment changes, and request replay.
-`OPENSHELL_E2E_UPDATE_ORIGINAL_IMAGE` and `OPENSHELL_E2E_UPDATE_TARGET_IMAGE` can
-select mirrored Alpine 3.21 and 3.22 manifests. Defaults use the public registry
-cache; keep immutable digests when overriding them.
+The `kubernetes-image-update` test verifies stopped-only updates, retained
+CR/PVC identity and contents, command/environment changes, and request replay.
+Run it the way CI does:
+
+```shell
+nix run .#openshell-test-runner -- run --matrix tests/suites/ci-matrix.yaml \
+  --suite drivers/kubernetes/runtime --environment ubuntu-k3s --installer k3s
+```
 
 ## App listener fixture
 
 The opt-in `deploy/helm/openshell/ci/values-app-listener.yaml` enables the
 supervisor listener at port 9443 without discovery or a proxy. Provision the
-operator TLS Secret and an ingress-client NetworkPolicy first. Follow
-`e2e/kubernetes/app-listener/README.md` for direct in-cluster verification,
-shared-member selection, and the HA follow-up checks. Keep the fixture disabled
+operator TLS Secret and an ingress-client NetworkPolicy first
+(`tests/tmachine/ansible/playbooks/k3s-app-listener-tls.yaml` shows the
+Secret). Keep the fixture disabled
 in default profiles. Dedicated and shared supervisors expose app ports on their
 Pod IPs without app Services. Select the member owning the sandbox; automatic
 owner selection belongs to the later discovery API.

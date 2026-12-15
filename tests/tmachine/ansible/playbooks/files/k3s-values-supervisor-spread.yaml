@@ -1,0 +1,7 @@
+# SPDX-License-Identifier: Apache-2.0
+
+# Helm values for the k3s-shared-supervisor-ha installer: six shared
+# supervisors across the three gateway replicas, enough that a pile-up on one
+# gateway exceeds the one-over-its-share the spread allows.
+supervisor:
+  replicas: 6

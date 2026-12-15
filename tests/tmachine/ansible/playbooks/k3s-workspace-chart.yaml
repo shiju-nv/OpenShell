@@ -1,0 +1,29 @@
+# SPDX-License-Identifier: Apache-2.0
+
+# A k3s installer fixture: the openshell-workspace chart, which an operator
+# installs into each namespace it provisions for a workspace. Tests install it
+# themselves, so this only gives them the packaged chart.
+---
+- name: Give tests the workspace chart
+  hosts: all
+  become: true
+  gather_facts: false
+  tasks:
+    - name: Wait for SSH
+      ansible.builtin.wait_for_connection:
+
+    # test-env.yaml creates /etc/openshell-test, so publish before copying.
+    - name: Publish the workspace chart test variable
+      ansible.builtin.include_tasks: test-env.yaml
+      vars:
+        test_env_name: workspace-chart
+        test_env_vars:
+          OPENSHELL_TEST_KUBE_WORKSPACE_CHART: /etc/openshell-test/openshell-workspace.tgz
+
+    - name: Copy the workspace chart
+      ansible.builtin.copy:
+        src: "{{ openshell_workspace_helm_chart }}"
+        dest: /etc/openshell-test/openshell-workspace.tgz
+        owner: tmachine
+        group: tmachine
+        mode: "0644"

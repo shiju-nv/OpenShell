@@ -3,21 +3,71 @@
 
 # An environment overrides gateway settings by writing the tables to change,
 # such as `[openshell.drivers.podman]`, to
-# /etc/openshell-test/gateway-overrides.toml before the installer runs (for
-# example playbooks/drivers/podman/userns.yaml). The gateway_overrides role
-# writes the file, including the `[openshell] version = 2` a drop-in config
+# /etc/openshell-test/gateway-overrides.d/<name>.toml before the installer runs
+# (for example playbooks/drivers/podman/userns.yaml). The gateway_overrides
+# role writes each file with the `[openshell] version = 2` a drop-in config
 # needs; the gateway reports a missing or wrong version and names the file.
-# Install it as a drop-in config in the `gateway.d` directory next to
-# `openshell_gateway_merge_target`; the gateway merges it over the base file
-# without that file being edited.
+# Install them as drop-in configs in the `gateway.d` directory next to
+# `openshell_gateway_merge_target`; the gateway merges them over the base file
+# in lexical order without that file being edited.
 #
-# The base file need not exist: a drop-in config alone is a complete
+# The base file need not exist: drop-in configs alone are a complete
 # configuration. `openshell_gateway_merge_user` owns the files.
 ---
-- name: Check for environment gateway overrides
+- name: Check for environment gateway overrides directory
   ansible.builtin.stat:
-    path: /etc/openshell-test/gateway-overrides.toml
-  register: openshell_gateway_overrides
+    path: /etc/openshell-test/gateway-overrides.d
+  register: openshell_gateway_overrides_dir
+
+- name: Find environment gateway override files
+  ansible.builtin.find:
+    paths: /etc/openshell-test/gateway-overrides.d
+    # The names the gateway_overrides role accepts.
+    patterns: '^[a-z0-9][a-z0-9-]*\.toml$'
+    use_regex: true
+    file_type: file
+  register: openshell_gateway_override_files
+  when:
+    - openshell_gateway_overrides_dir.stat.exists
+    - openshell_gateway_overrides_dir.stat.isdir
+
+- name: Check for existing gateway drop-in directory
+  become: true
+  become_user: "{{ openshell_gateway_merge_user | default('root') }}"
+  ansible.builtin.stat:
+    path: "{{ openshell_gateway_merge_target | dirname }}/gateway.d"
+  register: openshell_gateway_dropin_dir
+
+- name: Find previously installed environment gateway overrides
+  become: true
+  become_user: "{{ openshell_gateway_merge_user | default('root') }}"
+  ansible.builtin.find:
+    paths: "{{ openshell_gateway_merge_target | dirname }}/gateway.d"
+    # Only the names this file installs: the legacy single file and one per
+    # valid override name. Other drop-ins sharing the prefix are left alone.
+    patterns: '^90-test-overrides(-[a-z0-9][a-z0-9-]*)?\.toml$'
+    use_regex: true
+    file_type: file
+  register: openshell_gateway_installed_overrides
+  when:
+    - openshell_gateway_dropin_dir.stat.exists
+    - openshell_gateway_dropin_dir.stat.isdir
+
+- name: Remove stale environment gateway overrides
+  become: true
+  become_user: "{{ openshell_gateway_merge_user | default('root') }}"
+  ansible.builtin.file:
+    path: "{{ item.path }}"
+    state: absent
+  loop: "{{ openshell_gateway_installed_overrides.files | default([]) }}"
+  when: >-
+    (item.path | basename) not in (
+      (openshell_gateway_override_files.files | default([]))
+      | map(attribute='path')
+      | map('basename')
+      | map('regex_replace', '^', '90-test-overrides-')
+      | list
+    )
 
 - name: Create the gateway drop-in directory
   become: true
@@ -26,22 +76,14 @@
     path: "{{ openshell_gateway_merge_target | dirname }}/gateway.d"
     state: directory
     mode: "0755"
-  when: openshell_gateway_overrides.stat.exists
+  when: (openshell_gateway_override_files.files | default([])) | length > 0
 
-- name: Install environment gateway overrides as a drop-in
+- name: Install environment gateway overrides as drop-ins
   become: true
   become_user: "{{ openshell_gateway_merge_user | default('root') }}"
   ansible.builtin.copy:
-    src: /etc/openshell-test/gateway-overrides.toml
+    src: "{{ item.path }}"
     remote_src: true
-    dest: "{{ openshell_gateway_merge_target | dirname }}/gateway.d/90-test-overrides.toml"
+    dest: "{{ openshell_gateway_merge_target | dirname }}/gateway.d/90-test-overrides-{{ item.path | basename }}"
     mode: "0644"
-  when: openshell_gateway_overrides.stat.exists
-
-- name: Remove stale environment gateway overrides
-  become: true
-  become_user: "{{ openshell_gateway_merge_user | default('root') }}"
-  ansible.builtin.file:
-    path: "{{ openshell_gateway_merge_target | dirname }}/gateway.d/90-test-overrides.toml"
-    state: absent
-  when: not openshell_gateway_overrides.stat.exists
+  loop: "{{ openshell_gateway_override_files.files | default([]) }}"

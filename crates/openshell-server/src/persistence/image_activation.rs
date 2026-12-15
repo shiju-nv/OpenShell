@@ -1,14 +1,11 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Additional, fail-closed deployment checks for operator-activated image updates.
+//! Fail-closed deployment checks for sandbox updates and workspace secrets.
 //!
 //! These snapshots are not a durable fence or proof that old processes have
 //! stopped. Membership can expire, gateways need not advertise peer endpoints,
-//! and a backend can connect after the check. The explicit operator activation
-//! must attest that incompatible gateways have been drained and retired. The
-//! old-understood pending-operation interlock, not these observations, protects
-//! an accepted image mutation from a subsequent legacy Start.
+//! and incompatible gateways can return after the check.
 
 use super::{ObjectRecord, PersistenceError, PersistenceResult, Store};
 use crate::gateway_members::{MEMBER_TTL, SANDBOX_UPDATE_PROTOCOL, WORKSPACE_SECRETS_PROTOCOL};
@@ -20,12 +17,10 @@ const MEMBER_LIMIT: u32 = 1024;
 impl Store {
     /// Reject observable incompatible or unknown gateway deployment participants.
     ///
-    /// The caller separately enforces the default-off operator activation flag.
     /// `SQLite` returns success under its supported single-gateway deployment
     /// contract; this does not enforce process exclusion for a shared file.
     /// `PostgreSQL` checks fresh gateway membership records. Administrative,
-    /// monitoring, and backup sessions are not gateway participants. Operator
-    /// activation attests that unregistered legacy processes have been retired.
+    /// monitoring, and backup sessions are not gateway participants.
     /// Recovery of accepted operations does not use this admission check.
     pub async fn ensure_image_update_deployment_compatible(&self) -> PersistenceResult<()> {
         let Self::Postgres(_) = self else {
@@ -41,9 +36,9 @@ impl Store {
     }
 
     /// Reject workspace-secret writes while an observable live gateway lacks
-    /// workspace-secret support. Same contract as image-update admission: the
-    /// caller enforces the default-off activation flag, `SQLite` relies on its
-    /// single-gateway contract, and the snapshot is not a fence.
+    /// workspace-secret support. The caller separately enforces the default-off
+    /// workspace secrets activation flag. `SQLite` relies on its single-gateway
+    /// contract, and the snapshot is not a fence.
     pub async fn ensure_workspace_secrets_deployment_compatible(&self) -> PersistenceResult<()> {
         let Self::Postgres(_) = self else {
             return Ok(());
@@ -154,9 +149,9 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "requires OPENSHELL_TEST_POSTGRES_URL; run mise run test:rust:postgres"]
-    async fn postgres_activation_ignores_administrative_sessions_and_preserves_application_name() {
+    async fn postgres_update_compatibility_ignores_admin_sessions_and_preserves_application_name() {
         use super::super::test_postgres::TestSchema;
-        let schema = TestSchema::create("sandbox_update_activation").await;
+        let schema = TestSchema::create("sandbox_update_compatibility").await;
         let mut url = url::Url::parse(schema.url()).unwrap();
         url.query_pairs_mut()
             .append_pair("application_name", "operator-custom-name");

@@ -951,7 +951,7 @@ async fn watch_update_retry_defers_when_lifecycle_gate_is_held() {
 #[tokio::test]
 async fn stopped_snapshot_cleanup_failure_surfaces_without_retry() {
     let driver = ControlledDriver::new();
-    let runtime = test_runtime(driver).await;
+    let runtime = test_runtime(driver.clone()).await;
     let sandbox = sandbox_record(
         "sb-cleanup-failure",
         "sandbox-cleanup-failure",
@@ -972,16 +972,9 @@ async fn stopped_snapshot_cleanup_failure_surfaces_without_retry() {
         )
         .await;
 
-    let mut stopped = ready_driver_sandbox(sandbox.object_id(), sandbox.object_name());
-    stopped.status = Some(DriverSandboxStatus {
-        conditions: vec![DriverCondition {
-            r#type: "Suspended".to_string(),
-            status: "True".to_string(),
-            reason: "PodTerminated".to_string(),
-            ..Default::default()
-        }],
-        ..Default::default()
-    });
+    let stopped = suspended_driver_sandbox(sandbox.object_id(), sandbox.object_name());
+    // The live driver confirms the suspension, so the snapshot is applied.
+    driver.set_get_outcome(ControlledGetOutcome::Sandbox(Box::new(stopped.clone())));
 
     let error = runtime
         .apply_watch_event(sandbox_watch_event(stopped))

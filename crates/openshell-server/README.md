@@ -25,42 +25,30 @@ The gateway-facing token keeps its ordinary logical identity claims, with a new
 lineage that revokes the proposed launch's token. A fresh start clears the prepared
 identity and resumes the ordinary session derivation.
 
+## Gateway session transfers
+
+`supervisor_spread` uses durable member placement and capacity charges to pace
+idle shared-host transfers after gateway membership stabilizes. Hosts keep their
+physical supervisor and sandbox ownership terms. Dedicated sessions instead
+follow the gateway ring. Both paths use the session registry's idle handoff
+barrier, which fences relay/configuration admission before queuing redirects.
+Session cleanup retains the old owner record while the replacement publishes.
+
+`supervisor_drain` tracks relay setup and both transport halves with one shared
+lease, including relays opened through another gateway. Moving a control session
+does not cancel those transports. Gateway shutdown closes ownership admission,
+leaves placement, hands off control sessions, then waits for relay leases within
+the configured deadline before ending the runtime.
+
 ## Frozen sandbox policy
 
-`FrozenSandboxPolicies.CreateSandbox` chooses frozen mode atomically with
-creation, using a gateway-private `StoredFrozenSandboxPolicy` record keyed by
-sandbox ID. First unary configuration acceptance captures the policy and
-non-secret provider authorization in the same transaction as the sandbox CAS.
-Session admission cannot activate a pending freeze. Existing public sandbox
-messages and the `PolicySource` enum retain their source shape.
+`FrozenSandboxPolicies.CreateSandbox` chooses frozen mode atomically with creation, using a gateway-private `StoredFrozenSandboxPolicy` record keyed by sandbox ID. First unary configuration acceptance captures the policy and non-secret provider authorization in the same transaction as the sandbox CAS. Session admission cannot activate a pending freeze. Existing public sandbox messages and the `PolicySource` enum retain their source shape.
 
-Configuration, credential and token delivery share the captured policy and
-profile catalog. Reads spanning first capture reload that authority before
-returning. Credential values remain fresh; changed provider identity,
-configuration or refresh authorization withholds credentials. Policy writes
-are fenced again inside their storage transaction; sandbox deletion removes
-the private record atomically.
+Configuration, credential and token delivery share the captured policy and profile catalog. Reads spanning first capture reload that authority before returning. Credential values remain fresh; changed provider identity, configuration or refresh authorization withholds credentials. Policy writes are fenced again inside their storage transaction; sandbox deletion removes the private record atomically.
 
-The additive runtime configuration response carries requested and captured
-state together. A captured YAML policy cannot gain implicit filesystem paths on
-restart. An incompatible runtime rejects launch with recreation guidance;
-initial frozen global policies must already contain required proxy paths.
-A Cedar policy derives its filesystem grants from policy text, so the runtime
-adds its proxy baseline paths at each start, outside the snapshot.
-All gateways sharing the store must support freezing before use. Older binary
-versions do not enforce the private feature, so mixed-version fleets and
-subsequent downgrade are unsupported while frozen sandboxes exist.
+The additive runtime configuration response carries requested and captured state together. A captured YAML policy cannot gain implicit filesystem paths on restart. An incompatible runtime rejects launch with recreation guidance; initial frozen global policies must already contain required proxy paths. A Cedar policy derives its filesystem grants from policy text, so the runtime adds its proxy baseline paths at each start, outside the snapshot. All gateways sharing the store must support freezing before use. Older binary versions do not enforce the private feature, so mixed-version fleets and subsequent downgrade are unsupported while frozen sandboxes exist.
 
-`GetPolicy` also reports the captured providers whose credentials are withheld
-now and what changed, using the comparison that delivery uses. Their token
-grants fail as a configuration error, never as authorization required:
-authorizing again cannot restore a frozen grant. `ListSandboxes` wraps the
-ordinary list and adds the freeze state of each listed sandbox. A rejected
-configuration of a frozen sandbox gets a frozen-specific public diagnostic on
-the configuration read and the configuration report, because a captured policy
-and its providers cannot be repaired in place. The gateway logs each capture
-at info with the sandbox name. Delivery evaluates withheld providers on every
-poll, so it logs them at debug only.
+`GetPolicy` also reports the captured providers whose credentials are withheld now and what changed, using the comparison that delivery uses. Their token grants fail as a configuration error, never as authorization required: authorizing again cannot restore a frozen grant. `ListSandboxes` wraps the ordinary list and adds the freeze state of each listed sandbox. A rejected configuration of a frozen sandbox gets a frozen-specific public diagnostic on the configuration read and the configuration report, because a captured policy and its providers cannot be repaired in place. The gateway logs each capture at info with the sandbox name. Delivery evaluates withheld providers on every poll, so it logs them at debug only.
 
 ## Shared supervisor pool
 
@@ -230,6 +218,12 @@ replica, independent of which replica runs the compute driver's watch:
   owners, and only records of terms older than the listed owner, or of
   instances without one, are removed.
 
+  Cached launch material remains available across host-stream reconnects while
+  its generation is desired. A reconnect can acknowledge all cached assignments
+  immediately, without waiting for material-loading batches. Retaining material
+  grants no authority: snapshots and observations still require the current
+  owning process and term. Withdrawals and generation changes remove it.
+
 Owner records of withdrawn instances are removed once their generation ended,
 or two minutes after the withdrawal, after their owner was told to stop them.
 Pool members still authenticate with the one shared supervisor token, so a
@@ -249,9 +243,9 @@ require `openshell.compute.update-sandbox-configuration` for image, command, or
 environment changes. Metadata-only replacements use one database CAS and update
 the label index without invoking a driver.
 
-New updates require operator activation and compatible gateway membership.
-Accepted updates recover from private durable intent at startup and in periodic
-reconciliation, including when activation is subsequently disabled. Recovery
+New workload updates require compatible gateway membership on PostgreSQL;
+metadata-only updates skip that check. Accepted updates recover from private
+durable intent at startup and in periodic reconciliation. Recovery
 pages through a partial database index of pending private update records instead
 of scanning sandboxes or completed receipts. Acceptance and completion maintain
 the indexed status in the same transaction as the intent and lifecycle interlock.
@@ -277,7 +271,7 @@ later annotation merges accepted through `UpdateConfig`.
 
 A provisioning timeout can be repaired by Stop after its original driver work
 settles and cleanup completes. Stop exposes Stopped without discarding the timeout
-diagnosis or storage. This lifecycle behavior also applies when updates are disabled.
+diagnosis or storage.
 
 ## Static credential delivery
 
@@ -410,8 +404,8 @@ revision, the matched configured key and grant, and the subject token, which is
 resolved before every lookup so its revocation or rotation also applies to
 cached tokens. Concurrent misses for one cache key wait for a single
 acquisition, then use its cached token. A token is served until the usual skew
-before the earliest of its `expires_in`, its JWT `exp`, and the session, SVID,
-and subject expiries, and no longer than the default cache lifetime; a
+before the earliest of its `expires_in`, its JWT `exp`, and the session,
+identity assertion, and subject expiries, and no longer than the default cache lifetime; a
 configured cache TTL can only shorten that. The response reports the remaining
 lifetime. The session is authorized again around each SPIRE and
 token-service call. A cache hit and a fresh token then pass the same final
@@ -420,9 +414,10 @@ authorized. A fresh token is cached only after that check. Startup validates
 the Broker API settings, and gateway state construction builds the
 [`openshell-spire`](../openshell-spire/README.md) adapter once and returns a
 configuration error when they are invalid. The broker depends only on
-[`openshell-spiffe`](../openshell-spiffe/README.md)'s `SandboxIdentityProvider`
-with `TokenGrantFailure` as its error, which returns a JWT-SVID
-verified for the requested gateway, sandbox, and audience; each cache miss
+[`openshell-core`](../openshell-core/README.md)'s `SandboxIdentityProvider`,
+which returns an identity assertion
+verified for the requested gateway, sandbox, and audience. With the SPIRE
+adapter the assertion is a JWT-SVID; each cache miss
 fetches a new SVID and the agent's current JWT bundle. SPIRE attests the referenced Sandbox resource UID and enforces the gateway's
 `impersonate-via-spire` authorization for that object.
 
@@ -441,33 +436,113 @@ acquisition, allowing rotation without restarting the gateway.
 
 ## Application route installation records
 
-Supervisor installation reports arrive only through the authenticated sandbox
-session. The gateway issues bounded, single-use lease challenges and validates
-reports under the sandbox mutation guard. Accepted records contain current
-service declarations, configuration/runtime identity, session fencing, a
-trusted driver-resolved app endpoint, and gateway lease expiry. The private
-`ComputeDriverAppEndpoints.ResolveSupervisorAppEndpoint` extension RPC resolves this endpoint separately
-from `GetSandbox`: endpoint lookup failures do not affect ordinary sandbox
-observation. Unsupported drivers return `UNIMPLEMENTED`; an absent endpoint
-withholds application publication. The gateway resolves the endpoint once before
-issuing each challenge and binds that result to the session and lease sequence.
-Acceptance rechecks durable ownership, shared member/readiness authority, runtime,
-and configuration without another driver lookup. The next challenge resolves
-afresh; the saved result never extends the original lease expiry.
-In-process factories opt in with
-`ComputeDriverBuildContext::register_app_endpoints`; baseline factories need no
-changes. Standalone drivers register the extension on their existing endpoint.
-The generic
-store key is prefixed `service-installation:`; records are ephemeral and do not
-change durable sandbox protobufs. Reads revalidate owner, configuration,
-generation, and expiry. Cleanup scans bounded pages and uses conditional deletes
-so concurrent renewals are preserved. Cursor progress survives partial sweep
-timeouts; bounded record attempts prevent a malformed or stalled record from
-starving later cleanup. Failed attempts are revisited on the next scan.
-Discovery consumers must not treat these
-records as application health or external ingress readiness.
+Supervisors send complete installed-route snapshots on their authenticated sandbox
+session when the attachment/configuration changes and after reconnecting. They
+retry an unacknowledged report; acknowledged installations need no periodic
+renewal. The gateway checks declarations, configuration-instance and runtime
+identity, current session ownership, and the registered app endpoint
+under the sandbox mutation guard before acknowledging durable acceptance.
+
+The gateway registers supervisor application endpoints through the authenticated
+host assignment stream in the shared topology. It derives the endpoint from the IP
+in the host's advertised runtime address and its configured application-listener
+port. Runtime and
+application listeners must share a reachable IP. The host confirms its bound app
+port in its hello. The gateway persists that confirmation with the member's process
+identity and listener endpoint. Reconnects of the same process reuse confirmation
+for the same configured port, without matching control-connection timestamps.
+Changing the process or port requires a new confirmation; assignment delivery
+continues while confirmation is unavailable. Acknowledged
+installations survive control-stream interruptions. Loopback and link-local backend
+IPs, including IPv4-mapped IPv6 forms, are rejected. Supervisor credentials authorize
+this address claim; no compute-driver RPC or Kubernetes Pod/Service lookup is
+involved. Keep supervisor credentials outside workloads and restrict connectivity
+to the intended supervisor network.
+
+The gateway persists the address with the member's process identity and reuses it
+on reconnects from that process. A process cannot change its runtime address.
+Replacement processes register again. Expired membership records retain their
+registration while assignments still charge that member; unused records remain
+eligible for normal pool cleanup.
+
+The gateway resolves the assignment from the authenticated sandbox's immutable
+ID and runtime generation. A durable `supervisor_application_assignment` lookup
+is published and withdrawn atomically with the assignment, including warm
+activation. Installation reports contain installed configuration without an
+assignment handle. The gateway joins the derived assignment, its ownership term,
+the host's acknowledged attachment, and the registered listener. Workload compute
+drivers do not participate in supervisor application endpoint registration.
+
+```mermaid
+flowchart TB
+    subgraph Control[Control plane]
+        Host[Shared supervisor host]
+        Gateway[Gateway]
+        Store[(Gateway DB: registrations, generation-scoped assignments and installations)]
+        Consumer[Discovery consumer]
+        Host -->|Authenticated host attach, runtime IP and installation reports| Gateway
+        Gateway -->|Desired assignments and service configuration| Host
+        Gateway <-->|Resolve sandbox ID and generation and validate attachment evidence| Store
+        Gateway -->|ServiceDiscovery snapshots and watch| Consumer
+    end
+    subgraph Data[Data plane]
+        Client[Application client]
+        Proxy[Ingress proxy]
+        Listener[Supervisor app listener]
+        Service[Sandbox service]
+        Client -->|Application HTTPS| Proxy
+        Proxy -->|TLS with service hostname as SNI| Listener
+        Listener -->|Sandbox Protocol loopback connector| Service
+    end
+    Consumer -.->|Configure hostname to registered listener mapping| Proxy
+    Host -.->|Same supervisor process| Listener
+```
+
+Discovery can rebuild its materialized view from persisted installation and
+assignment evidence. Direct Kubernetes resource deletion continues through the
+driver's normal lifecycle reconciliation; it does not independently revoke a
+supervisor's routes. A full supervisor snapshot resync after lost installation
+evidence is not implemented by endpoint registration.
+
+Records use the generic `service-installation:` key without changing sandbox
+protobufs. Their lifetime follows the sandbox attachment and ownership generation,
+not a serving deadline. A lost control session or stale heartbeat does not revoke
+an acknowledged attachment. Explicit stop/deletion, an ownership transition or a
+replacement runtime does. Shared publication requires a matching desired
+assignment, ownership epoch, and acknowledged ready report. New admission still
+requires live member authority. Conditional, bounded cleanup removes obsolete
+records without deleting a newer installation.
+
+Owner publication updates the supervisor process identity on the sandbox only
+when it changes. The update commits atomically with ownership. A reconnect
+checks the sandbox version in that same transaction and leaves it unchanged.
+The persisted identity fences the previous process's installation after the
+session ends, even if replacement setup fails.
+
+Cleanup retains installation evidence during reversible stop, suspend, and delete
+transitions. Those routes remain unpublished until rollback restores the attachment;
+a completed transition makes the evidence eligible for collection. A fence write
+counter lets recovery skip over versions written solely to record supervisor
+identity changes while preserving the latest identity.
+Committed lifecycle transitions and rollbacks invalidate discovery for the affected
+workspace locally and through authenticated peer notifications, even when the
+request disconnects while its lifecycle worker completes.
+
+These records establish neither application health nor external ingress readiness.
+
+PostgreSQL indexes sandbox-label selectors by object type, workspace, sandbox
+name and pagination order. The explicit sandbox-key predicate lets prepared
+configuration queries select matching endpoints without scanning all service
+declarations in the workspace.
 
 ## Workspace service discovery
+
+Application ingress, discovery, and supervisor installation reports are
+Experimental. The installation-report protocol replaces serving leases and the
+persisted installation format. Upgrade gateways, supervisors, and discovery
+consumers together; mixed lease/report versions and rollback to lease-based
+installations are unsupported. JWT/session authentication is unchanged. See the
+[RFC 0017 revision history](../../rfc/0017-sandbox-service-exposure/README.md#revision-history).
 
 Both discovery RPCs require `supervisor_app_listener.enabled = true`. When the
 listener is disabled, they return `FAILED_PRECONDITION` without collecting routes
@@ -479,37 +554,57 @@ user access. Omitted selectors and sandbox principals are rejected. Dedicated
 reader grants and cross-workspace scopes are described below.
 
 Each successful response replaces the complete view. Consumers preserve the
-returned hostname as TLS SNI and HTTP authority when dialing the supervisor
-endpoint, remove absent routes, and expire cached entries at `expires_at` even
-when discovery is unavailable. An error is not an empty replacement. The opaque
-snapshot revision includes lease renewals; `installation_version` remains stable
-across those renewals and changes when installation identity changes. These
-records establish neither application health nor ingress readiness.
+returned hostname as TLS SNI and HTTP authority, and remove absent routes.
+`expires_at` is a consumer refresh hint, not serving permission. Consumers choose
+how long to retain a cached view during discovery errors; an error is not an
+empty replacement. Snapshot revisions include freshness hints. Installation
+versions change on attachment/backend/declaration replacement and remain stable
+across control-session reconnects and unrelated configuration edits.
 
-Collection shares the provider catalog, global settings and bounded service
-declarations within one scan, and checks their versions before publication.
-Large or unsuitable declaration batches retain the per-sandbox lookup. Sandbox
-policy, provider records, settings and live ownership remain individually checked.
-Before publication, discovery reads the latest accepted receipts: unchanged
-serving identities can use renewed deadlines after configuration revalidation;
-replacement or withdrawn installations are omitted. Lease renewals do not
-invalidate the whole view, and reads never manufacture or extend a lease.
-This is not a cross-resource transaction. Reads are bounded
-to 1,000 records, 4,096 routes, 4 MiB, and ten seconds. A per-workspace cache shares
-one collection for a one-second refresh interval, retains at most 16 workspaces,
-and never returns expired routes. At most four collections and 16 unary snapshot
-requests run concurrently per gateway. Collections wait for a free slot within
-the ten-second timeout. Unary admission permits four requests per
-principal and eight per workspace. Overflow returns `RESOURCE_EXHAUSTED`; storage
-failure, configuration changes during collection or timeout return `UNAVAILABLE`;
-malformed records return `INTERNAL`.
+A per-workspace materialized index compares batched durable version headers and
+fetches changed declaration/attachment records across replicas. Publication joins
+the installed allowlist with current declarations and authoritative attachment
+identity. Editing or deleting one service does not withdraw unrelated services.
+Each workspace caches only the global owners, assignments, and reports referenced
+by its installations; empty workspaces do not hydrate fleet-wide authority state.
+This path does not rebuild policy, provider or settings configuration. Authority
+records omit duplicate workload configuration. Storage/synchronization errors
+remain errors rather than empty replacements.
+
+The index retains at most 16 workspaces and allows four concurrent refreshes.
+Committed declarations, installation reports, and session changes invalidate
+the affected workspace's local index and send coalesced, authenticated workspace
+notifications to peer gateways, independently of configuration-push mode.
+Policy/provider-only configuration pushes do not invalidate discovery indexes.
+Notifications never refanout. A
+30-second durable synchronization recovers missed notifications and changes made
+outside these publication paths; failures remain errors until synchronization
+recovers. Transient errors retain synchronized inputs for an incremental retry;
+capacity overflow clears them to release memory. Errors never publish a partial
+view. Routine owner heartbeats do not trigger scans. Refresh hints are renewed
+from the indexed routes in memory. Watch authorization continues to be checked
+separately every second.
+Unused workers stop after five seconds and restart on demand. Initial hydration
+survives an individual caller's timeout. Requests wait at most ten seconds for a
+frame reflecting known invalidations, returning `UNAVAILABLE` until ready.
+`gateway.auth.discovery.max_workspace_cache_bytes` defaults to 64 MiB. This
+accounts for payloads, labels, version/name indexes, and map overhead across both
+workspace records and referenced global authority, including declarations without
+installations. Inventory and payload reads enforce the budget while streaming;
+overflow fails with `RESOURCE_EXHAUSTED` without publishing a partial snapshot.
+The 16-workspace bound limits retained object indexes to 1 GiB at this default;
+refreshes use additional bounded temporary storage. The separate 4-MiB limits for
+installation payloads and combined snapshots remain in place, without a fixed
+installation or route count ceiling.
+At most 16 unary requests run concurrently, with four per principal and eight
+per explicitly selected workspace. Overflow returns `RESOURCE_EXHAUSTED`;
+storage failure, concurrent configuration invalidation, or index readiness
+failure returns `UNAVAILABLE`; malformed installation records return `INTERNAL`.
 Watches recheck bearer authentication and workspace authorization each second,
 use a one-message buffer, and end after one minute or a five-second blocked send.
-Each gateway allows 32 watches, at most four per principal. The eight-snapshot /
+Each gateway defaults to 128 watches, at most 64 per principal. The eight-snapshot /
 16-watch per-workspace limits apply only to explicit single-workspace requests;
 finite and all-workspace consumers use caller/global limits independently.
-Cache reuse adds at most one refresh interval to collection freshness; consumers
-must independently honor the advertised lease expiry.
 Reconnect and relist on stream termination; revisions are opaque
 equality tokens, not resumable cursors or an ordering across gateway replicas.
 
@@ -590,11 +685,11 @@ admission budgets remain independent.
 All-workspaces collection includes future active workspaces and omits terminating
 ones, without a fixed workspace-count ceiling. Active workspace metadata is
 bounded to 4 MiB within the collection deadline. Selected-workspace collection
-does not scan unrelated workspaces. Combined snapshots retain the 4,096-route/4-MiB output bound
+does not scan unrelated workspaces. Combined snapshots retain the 4-MiB output bound
 and ten-second deadline covering setup, collection, and final reauthorization.
 Caller/global capacity is reserved before workspace lookups. Watches retain
 caller capacity, with tenant-local permits only for single-workspace requests.
-Each refresh has the same ten-second deadline. Each workspace scan retains its existing
-1,000-record/4-MiB input bounds. Overflow and storage failures are errors, never
+Each refresh has the same ten-second deadline. Each workspace scan retains its
+4-MiB installation payload bound. Overflow and storage failures are errors, never
 partial successful views. A workspace-set change during collection requires a
 retry; this is not a cross-resource transactional snapshot.

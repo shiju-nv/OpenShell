@@ -20,10 +20,16 @@ pub fn run(args: crate::Args) -> Result<()> {
 #[cfg(unix)]
 fn run_platform(args: crate::Args) -> Result<()> {
     use miette::{IntoDiagnostic as _, WrapErr as _};
+    use openshell_otel::{CollectorTransport, OtlpTls, parse_otlp_headers};
+    use openshell_supervisor::metrics::OtlpMetricsConfig;
     use std::sync::Arc;
     use std::sync::atomic::AtomicBool;
     use tracing_subscriber::{Layer as _, layer::SubscriberExt as _, util::SubscriberInitExt as _};
 
+    let runtime_listen = args
+        .runtime_listen
+        .ok_or_else(|| miette::miette!("--runtime-listen is required for --mode=shared"))?;
+    let metrics_bind_address = args.shared_metrics_bind_address(runtime_listen);
     let address = args
         .address
         .ok_or_else(|| miette::miette!("--address is required for --mode=shared"))?;
@@ -33,9 +39,8 @@ fn run_platform(args: crate::Args) -> Result<()> {
     let token_file = args
         .token_file
         .ok_or_else(|| miette::miette!("--token-file is required for --mode=shared"))?;
-    let runtime_listen = args
-        .runtime_listen
-        .ok_or_else(|| miette::miette!("--runtime-listen is required for --mode=shared"))?;
+    let identity_token_file = args.identity_token_file;
+    let node_supervisor = args.node_supervisor;
     // `--session-root` keeps its established flag name.
     let instance_root = args
         .session_root
@@ -68,17 +73,46 @@ from sandbox runtimes)",
     // The supervisor token travels only over TLS; the host verifies the
     // gateway the way every sandbox instance does, with `OPENSHELL_TLS_CA`
     // and `OPENSHELL_GATEWAY_TLS_SERVER_NAME`.
-    if !gateway_endpoint.starts_with("https://") {
-        return Err(miette::miette!(
-            "--gateway-endpoint must be https for --mode=shared"
-        ));
-    }
+    let gateway_authority = gateway_authority(&gateway_endpoint)?;
     if std::env::var_os(openshell_core::sandbox_env::TLS_CA).is_none() {
         return Err(miette::miette!(
             "{} is required for --mode=shared",
             openshell_core::sandbox_env::TLS_CA
         ));
     }
+    let instance_id = metrics_instance_id(
+        args.otlp_metrics_instance_id,
+        &gateway_authority,
+        &pool.member_id,
+    );
+    let otlp = args
+        .otlp_metrics_endpoint
+        .as_deref()
+        .map(|endpoint| -> Result<_> {
+            let tls = OtlpTls::from_files(
+                args.otlp_metrics_ca_file.as_deref(),
+                args.otlp_metrics_cert_file.as_deref(),
+                args.otlp_metrics_key_file.as_deref(),
+            )
+            .into_diagnostic()
+            .wrap_err("configure supervisor OTLP metrics TLS")?;
+            Ok(OtlpMetricsConfig {
+                endpoint,
+                transport: CollectorTransport {
+                    protocol: args.otlp_metrics_protocol.into(),
+                    headers: args
+                        .otlp_metrics_headers
+                        .as_ref()
+                        .map_or_else(http::HeaderMap::new, |headers| {
+                            parse_otlp_headers(headers.expose_secret())
+                        }),
+                    tls: tls.into(),
+                },
+                gateway_name: args.gateway_name.as_deref(),
+                instance_id: &instance_id,
+            })
+        })
+        .transpose()?;
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -124,7 +158,11 @@ from sandbox runtimes)",
             endpoint: gateway_endpoint.clone(),
             token_file,
             limits,
+            identity_token_file,
         };
+        let metrics =
+            openshell_supervisor::metrics::Exporters::start(metrics_bind_address, otlp.as_ref())
+                .await?;
         let host = openshell_supervisor::shared_host::SharedHost::start(
             openshell_supervisor::shared_host::SharedHostConfig {
                 gateway_endpoint,
@@ -166,15 +204,51 @@ from sandbox runtimes)",
             _ = interrupt.recv() => {}
         }
         // A pool member hands its instances to other members while it still
-        // hears from the gateway.
-        host.leave(POOL_LEAVE_TIMEOUT).await;
+        // hears from the gateway. A node supervisor's instances are pinned to
+        // its node, so leaving would only wait for moves that never happen.
+        if !node_supervisor {
+            host.leave(POOL_LEAVE_TIMEOUT).await;
+        }
         stop.send_replace(true);
         let _ = probes.await;
         let _ = attachment.await;
         // The member relinquishes what it still hosts to the members the
         // gateway grants it to; the workloads keep running.
         host.shut_down().await;
+        metrics.shutdown().await;
         Ok(())
+    })
+}
+
+#[cfg(unix)]
+fn gateway_authority(endpoint: &str) -> Result<http::uri::Authority> {
+    use miette::{IntoDiagnostic as _, WrapErr as _};
+
+    let uri = endpoint
+        .parse::<http::Uri>()
+        .into_diagnostic()
+        .wrap_err("invalid --gateway-endpoint")?;
+    if uri.scheme() != Some(&http::uri::Scheme::HTTPS) {
+        return Err(miette::miette!(
+            "--gateway-endpoint must be https for --mode=shared"
+        ));
+    }
+    uri.into_parts()
+        .authority
+        .filter(|authority| !authority.host().is_empty())
+        .ok_or_else(|| miette::miette!("--gateway-endpoint must include a host"))
+}
+
+#[cfg(unix)]
+fn metrics_instance_id(
+    configured_id: Option<String>,
+    gateway: &http::uri::Authority,
+    member_id: &str,
+) -> String {
+    configured_id.unwrap_or_else(|| {
+        let host = gateway.host();
+        let port = gateway.port_u16().unwrap_or(443);
+        format!("{host}:{port}/{member_id}")
     })
 }
 
@@ -198,4 +272,71 @@ async fn serve_health(listener: tokio::net::TcpListener, shutdown: impl Future<O
 #[cfg(not(unix))]
 fn run_platform(_args: crate::Args) -> Result<()> {
     Err(miette::miette!("--mode=shared requires Unix"))
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::{gateway_authority, metrics_instance_id};
+    use clap::Parser as _;
+
+    #[test]
+    fn shared_supervisor_fails_startup_when_otlp_metrics_ca_file_is_missing() {
+        let directory = tempfile::tempdir().unwrap();
+        let missing_ca = directory.path().join("missing.pem");
+        crate::test_environment::Environment::new()
+            .set(openshell_core::sandbox_env::TLS_CA, "gateway-ca")
+            .remove("OPENSHELL_OTLP_METRICS_CERT_FILE")
+            .remove("OPENSHELL_OTLP_METRICS_KEY_FILE")
+            .run(|| {
+                let args = crate::Args::try_parse_from([
+                    "openshell-supervisor",
+                    "--mode=shared",
+                    "--runtime-listen=127.0.0.1:5500",
+                    "--address=127.0.0.1:8080",
+                    "--gateway-endpoint=https://gateway.example",
+                    "--token-file=supervisor-token",
+                    "--session-root=supervisor-sessions",
+                    "--pool-member-id=member-1",
+                    "--pool-advertise-ip=127.0.0.1",
+                    "--otlp-metrics-endpoint=https://collector.example",
+                    "--otlp-metrics-ca-file",
+                    missing_ca.to_str().unwrap(),
+                ])
+                .unwrap();
+                let error = super::run(args).unwrap_err();
+                let diagnostic = format!("{error:#}");
+                assert!(diagnostic.contains("configure supervisor OTLP metrics TLS"));
+                assert!(diagnostic.contains(missing_ca.to_str().unwrap()));
+            });
+    }
+
+    #[test]
+    fn metrics_identity_is_stable_and_scoped_to_the_gateway() {
+        let gateway = |value| gateway_authority(value).unwrap();
+        let id = metrics_instance_id(None, &gateway("https://gateway.example"), "member-1");
+        assert_eq!(id, "gateway.example:443/member-1");
+        assert_eq!(
+            id,
+            metrics_instance_id(None, &gateway("https://gateway.example:443"), "member-1")
+        );
+        assert_ne!(
+            id,
+            metrics_instance_id(None, &gateway("https://other-gateway.example"), "member-1")
+        );
+        assert_ne!(
+            id,
+            metrics_instance_id(None, &gateway("https://gateway.example"), "member-2")
+        );
+        assert_eq!(
+            metrics_instance_id(
+                Some("pod-uid".to_string()),
+                &gateway("https://gateway.example"),
+                "member-1",
+            ),
+            "pod-uid"
+        );
+        assert!(gateway_authority("https://bad host").is_err());
+        assert!(gateway_authority("https://").is_err());
+        assert!(gateway_authority("http://gateway.example").is_err());
+    }
 }

@@ -8,8 +8,10 @@ pub mod frozen_policy;
 mod image_activation;
 mod legacy_time_wire;
 pub mod lock_order;
+pub mod metrics;
 mod mutation_admission;
 pub mod mutation_lock;
+pub mod object_view;
 mod postgres;
 #[cfg(test)]
 mod refresh_lock_tests;
@@ -83,6 +85,8 @@ pub enum PersistenceError {
     /// was never sent.
     #[error("database unavailable: {0}")]
     Unavailable(String),
+    #[error("object view cache budget exceeded")]
+    ViewCapacity,
 }
 
 impl PersistenceError {
@@ -206,9 +210,15 @@ pub struct MessagePage<T> {
 
 const FULL_SCAN_PAGE_SIZE: u32 = 1000;
 
-/// One conditional write of a [`Store::write_atomically`] group.
+/// One operation of a [`Store::write_atomically`] group.
 #[derive(Debug, Clone)]
 pub enum AtomicWrite {
+    /// Require the object at `expected_version` without changing it.
+    CheckVersion {
+        object_type: String,
+        id: String,
+        expected_version: u64,
+    },
     /// Insert a new object at resource version 1; the group fails when it
     /// exists (or its name is taken).
     Create {
@@ -236,7 +246,10 @@ pub enum AtomicWrite {
 impl AtomicWrite {
     fn key(&self) -> (&str, &str) {
         match self {
-            Self::Create {
+            Self::CheckVersion {
+                object_type, id, ..
+            }
+            | Self::Create {
                 object_type, id, ..
             }
             | Self::Update {
@@ -348,7 +361,7 @@ pub fn generate_name() -> String {
 /// Extracted to avoid repeating the identical decode-and-hydrate block across
 /// `get_message`, `get_message_by_name`, `list_messages`, and
 /// `list_messages_with_selector`.
-fn decode_record<T: Message + Default + SetResourceVersion + ObjectType>(
+pub fn decode_record<T: Message + Default + SetResourceVersion + ObjectType>(
     record: ObjectRecord,
 ) -> PersistenceResult<T> {
     let payload = legacy_time_wire::migrate(T::object_type(), &record.payload)?;
@@ -375,8 +388,10 @@ macro_rules! store_dispatch {
 /// [`store_dispatch`] for methods carrying a span, marking that span failed
 /// unless the error is one the caller is expected to act on.
 macro_rules! store_dispatch_traced {
-    ($self:ident . $method:ident ( $($arg:expr),* )) => {{
-        let result = store_dispatch!($self.$method($($arg),*));
+    ($self:ident . $method:ident ( $($arg:expr),* ), $object_type:expr) => {{
+        let result = metrics::observe($self.backend_name(), stringify!($method), $object_type, async {
+            store_dispatch!($self.$method($($arg),*))
+        }).await;
         if let Err(err) = &result
             && !err.is_expected()
         {
@@ -387,6 +402,14 @@ macro_rules! store_dispatch_traced {
 }
 
 impl Store {
+    /// Stable identifier supplied to backend-independent instrumentation.
+    pub fn backend_name(&self) -> &'static str {
+        match self {
+            Self::Postgres(_) => "postgres",
+            Self::Sqlite(_) => "sqlite",
+        }
+    }
+
     /// Returns `true` for single-replica backends (`SQLite`) where no lease
     /// coordination is needed, `false` for multi-replica backends (`Postgres`).
     pub fn is_single_replica(&self) -> bool {
@@ -656,15 +679,10 @@ impl Store {
         labels: Option<&str>,
         condition: WriteCondition,
     ) -> PersistenceResult<WriteResult> {
-        store_dispatch_traced!(self.put_if(
-            object_type,
-            id,
-            name,
-            workspace,
-            payload,
-            labels,
-            condition
-        ))
+        store_dispatch_traced!(
+            self.put_if(object_type, id, name, workspace, payload, labels, condition),
+            object_type
+        )
     }
 
     /// Create an object that is safe to lose in a crash.
@@ -690,14 +708,10 @@ impl Store {
         payload: &[u8],
         labels: Option<&str>,
     ) -> PersistenceResult<WriteResult> {
-        store_dispatch_traced!(self.create_relaxed(
-            object_type,
-            id,
-            name,
-            workspace,
-            payload,
-            labels
-        ))
+        store_dispatch_traced!(
+            self.create_relaxed(object_type, id, name, workspace, payload, labels),
+            object_type
+        )
     }
 
     /// Delete an object by id with compare-and-swap support.
@@ -723,15 +737,18 @@ impl Store {
         id: &str,
         expected_resource_version: u64,
     ) -> PersistenceResult<bool> {
-        store_dispatch_traced!(self.delete_if(object_type, id, expected_resource_version))
+        store_dispatch_traced!(
+            self.delete_if(object_type, id, expected_resource_version),
+            object_type
+        )
     }
 
     /// Apply conditional writes to several objects all together or not at
     /// all, in one transaction on one connection. A create whose object or
-    /// name exists fails the group with `UniqueViolation`; an update or delete
-    /// whose object is absent or at another version fails it with `Conflict`
-    /// (with no current version). Returns each write's result in input order,
-    /// `None` for deletes.
+    /// name exists fails the group with `UniqueViolation`. A version check,
+    /// update, or delete whose object is absent or at another version fails
+    /// it with `Conflict` (with no current version). Returns each operation's
+    /// result in input order, `None` for checks and deletes.
     #[tracing::instrument(
         name = "store",
         level = "debug",
@@ -742,7 +759,8 @@ impl Store {
         &self,
         writes: &[AtomicWrite],
     ) -> PersistenceResult<Vec<Option<WriteResult>>> {
-        store_dispatch_traced!(self.write_atomically(writes))
+        let object_type = metrics::batch_object_label(writes.iter().map(|write| write.key().0));
+        store_dispatch_traced!(self.write_atomically(writes), object_type)
     }
 
     /// Insert or update a generic named object with an application-owned scope.
@@ -763,15 +781,10 @@ impl Store {
         payload: &[u8],
         labels: Option<&str>,
     ) -> PersistenceResult<()> {
-        store_dispatch_traced!(self.put_scoped(
-            object_type,
-            id,
-            name,
-            workspace,
-            scope,
-            payload,
-            labels
-        ))
+        store_dispatch_traced!(
+            self.put_scoped(object_type, id, name, workspace, scope, payload, labels),
+            object_type
+        )
     }
 
     /// Atomically insert a generic named object with an application-owned scope.
@@ -796,15 +809,10 @@ impl Store {
         payload: &[u8],
         labels: Option<&str>,
     ) -> PersistenceResult<WriteResult> {
-        store_dispatch_traced!(self.create_scoped(
-            object_type,
-            id,
-            name,
-            workspace,
-            scope,
-            payload,
-            labels
-        ))
+        store_dispatch_traced!(
+            self.create_scoped(object_type, id, name, workspace, scope, payload, labels),
+            object_type
+        )
     }
 
     /// Atomically insert a named object only if its workspace has fewer than
@@ -830,15 +838,18 @@ impl Store {
         labels: Option<&str>,
         max_count: u64,
     ) -> PersistenceResult<Option<WriteResult>> {
-        store_dispatch_traced!(self.create_if_workspace_count_below(
-            object_type,
-            id,
-            name,
-            workspace,
-            payload,
-            labels,
-            max_count
-        ))
+        store_dispatch_traced!(
+            self.create_if_workspace_count_below(
+                object_type,
+                id,
+                name,
+                workspace,
+                payload,
+                labels,
+                max_count
+            ),
+            object_type
+        )
     }
 
     /// Insert a durable mutation admission unless its caller bucket already
@@ -857,7 +868,10 @@ impl Store {
         payload: &[u8],
         limit: u32,
     ) -> PersistenceResult<Option<WriteResult>> {
-        store_dispatch_traced!(self.create_mutation_admission(id, name, bucket, payload, limit))
+        store_dispatch_traced!(
+            self.create_mutation_admission(id, name, bucket, payload, limit),
+            MUTATION_ADMISSION_OBJECT_TYPE
+        )
     }
 
     /// List completed mutation admissions last written at or before
@@ -876,7 +890,10 @@ impl Store {
         cutoff_ms: i64,
         limit: u32,
     ) -> PersistenceResult<Vec<mutation_admission::CompletedAdmission>> {
-        store_dispatch_traced!(self.list_completed_mutation_admissions(bucket, cutoff_ms, limit))
+        store_dispatch_traced!(
+            self.list_completed_mutation_admissions(bucket, cutoff_ms, limit),
+            MUTATION_ADMISSION_OBJECT_TYPE
+        )
     }
 
     /// Delete mutation admissions by id and mark their buckets for recount.
@@ -887,7 +904,10 @@ impl Store {
         fields(otel.name = "store.delete_mutation_admissions", otel.status_code = tracing::field::Empty, object_count = ids.len())
     )]
     pub async fn delete_mutation_admissions(&self, ids: &[String]) -> PersistenceResult<u64> {
-        store_dispatch_traced!(self.delete_mutation_admissions(ids))
+        store_dispatch_traced!(
+            self.delete_mutation_admissions(ids),
+            MUTATION_ADMISSION_OBJECT_TYPE
+        )
     }
 
     /// Backdate an object's last write to exercise expiry.
@@ -908,7 +928,7 @@ impl Store {
         object_type: &str,
         id: &str,
     ) -> PersistenceResult<Option<ObjectRecord>> {
-        store_dispatch_traced!(self.get(object_type, id))
+        store_dispatch_traced!(self.get(object_type, id), object_type)
     }
 
     /// Fetch an object by name within an object type and workspace.
@@ -929,7 +949,7 @@ impl Store {
         workspace: &str,
         name: &str,
     ) -> PersistenceResult<Option<ObjectRecord>> {
-        store_dispatch_traced!(self.get_by_name(object_type, workspace, name))
+        store_dispatch_traced!(self.get_by_name(object_type, workspace, name), object_type)
     }
 
     /// Read only row identities and versions for the requested names. Missing
@@ -945,7 +965,13 @@ impl Store {
         workspace: &str,
         names: &[String],
     ) -> PersistenceResult<HashMap<String, ObjectStamp>> {
-        store_dispatch_traced!(self.object_stamps(object_type, workspace, names))
+        if names.is_empty() {
+            return Ok(HashMap::new());
+        }
+        store_dispatch_traced!(
+            self.object_stamps(object_type, workspace, names),
+            object_type
+        )
     }
 
     /// Delete an object by id.
@@ -956,7 +982,7 @@ impl Store {
         fields(otel.name = "store.delete", otel.status_code = tracing::field::Empty,  object_type = %object_type, object.id = %id)
     )]
     pub async fn delete(&self, object_type: &str, id: &str) -> PersistenceResult<bool> {
-        store_dispatch_traced!(self.delete(object_type, id))
+        store_dispatch_traced!(self.delete(object_type, id), object_type)
     }
 
     /// Delete objects of one type by id in bounded, set-based statements.
@@ -973,7 +999,10 @@ impl Store {
         )
     )]
     pub async fn delete_many(&self, object_type: &str, ids: &[String]) -> PersistenceResult<u64> {
-        store_dispatch_traced!(self.delete_many(object_type, ids))
+        if ids.is_empty() {
+            return Ok(0);
+        }
+        store_dispatch_traced!(self.delete_many(object_type, ids), object_type)
     }
 
     /// Return the subset of `ids` that exist for an object type, using bounded
@@ -995,7 +1024,10 @@ impl Store {
         object_type: &str,
         ids: &[String],
     ) -> PersistenceResult<HashSet<String>> {
-        store_dispatch_traced!(self.existing_ids(object_type, ids))
+        if ids.is_empty() {
+            return Ok(HashSet::new());
+        }
+        store_dispatch_traced!(self.existing_ids(object_type, ids), object_type)
     }
 
     /// Count objects of a given type within a workspace.
@@ -1010,7 +1042,7 @@ impl Store {
         object_type: &str,
         workspace: &str,
     ) -> PersistenceResult<u64> {
-        store_dispatch_traced!(self.count_in_workspace(object_type, workspace))
+        store_dispatch_traced!(self.count_in_workspace(object_type, workspace), object_type)
     }
 
     /// Delete all objects of a given type within a workspace.
@@ -1025,7 +1057,10 @@ impl Store {
         object_type: &str,
         workspace: &str,
     ) -> PersistenceResult<u64> {
-        store_dispatch_traced!(self.delete_all_in_workspace(object_type, workspace))
+        store_dispatch_traced!(
+            self.delete_all_in_workspace(object_type, workspace),
+            object_type
+        )
     }
 
     /// Delete all objects of a given type with a matching scope.
@@ -1036,7 +1071,7 @@ impl Store {
         fields(otel.name = "store.delete_by_scope", otel.status_code = tracing::field::Empty,  object_type = %object_type, scope = %scope)
     )]
     pub async fn delete_by_scope(&self, object_type: &str, scope: &str) -> PersistenceResult<u64> {
-        store_dispatch_traced!(self.delete_by_scope(object_type, scope))
+        store_dispatch_traced!(self.delete_by_scope(object_type, scope), object_type)
     }
 
     /// Delete an object by name within an object type and workspace.
@@ -1052,7 +1087,10 @@ impl Store {
         workspace: &str,
         name: &str,
     ) -> PersistenceResult<bool> {
-        store_dispatch_traced!(self.delete_by_name(object_type, workspace, name))
+        store_dispatch_traced!(
+            self.delete_by_name(object_type, workspace, name),
+            object_type
+        )
     }
 
     /// List objects by type and workspace.
@@ -1069,7 +1107,10 @@ impl Store {
         limit: u32,
         offset: u32,
     ) -> PersistenceResult<Vec<ObjectRecord>> {
-        store_dispatch_traced!(self.list(object_type, workspace, limit, offset))
+        store_dispatch_traced!(
+            self.list(object_type, workspace, limit, offset),
+            object_type
+        )
     }
 
     /// List objects by type across all workspaces.
@@ -1085,7 +1126,7 @@ impl Store {
         limit: u32,
         offset: u32,
     ) -> PersistenceResult<Vec<ObjectRecord>> {
-        store_dispatch_traced!(self.list_by_type(object_type, limit, offset))
+        store_dispatch_traced!(self.list_by_type(object_type, limit, offset), object_type)
     }
 
     /// List workspace objects after a stable cursor, without offset drift.
@@ -1107,7 +1148,10 @@ impl Store {
         after: Option<&ObjectCursor>,
         limit: u32,
     ) -> PersistenceResult<Vec<ObjectRecord>> {
-        store_dispatch_traced!(self.list_after(object_type, workspace, after, limit))
+        store_dispatch_traced!(
+            self.list_after(object_type, workspace, after, limit),
+            object_type
+        )
     }
 
     /// List objects across workspaces after a stable cursor, without offset drift.
@@ -1127,7 +1171,10 @@ impl Store {
         after: Option<&ObjectCursor>,
         limit: u32,
     ) -> PersistenceResult<Vec<ObjectRecord>> {
-        store_dispatch_traced!(self.list_by_type_after(object_type, after, limit))
+        store_dispatch_traced!(
+            self.list_by_type_after(object_type, after, limit),
+            object_type
+        )
     }
 
     pub(crate) async fn expired_supervisor_retirements(
@@ -1136,7 +1183,13 @@ impl Store {
         after: Option<&(i64, String)>,
         limit: u32,
     ) -> PersistenceResult<Vec<ObjectRecord>> {
-        store_dispatch!(self.expired_supervisor_retirements(cutoff, after, limit))
+        metrics::observe(
+            self.backend_name(),
+            "expired_supervisor_retirements",
+            "supervisor_instance_retired",
+            async { store_dispatch!(self.expired_supervisor_retirements(cutoff, after, limit)) },
+        )
+        .await
     }
 
     /// Return one keyset page for an explicit query shape.
@@ -1159,18 +1212,13 @@ impl Store {
         let fetch_size = page_size.checked_add(1).ok_or_else(|| {
             PersistenceError::Pagination("page size overflow while probing next page".into())
         })?;
-        let mut records = match self {
-            Self::Postgres(store) => {
-                store
-                    .list_object_page(object_type, query, after, fetch_size)
-                    .await
-            }
-            Self::Sqlite(store) => {
-                store
-                    .list_object_page(object_type, query, after, fetch_size)
-                    .await
-            }
-        }?;
+        let mut records = metrics::observe(
+            self.backend_name(),
+            "list_object_page",
+            object_type,
+            async { store_dispatch!(self.list_object_page(object_type, query, after, fetch_size)) },
+        )
+        .await?;
         let has_more = records.len()
             > usize::try_from(page_size)
                 .map_err(|_| PersistenceError::Pagination("page size does not fit usize".into()))?;
@@ -1259,7 +1307,10 @@ impl Store {
         limit: u32,
         offset: u32,
     ) -> PersistenceResult<Vec<ObjectRecord>> {
-        store_dispatch_traced!(self.list_by_scope(object_type, scope, limit, offset))
+        store_dispatch_traced!(
+            self.list_by_scope(object_type, scope, limit, offset),
+            object_type
+        )
     }
 
     /// List objects by type and workspace with label selector filtering.
@@ -1283,13 +1334,10 @@ impl Store {
         limit: u32,
         offset: u32,
     ) -> PersistenceResult<Vec<ObjectRecord>> {
-        store_dispatch_traced!(self.list_with_selector(
-            object_type,
-            workspace,
-            label_selector,
-            limit,
-            offset
-        ))
+        store_dispatch_traced!(
+            self.list_with_selector(object_type, workspace, label_selector, limit, offset),
+            object_type
+        )
     }
 
     /// List objects of `object_type` that have a related `member_type` record
@@ -1302,13 +1350,21 @@ impl Store {
         limit: u32,
         offset: u32,
     ) -> PersistenceResult<Vec<ObjectRecord>> {
-        store_dispatch!(self.list_with_membership(
+        metrics::observe(
+            self.backend_name(),
+            "list_with_membership",
             object_type,
-            member_type,
-            member_name,
-            limit,
-            offset
-        ))
+            async {
+                store_dispatch!(self.list_with_membership(
+                    object_type,
+                    member_type,
+                    member_name,
+                    limit,
+                    offset
+                ))
+            },
+        )
+        .await
     }
 
     /// List objects of `object_type` that have a related `member_type` record
@@ -1322,14 +1378,22 @@ impl Store {
         limit: u32,
         offset: u32,
     ) -> PersistenceResult<Vec<ObjectRecord>> {
-        store_dispatch!(self.list_with_membership_and_selector(
+        metrics::observe(
+            self.backend_name(),
+            "list_with_membership_and_selector",
             object_type,
-            member_type,
-            member_name,
-            label_selector,
-            limit,
-            offset
-        ))
+            async {
+                store_dispatch!(self.list_with_membership_and_selector(
+                    object_type,
+                    member_type,
+                    member_name,
+                    label_selector,
+                    limit,
+                    offset
+                ))
+            },
+        )
+        .await
     }
 
     /// List objects by type across all workspaces with label selector filtering.
@@ -1346,12 +1410,10 @@ impl Store {
         limit: u32,
         offset: u32,
     ) -> PersistenceResult<Vec<ObjectRecord>> {
-        store_dispatch_traced!(self.list_all_with_selector(
-            object_type,
-            label_selector,
-            limit,
-            offset
-        ))
+        store_dispatch_traced!(
+            self.list_all_with_selector(object_type, label_selector, limit, offset),
+            object_type
+        )
     }
 
     // -----------------------------------------------------------------------
@@ -1745,7 +1807,10 @@ impl Store {
         payload: &[u8],
         labels: Option<&str>,
     ) -> PersistenceResult<()> {
-        store_dispatch_traced!(self.put(object_type, id, name, workspace, payload, labels))
+        store_dispatch_traced!(
+            self.put(object_type, id, name, workspace, payload, labels),
+            object_type
+        )
     }
 
     pub async fn put_message<

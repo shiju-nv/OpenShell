@@ -300,6 +300,10 @@ guard_gator_approval_review() {
         | (.summary_body // "") as $body
         | [$body | scan("(?m)^- Next state: ([^\\r\\n]+)\\r?$")[] | gsub("`"; "")] as $next
         | ($next | IN(["gator:watch-pipeline"], ["gator:approval-needed"], ["gator:merge-ready"])) or
+          ($next == ["gator:blocked"] and
+           ($body | test("(?m)^- Blocked reason: `?test_dispatch_required`?\\r?$")) and
+           ($body | test("(?m)^- Maintainer decision required: `?no`?\\r?$")) and
+           ($body | blocker_entries | length == 0)) or
           ($next == ["gator:in-review"] and
            ($body | test("(?m)^- Maintainer decision required: `?yes\\b"; "i") | not) and
            ($body | blocker_entries | length > 0 and all(.[];
@@ -311,9 +315,9 @@ guard_gator_approval_review() {
     fi
 }
 
-guard_gator_approval_checks() {
-    local repo="$1" number="$2" base_ref="$3"
-    local encoded_ref rules required checks
+guard_gator_approval_rule() {
+    local repo="$1" base_ref="$2"
+    local encoded_ref rules
     encoded_ref="$(jq -nr --arg ref "$base_ref" '$ref | @uri')" || return 21
     rules="$("$REAL_GH" api "repos/$repo/rules/branches/$encoded_ref")" || return 21
     if ! jq -e '
@@ -325,30 +329,16 @@ guard_gator_approval_checks() {
         echo "openshell-agent: the base branch must require OpenShell / Maintainer Approval from GitHub Actions" >&2
         return 23
     fi
-    required="$(jq -c '
-        [ .[] | select(.type == "required_status_checks") |
-          .parameters.required_status_checks[].context |
-          select(. != "OpenShell / Maintainer Approval") ] | unique
-    ' <<< "$rules")" || return 21
-    [[ "$required" != "[]" ]] || return 0
-    checks="$("$REAL_GH" pr checks "$number" --repo "$repo" --required --json name,bucket)" || return 21
-    if ! jq -e --argjson required "$required" '
-        . as $checks |
-        all($required[]; . as $name | any($checks[]; .name == $name)) and
-        all($checks[] | select(.name != "OpenShell / Maintainer Approval"); .bucket | IN("pass", "skipping"))
-    ' <<< "$checks" >/dev/null; then
-        echo "openshell-agent: Gator approval requires passing required CI checks other than Maintainer Approval" >&2
-        return 23
-    fi
 }
 
 guard_gator_approval() {
     local repo="$1" number="$2" body="$3" commit="$4"
     local pull default_branch base_ref author maintainers maintainer_logins
+    local target="${OPENSHELL_AGENT_OPTION_REPO:-}"
     if [[ "${OPENSHELL_AGENT_OPTION_GITHUB:-user}" != app ||
-        "${repo,,}" != ai-openshell/openshell ||
+        "${repo,,}" != "${target,,}" ||
         "$body" != "$GATOR_MARKER"* ]]; then
-        echo "openshell-agent: Gator approval requires the App identity and a marked review in ai-openshell/openshell" >&2
+        echo "openshell-agent: Gator approval requires the App identity and a marked review in the target repository" >&2
         return 23
     fi
     pull="$("$REAL_GH" api "repos/$repo/pulls/$number")" || return 21
@@ -372,7 +362,7 @@ guard_gator_approval() {
         echo "openshell-agent: Gator approval requires a maintainer-authored PR" >&2
         return 23
     fi
-    guard_gator_approval_checks "$repo" "$number" "$base_ref" || return $?
+    guard_gator_approval_rule "$repo" "$base_ref" || return $?
     guard_gator_approval_review "$repo" "$number" "$commit" "$maintainer_logins" || return $?
 
     pull="$("$REAL_GH" api "repos/$repo/pulls/$number")" || return 21

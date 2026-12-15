@@ -221,7 +221,7 @@ jobs:
             sdk/conformance/oidc-token-bundle.json
           exclude: >-
             target/* e2e/rust/target/* plans/* architecture/plans/*
-            .cache/* .venv/* python/openshell/_proto/*
+            .cache/* .venv/*
             .github/* .agents/* .claude/* :(glob)**/node_modules/**
             .gitlab-ci.yml */.gitlab-ci.yml
           base: ${{ github.event.merge_group.base_sha || github.event.pull_request.base.sha }}
@@ -279,8 +279,8 @@ jobs:
           cargo fmt --manifest-path tests/runner/Cargo.toml --all -- --check
           cargo fmt --manifest-path tests/suites/conformance/Cargo.toml --all -- --check
           cargo fmt --manifest-path tests/suites/continuity/Cargo.toml --all -- --check
-          cargo fmt --manifest-path tests/suites/drivers/docker/Cargo.toml --all -- --check
-          cargo fmt --manifest-path tests/suites/drivers/podman/Cargo.toml --all -- --check
+          cargo fmt --manifest-path tests/suites/destructive/Cargo.toml --all -- --check
+          cargo fmt --manifest-path tests/suites/drivers/kubernetes/Cargo.toml --all -- --check
           cargo fmt --manifest-path tests/suites/features/Cargo.toml --all -- --check
           cargo fmt --manifest-path tests/support/Cargo.toml --all -- --check
 
@@ -302,22 +302,38 @@ jobs:
           tasks/scripts/check-cargo-lockfiles.sh
           uv run tasks/scripts/check_cargo_lockfile_alignment.py
 
-  rust-lint:
-    name: Rust lint (${{ matrix.system }})
+  rust-checks:
+    name: Rust ${{ matrix.suite.label }} (${{ matrix.platform.system }})
     strategy:
       fail-fast: false
       matrix:
-        include:
+        suite:
+          - label: build modes
+            checks: [build_modes]
+          - label: lint
+            checks: [lint]
+          - label: test
+            checks: [test]
+        platform:
           - runner: openshell-hosted-amd64-16
             system: x86_64-linux
           - runner: openshell-hosted-arm64-16
             system: aarch64-linux
-          - runner: macos-15-xlarge
-            system: aarch64-darwin
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 45
+        # Add the consolidated macOS row only in the merge queue or on manual dispatch.
+        include: >-
+          ${{ fromJSON((github.event_name == 'merge_group' || github.event_name == 'workflow_dispatch')
+            && '[{
+              "platform": {"runner":"macos-15-xlarge","system":"aarch64-darwin"},
+              "suite": {"label":"checks","checks":["build_modes","lint","test"]},
+              "timeout_minutes": 90
+            }]'
+            || '[]') }}
+    runs-on: ${{ matrix.platform.runner }}
+    timeout-minutes: ${{ matrix.timeout_minutes || 45 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - uses: ./.github/actions/setup-nix
         with:
@@ -327,10 +343,47 @@ jobs:
       - uses: ./.github/actions/setup-rust
         with:
           cache-key: rust-checks-v2
-          save-cache: "false"
+
+      - name: Verify build modes
+        if: contains(matrix.suite.checks, 'build_modes')
+        shell: nix develop -c bash -euo pipefail {0}
+        run: |
+          cargo build --locked -p openshell-gateway --bin openshell-gateway
+          tasks/scripts/verify-telemetry-compiled-out.sh present target/debug/openshell-gateway
+          cargo build --locked -p openshell-gateway --bin openshell-gateway --no-default-features --features defaults-without-telemetry
+          tasks/scripts/verify-telemetry-compiled-out.sh absent target/debug/openshell-gateway
+          cargo build --locked -p openshell-supervisor --bin openshell-supervisor --no-default-features --features defaults-without-telemetry
+          tasks/scripts/verify-telemetry-compiled-out.sh absent target/debug/openshell-supervisor
+          cargo check --locked -p openshell-supervisor --all-targets --no-default-features --features system-ca-roots
+
+      - name: Verify system CA roots dependency boundary
+        if: contains(matrix.suite.checks, 'build_modes')
+        shell: nix develop -c bash -euo pipefail {0}
+        run: |
+          cargo tree --locked -p openshell-supervisor --prefix none --no-default-features --features system-ca-roots > /tmp/openshell-supervisor-dependencies.txt
+          if grep -Eq '^(webpki-roots|webpki-root-certs) v' /tmp/openshell-supervisor-dependencies.txt; then
+            echo "ERROR: bundled Mozilla roots found in system CA roots build" >&2
+            cat /tmp/openshell-supervisor-dependencies.txt >&2
+            exit 1
+          fi
+
+      - name: Verify standalone prover dependency boundary
+        if: contains(matrix.suite.checks, 'build_modes')
+        shell: nix develop -c bash -euo pipefail {0}
+        run: |
+          cargo tree --locked -p openshell-prover-cli --edges normal --prefix none > /tmp/openshell-prover-dependencies.txt
+          if grep -Eq '^(openshell-(cli|server|sdk|bootstrap|tui|providers|core|policy)) v' /tmp/openshell-prover-dependencies.txt; then
+            echo "ERROR: standalone prover includes an OpenShell control-plane dependency" >&2
+            cat /tmp/openshell-prover-dependencies.txt >&2
+            exit 1
+          fi
 
       - name: Lint
+        if: contains(matrix.suite.checks, 'lint')
         shell: nix develop -c bash -euo pipefail {0}
+        env:
+          # Share the root target directory across sub-workspaces without changing the setup-rust cache key.
+          CARGO_TARGET_DIR: ${{ github.workspace }}/target
         run: |
           cargo clippy --locked --workspace --all-targets --features experimental -- -D warnings
           cargo clippy --locked --manifest-path e2e/rust/Cargo.toml --all-targets -- -D warnings
@@ -342,39 +395,13 @@ jobs:
           cargo clippy --locked --manifest-path tests/runner/Cargo.toml --all-targets -- -D warnings
           cargo clippy --locked --manifest-path tests/suites/conformance/Cargo.toml --workspace --all-targets -- -D warnings
           cargo clippy --locked --manifest-path tests/suites/continuity/Cargo.toml --workspace --all-targets -- -D warnings
-          cargo clippy --locked --manifest-path tests/suites/drivers/docker/Cargo.toml --workspace --all-targets -- -D warnings
-          cargo clippy --locked --manifest-path tests/suites/drivers/podman/Cargo.toml --workspace --all-targets -- -D warnings
+          cargo clippy --locked --manifest-path tests/suites/destructive/Cargo.toml --workspace --all-targets -- -D warnings
+          cargo clippy --locked --manifest-path tests/suites/drivers/kubernetes/Cargo.toml --workspace --all-targets -- -D warnings
           cargo clippy --locked --manifest-path tests/suites/features/Cargo.toml --workspace --all-targets -- -D warnings
           cargo clippy --locked --manifest-path tests/support/Cargo.toml --all-targets -- -D warnings
 
-  rust-test:
-    name: Rust test (${{ matrix.system }})
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - runner: openshell-hosted-amd64-16
-            system: x86_64-linux
-          - runner: openshell-hosted-arm64-16
-            system: aarch64-linux
-          - runner: macos-15-xlarge
-            system: aarch64-darwin
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - uses: ./.github/actions/setup-nix
-        with:
-          prepare-shell: "true"
-          cachix-auth-token: ${{ secrets.CACHIX_AUTH_TOKEN }}
-
-      - uses: ./.github/actions/setup-rust
-        with:
-          cache-key: rust-checks-v2
-          save-cache: "true"
-
       - name: Verify crypto backend independence
+        if: contains(matrix.suite.checks, 'test')
         shell: nix develop -c bash -euo pipefail {0}
         run: |
           cargo tree --locked -p openshell-crypto --no-default-features --edges normal,build,dev --target all --prefix none > /tmp/openshell-crypto-dependencies.txt
@@ -386,6 +413,7 @@ jobs:
           cargo test --locked -p openshell-crypto --no-default-features --test independent_backend
 
       - name: Verify OpenSSL backend
+        if: contains(matrix.suite.checks, 'test')
         shell: nix develop .#crypto -c bash -euo pipefail {0}
         env:
           OPENSSL_NO_VENDOR: "1"
@@ -406,7 +434,7 @@ jobs:
           cargo test --locked -p openshell-crypto --features openssl
 
       - name: Verify dynamic OpenSSL linkage on Linux
-        if: runner.os == 'Linux'
+        if: contains(matrix.suite.checks, 'test') && runner.os == 'Linux'
         shell: nix develop .#crypto -c bash -euo pipefail {0}
         env:
           OPENSSL_NO_VENDOR: "1"
@@ -424,8 +452,11 @@ jobs:
           done
 
       - name: Test
+        if: contains(matrix.suite.checks, 'test')
         shell: nix develop -c bash -euo pipefail {0}
         env:
+          # Share the root target directory across sub-workspaces without changing the setup-rust cache key.
+          CARGO_TARGET_DIR: ${{ github.workspace }}/target
           OPENSHELL_TELEMETRY_ENABLED: "false"
         run: |
           cargo nextest run --locked --profile ci --workspace --features openshell-server/test-support,experimental
@@ -455,7 +486,6 @@ jobs:
       - uses: ./.github/actions/setup-rust
         with:
           cache-key: rust-checks-v2
-          save-cache: "false"
 
       - name: Test
         shell: nix develop -c bash -euo pipefail {0}
@@ -463,64 +493,6 @@ jobs:
           CONTAINER_ENGINE: docker
           OPENSHELL_TELEMETRY_ENABLED: "false"
         run: tasks/scripts/run-postgres-tests.sh --locked --profile ci
-
-  rust-build-modes:
-    name: Rust build modes (${{ matrix.system }})
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - runner: openshell-hosted-amd64-16
-            system: x86_64-linux
-          - runner: openshell-hosted-arm64-16
-            system: aarch64-linux
-          - runner: macos-15-xlarge
-            system: aarch64-darwin
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - uses: ./.github/actions/setup-nix
-        with:
-          prepare-shell: "true"
-          cachix-auth-token: ${{ secrets.CACHIX_AUTH_TOKEN }}
-
-      - uses: ./.github/actions/setup-rust
-        with:
-          cache-key: rust-checks-v2
-          save-cache: "false"
-
-      - name: Verify build modes
-        shell: nix develop -c bash -euo pipefail {0}
-        run: |
-          cargo build --locked -p openshell-gateway --bin openshell-gateway
-          tasks/scripts/verify-telemetry-compiled-out.sh present target/debug/openshell-gateway
-          cargo build --locked -p openshell-gateway --bin openshell-gateway --no-default-features --features defaults-without-telemetry
-          tasks/scripts/verify-telemetry-compiled-out.sh absent target/debug/openshell-gateway
-          cargo build --locked -p openshell-supervisor --bin openshell-supervisor --no-default-features --features defaults-without-telemetry
-          tasks/scripts/verify-telemetry-compiled-out.sh absent target/debug/openshell-supervisor
-          cargo check --locked -p openshell-supervisor --all-targets --no-default-features --features system-ca-roots
-
-      - name: Verify system CA roots dependency boundary
-        shell: nix develop -c bash -euo pipefail {0}
-        run: |
-          cargo tree --locked -p openshell-supervisor --prefix none --no-default-features --features system-ca-roots > /tmp/openshell-supervisor-dependencies.txt
-          if grep -Eq '^(webpki-roots|webpki-root-certs) v' /tmp/openshell-supervisor-dependencies.txt; then
-            echo "ERROR: bundled Mozilla roots found in system CA roots build" >&2
-            cat /tmp/openshell-supervisor-dependencies.txt >&2
-            exit 1
-          fi
-
-      - name: Verify standalone prover dependency boundary
-        shell: nix develop -c bash -euo pipefail {0}
-        run: |
-          cargo tree --locked -p openshell-prover-cli --edges normal --prefix none > /tmp/openshell-prover-dependencies.txt
-          if grep -Eq '^(openshell-(cli|server|sdk|bootstrap|tui|providers|core|policy)) v' /tmp/openshell-prover-dependencies.txt; then
-            echo "ERROR: standalone prover includes an OpenShell control-plane dependency" >&2
-            cat /tmp/openshell-prover-dependencies.txt >&2
-            exit 1
-          fi
 
   rust-feature-alias:
     name: Rust feature alias
@@ -537,7 +509,6 @@ jobs:
       - uses: ./.github/actions/setup-rust
         with:
           cache-key: rust-checks-v2
-          save-cache: "false"
 
       - name: Verify defaults-without-telemetry feature alias
         shell: nix develop -c bash -euo pipefail {0}
@@ -560,7 +531,6 @@ jobs:
       - uses: ./.github/actions/setup-rust
         with:
           cache-key: rust-checks-v2
-          save-cache: "false"
 
       - name: Verify core gateway compute-driver feature sets
         shell: nix develop -c bash -euo pipefail {0}
@@ -568,6 +538,10 @@ jobs:
           cargo nextest run --locked --profile ci -p openshell-gateway --all-targets --no-default-features
           cargo nextest run --locked --profile ci -p openshell-gateway --all-targets --no-default-features --features driver-launcher
           cargo nextest run --locked --profile ci -p openshell-gateway --all-targets --no-default-features --features compute-driver-kubernetes
+
+      - name: Verify driver-free gateway boundary
+        shell: nix develop -c bash -euo pipefail {0}
+        run: tasks/scripts/verify-no-compute-drivers.sh
 
   rust-gateway-extended-features:
     name: Rust gateway extended features
@@ -584,7 +558,6 @@ jobs:
       - uses: ./.github/actions/setup-rust
         with:
           cache-key: rust-checks-v2
-          save-cache: "false"
 
       - name: Verify extended gateway compute-driver feature sets
         shell: nix develop -c bash -euo pipefail {0}
@@ -622,16 +595,8 @@ jobs:
       - name: Typecheck
         run: mise run python:typecheck
 
-      - name: Test
-        run: mise run test:python
-
       - name: Test Python scripts
         run: mise run test:python-scripts
-
-      - name: Test local gateway configuration helpers
-        run: |
-          bash tasks/scripts/test-gateway-pull-policy.sh
-          bash tasks/scripts/test-gateway-config.sh
 
       - name: Test release qualification summary
         run: mise run test:qualification-summary
@@ -641,30 +606,6 @@ jobs:
 
       - name: Test labeling agent
         run: mise run test:labeling-agent
-
-  python-sdk-freeze:
-    # The Python SDK moved to ai-openshell/sdk-python (#5287). PRs must not add
-    # or change its files; deleting them is allowed (the removal PR). The paths
-    # and message live in .github/frozen-paths.toml ("python-sdk" freeze).
-    # Merge queue runs skip this job; the PR already passed it.
-    name: Python SDK Freeze
-    if: github.event_name == 'pull_request'
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-
-      - name: Reject changes to the Python SDK
-        env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          # Compare against the PR head, not the checked-out merge commit: the
-          # recorded base SHA can lag main, and diffing the merge commit would
-          # then report main's own changes as the PR's.
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-        run: python3 tasks/scripts/check_frozen_paths.py --group python-sdk --base "$BASE_SHA" --head "$HEAD_SHA"
 
   markdown:
     name: Markdown

@@ -1,0 +1,126 @@
+# SPDX-License-Identifier: Apache-2.0
+
+# A k3s installer fixture: the corporate proxy (roles/corporate_proxy) on the
+# node, its credentials in a Secret and its CA in a ConfigMap in the release
+# namespace, which deploy/helm/openshell/ci/values-corporate-proxy.yaml points
+# the gateway at.
+# The corporate-proxy fixture (tests/support/corporate-proxy) reads the
+# variables published below.
+---
+- name: Corporate proxy for the gateway on k3s
+  hosts: all
+  gather_facts: false
+  vars:
+    k3s_corporate_proxy_secret: openshell-test-proxy-auth
+    k3s_corporate_proxy_ca: openshell-test-proxy-ca
+  pre_tasks:
+    - name: Wait for SSH
+      ansible.builtin.wait_for_connection:
+
+    # Cluster DNS resolves the proxy's host name below; an IP needs no entry,
+    # and the entry would do nothing.
+    - name: Require a host name for the proxy
+      ansible.builtin.assert:
+        that:
+          - corporate_proxy_host is not match('^[0-9.]+$')
+          - "':' not in corporate_proxy_host"
+        fail_msg: corporate_proxy_host must be a host name for the cluster DNS entry
+  roles:
+    - corporate_proxy
+  tasks:
+    - name: Create the OpenShell namespace
+      ansible.builtin.include_tasks: k3s-namespace.yaml
+      vars:
+        k3s_namespace: openshell
+
+    - name: Read the corporate proxy CA
+      become: true
+      ansible.builtin.slurp:
+        src: "{{ corporate_proxy_config_dir }}/ca.pem"
+      register: k3s_corporate_proxy_ca_pem
+
+    - name: Give the gateway the proxy credentials and CA
+      ansible.builtin.include_tasks: k3s-apply.yaml
+      vars:
+        k3s_apply_namespace: openshell
+        k3s_apply_manifest:
+          apiVersion: v1
+          kind: List
+          items:
+            - apiVersion: v1
+              kind: Secret
+              metadata:
+                name: "{{ k3s_corporate_proxy_secret }}"
+              stringData:
+                proxy-auth: "{{ corporate_proxy_username }}:{{ corporate_proxy_password }}"
+            - apiVersion: v1
+              kind: ConfigMap
+              metadata:
+                name: "{{ k3s_corporate_proxy_ca }}"
+              data:
+                ca.crt: "{{ k3s_corporate_proxy_ca_pem.content | b64decode }}"
+
+    # The supervisor reaches the proxy by its URL's host name through cluster
+    # DNS, as it would a real corporate proxy: the driver gives supervisor
+    # Pods no host aliases (#6407). So cluster DNS resolves the name to the
+    # node, through a server block CoreDNS imports from coredns-custom.
+    - name: Discover the K3s node address
+      become: true
+      ansible.builtin.command:
+        argv:
+          - /usr/local/bin/k3s
+          - kubectl
+          - get
+          - nodes
+          - --output=jsonpath={.items[0].status.addresses[?(@.type=="InternalIP")].address}
+      register: k3s_corporate_proxy_node
+      changed_when: false
+      until: k3s_corporate_proxy_node.rc == 0 and k3s_corporate_proxy_node.stdout.split() | length > 0
+      retries: 30
+      delay: 2
+
+    - name: Resolve the proxy host name to the node in cluster DNS
+      ansible.builtin.include_tasks: k3s-apply.yaml
+      vars:
+        k3s_apply_namespace: kube-system
+        k3s_apply_manifest:
+          apiVersion: v1
+          kind: ConfigMap
+          metadata:
+            name: coredns-custom
+          data:
+            openshell-corporate-proxy.server: |
+              {{ corporate_proxy_host }}:53 {
+                  hosts {
+                      {{ k3s_corporate_proxy_node.stdout.split()[0] }} {{ corporate_proxy_host }}
+                  }
+              }
+
+    - name: Restart CoreDNS to load the server block
+      become: true
+      ansible.builtin.command:
+        argv: [/usr/local/bin/k3s, kubectl, --namespace, kube-system, rollout, restart, deployment/coredns]
+
+    - name: Wait for CoreDNS
+      become: true
+      ansible.builtin.command:
+        argv:
+          - /usr/local/bin/k3s
+          - kubectl
+          - --namespace
+          - kube-system
+          - rollout
+          - status
+          - deployment/coredns
+          - --timeout=180s
+      changed_when: false
+
+    - name: Publish corporate proxy test variables
+      ansible.builtin.include_tasks: test-env.yaml
+      vars:
+        test_env_name: corporate-proxy
+        test_env_vars:
+          OPENSHELL_TEST_CORPORATE_PROXY_URL: "https://{{ corporate_proxy_host }}:{{ corporate_proxy_port }}"
+          OPENSHELL_TEST_CORPORATE_PROXY_CA_CERT: "{{ corporate_proxy_config_dir }}/ca.pem"
+          OPENSHELL_TEST_CORPORATE_PROXY_BYPASS_PORT: "{{ corporate_proxy_bypass_port }}"
+          OPENSHELL_TEST_CORPORATE_PROXY_LOG: "{{ corporate_proxy_log }}"

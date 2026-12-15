@@ -596,8 +596,8 @@ impl Engines {
                     .l7_handle(self.cedar.current_generation())
                     .evaluate_request(&ctx.policy_context(), request);
                 (
-                    request_outcome(&yaml.map(|(allowed, _)| allowed)),
-                    request_outcome(&cedar.map(|(allowed, _)| allowed)),
+                    request_outcome(&yaml.map(|decision| decision.allowed)),
+                    request_outcome(&cedar.map(|decision| decision.allowed)),
                 )
             }
             Probe::Connect(input) => (
@@ -813,10 +813,10 @@ fn tls_mode_outcome(result: &miette::Result<EgressAuthorization>) -> String {
     }
 }
 
-fn deny_reason_outcome(result: &miette::Result<(bool, String)>) -> String {
+fn deny_reason_outcome(result: &miette::Result<crate::l7::L7Decision>) -> String {
     match result {
-        Ok((true, _)) => "allow".to_string(),
-        Ok((false, reason)) => format!("deny: {reason}"),
+        Ok(decision) if decision.allowed => "allow".to_string(),
+        Ok(decision) => format!("deny: {}", decision.reason),
         Err(error) => format!("deny (error: {})", error_line(error)),
     }
 }

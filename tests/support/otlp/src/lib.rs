@@ -9,8 +9,9 @@
 //! `OPENSHELL_TEST_OTLP_*` variables. The collector appends each trace export
 //! to a JSONL log, one OTLP/JSON `ExportTraceServiceRequest` per line, as the
 //! OpenTelemetry Collector's file exporter writes it. Under
-//! `openshell-test-runner`, the tmachine `<podman base>-otlp` environments do
-//! that (`tests/tmachine/ansible/playbooks/otlp.yaml`); against your own
+//! `openshell-test-runner`, the tmachine `<podman base>-otlp` environments
+//! (`tests/tmachine/ansible/playbooks/otlp.yaml`) and the `k3s-otlp` installer
+//! (`k3s-otlp.yaml`) do that; against your own
 //! deployment, set them yourself:
 //!
 //! | Variable | Example |
@@ -35,6 +36,8 @@ pub use openshell_otel_test_support::relay::{
 
 pub const LOG_ENV: &str = "OPENSHELL_TEST_OTLP_LOG";
 pub const ENDPOINT_ENV: &str = "OPENSHELL_TEST_OTLP_ENDPOINT";
+/// OTLP's `Status.code` for an error.
+const STATUS_CODE_ERROR: i64 = 2;
 
 /// String resource attributes, keyed by name.
 pub type Attributes = HashMap<String, String>;
@@ -43,9 +46,15 @@ pub type Attributes = HashMap<String, String>;
 #[derive(Clone, Debug)]
 pub struct Span {
     pub name: String,
+    /// The hex trace ID the span belongs to.
+    pub trace_id: String,
+    /// The span's own string attributes.
+    pub span_attributes: Attributes,
+    /// Whether the span's status is an error.
+    pub error: bool,
     /// The string attributes of the resource the span arrived with. A
     /// duplicated key keeps its last value.
-    pub attributes: Attributes,
+    pub resource_attributes: Attributes,
     /// Keys that resource carried more than once.
     pub duplicate_resource_keys: Vec<String>,
 }
@@ -163,15 +172,35 @@ fn collect_spans(request: &Value, names: &[&str], spans: &mut Vec<Span>) {
                     continue;
                 };
                 if names.contains(&name) {
+                    let code = &span["status"]["code"];
                     spans.push(Span {
                         name: name.to_string(),
-                        attributes: attributes.clone(),
+                        trace_id: span["traceId"].as_str().unwrap_or_default().to_string(),
+                        span_attributes: string_attributes(&span["attributes"]),
+                        // OTLP/JSON writes the code as a number; accept its
+                        // enum name too.
+                        error: code.as_i64() == Some(STATUS_CODE_ERROR)
+                            || code.as_str() == Some("STATUS_CODE_ERROR"),
+                        resource_attributes: attributes.clone(),
                         duplicate_resource_keys: duplicate_resource_keys.clone(),
                     });
                 }
             }
         }
     }
+}
+
+/// The string values of an OTLP/JSON attribute list, keyed by name.
+fn string_attributes(attributes: &Value) -> Attributes {
+    array(attributes)
+        .iter()
+        .filter_map(|attribute| {
+            Some((
+                attribute["key"].as_str()?.to_string(),
+                attribute["value"]["stringValue"].as_str()?.to_string(),
+            ))
+        })
+        .collect()
 }
 
 fn array(value: &Value) -> &[Value] {
@@ -183,4 +212,47 @@ fn required(name: &str) -> Result<String> {
         name,
         "a gateway that exports to the environment's OTLP collector (see the otlp-support crate docs)",
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_trace_id_span_attributes_and_error_status() {
+        let request = serde_json::json!({"resourceSpans": [{
+            "resource": {"attributes": [
+                {"key": "service.name", "value": {"stringValue": "openshell-gateway"}}
+            ]},
+            "scopeSpans": [{"spans": [
+                {
+                    "name": "wanted",
+                    "traceId": "0af7651916cd43dd8448eb211c80319c",
+                    "attributes": [
+                        {"key": "sandbox.name", "value": {"stringValue": "demo"}},
+                        {"key": "count", "value": {"intValue": "3"}}
+                    ],
+                    "status": {"code": 2}
+                },
+                {"name": "wanted", "traceId": "b7ad6b7169203331", "status": {}},
+                {"name": "other"}
+            ]}]
+        }]});
+        let mut spans = Vec::new();
+        collect_spans(&request, &["wanted"], &mut spans);
+        let [failed, ok] = spans.as_slice() else {
+            panic!("expected two spans: {spans:?}");
+        };
+        assert_eq!(failed.trace_id, "0af7651916cd43dd8448eb211c80319c");
+        assert_eq!(
+            failed.resource_attributes["service.name"],
+            "openshell-gateway"
+        );
+        assert_eq!(
+            failed.span_attributes,
+            Attributes::from([("sandbox.name".to_string(), "demo".to_string())])
+        );
+        assert!(failed.error);
+        assert!(!ok.error);
+    }
 }

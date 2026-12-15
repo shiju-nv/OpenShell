@@ -431,6 +431,8 @@ network_policies:
     endpoints:
       - host: api.example.com
         port: 443
+        tls: skip
+        allowed_ips: ["10.0.5.0/24"]
         provider_credentialed: true
         allow_uninspected_credentials: true
     binaries:
@@ -440,6 +442,7 @@ network_policies:
     endpoints:
       - host: api.example.com
         port: 443
+        path: /v1/**
         protocol: rest
         access: full
         tls: skip
@@ -520,6 +523,9 @@ network_policies:
         port: 8567
         protocol: rest
         enforcement: enforce
+        tls: skip
+        allowed_ips:
+          - 192.168.1.100
         rules:
           - allow:
               method: GET
@@ -694,7 +700,7 @@ network_policies:
   wrong_range:
     name: wrong_range
     endpoints:
-      - ports: [80]
+      - ports: [81]
         allowed_ips: ["192.168.0.0/16"]
     binaries:
       - { path: /usr/bin/wget }
@@ -709,7 +715,7 @@ network_policies:
   hosts_file_default:
     name: hosts_file_default
     endpoints:
-      - { host: "*.home.test", port: 8080 }
+      - { host: "*.default.test", port: 8080 }
     binaries:
       - { path: /usr/bin/node }
 "#,
@@ -724,7 +730,7 @@ when {
 };
 permit (principal, action == Sandbox::Action::"NetworkConnect", resource)
 when {
-    resource.port == 80
+    resource.port == 81
     && context.binary_path == "/usr/bin/wget"
     && context has destination_ip
     && context.destination_ip.isInRange(ip("192.168.0.0/16"))
@@ -739,7 +745,7 @@ when {
 };
 permit (principal, action == Sandbox::Action::"NetworkConnect", resource)
 when {
-    resource.host like("*.home.test", ".")
+    resource.host like("*.default.test", ".")
     && resource.port == 8080
     && context.binary_path == "/usr/bin/node"
 };
@@ -809,22 +815,22 @@ when {
             .asserting_yaml("admitted"),
             same_probe(
                 FORWARD_WRONG,
-                destination("10.0.0.1", 80, WGET, &["10.0.0.1"]),
+                destination("10.0.0.1", 81, WGET, &["10.0.0.1"]),
             )
             .asserting_yaml("rejected"),
             same_probe(
                 format!("{FORWARD_WRONG} control"),
-                destination("192.168.3.4", 80, WGET, &["192.168.3.4"]),
+                destination("192.168.3.4", 81, WGET, &["192.168.3.4"]),
             )
             .asserting_yaml("admitted"),
             same_probe(
                 format!("{HOSTS_FILE} default"),
-                destination("searxng.home.test", 8080, NODE, &["192.168.1.105"]),
+                destination("searxng.default.test", 8080, NODE, &["192.168.1.105"]),
             )
             .asserting_yaml("rejected"),
             same_probe(
                 format!("{HOSTS_FILE} default public control"),
-                destination("searxng.home.test", 8080, NODE, &["8.8.8.8"]),
+                destination("searxng.default.test", 8080, NODE, &["8.8.8.8"]),
             )
             .asserting_yaml("admitted"),
             same_probe(
@@ -1021,18 +1027,18 @@ when {
 // Overlapping endpoints (not a ported test)
 // ---------------------------------------------------------------------------
 
-/// Why Cedar rejects a private address YAML admits for overlapping endpoints.
-const FIRST_CONFIG: &str = "YAML checks addresses against the first matching endpoint that has \
-     extended config, so a host-less allowed_ips endpoint decides for a glob host whose own \
-     endpoint has none; Cedar does not depend on that order and admits a private address only \
-     when every allowing permit restricts the address or one names the host exactly";
+/// Why YAML admits a public address Cedar rejects for a glob host over a host-less allowlist.
+const HOST_PRECEDENCE_OVER_HOSTLESS: &str = "YAML gives a host-naming endpoint precedence over a \
+     host-less allowed_ips endpoint, so an unpinned glob host uses its own public-only hostname \
+     resolution rather than inheriting the host-less allowlist; Cedar applies the strictest \
+     address mode across every allowing permit";
 
 /// A glob endpoint and a host-less `allowed_ips` endpoint on the same port.
 ///
-/// YAML picks the address mode from the first matching endpoint with
-/// extended config, an order Cedar cannot reproduce, so Cedar applies the
-/// strictest mode of every allowing permit. Both reject a public address
-/// outside the allowlist; for a private address inside it Cedar is stricter.
+/// YAML gives the host-naming glob endpoint precedence over the host-less
+/// allowlist, so it admits public addresses and rejects private addresses.
+/// Cedar applies the strictest mode across every allowing permit, rejecting
+/// both public addresses outside the host-less allowlist and private addresses.
 #[test]
 fn overlapping_endpoints_never_widen_address_admission() {
     assert_parity(&Scenario {
@@ -1070,17 +1076,17 @@ when {
 };
 "#,
         cases: vec![
-            same_probe(
+            diverges_probe(
                 "overlap public outside allowlist",
                 destination("svc.corp.example", 443, BINARY, &["8.8.8.8"]),
-            )
-            .asserting_yaml("rejected"),
-            diverges_probe(
-                "overlap private inside allowlist",
-                destination("svc.corp.example", 443, BINARY, &["10.1.1.1"]),
-                FIRST_CONFIG,
+                HOST_PRECEDENCE_OVER_HOSTLESS,
             )
             .asserting_yaml("admitted"),
+            same_probe(
+                "overlap private inside allowlist",
+                destination("svc.corp.example", 443, BINARY, &["10.1.1.1"]),
+            )
+            .asserting_yaml("rejected"),
             same_probe(
                 "overlap host-less only",
                 destination("other.example", 443, BINARY, &["10.1.1.1"]),

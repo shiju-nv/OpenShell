@@ -29,7 +29,7 @@ unreachable and that the host glob check can reach `api.github.com`.
 
 The sandbox only trusts `host.openshell.internal` when it maps to the host
 gateway address the gateway configured. Where it does not (for
-example a gateway started with `mise run gateway:docker` on macOS), the suite
+example a gateway running in a container on macOS), the suite
 needs an echo service that reflects request bodies. On macOS it defaults to
 `https://httpbin.org/anything`, so it needs internet access there. On other
 platforms, select one yourself:
@@ -61,7 +61,7 @@ OPENSHELL_BIN="$PWD/target/debug/openshell" \
 mise run e2e:cedar
 ```
 
-The suite is separate from `mise run e2e`. CI covers Cedar through the normal
+The suite is separate from the other e2e tasks. CI covers Cedar through the normal
 Rust lint and test runs. The selected gateway must use a sandbox image that
 provides `curl`, `python3`, and the `/sandbox`, `/opt`, and `/srv` directories.
 

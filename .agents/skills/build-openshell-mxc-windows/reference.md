@@ -127,12 +127,9 @@ The Windows wrapper intentionally excludes unsupported runtime packages as
 top-level workspace targets for check/test:
 
 ```text
---exclude openshell-driver-docker
 --exclude openshell-driver-kubernetes
 --exclude openshell-driver-kubernetes-secrets
---exclude openshell-driver-podman
 --exclude openshell-driver-vault
---exclude openshell-driver-vm
 --exclude openshell-sandbox
 --exclude openshell-vfio
 ```

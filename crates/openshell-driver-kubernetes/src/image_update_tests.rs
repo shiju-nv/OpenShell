@@ -230,6 +230,7 @@ fn fixture(
         watch_client: client,
         sandbox_api_version: Arc::new(api_version),
         lifecycle_gates: Arc::default(),
+
         shared_supervisor: None,
         warm_supervision: None,
         network_trust_bundle: None,
