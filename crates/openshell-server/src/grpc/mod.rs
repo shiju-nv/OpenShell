@@ -4,17 +4,21 @@
 //! gRPC service implementation.
 
 mod auth_rpc;
+mod mutation_audit;
 pub mod mutation_replay;
 pub mod policy;
 pub mod provider;
 mod provider_credentials;
 pub mod provider_readiness;
 mod sandbox;
+pub mod secret;
+pub use sandbox::sandbox_spec_from_stored_workload_template;
 pub mod supervisor_host;
 pub use sandbox::mint_persisted_authentication;
 mod service;
 pub mod service_advertisement;
-mod validation;
+pub mod service_discovery;
+pub mod validation;
 pub mod workspace;
 
 use openshell_core::extension_protocol::{ExtensionFamily, NegotiatedExtension};
@@ -70,6 +74,12 @@ use openshell_core::proto::{
     UpdateProviderProfilesRequest, UpdateProviderProfilesResponse, UpdateProviderRequest,
     WatchSandboxRequest, open_shell_server::OpenShell,
 };
+use openshell_core::proto::{
+    CreateSecretRequest, DeleteSecretRequest, DeleteSecretResponse, GetSecretRequest,
+    InlineProviderRefreshSecretsRequest, InlineProviderRefreshSecretsResponse, ListSecretsRequest,
+    ListSecretsResponse, RevealSecretRequest, RevealSecretResponse, SecretResponse,
+    SetSecretRefreshUseRequest, UpdateSecretRequest,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::pin::Pin;
@@ -105,7 +115,7 @@ pub fn persistence_error_to_status(
             current_resource_version,
         ),
         PersistenceError::LockTimeout(_) => openshell_core::rpc_error::unavailable(
-            "MUTATION_LOCK_TIMEOUT",
+            openshell_core::rpc_error::MUTATION_LOCK_TIMEOUT,
             format!("{operation} timed out waiting for a concurrent mutation; retry the request"),
             std::time::Duration::from_secs(1),
         ),
@@ -164,7 +174,7 @@ const MAX_ENVIRONMENT_ENTRIES: usize = 128;
 /// Maximum length for an environment map key (bytes).
 const MAX_MAP_KEY_LEN: usize = 256;
 /// Maximum length for an environment map value (bytes).
-const MAX_MAP_VALUE_LEN: usize = 8192;
+pub const MAX_MAP_VALUE_LEN: usize = 8192;
 /// Maximum length for template string fields.
 const MAX_TEMPLATE_STRING_LEN: usize = 1024;
 /// Maximum number of entries in template map fields.
@@ -174,7 +184,7 @@ const MAX_METADATA_ANNOTATIONS_ENTRIES: usize = 128;
 /// Maximum serialized size (bytes) for template Struct fields.
 const MAX_TEMPLATE_STRUCT_SIZE: usize = 65_536;
 /// Maximum serialized size (bytes) for the policy field.
-const MAX_POLICY_SIZE: usize = 262_144;
+const MAX_POLICY_SIZE: usize = openshell_policy::MAX_AUTHORED_POLICY_SIZE;
 /// Maximum length for a provider type slug.
 const MAX_PROVIDER_TYPE_LEN: usize = 64;
 /// Maximum number of entries in the provider `credentials` map.
@@ -255,7 +265,14 @@ impl openshell_core::proto::sandbox_updates_server::SandboxUpdates for OpenShell
         &self,
         request: Request<openshell_core::proto::UpdateSandboxRequest>,
     ) -> Result<Response<SandboxResponse>, Status> {
-        mutation_replay::run(&self.state, request).await
+        let targets = {
+            let request = request.get_ref();
+            mutation_audit::scoped(
+                request.workspace_scope.as_ref(),
+                [mutation_audit::requested("sandbox", &request.name)],
+            )
+        };
+        mutation_audit::audited(targets, mutation_replay::run(&self.state, request)).await
     }
 }
 
@@ -336,14 +353,39 @@ impl OpenShell for OpenShellService {
         &self,
         request: Request<CreateSandboxRequest>,
     ) -> Result<Response<SandboxResponse>, Status> {
-        mutation_replay::run(&self.state, request).await
+        let targets = {
+            let request = request.get_ref();
+            mutation_audit::scoped(
+                request.workspace_scope.as_ref(),
+                [mutation_audit::requested("sandbox", &request.name)],
+            )
+        };
+        mutation_audit::audited(targets, mutation_replay::run(&self.state, request)).await
     }
 
     async fn begin_rootfs_tar_staging(
         &self,
         request: Request<BeginRootfsTarStagingRequest>,
     ) -> Result<Response<BeginRootfsTarStagingResponse>, Status> {
-        sandbox::handle_begin_rootfs_tar_staging(&self.state, request).await
+        let targets = {
+            let request = request.get_ref();
+            mutation_audit::scoped(
+                request.workspace_scope.as_ref(),
+                [mutation_audit::requested(
+                    "rootfs_staging",
+                    request
+                        .file_name
+                        .rsplit(['/', '\\'])
+                        .next()
+                        .unwrap_or_default(),
+                )],
+            )
+        };
+        mutation_audit::audited(
+            targets,
+            sandbox::handle_begin_rootfs_tar_staging(&self.state, request),
+        )
+        .await
     }
 
     type WatchSandboxStream = sandbox::WatchSandboxStream;
@@ -373,7 +415,19 @@ impl OpenShell for OpenShellService {
         &self,
         request: Request<CreateSandboxTemplateRequest>,
     ) -> Result<Response<SandboxTemplateResponse>, Status> {
-        mutation_replay::run(&self.state, request).await
+        let targets = {
+            let request = request.get_ref();
+            let name = request
+                .template
+                .as_ref()
+                .and_then(|template| template.metadata.as_ref())
+                .map_or("", |metadata| metadata.name.as_str());
+            mutation_audit::scoped(
+                request.workspace_scope.as_ref(),
+                [mutation_audit::requested("sandbox_template", name)],
+            )
+        };
+        mutation_audit::audited(targets, mutation_replay::run(&self.state, request)).await
     }
 
     async fn get_sandbox_template(
@@ -394,7 +448,14 @@ impl OpenShell for OpenShellService {
         &self,
         request: Request<DeleteSandboxTemplateRequest>,
     ) -> Result<Response<DeleteSandboxTemplateResponse>, Status> {
-        mutation_replay::run(&self.state, request).await
+        let targets = {
+            let request = request.get_ref();
+            mutation_audit::scoped(
+                request.workspace_scope.as_ref(),
+                [mutation_audit::requested("sandbox_template", &request.name)],
+            )
+        };
+        mutation_audit::audited(targets, mutation_replay::run(&self.state, request)).await
     }
 
     async fn list_sandbox_providers(
@@ -408,14 +469,34 @@ impl OpenShell for OpenShellService {
         &self,
         request: Request<AttachSandboxProviderRequest>,
     ) -> Result<Response<AttachSandboxProviderResponse>, Status> {
-        mutation_replay::run(&self.state, request).await
+        let targets = {
+            let request = request.get_ref();
+            mutation_audit::scoped(
+                request.workspace_scope.as_ref(),
+                [
+                    mutation_audit::requested("sandbox", &request.sandbox),
+                    mutation_audit::requested("provider", &request.provider),
+                ],
+            )
+        };
+        mutation_audit::audited(targets, mutation_replay::run(&self.state, request)).await
     }
 
     async fn detach_sandbox_provider(
         &self,
         request: Request<DetachSandboxProviderRequest>,
     ) -> Result<Response<DetachSandboxProviderResponse>, Status> {
-        mutation_replay::run(&self.state, request).await
+        let targets = {
+            let request = request.get_ref();
+            mutation_audit::scoped(
+                request.workspace_scope.as_ref(),
+                [
+                    mutation_audit::requested("sandbox", &request.sandbox),
+                    mutation_audit::requested("provider", &request.provider),
+                ],
+            )
+        };
+        mutation_audit::audited(targets, mutation_replay::run(&self.state, request)).await
     }
 
     async fn get_sandbox_provider_status(
@@ -436,35 +517,78 @@ impl OpenShell for OpenShellService {
         &self,
         request: Request<DeleteSandboxRequest>,
     ) -> Result<Response<DeleteSandboxResponse>, Status> {
-        mutation_replay::run(&self.state, request).await
+        let targets = {
+            let request = request.get_ref();
+            mutation_audit::scoped(
+                request.workspace_scope.as_ref(),
+                [mutation_audit::requested("sandbox", &request.name)],
+            )
+        };
+        mutation_audit::audited(targets, mutation_replay::run(&self.state, request)).await
     }
 
     async fn stop_sandbox(
         &self,
         request: Request<StopSandboxRequest>,
     ) -> Result<Response<SandboxResponse>, Status> {
-        mutation_replay::run(&self.state, request).await
+        let targets = {
+            let request = request.get_ref();
+            mutation_audit::scoped(
+                request.workspace_scope.as_ref(),
+                [mutation_audit::requested("sandbox", &request.name)],
+            )
+        };
+        mutation_audit::audited(targets, mutation_replay::run(&self.state, request)).await
     }
 
     async fn start_sandbox(
         &self,
         request: Request<StartSandboxRequest>,
     ) -> Result<Response<SandboxResponse>, Status> {
-        mutation_replay::run(&self.state, request).await
+        let targets = {
+            let request = request.get_ref();
+            mutation_audit::scoped(
+                request.workspace_scope.as_ref(),
+                [mutation_audit::requested("sandbox", &request.name)],
+            )
+        };
+        mutation_audit::audited(targets, mutation_replay::run(&self.state, request)).await
     }
 
     async fn suspend_sandbox(
         &self,
         request: Request<SuspendSandboxRequest>,
     ) -> Result<Response<SandboxResponse>, Status> {
-        sandbox::handle_suspend_sandbox(&self.state, request).await
+        let targets = {
+            let request = request.get_ref();
+            mutation_audit::scoped(
+                request.workspace_scope.as_ref(),
+                [mutation_audit::requested("sandbox", &request.name)],
+            )
+        };
+        mutation_audit::audited(
+            targets,
+            sandbox::handle_suspend_sandbox(&self.state, request),
+        )
+        .await
     }
 
     async fn resume_sandbox(
         &self,
         request: Request<ResumeSandboxRequest>,
     ) -> Result<Response<SandboxResponse>, Status> {
-        sandbox::handle_resume_sandbox(&self.state, request).await
+        let targets = {
+            let request = request.get_ref();
+            mutation_audit::scoped(
+                request.workspace_scope.as_ref(),
+                [mutation_audit::requested("sandbox", &request.name)],
+            )
+        };
+        mutation_audit::audited(
+            targets,
+            sandbox::handle_resume_sandbox(&self.state, request),
+        )
+        .await
     }
 
     // --- Exec ---
@@ -475,6 +599,7 @@ impl OpenShell for OpenShellService {
         &self,
         request: Request<ExecSandboxRequest>,
     ) -> Result<Response<Self::ExecSandboxStream>, Status> {
+        mutation_audit::record_exec_targets(request.get_ref());
         mutation_replay::run(&self.state, request).await
     }
 
@@ -503,14 +628,35 @@ impl OpenShell for OpenShellService {
         &self,
         request: Request<CreateSshSessionRequest>,
     ) -> Result<Response<CreateSshSessionResponse>, Status> {
-        sandbox::handle_create_ssh_session(&self.state, request).await
+        let targets = {
+            let request = request.get_ref();
+            mutation_audit::scoped(
+                request.workspace_scope.as_ref(),
+                [mutation_audit::requested("sandbox", &request.sandbox)],
+            )
+        };
+        mutation_audit::audited(
+            targets,
+            sandbox::handle_create_ssh_session(&self.state, request),
+        )
+        .await
     }
 
     async fn expose_service(
         &self,
         request: Request<ExposeServiceRequest>,
     ) -> Result<Response<ServiceEndpointResponse>, Status> {
-        mutation_replay::run(&self.state, request).await
+        let targets = {
+            let request = request.get_ref();
+            mutation_audit::scoped(
+                request.workspace_scope.as_ref(),
+                [
+                    mutation_audit::requested("sandbox", &request.sandbox),
+                    mutation_audit::requested("service", &request.name),
+                ],
+            )
+        };
+        mutation_audit::audited(targets, mutation_replay::run(&self.state, request)).await
     }
 
     async fn get_service(
@@ -531,14 +677,28 @@ impl OpenShell for OpenShellService {
         &self,
         request: Request<DeleteServiceRequest>,
     ) -> Result<Response<DeleteServiceResponse>, Status> {
-        mutation_replay::run(&self.state, request).await
+        let targets = {
+            let request = request.get_ref();
+            mutation_audit::scoped(
+                request.workspace_scope.as_ref(),
+                [
+                    mutation_audit::requested("sandbox", &request.sandbox),
+                    mutation_audit::requested("service", &request.name),
+                ],
+            )
+        };
+        mutation_audit::audited(targets, mutation_replay::run(&self.state, request)).await
     }
 
     async fn revoke_ssh_session(
         &self,
         request: Request<RevokeSshSessionRequest>,
     ) -> Result<Response<RevokeSshSessionResponse>, Status> {
-        sandbox::handle_revoke_ssh_session(&self.state, request).await
+        mutation_audit::audited(
+            Vec::new(),
+            sandbox::handle_revoke_ssh_session(&self.state, request),
+        )
+        .await
     }
 
     // --- Providers ---
@@ -547,7 +707,19 @@ impl OpenShell for OpenShellService {
         &self,
         request: Request<CreateProviderRequest>,
     ) -> Result<Response<ProviderResponse>, Status> {
-        mutation_replay::run(&self.state, request).await
+        let targets = {
+            let request = request.get_ref();
+            let name = request
+                .provider
+                .as_ref()
+                .and_then(|provider| provider.metadata.as_ref())
+                .map_or("", |metadata| metadata.name.as_str());
+            mutation_audit::scoped(
+                request.workspace_scope.as_ref(),
+                [mutation_audit::requested("provider", name)],
+            )
+        };
+        mutation_audit::audited(targets, mutation_replay::run(&self.state, request)).await
     }
 
     async fn get_provider_credentials(
@@ -589,14 +761,22 @@ impl OpenShell for OpenShellService {
         &self,
         request: Request<ImportProviderProfilesRequest>,
     ) -> Result<Response<ImportProviderProfilesResponse>, Status> {
-        mutation_replay::run(&self.state, request).await
+        let targets = mutation_audit::scoped(request.get_ref().workspace_scope.as_ref(), []);
+        mutation_audit::audited(targets, mutation_replay::run(&self.state, request)).await
     }
 
     async fn update_provider_profiles(
         &self,
         request: Request<UpdateProviderProfilesRequest>,
     ) -> Result<Response<UpdateProviderProfilesResponse>, Status> {
-        mutation_replay::run(&self.state, request).await
+        let targets = {
+            let request = request.get_ref();
+            mutation_audit::scoped(
+                request.workspace_scope.as_ref(),
+                [mutation_audit::requested("provider_profile", &request.id)],
+            )
+        };
+        mutation_audit::audited(targets, mutation_replay::run(&self.state, request)).await
     }
 
     async fn lint_provider_profiles(
@@ -610,7 +790,19 @@ impl OpenShell for OpenShellService {
         &self,
         request: Request<UpdateProviderRequest>,
     ) -> Result<Response<ProviderResponse>, Status> {
-        mutation_replay::run(&self.state, request).await
+        let targets = {
+            let request = request.get_ref();
+            let name = request
+                .provider
+                .as_ref()
+                .and_then(|provider| provider.metadata.as_ref())
+                .map_or("", |metadata| metadata.name.as_str());
+            mutation_audit::scoped(
+                request.workspace_scope.as_ref(),
+                [mutation_audit::requested("provider", name)],
+            )
+        };
+        mutation_audit::audited(targets, mutation_replay::run(&self.state, request)).await
     }
 
     async fn get_provider_refresh_status(
@@ -624,35 +816,182 @@ impl OpenShell for OpenShellService {
         &self,
         request: Request<ConfigureProviderRefreshRequest>,
     ) -> Result<Response<ConfigureProviderRefreshResponse>, Status> {
-        mutation_replay::run(&self.state, request).await
+        let targets = {
+            let request = request.get_ref();
+            mutation_audit::scoped(
+                request.workspace_scope.as_ref(),
+                [
+                    mutation_audit::requested("provider", &request.provider),
+                    mutation_audit::requested("provider_credential", &request.credential_key),
+                ],
+            )
+        };
+        mutation_audit::audited(targets, mutation_replay::run(&self.state, request)).await
     }
 
     async fn rotate_provider_credential(
         &self,
         request: Request<RotateProviderCredentialRequest>,
     ) -> Result<Response<RotateProviderCredentialResponse>, Status> {
-        mutation_replay::run(&self.state, request).await
+        let targets = {
+            let request = request.get_ref();
+            mutation_audit::scoped(
+                request.workspace_scope.as_ref(),
+                [
+                    mutation_audit::requested("provider", &request.provider),
+                    mutation_audit::requested("provider_credential", &request.credential_key),
+                ],
+            )
+        };
+        mutation_audit::audited(targets, mutation_replay::run(&self.state, request)).await
+    }
+
+    async fn inline_provider_refresh_secrets(
+        &self,
+        request: Request<InlineProviderRefreshSecretsRequest>,
+    ) -> Result<Response<InlineProviderRefreshSecretsResponse>, Status> {
+        let targets = {
+            let request = request.get_ref();
+            mutation_audit::scoped(
+                request.workspace_scope.as_ref(),
+                [
+                    mutation_audit::requested("provider", &request.provider),
+                    mutation_audit::requested("provider_credential", &request.credential_key),
+                ],
+            )
+        };
+        mutation_audit::audited(targets, mutation_replay::run(&self.state, request)).await
     }
 
     async fn delete_provider_refresh(
         &self,
         request: Request<DeleteProviderRefreshRequest>,
     ) -> Result<Response<DeleteProviderRefreshResponse>, Status> {
-        mutation_replay::run(&self.state, request).await
+        let targets = {
+            let request = request.get_ref();
+            mutation_audit::scoped(
+                request.workspace_scope.as_ref(),
+                [
+                    mutation_audit::requested("provider", &request.provider),
+                    mutation_audit::requested("provider_credential", &request.credential_key),
+                ],
+            )
+        };
+        mutation_audit::audited(targets, mutation_replay::run(&self.state, request)).await
     }
 
     async fn delete_provider(
         &self,
         request: Request<DeleteProviderRequest>,
     ) -> Result<Response<DeleteProviderResponse>, Status> {
-        mutation_replay::run(&self.state, request).await
+        let targets = {
+            let request = request.get_ref();
+            mutation_audit::scoped(
+                request.workspace_scope.as_ref(),
+                [mutation_audit::requested("provider", &request.name)],
+            )
+        };
+        mutation_audit::audited(targets, mutation_replay::run(&self.state, request)).await
     }
 
     async fn delete_provider_profile(
         &self,
         request: Request<DeleteProviderProfileRequest>,
     ) -> Result<Response<DeleteProviderProfileResponse>, Status> {
-        mutation_replay::run(&self.state, request).await
+        let targets = {
+            let request = request.get_ref();
+            mutation_audit::scoped(
+                request.workspace_scope.as_ref(),
+                [mutation_audit::requested("provider_profile", &request.id)],
+            )
+        };
+        mutation_audit::audited(targets, mutation_replay::run(&self.state, request)).await
+    }
+
+    // --- Workspace secrets ---
+
+    async fn create_secret(
+        &self,
+        request: Request<CreateSecretRequest>,
+    ) -> Result<Response<SecretResponse>, Status> {
+        let targets = {
+            let request = request.get_ref();
+            mutation_audit::scoped(
+                request.workspace_scope.as_ref(),
+                [mutation_audit::requested("secret", &request.name)],
+            )
+        };
+        mutation_audit::audited(targets, mutation_replay::run(&self.state, request)).await
+    }
+
+    async fn get_secret(
+        &self,
+        request: Request<GetSecretRequest>,
+    ) -> Result<Response<SecretResponse>, Status> {
+        secret::handle_get_secret(&self.state, request).await
+    }
+
+    async fn list_secrets(
+        &self,
+        request: Request<ListSecretsRequest>,
+    ) -> Result<Response<ListSecretsResponse>, Status> {
+        secret::handle_list_secrets(&self.state, request).await
+    }
+
+    async fn update_secret(
+        &self,
+        request: Request<UpdateSecretRequest>,
+    ) -> Result<Response<SecretResponse>, Status> {
+        let targets = {
+            let request = request.get_ref();
+            mutation_audit::scoped(
+                request.workspace_scope.as_ref(),
+                [mutation_audit::requested("secret", &request.name)],
+            )
+        };
+        mutation_audit::audited(targets, mutation_replay::run(&self.state, request)).await
+    }
+
+    async fn delete_secret(
+        &self,
+        request: Request<DeleteSecretRequest>,
+    ) -> Result<Response<DeleteSecretResponse>, Status> {
+        let targets = {
+            let request = request.get_ref();
+            mutation_audit::scoped(
+                request.workspace_scope.as_ref(),
+                [mutation_audit::requested("secret", &request.name)],
+            )
+        };
+        mutation_audit::audited(targets, mutation_replay::run(&self.state, request)).await
+    }
+
+    async fn reveal_secret(
+        &self,
+        request: Request<RevealSecretRequest>,
+    ) -> Result<Response<RevealSecretResponse>, Status> {
+        let targets = {
+            let request = request.get_ref();
+            mutation_audit::scoped(
+                request.workspace_scope.as_ref(),
+                [mutation_audit::requested("secret", &request.name)],
+            )
+        };
+        mutation_audit::audited(targets, secret::handle_reveal_secret(&self.state, request)).await
+    }
+
+    async fn set_secret_refresh_use(
+        &self,
+        request: Request<SetSecretRefreshUseRequest>,
+    ) -> Result<Response<SecretResponse>, Status> {
+        let targets = {
+            let request = request.get_ref();
+            mutation_audit::scoped(
+                request.workspace_scope.as_ref(),
+                [mutation_audit::requested("secret", &request.name)],
+            )
+        };
+        mutation_audit::audited(targets, mutation_replay::run(&self.state, request)).await
     }
 
     // --- Config / Policy ---
@@ -678,6 +1017,14 @@ impl OpenShell for OpenShellService {
         policy::handle_get_sandbox_provider_environment(&self.state, request).await
     }
 
+    async fn get_sandbox_provider_access_token(
+        &self,
+        request: Request<openshell_core::proto::GetSandboxProviderAccessTokenRequest>,
+    ) -> Result<Response<openshell_core::proto::GetSandboxProviderAccessTokenResponse>, Status>
+    {
+        provider::access_token::handle(&self.state, request).await
+    }
+
     async fn exchange_provider_subject_token(
         &self,
         request: Request<ExchangeProviderSubjectTokenRequest>,
@@ -689,7 +1036,19 @@ impl OpenShell for OpenShellService {
         &self,
         request: Request<UpdateConfigRequest>,
     ) -> Result<Response<UpdateConfigResponse>, Status> {
-        mutation_replay::run(&self.state, request).await
+        let targets = mutation_audit::update_config_targets(
+            request.get_ref(),
+            self.state.config.audit.capture_setting_values,
+        );
+        let deleting_only = mutation_audit::deletes_only_a_setting(request.get_ref());
+        mutation_audit::audited(
+            targets,
+            mutation_audit::record_absent_delete(
+                deleting_only,
+                mutation_replay::run(&self.state, request),
+            ),
+        )
+        .await
     }
 
     async fn get_sandbox_policy_status(
@@ -763,42 +1122,105 @@ impl OpenShell for OpenShellService {
         &self,
         request: Request<ApproveDraftChunkRequest>,
     ) -> Result<Response<ApproveDraftChunkResponse>, Status> {
-        mutation_replay::run(&self.state, request).await
+        let targets = {
+            let request = request.get_ref();
+            mutation_audit::scoped(
+                request.workspace_scope.as_ref(),
+                [
+                    mutation_audit::requested("sandbox", &request.sandbox),
+                    mutation_audit::requested("draft_chunk", &request.chunk_id),
+                ],
+            )
+        };
+        Box::pin(mutation_audit::audited(
+            targets,
+            mutation_replay::run(&self.state, request),
+        ))
+        .await
     }
 
     async fn reject_draft_chunk(
         &self,
         request: Request<RejectDraftChunkRequest>,
     ) -> Result<Response<RejectDraftChunkResponse>, Status> {
-        mutation_replay::run(&self.state, request).await
+        let targets = {
+            let request = request.get_ref();
+            mutation_audit::scoped(
+                request.workspace_scope.as_ref(),
+                [
+                    mutation_audit::requested("sandbox", &request.sandbox),
+                    mutation_audit::requested("draft_chunk", &request.chunk_id),
+                ],
+            )
+        };
+        mutation_audit::audited(targets, mutation_replay::run(&self.state, request)).await
     }
 
     async fn approve_all_draft_chunks(
         &self,
         request: Request<ApproveAllDraftChunksRequest>,
     ) -> Result<Response<ApproveAllDraftChunksResponse>, Status> {
-        Box::pin(mutation_replay::run(&self.state, request)).await
+        let targets = {
+            let request = request.get_ref();
+            let chunks = request
+                .approvals
+                .iter()
+                .map(|approval| mutation_audit::requested("draft_chunk", &approval.chunk_id));
+            mutation_audit::scoped(
+                request.workspace_scope.as_ref(),
+                std::iter::once(mutation_audit::requested("sandbox", &request.sandbox))
+                    .chain(chunks),
+            )
+        };
+        mutation_audit::audited(targets, mutation_replay::run(&self.state, request)).await
     }
 
     async fn edit_draft_chunk(
         &self,
         request: Request<EditDraftChunkRequest>,
     ) -> Result<Response<EditDraftChunkResponse>, Status> {
-        mutation_replay::run(&self.state, request).await
+        let targets = {
+            let request = request.get_ref();
+            mutation_audit::scoped(
+                request.workspace_scope.as_ref(),
+                [
+                    mutation_audit::requested("sandbox", &request.sandbox),
+                    mutation_audit::requested("draft_chunk", &request.chunk_id),
+                ],
+            )
+        };
+        mutation_audit::audited(targets, mutation_replay::run(&self.state, request)).await
     }
 
     async fn undo_draft_chunk(
         &self,
         request: Request<UndoDraftChunkRequest>,
     ) -> Result<Response<UndoDraftChunkResponse>, Status> {
-        mutation_replay::run(&self.state, request).await
+        let targets = {
+            let request = request.get_ref();
+            mutation_audit::scoped(
+                request.workspace_scope.as_ref(),
+                [
+                    mutation_audit::requested("sandbox", &request.sandbox),
+                    mutation_audit::requested("draft_chunk", &request.chunk_id),
+                ],
+            )
+        };
+        mutation_audit::audited(targets, mutation_replay::run(&self.state, request)).await
     }
 
     async fn clear_draft_chunks(
         &self,
         request: Request<ClearDraftChunksRequest>,
     ) -> Result<Response<ClearDraftChunksResponse>, Status> {
-        mutation_replay::run(&self.state, request).await
+        let targets = {
+            let request = request.get_ref();
+            mutation_audit::scoped(
+                request.workspace_scope.as_ref(),
+                [mutation_audit::requested("sandbox", &request.sandbox)],
+            )
+        };
+        mutation_audit::audited(targets, mutation_replay::run(&self.state, request)).await
     }
 
     async fn get_draft_history(
@@ -870,7 +1292,11 @@ impl OpenShell for OpenShellService {
         &self,
         request: Request<CreateWorkspaceRequest>,
     ) -> Result<Response<CreateWorkspaceResponse>, Status> {
-        mutation_replay::run(&self.state, request).await
+        let targets = vec![mutation_audit::requested(
+            "workspace",
+            &request.get_ref().name,
+        )];
+        mutation_audit::audited(targets, mutation_replay::run(&self.state, request)).await
     }
 
     async fn get_workspace(
@@ -891,21 +1317,45 @@ impl OpenShell for OpenShellService {
         &self,
         request: Request<DeleteWorkspaceRequest>,
     ) -> Result<Response<DeleteWorkspaceResponse>, Status> {
-        mutation_replay::run(&self.state, request).await
+        let targets = vec![mutation_audit::requested(
+            "workspace",
+            &request.get_ref().name,
+        )];
+        mutation_audit::audited(targets, mutation_replay::run(&self.state, request)).await
     }
 
     async fn add_workspace_member(
         &self,
         request: Request<AddWorkspaceMemberRequest>,
     ) -> Result<Response<AddWorkspaceMemberResponse>, Status> {
-        mutation_replay::run(&self.state, request).await
+        let targets = {
+            let request = request.get_ref();
+            mutation_audit::scoped(
+                request.workspace_scope.as_ref(),
+                [mutation_audit::requested(
+                    "workspace_member",
+                    &request.principal_subject,
+                )],
+            )
+        };
+        mutation_audit::audited(targets, mutation_replay::run(&self.state, request)).await
     }
 
     async fn remove_workspace_member(
         &self,
         request: Request<RemoveWorkspaceMemberRequest>,
     ) -> Result<Response<RemoveWorkspaceMemberResponse>, Status> {
-        mutation_replay::run(&self.state, request).await
+        let targets = {
+            let request = request.get_ref();
+            mutation_audit::scoped(
+                request.workspace_scope.as_ref(),
+                [mutation_audit::requested(
+                    "workspace_member",
+                    &request.principal_subject,
+                )],
+            )
+        };
+        mutation_audit::audited(targets, mutation_replay::run(&self.state, request)).await
     }
 
     async fn list_workspace_members(
@@ -1047,13 +1497,17 @@ pub mod test_support {
             .config_delivery_mode = openshell_core::config::ConfigDeliveryMode::Push;
     }
 
-    /// Configuration stream features advertised by a test supervisor hello.
+    /// Session features advertised by a test supervisor hello.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub enum StreamFeatures {
         /// Predates streamed configuration and keeps polling.
         Legacy,
         /// Applies and acknowledges streamed configuration.
         Apply,
+        /// Applies streamed configuration but cannot enforce Cedar policies.
+        ApplyWithoutCedar,
+        /// Sends service installation reports while polling for configuration.
+        AdvertiseServices,
     }
 
     /// Serve `state` on loopback and open a supervisor stream whose hello
@@ -1114,14 +1568,21 @@ pub mod test_support {
         outbound
             .send(SupervisorMessage {
                 payload: Some(supervisor_message::Payload::Hello(SupervisorHello {
-                    supports_service_advertisements: false,
+                    supports_service_advertisements: features == StreamFeatures::AdvertiseServices,
                     sandbox_id: sandbox_id.into(),
                     instance_id: "instance".into(),
-                    supports_config_push: features == StreamFeatures::Apply,
+                    supports_config_push: matches!(
+                        features,
+                        StreamFeatures::Apply | StreamFeatures::ApplyWithoutCedar
+                    ),
                     connection_epoch,
                     supports_provider_readiness: false,
                     redirected: false,
                     supports_session_redirect: false,
+                    supported_capabilities: openshell_core::extension_protocol::capabilities_if(
+                        openshell_core::extension_protocol::POLICY_CEDAR_V1,
+                        features == StreamFeatures::Apply,
+                    ),
                 })),
             })
             .await
@@ -1157,6 +1618,24 @@ pub mod test_support {
                 provider: IdentityProvider::Oidc,
             },
         }));
+        req
+    }
+
+    /// Wrap a proto message in a `Request` from a verified mTLS operator.
+    pub fn operator_request<T>(inner: T) -> Request<T> {
+        let mut req = Request::new(inner);
+        req.extensions_mut().insert(Principal::Operator(
+            crate::auth::principal::OperatorPrincipal {
+                identity: Identity {
+                    subject: "operator".to_string(),
+                    display_name: None,
+                    roles: vec!["operator".to_string()],
+                    scopes: vec![],
+                    provider: IdentityProvider::Mtls,
+                },
+                certificate_sha256: "00".to_string(),
+            },
+        ));
         req
     }
 
@@ -1299,6 +1778,21 @@ pub mod test_support {
             None,
         )))
     }
+
+    /// A Cedar policy that permits one network endpoint and loads without
+    /// warnings.
+    #[cfg(not(feature = "experimental"))]
+    pub fn cedar_policy() -> openshell_core::proto::SandboxPolicy {
+        openshell_core::proto::SandboxPolicy {
+            version: 1,
+            cedar_policy: Some(openshell_core::proto::CedarPolicy {
+                source: r#"permit (principal, action == Sandbox::Action::"NetworkConnect",
+                resource == Sandbox::NetworkEndpoint::"pypi.org:443");"#
+                    .to_string(),
+            }),
+            ..Default::default()
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1307,6 +1801,8 @@ pub mod test_support {
 
 #[cfg(test)]
 mod mutation_tests;
+#[cfg(test)]
+mod secret_refresh_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1433,5 +1929,24 @@ mod tests {
         assert_eq!(public.implementation_name, "openshell/vault");
         assert_eq!(public.protocol_major, 1);
         assert_eq!(public.protocol_minor, 2);
+    }
+}
+
+#[tonic::async_trait]
+impl openshell_core::proto::service_discovery_server::ServiceDiscovery for OpenShellService {
+    async fn get_service_route_snapshot(
+        &self,
+        request: Request<openshell_core::proto::GetServiceRouteSnapshotRequest>,
+    ) -> Result<Response<openshell_core::proto::GetServiceRouteSnapshotResponse>, Status> {
+        service_discovery::get_snapshot(&self.state, request).await
+    }
+
+    type WatchServiceRoutesStream = service_discovery::RouteWatchStream;
+
+    async fn watch_service_routes(
+        &self,
+        request: Request<openshell_core::proto::WatchServiceRoutesRequest>,
+    ) -> Result<Response<Self::WatchServiceRoutesStream>, Status> {
+        service_discovery::watch(&self.state, request).await
     }
 }

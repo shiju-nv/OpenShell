@@ -10,6 +10,7 @@ mod mutation_guard;
 pub mod provisioning_deadline;
 mod provisioning_operation;
 pub mod rootfs_tar;
+mod windows_pipe;
 
 pub use mutation_guard::MutationScope;
 use mutation_guard::{LocalMutationGuard, LocalMutationLocks, MutationGuard};
@@ -22,11 +23,15 @@ use crate::persistence::{
 };
 use crate::sandbox_index::SandboxIndex;
 use crate::sandbox_watch::SandboxWatchBus;
-use crate::supervisor_owner::{OWNER_TTL, SupervisorOwnerIndex};
+#[cfg(test)]
+use crate::supervisor_owner::SUPERVISOR_INSTANCE_ANNOTATION;
+use crate::supervisor_owner::{
+    OWNER_TTL, SupervisorOwnerIndex, copy_sandbox_fence, only_sandbox_fence_changed,
+};
 use crate::supervisor_session::SupervisorSessionRegistry;
 use crate::tracing_bus::TracingLogBus;
 use futures::{Stream, StreamExt};
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use hyper_util::rt::TokioIo;
 use openshell_core::extension_protocol::{
     ExtensionFamily, NegotiatedExtension, gateway_metadata, negotiate,
@@ -36,8 +41,9 @@ use openshell_core::proto::ServiceAuthorizationMode;
 use openshell_core::proto::compute::v1::{
     AuthenticateSandboxRequest, CreateSandboxRequest, DeleteSandboxRequest, DeleteWorkspaceRequest,
     DeleteWorkspaceResponse, DriverCondition, DriverPlatformEvent, DriverResourceRequirements,
-    DriverSandbox, DriverSandboxSpec, DriverSandboxStatus, DriverSandboxTemplate,
-    EnsureWorkspaceRequest, EnsureWorkspaceResponse, GetCapabilitiesRequest, GetSandboxRequest,
+    DriverRuntimeTermination, DriverRuntimeTerminationCause, DriverSandbox, DriverSandboxSpec,
+    DriverSandboxStatus, DriverSandboxTemplate, EnsureWorkspaceRequest, EnsureWorkspaceResponse,
+    GetCapabilitiesRequest, GetSandboxRequest,
     GpuResourceRequirements as DriverGpuResourceRequirements, ListSandboxesRequest,
     ResourceCapabilities as DriverResourceCapabilities,
     ResourceRequirements as DriverSandboxResourceRequirements, StartSandboxRequest,
@@ -50,10 +56,11 @@ use openshell_core::proto::{
     SandboxRestartPolicy, SandboxSpec, SandboxStatus, SandboxTemplate, SandboxWorkloadTemplate,
     ServiceEndpoint, SshSession,
 };
+use openshell_core::rpc_error::{is_mutation_lock_timeout, rebuild_with_message};
 use openshell_core::telemetry::TelemetryComputeDriver;
 use openshell_core::{ObjectLabels, ObjectWorkspace, SetResourceVersion};
 use prost::Message;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -64,7 +71,7 @@ use std::time::{Duration, Instant};
 use tokio::net::UnixStream;
 use tokio::sync::{Mutex, Notify, watch};
 use tonic::transport::Channel;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use tonic::transport::Endpoint;
 use tonic::{Code, Request, Status};
 
@@ -78,16 +85,12 @@ pub const COMPUTE_RUNTIME_IDENTITY_ANNOTATION: &str =
 /// can never turn a later start into a resume.
 const RESUME_INTENT_ANNOTATION: &str = "internal.openshell.ai/resume-intent";
 
-#[cfg(test)]
-use openshell_core::proto::compute::v1::compute_driver_app_endpoints_server::ComputeDriverAppEndpoints as _;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use tower::service_fn;
 use tracing::{Instrument as _, debug, info, warn};
 
 pub type DriverWatchStream =
     Pin<Box<dyn Stream<Item = Result<WatchSandboxesEvent, Status>> + Send>>;
-/// Optional application endpoint resolver, independent of the baseline driver.
-pub type SharedComputeDriverAppEndpoints = Arc<dyn openshell_core::proto::compute::v1::compute_driver_app_endpoints_server::ComputeDriverAppEndpoints + Send + Sync>;
 
 pub type SharedComputeDriver =
     Arc<dyn ComputeDriver<WatchSandboxesStream = DriverWatchStream> + Send + Sync>;
@@ -139,11 +142,8 @@ mod traced_driver {
     use std::future::Future;
 
     use tonic::Status;
-    use tracing::Instrument as _;
 
     use super::{DriverWatchStream, SharedComputeDriver};
-
-    type TracedWatchStream = openshell_otel::TracedGrpcStream<DriverWatchStream>;
 
     #[derive(Clone)]
     pub(super) struct TracedDriver {
@@ -193,23 +193,7 @@ mod traced_driver {
             Fut: Future<Output = Result<T, Status>>,
         {
             let span = self.span(rpc, sandbox_id);
-
-            let future = call(self.inner.clone());
-            async {
-                let result = future.await;
-                let current = tracing::Span::current();
-                match &result {
-                    Ok(_) => {
-                        openshell_otel::record_grpc_status(&current, tonic::Code::Ok);
-                    }
-                    Err(status) => {
-                        openshell_otel::record_grpc_status(&current, status.code());
-                    }
-                }
-                result
-            }
-            .instrument(span)
-            .await
+            openshell_otel::trace_rpc(span, call(self.inner.clone())).await
         }
 
         /// Keep a submitted call alive independently of the request handler.
@@ -230,25 +214,13 @@ mod traced_driver {
         }
 
         /// Open a driver watch while keeping the client span alive with the stream.
-        pub(super) async fn watch(&self) -> Result<tonic::Response<DriverWatchStream>, Status> {
-            let span = self.span(openshell_otel::rpc::WATCH_SANDBOXES, None);
-            let result = self
-                .inner
-                .clone()
-                .watch_sandboxes(tonic::Request::new(super::WatchSandboxesRequest {}))
-                .instrument(span.clone())
-                .await;
-            match result {
-                Ok(response) => {
-                    let (metadata, inner, extensions) = response.into_parts();
-                    let stream: DriverWatchStream = Box::pin(TracedWatchStream::new(inner, span));
-                    Ok(tonic::Response::from_parts(metadata, stream, extensions))
-                }
-                Err(status) => {
-                    openshell_otel::record_grpc_status(&span, status.code());
-                    Err(status)
-                }
-            }
+        pub(super) async fn watch(&self) -> Result<DriverWatchStream, Status> {
+            openshell_otel::trace_client_stream(
+                self.span(openshell_otel::rpc::WATCH_SANDBOXES, None),
+                tonic::Request::new(super::WatchSandboxesRequest {}),
+                |request| self.inner.watch_sandboxes(request),
+            )
+            .await
         }
     }
 }
@@ -259,12 +231,51 @@ const START_PHASE_CAS_RETRY_LIMIT: usize = 3;
 /// which every HA replica applies without the per-replica lifecycle gate.
 const STOP_PHASE_CAS_RETRY_LIMIT: usize = 5;
 const SUPERVISOR_SESSION_CAS_RETRY_LIMIT: usize = 3;
+/// Watch snapshots are phase-agnostic, so this retry does not belong to the
+/// `<LIFECYCLE>_PHASE_CAS_RETRY_LIMIT` family above.
+const WATCH_UPDATE_CAS_RETRY_LIMIT: usize = 3;
+// The loop below always attempts the update at least once, so its trailing
+// `Ok(())` can never report success without a write having been attempted.
+const _: () = assert!(WATCH_UPDATE_CAS_RETRY_LIMIT >= 1);
+
+/// Failure of a watch-driven sandbox update.
+///
+/// The retry wrapper only re-enters the update on [`Self::Conflict`]; every
+/// other failure is surfaced without retrying.
+#[derive(Debug)]
+enum SandboxUpdateError {
+    Conflict {
+        current_resource_version: Option<u64>,
+    },
+    Other(String),
+}
+
+impl fmt::Display for SandboxUpdateError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Conflict {
+                current_resource_version,
+            } => write!(
+                f,
+                "concurrent modification detected during sandbox reconciliation (current resource_version: {})",
+                current_resource_version
+                    .map_or_else(|| "unknown".to_string(), |version| version.to_string())
+            ),
+            Self::Other(message) => f.write_str(message),
+        }
+    }
+}
 
 /// Serializes request-side lifecycle mutations for the same stable sandbox ID.
 ///
-/// Watch events deliberately do not use these gates, so a slow driver delete
-/// cannot block the sequential watch loop. Weak values let entries disappear
-/// after the last request using a sandbox's gate completes.
+/// A watch snapshot that can be applied directly never takes these gates. A
+/// snapshot that must be revalidated (`apply_sandbox_update_once`, gated on
+/// Starting, a Ready container exit, or a stopped bootstrap) takes the gate:
+/// the first attempt waits for it (`lock_for`), while a retry only tries it
+/// without blocking (`try_lock_for`) and defers to reconciliation when it is
+/// held. A slow driver operation can therefore not stall the sequential watch
+/// loop through the retry path. Weak values let entries disappear after the
+/// last request using a sandbox's gate completes.
 #[derive(Debug, Default)]
 struct LifecycleGateRegistry {
     gates: StdMutex<HashMap<String, Weak<Mutex<()>>>>,
@@ -347,6 +358,8 @@ pub struct SandboxDeletePreconditions {
 pub struct DeleteSandboxResult {
     pub sandbox_id: String,
     pub outcome: openshell_core::proto::DeletionOutcome,
+    /// Labels of the deleted sandbox, when this request found it stored.
+    pub labels: HashMap<String, String>,
 }
 
 #[cfg(test)]
@@ -551,6 +564,9 @@ const RESTART_MAX_DELAY_MS: i64 = 180_000;
 const RESTART_STABILITY_WINDOW_MS: i64 = 10_000;
 const RESTART_DRIVER_RETRY_DELAY_MS: i64 = 10_000;
 const RESTART_TERMINAL_DELIVERY_GRACE_MS: i64 = 10_000;
+const RUNTIME_TERMINATION_RESOLUTION_DELAY: Duration = Duration::from_secs(30);
+const LAST_TERMINATION_CONDITION: &str = "LastTermination";
+const MAIN_PROCESS_EXITED_REASON: &str = "MainProcessExited";
 const RESTART_READINESS_TIMEOUT_MS: i64 = 120_000;
 
 /// How long a sandbox can remain provisioning in the store without a
@@ -560,18 +576,159 @@ const ORPHAN_GRACE_PERIOD: Duration = Duration::from_mins(5);
 // Re-export the shared error type under the name used by this module.
 pub use openshell_core::ComputeDriverError as ComputeError;
 
+/// What a managed driver process is doing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DriverProcessState {
+    /// The process is running.
+    Running,
+    /// The process ended without the gateway asking it to; the text says how.
+    Exited(String),
+    /// The gateway stopped or released the process.
+    Released,
+}
+
+/// A driver process, started with tokio or with `std`.
+#[derive(Debug)]
+enum DriverChild {
+    Tokio(tokio::process::Child),
+    Std(std::process::Child),
+}
+
+impl DriverChild {
+    fn id(&self) -> Option<u32> {
+        match self {
+            Self::Tokio(child) => child.id(),
+            Self::Std(child) => Some(child.id()),
+        }
+    }
+
+    fn try_wait(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
+        match self {
+            Self::Tokio(child) => child.try_wait(),
+            Self::Std(child) => child.try_wait(),
+        }
+    }
+
+    /// Wait up to `timeout` for the process to exit. Returns whether it did.
+    async fn wait_for_exit(&mut self, timeout: Duration) -> std::io::Result<bool> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if self.try_wait()?.is_some() {
+                return Ok(true);
+            }
+            if Instant::now() >= deadline {
+                return Ok(false);
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    async fn kill_and_reap(&mut self) -> std::io::Result<()> {
+        match self {
+            Self::Tokio(child) => {
+                child.kill().await?;
+                child.wait().await.map(|_| ())
+            }
+            Self::Std(child) => {
+                child.kill()?;
+                child.wait().map(|_| ())
+            }
+        }
+    }
+}
+
+/// How long to wait for a driver to answer a request to stop.
+const GRACEFUL_STOP_CALL_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// How long a driver has to finish and exit after it was asked to stop.
+const GRACEFUL_STOP_WAIT: Duration = Duration::from_secs(10);
+
+/// How long a driver has to exit after SIGTERM before it is killed.
+const SIGTERM_WAIT: Duration = Duration::from_secs(5);
+
+/// Asks a driver to stop through its own protocol, before the gateway signals
+/// the process.
+pub struct GracefulStop(Box<dyn Fn() -> Pin<Box<dyn Future<Output = bool> + Send>> + Send + Sync>);
+
+impl GracefulStop {
+    /// A request to stop, made by `stop`, which reports whether the driver
+    /// accepted it. It is best effort: a refusal or a timeout falls back to
+    /// signals.
+    pub fn new<F, Fut>(stop: F) -> Self
+    where
+        F: Fn() -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = bool> + Send + 'static,
+    {
+        Self(Box::new(move || Box::pin(stop())))
+    }
+}
+
+impl fmt::Debug for GracefulStop {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("GracefulStop")
+    }
+}
+
 #[derive(Debug)]
 pub struct ManagedDriverProcess {
-    child: std::sync::Mutex<Option<tokio::process::Child>>,
+    child: std::sync::Mutex<Option<DriverChild>>,
     socket_path: PathBuf,
+    /// The socket's directory belongs to this process and goes with it.
+    owns_socket_dir: bool,
+    /// How to ask the driver to stop before it is signalled.
+    graceful_stop: Option<GracefulStop>,
 }
 
 impl ManagedDriverProcess {
     #[cfg(unix)]
     pub fn new(child: tokio::process::Child, socket_path: PathBuf) -> Self {
         Self {
-            child: std::sync::Mutex::new(Some(child)),
+            child: std::sync::Mutex::new(Some(DriverChild::Tokio(child))),
             socket_path,
+            owns_socket_dir: false,
+            graceful_stop: None,
+        }
+    }
+
+    /// Manage a driver started with `std::process`, such as one that
+    /// auto-detection started and kept. The process is stopped when this
+    /// handle drops, and the directory holding `socket_path` is removed with
+    /// it, so it must be a directory made for this process alone.
+    #[cfg(unix)]
+    pub fn from_std(child: std::process::Child, socket_path: PathBuf) -> Self {
+        Self {
+            child: std::sync::Mutex::new(Some(DriverChild::Std(child))),
+            socket_path,
+            owns_socket_dir: true,
+            graceful_stop: None,
+        }
+    }
+
+    /// Ask the driver to stop through `stop` before this handle signals it.
+    ///
+    /// A launched driver defers a stop signal until its gateway has released
+    /// it, so the gateway's own shutdown work can still use the driver.
+    #[must_use]
+    pub fn with_graceful_stop(mut self, stop: GracefulStop) -> Self {
+        self.graceful_stop = Some(stop);
+        self
+    }
+
+    /// Check whether the process is still running without waiting for it.
+    /// An exit the gateway caused through shutdown reports
+    /// [`DriverProcessState::Released`], not [`DriverProcessState::Exited`].
+    pub fn poll_exit(&self) -> DriverProcessState {
+        let mut child = self
+            .child
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(process) = child.as_mut() else {
+            return DriverProcessState::Released;
+        };
+        match process.try_wait() {
+            Ok(None) => DriverProcessState::Running,
+            Ok(Some(status)) => DriverProcessState::Exited(format!("exited with {status}")),
+            Err(error) => DriverProcessState::Exited(format!("could not be polled: {error}")),
         }
     }
 
@@ -586,42 +743,286 @@ impl ManagedDriverProcess {
             .lock()
             .map_err(|_| "managed compute-driver process lock poisoned".to_string())?
             .take();
-        let Some(mut child) = child else {
+        let Some(child) = child else {
             return Ok(());
         };
+        let mut stopping = Stopping(Some(child));
+        let wait_error =
+            |err: std::io::Error| format!("failed to wait for managed compute driver: {err}");
 
-        if let Some(pid) = child.id()
+        // A process that has exited may already be reaped, and its PID is then
+        // no longer reserved for it, so it must not be signalled.
+        if stopping.child().try_wait().map_err(wait_error)?.is_some() {
+            stopping.disarm();
+            return Ok(());
+        }
+
+        if let Some(stop) = &self.graceful_stop {
+            // The driver finishes the calls in flight and exits on its own.
+            let accepted = tokio::time::timeout(GRACEFUL_STOP_CALL_TIMEOUT, (stop.0)())
+                .await
+                .unwrap_or(false);
+            if accepted
+                && stopping
+                    .child()
+                    .wait_for_exit(GRACEFUL_STOP_WAIT)
+                    .await
+                    .map_err(wait_error)?
+            {
+                stopping.disarm();
+                return Ok(());
+            }
+        }
+
+        if let Some(pid) = stopping.child().id()
             && let Err(err) = kill(Pid::from_raw(pid.cast_signed()), Signal::SIGTERM)
             && err != Errno::ESRCH
         {
             return Err(format!("failed to terminate managed compute driver: {err}"));
         }
+        if stopping
+            .child()
+            .wait_for_exit(SIGTERM_WAIT)
+            .await
+            .map_err(wait_error)?
+        {
+            stopping.disarm();
+            return Ok(());
+        }
+        let killed = stopping
+            .child()
+            .kill_and_reap()
+            .await
+            .map_err(|err| format!("failed to kill managed compute driver: {err}"));
+        if killed.is_ok() {
+            stopping.disarm();
+        }
+        killed
+    }
+}
 
-        match tokio::time::timeout(Duration::from_secs(5), child.wait()).await {
-            Ok(Ok(_)) => Ok(()),
-            Ok(Err(err)) => Err(format!("failed to wait for managed compute driver: {err}")),
-            Err(_) => {
-                child
-                    .kill()
-                    .await
-                    .map_err(|err| format!("failed to kill managed compute driver: {err}"))?;
-                child
-                    .wait()
-                    .await
-                    .map(|_| ())
-                    .map_err(|err| format!("failed to reap managed compute driver: {err}"))
+/// A driver process taken out of its handle while it is stopped.
+///
+/// If the stop is cancelled or fails early, dropping this kills and reaps the
+/// process, as dropping the handle would have, so the process always has an
+/// owner.
+struct Stopping(Option<DriverChild>);
+
+impl Stopping {
+    fn child(&mut self) -> &mut DriverChild {
+        self.0
+            .as_mut()
+            .expect("a stopping driver holds its process")
+    }
+
+    /// The process has exited and been reaped.
+    fn disarm(mut self) {
+        self.0.take();
+    }
+}
+
+impl Drop for Stopping {
+    fn drop(&mut self) {
+        match self.0.take() {
+            Some(DriverChild::Std(mut process)) => {
+                // Unlike a tokio child, a std child is not killed on drop.
+                let _ = process.kill();
+                let _ = process.wait();
             }
+            Some(DriverChild::Tokio(mut process)) => {
+                // Tokio reaps the killed process in the background.
+                let _ = process.start_kill();
+            }
+            None => {}
         }
     }
 }
 
 impl Drop for ManagedDriverProcess {
     fn drop(&mut self) {
-        if let Ok(mut child) = self.child.lock() {
-            let _ = child.take();
+        if let Ok(mut child) = self.child.lock()
+            && let Some(DriverChild::Std(mut process)) = child.take()
+        {
+            // Unlike a tokio child, a std child is not killed on drop.
+            let _ = process.kill();
+            let _ = process.wait();
         }
         let _ = std::fs::remove_file(&self.socket_path);
+        if self.owns_socket_dir
+            && let Some(dir) = self.socket_path.parent()
+        {
+            let _ = std::fs::remove_dir(dir);
+        }
     }
+}
+
+#[cfg(all(test, unix))]
+#[tokio::test]
+async fn managed_driver_reports_unexpected_exit_but_not_shutdown() {
+    let dir = tempfile::tempdir().unwrap();
+    let spawn = |script: &str| {
+        tokio::process::Command::new("sh")
+            .arg("-c")
+            .arg(script)
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap()
+    };
+
+    let exits = ManagedDriverProcess::new(spawn("exit 3"), dir.path().join("a.sock"));
+    let mut state = exits.poll_exit();
+    for _ in 0..100 {
+        if state != DriverProcessState::Running {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        state = exits.poll_exit();
+    }
+    assert!(matches!(&state, DriverProcessState::Exited(text) if text.contains('3')));
+
+    let stopped = ManagedDriverProcess::new(spawn("sleep 60"), dir.path().join("b.sock"));
+    assert_eq!(stopped.poll_exit(), DriverProcessState::Running);
+    stopped.shutdown().await.unwrap();
+    assert_eq!(stopped.poll_exit(), DriverProcessState::Released);
+}
+
+#[cfg(all(test, unix))]
+fn process_exists(pid: u32) -> bool {
+    std::process::Command::new("kill")
+        .args(["-0", &pid.to_string()])
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+#[cfg(all(test, unix))]
+#[tokio::test]
+async fn a_cancelled_stop_still_stops_the_driver() {
+    let dir = tempfile::tempdir().unwrap();
+    let child = std::process::Command::new("sleep")
+        .arg("60")
+        .spawn()
+        .unwrap();
+    let pid = child.id();
+    let process = ManagedDriverProcess::from_std(child, dir.path().join("a.sock"))
+        .with_graceful_stop(GracefulStop::new(|| async {
+            std::future::pending::<bool>().await
+        }));
+
+    // Cancel the stop while it waits for a driver that never answers.
+    let stopped = tokio::time::timeout(Duration::from_millis(100), process.shutdown()).await;
+    assert!(stopped.is_err(), "the stop should still have been waiting");
+
+    // The cancelled stop owned the process, and it killed and reaped it.
+    assert!(!process_exists(pid), "the driver was left running");
+}
+
+#[cfg(all(test, unix))]
+#[tokio::test]
+async fn an_exited_driver_is_not_asked_or_signalled_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let child = std::process::Command::new("sh")
+        .arg("-c")
+        .arg("exit 3")
+        .spawn()
+        .unwrap();
+    let asked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let hook = Arc::clone(&asked);
+    let process = ManagedDriverProcess::from_std(child, dir.path().join("a.sock"))
+        .with_graceful_stop(GracefulStop::new(move || {
+            let hook = Arc::clone(&hook);
+            async move {
+                hook.store(true, std::sync::atomic::Ordering::SeqCst);
+                true
+            }
+        }));
+    // A poll reaps the exited process, as the exit watcher does.
+    for _ in 0..100 {
+        if matches!(process.poll_exit(), DriverProcessState::Exited(_)) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(matches!(process.poll_exit(), DriverProcessState::Exited(_)));
+
+    process.shutdown().await.unwrap();
+
+    assert!(
+        !asked.load(std::sync::atomic::Ordering::SeqCst),
+        "an exited driver was asked to stop"
+    );
+}
+
+#[cfg(all(test, unix))]
+#[tokio::test]
+async fn a_driver_that_is_asked_to_stop_is_not_signalled() {
+    let dir = tempfile::tempdir().unwrap();
+    let release = dir.path().join("release");
+    let signalled = dir.path().join("signalled");
+    let child = std::process::Command::new("sh")
+        .arg("-c")
+        .arg(format!(
+            "trap 'touch {}' TERM; while [ ! -e {} ]; do sleep 0.05; done",
+            signalled.display(),
+            release.display()
+        ))
+        .spawn()
+        .unwrap();
+    let ask = release.clone();
+    let process = ManagedDriverProcess::from_std(child, dir.path().join("a.sock"))
+        .with_graceful_stop(GracefulStop::new(move || {
+            let ask = ask.clone();
+            async move {
+                std::fs::write(ask, "").unwrap();
+                true
+            }
+        }));
+    assert_eq!(process.poll_exit(), DriverProcessState::Running);
+
+    process.shutdown().await.unwrap();
+
+    assert_eq!(process.poll_exit(), DriverProcessState::Released);
+    assert!(
+        !signalled.exists(),
+        "the driver was signalled after it was asked to stop"
+    );
+}
+
+#[cfg(all(test, unix))]
+#[tokio::test]
+async fn a_std_driver_is_stopped_on_shutdown_and_when_dropped() {
+    let dir = tempfile::tempdir().unwrap();
+    let spawn = || {
+        std::process::Command::new("sleep")
+            .arg("60")
+            .spawn()
+            .unwrap()
+    };
+
+    let stopped = ManagedDriverProcess::from_std(spawn(), dir.path().join("a.sock"));
+    assert_eq!(stopped.poll_exit(), DriverProcessState::Running);
+    stopped.shutdown().await.unwrap();
+    assert_eq!(stopped.poll_exit(), DriverProcessState::Released);
+
+    let child = spawn();
+    let pid = child.id();
+    let launch_dir = dir.path().join("launch-b");
+    std::fs::create_dir(&launch_dir).unwrap();
+    drop(ManagedDriverProcess::from_std(
+        child,
+        launch_dir.join("driver.sock"),
+    ));
+    assert!(
+        !launch_dir.exists(),
+        "the launch directory goes with the handle"
+    );
+    let alive = std::process::Command::new("kill")
+        .args(["-0", &pid.to_string()])
+        .stderr(std::process::Stdio::null())
+        .status()
+        .unwrap()
+        .success();
+    assert!(!alive, "dropping the handle must stop the process");
 }
 
 #[cfg(all(test, unix))]
@@ -677,7 +1078,10 @@ impl AcquiredRemoteDriverEndpoint {
         }
     }
 
-    pub(crate) fn unmanaged(name: impl Into<String>, channel: Channel) -> Self {
+    /// Connect to a compute driver over an existing gRPC channel whose
+    /// lifecycle is managed outside `ManagedDriverProcess` (for example, an
+    /// external socket or an in-process tonic channel).
+    pub fn unmanaged(name: impl Into<String>, channel: Channel) -> Self {
         Self {
             name: name.into(),
             channel,
@@ -689,7 +1093,6 @@ impl AcquiredRemoteDriverEndpoint {
 #[derive(Debug, Clone)]
 struct RemoteComputeDriver {
     client: RemoteComputeDriverClient,
-    app_endpoints_client: openshell_core::proto::compute::v1::compute_driver_app_endpoints_client::ComputeDriverAppEndpointsClient<tonic::service::interceptor::InterceptedService<Channel, TraceContextInterceptor>>,
     configuration_updates_client: openshell_core::proto::compute::v1::compute_driver_configuration_updates_client::ComputeDriverConfigurationUpdatesClient<tonic::service::interceptor::InterceptedService<Channel, TraceContextInterceptor>>,
     admission_acknowledgement: Arc<StdMutex<Option<String>>>,
 }
@@ -702,7 +1105,6 @@ impl RemoteComputeDriver {
     fn new(channel: Channel) -> Self {
         Self {
             client: ComputeDriverClient::with_interceptor(channel.clone(), TraceContextInterceptor),
-            app_endpoints_client: openshell_core::proto::compute::v1::compute_driver_app_endpoints_client::ComputeDriverAppEndpointsClient::with_interceptor(channel.clone(), TraceContextInterceptor),
             configuration_updates_client: openshell_core::proto::compute::v1::compute_driver_configuration_updates_client::ComputeDriverConfigurationUpdatesClient::with_interceptor(channel, TraceContextInterceptor),
             admission_acknowledgement: Arc::new(StdMutex::new(None)),
         }
@@ -911,18 +1313,7 @@ impl ComputeDriver for RemoteComputeDriver {
     }
 }
 
-#[tonic::async_trait]
-impl openshell_core::proto::compute::v1::compute_driver_app_endpoints_server::ComputeDriverAppEndpoints for RemoteComputeDriver {
-    async fn resolve_supervisor_app_endpoint(
-        &self,
-        request: Request<openshell_core::proto::compute::v1::ResolveSupervisorAppEndpointRequest>,
-    ) -> Result<
-        tonic::Response<openshell_core::proto::compute::v1::ResolveSupervisorAppEndpointResponse>,
-        Status,
-    > {
-        self.app_endpoints_client.clone().resolve_supervisor_app_endpoint(request).await
-    }
-}
+type LifecycleChanged = Box<dyn Fn(&str) + Send + Sync>;
 
 #[derive(Clone)]
 pub struct ComputeRuntime {
@@ -931,14 +1322,12 @@ pub struct ComputeRuntime {
     admission_acknowledgement: String,
     driver: TracedDriver,
     image_update_driver: Option<SharedComputeDriverConfigurationUpdates>,
-    app_endpoint_resolver: Option<SharedComputeDriverAppEndpoints>,
     driver_info: ComputeDriverInfoSnapshot,
     telemetry_compute_driver: TelemetryComputeDriver,
     driver_process: Option<Arc<ManagedDriverProcess>>,
     default_image: String,
     image_preparation_timeout_seconds: u32,
     provisioning_repair_window_ms: i64,
-    sandbox_updates_enabled: bool,
     update_recovery_sweep: Arc<tokio::sync::Semaphore>,
     update_recovery_backoff: Arc<Mutex<HashMap<String, image_update::UpdateRecoveryBackoff>>>,
     store: Arc<Store>,
@@ -956,13 +1345,24 @@ pub struct ComputeRuntime {
     restart_authority:
         Arc<OnceLock<Option<Arc<crate::auth::sandbox_jwt::SandboxSessionJwtAuthority>>>>,
     restart_notify: Arc<Notify>,
+    /// Sandboxes with a scheduled runtime termination resolution.
+    pending_runtime_terminations: Arc<StdMutex<HashMap<String, tokio::time::Instant>>>,
+    /// The last driver-observed runtime termination per sandbox, keyed to
+    /// the main-process instance it ended. The driver may remove the
+    /// terminated runtime before the resolution runs.
+    observed_runtime_terminations:
+        Arc<StdMutex<HashMap<String, (String, DriverRuntimeTermination)>>>,
     ssh_identities: Arc<OnceLock<crate::ssh_identity::SshIdentityStore>>,
     supervisor_otlp_headers: Arc<OnceLock<crate::otel_tracing::SupervisorOtlpHeaders>>,
     supervisor_otlp_tls: Arc<OnceLock<crate::otel_tracing::SupervisorOtlpTls>>,
     /// Desired assignments of the shared supervisor host, when the gateway
     /// coordinates one for the in-process driver.
     supervisor_host: Option<openshell_supervisor_control::SupervisorHostController>,
+    dedicated_warm_supervision: Option<openshell_supervisor_control::SharedSupervision>,
     service_route_index: Arc<OnceLock<Arc<crate::service_routing::ServiceRouteIndex>>>,
+    lifecycle_changed: Arc<OnceLock<LifecycleChanged>>,
+    #[cfg(test)]
+    sandbox_update_conflict_hook: Arc<sandbox_update_conflict_hook::SandboxUpdateConflictHook>,
 }
 
 impl fmt::Debug for ComputeRuntime {
@@ -1052,7 +1452,6 @@ impl ComputeRuntime {
             isolation_backend: None,
             driver: TracedDriver::new(driver, driver_name),
             image_update_driver: None,
-            app_endpoint_resolver: None,
             admission: openshell_core::resource_admission::DriverAdmissionConfig::default(),
             admission_acknowledgement: capabilities.resource_admission_policy,
             driver_info,
@@ -1061,7 +1460,6 @@ impl ComputeRuntime {
             default_image,
             image_preparation_timeout_seconds: 1800,
             provisioning_repair_window_ms: 300_000,
-            sandbox_updates_enabled: false,
             update_recovery_sweep: Arc::new(tokio::sync::Semaphore::new(1)),
             update_recovery_backoff: Arc::default(),
             store,
@@ -1075,11 +1473,19 @@ impl ComputeRuntime {
             rootfs_tar_staging,
             restart_authority: Arc::new(OnceLock::new()),
             restart_notify: Arc::new(Notify::new()),
+            pending_runtime_terminations: Arc::default(),
+            observed_runtime_terminations: Arc::default(),
             ssh_identities: Arc::new(OnceLock::new()),
             supervisor_otlp_headers: Arc::new(OnceLock::new()),
             supervisor_otlp_tls: Arc::new(OnceLock::new()),
             supervisor_host: None,
+            dedicated_warm_supervision: None,
             service_route_index: Arc::new(OnceLock::new()),
+            lifecycle_changed: Arc::new(OnceLock::new()),
+            #[cfg(test)]
+            sandbox_update_conflict_hook: Arc::new(
+                sandbox_update_conflict_hook::SandboxUpdateConflictHook::default(),
+            ),
         })
     }
 
@@ -1091,6 +1497,20 @@ impl ComputeRuntime {
     ) -> Self {
         self.supervisor_host = supervisor_host;
         self
+    }
+
+    pub(crate) fn with_dedicated_warm_supervision(
+        mut self,
+        supervision: Option<openshell_supervisor_control::SharedSupervision>,
+    ) -> Self {
+        self.dedicated_warm_supervision = supervision;
+        self
+    }
+
+    pub(crate) fn dedicated_warm_supervision(
+        &self,
+    ) -> Option<&openshell_supervisor_control::SharedSupervision> {
+        self.dedicated_warm_supervision.as_ref()
     }
 
     /// Gateway-owned assignments of the shared supervisor host, if any.
@@ -1120,6 +1540,22 @@ impl ComputeRuntime {
         index: Arc<crate::service_routing::ServiceRouteIndex>,
     ) {
         let _ = self.service_route_index.set(index);
+    }
+
+    pub(crate) fn configure_lifecycle_notifications(
+        &self,
+        notify: impl Fn(&str) + Send + Sync + 'static,
+    ) {
+        assert!(
+            self.lifecycle_changed.set(Box::new(notify)).is_ok(),
+            "lifecycle notifications already configured"
+        );
+    }
+
+    fn notify_lifecycle_changed(&self, sandbox: &Sandbox) {
+        if let Some(notify) = self.lifecycle_changed.get() {
+            notify(sandbox.object_workspace());
+        }
     }
 
     pub(crate) fn configure_supervisor_otlp_headers(
@@ -1218,19 +1654,7 @@ impl ComputeRuntime {
             supervisor_sessions,
         )
         .await
-        .map(|runtime| {
-            runtime
-                .with_image_update_driver(Some(driver.clone()))
-                .with_app_endpoint_resolver(Some(driver))
-        })
-    }
-
-    pub(crate) fn with_app_endpoint_resolver(
-        mut self,
-        resolver: Option<SharedComputeDriverAppEndpoints>,
-    ) -> Self {
-        self.app_endpoint_resolver = resolver;
-        self
+        .map(|runtime| runtime.with_image_update_driver(Some(driver)))
     }
 
     pub(crate) fn with_image_update_driver(
@@ -1413,6 +1837,15 @@ impl ComputeRuntime {
         &self,
         credential: &str,
     ) -> Result<openshell_core::proto::compute::v1::AuthenticateSandboxResponse, Status> {
+        self.authenticate_compute_credential(credential, false)
+            .await
+    }
+
+    pub(crate) async fn authenticate_compute_credential(
+        &self,
+        credential: &str,
+        supervisor_registration: bool,
+    ) -> Result<openshell_core::proto::compute::v1::AuthenticateSandboxResponse, Status> {
         if !self.supports_sandbox_authentication() {
             return Err(Status::unimplemented(
                 "selected compute driver does not authenticate sandbox credentials",
@@ -1420,6 +1853,7 @@ impl ComputeRuntime {
         }
         let request = AuthenticateSandboxRequest {
             credential: credential.to_string(),
+            supervisor_registration,
         };
         self.driver
             .call(
@@ -1743,8 +2177,10 @@ impl ComputeRuntime {
             metadata.resource_version = result.resource_version;
         }
         // The parent now owns any staged key, including if this request is
-        // cancelled. Keep the creation guard until its public identity and
-        // protected launch bundle have been committed.
+        // cancelled. Release the creation guard before the SSH identity step:
+        // its per-sandbox lock fences a concurrent delete on its own, and a
+        // guard held across it would cap concurrent creates at the lock pool.
+        drop(mutation_guard);
         let prepared = async {
             if let Some(encoded) = runtime_inputs.launch_authentication {
                 let authentication = serde_json::from_slice(&encoded)
@@ -1764,7 +2200,6 @@ impl ComputeRuntime {
             }
         }
         .await;
-        drop(mutation_guard);
         let launch_authentication = match prepared {
             Ok(authentication) => authentication,
             Err(status) => {
@@ -1827,11 +2262,21 @@ impl ComputeRuntime {
                 | ProvisioningOperationError::Unsettled(status),
             ) => return Err(status),
             Err(ProvisioningOperationError::Driver { status, settled }) => {
+                // A warm activation may have committed before the driver's response
+                // was lost. Settlement has already checked this operation and launch.
+                if committed_warm_binding(&settled).is_some() {
+                    provisioning_operation::ensure_current_result(&settled, &settled)?;
+                    return Ok(*settled);
+                }
                 let status = match status.code() {
                     Code::AlreadyExists => Status::already_exists("sandbox already exists"),
                     Code::FailedPrecondition => {
                         Status::failed_precondition(status.message().to_string())
                     }
+                    Code::ResourceExhausted => Status::resource_exhausted(format!(
+                        "create sandbox failed: {}",
+                        status.message()
+                    )),
                     _ => Status::internal(format!("create sandbox failed: {}", status.message())),
                 };
                 return Err(self
@@ -1857,13 +2302,18 @@ impl ComputeRuntime {
             ));
         }
         let runtime_identity = response.into_inner().runtime_identity;
-        if self.supports_sandbox_authentication() && runtime_identity.is_empty() {
+        if let Some(committed) = committed_warm_binding(&sandbox) {
+            if committed != runtime_identity {
+                return Err(Status::internal(
+                    "driver response differs from the committed warm runtime",
+                ));
+            }
+        } else if self.supports_sandbox_authentication() && runtime_identity.is_empty() {
             let status = Status::internal("compute driver did not return a runtime identity");
             return Err(self
                 .compensate_failed_create(&sandbox, lifecycle_guard, Some(sandbox_guard), status)
                 .await);
-        }
-        if self.supports_sandbox_authentication() {
+        } else if self.supports_sandbox_authentication() {
             let persisted = self
                 .persist_runtime_binding(
                     &sandbox_id,
@@ -1934,8 +2384,8 @@ impl ComputeRuntime {
         )
         .await
         .unwrap_or_else(|_| {
-            Status::new(
-                fallback.code(),
+            rebuild_with_message(
+                &fallback,
                 format!(
                     "{}; failed-create cleanup worker failed",
                     fallback.message()
@@ -1959,28 +2409,61 @@ impl ComputeRuntime {
         {
             Ok(BeginDelete::Started(transition)) => *transition,
             Ok(BeginDelete::AlreadyDeleting) => {
-                return Status::new(
-                    original.code(),
+                return rebuild_with_message(
+                    &original,
                     format!(
                         "{}; cleanup after failed create was already claimed",
                         original.message()
                     ),
                 );
             }
-            Err(error)
-                if matches!(
-                    error.code(),
-                    Code::DeadlineExceeded | Code::Aborted | Code::FailedPrecondition
-                ) =>
-            {
+            Err(error) if error.code() == Code::DeadlineExceeded => {
+                // The preparation deadline expired while the driver call was in
+                // flight. That timeout diagnosis is the authoritative create
+                // outcome (the client and the create-retry layer key on it),
+                // so it replaces the driver's late error. A create that already
+                // lost the mutation lock keeps its retry contract instead: the
+                // deadline is the cleanup outcome, not the create failure, and
+                // the client must still see the lock-timeout details.
+                if is_mutation_lock_timeout(&original) {
+                    return rebuild_with_message(
+                        &original,
+                        format!(
+                            "{}; cleanup after failed create hit the provisioning deadline: {}",
+                            original.message(),
+                            error.message()
+                        ),
+                    );
+                }
+                return error;
+            }
+            Err(error) if matches!(error.code(), Code::Aborted | Code::FailedPrecondition) => {
+                // A concurrent operation superseded this attempt. The
+                // begin-delete error is the authoritative outcome for every
+                // other original: `RESOURCE_VERSION_CONFLICT` tells the caller
+                // to read the resource again, so replacing it with the create
+                // failure would hide that contract. A create that lost the
+                // mutation lock keeps its retry contract instead, because the
+                // client keys on that reason, and the message reports the
+                // begin-delete outcome.
+                if is_mutation_lock_timeout(&original) {
+                    return rebuild_with_message(
+                        &original,
+                        format!(
+                            "{}; cleanup after failed create could not proceed: {}",
+                            original.message(),
+                            error.message()
+                        ),
+                    );
+                }
                 return error;
             }
             Err(error) => {
                 // A failed store read or CAS cannot establish cleanup
                 // ownership. Keep the record for authoritative cleanup; an
                 // unclaimed DELETE could destroy a newer same-ID runtime.
-                return Status::new(
-                    original.code(),
+                return rebuild_with_message(
+                    &original,
                     format!(
                         "{}; cleanup after failed create could not claim the sandbox record: {}",
                         original.message(),
@@ -2007,8 +2490,8 @@ impl ComputeRuntime {
                         .await
                     {
                         Ok(_) => original,
-                        Err(error) => Status::new(
-                            original.code(),
+                        Err(error) => rebuild_with_message(
+                            &original,
                             format!(
                                 "{}; cleanup after failed create remains pending: {}",
                                 original.message(),
@@ -2022,8 +2505,8 @@ impl ComputeRuntime {
                 {
                     original
                 } else {
-                    Status::new(
-                        original.code(),
+                    rebuild_with_message(
+                        &original,
                         format!(
                             "{}; cleanup after failed create remains pending",
                             original.message()
@@ -2035,8 +2518,8 @@ impl ComputeRuntime {
                 // This sandbox never finished creation. Unlike a user-requested
                 // delete, it must not recover back to its previous live phase.
                 // Keep Deleting and credential ownership for reconciliation.
-                Status::new(
-                    original.code(),
+                rebuild_with_message(
+                    &original,
                     format!(
                         "{}; cleanup after failed create remains pending: {}",
                         original.message(),
@@ -2995,8 +3478,8 @@ impl ComputeRuntime {
     ///
     /// A transport error can arrive after the runtime applied stop or start.
     /// The driver lookup deliberately runs without the sandbox's local
-    /// mutation lock; the exact transition resource version then fences the
-    /// recovery write.
+    /// mutation lock. The recovery write requires the same transition and can
+    /// advance past versions written solely to record supervisor fences.
     async fn recover_failed_lifecycle(
         &self,
         lifecycle_guard: &SandboxLifecycleGuard,
@@ -3108,17 +3591,15 @@ impl ComputeRuntime {
             .main_process_instance_id
             .clone();
         let restored = self
-            .store
-            .update_message_cas::<Sandbox, _>(
-                transition.object_id(),
-                sandbox_resource_version(transition),
-                |sandbox| apply_main_process_exit(sandbox, &instance_id, exit_code),
-            )
+            .update_lifecycle_snapshot(transition, |sandbox| {
+                apply_main_process_exit(sandbox, &instance_id, exit_code);
+            })
             .await
             .map_err(|error| {
                 crate::grpc::persistence_error_to_status(error, "restore terminal sandbox result")
             })?;
         self.sandbox_index.update_from_sandbox(&restored);
+        self.notify_lifecycle_changed(&restored);
         self.sandbox_watch_bus.notify(restored.object_id());
         self.cleanup_stopped_sandbox_sessions(&restored)
             .await
@@ -3132,7 +3613,6 @@ impl ComputeRuntime {
         snapshot: &DriverSandbox,
     ) -> Option<Sandbox> {
         let sandbox_id = transition.object_id().to_string();
-        let expected_resource_version = sandbox_resource_version(transition);
         let session_connected = self
             .supervisor_session_ready(&sandbox_id)
             .await
@@ -3141,8 +3621,7 @@ impl ComputeRuntime {
                 self.supervisor_sessions.has_session(&sandbox_id)
             });
         match self
-            .store
-            .update_message_cas::<Sandbox, _>(&sandbox_id, expected_resource_version, |sandbox| {
+            .update_lifecycle_snapshot(transition, |sandbox| {
                 apply_driver_snapshot(
                     sandbox,
                     snapshot,
@@ -3154,6 +3633,7 @@ impl ComputeRuntime {
         {
             Ok(reconciled) => {
                 self.sandbox_index.update_from_sandbox(&reconciled);
+                self.notify_lifecycle_changed(&reconciled);
                 self.sandbox_watch_bus.notify(&sandbox_id);
                 Some(reconciled)
             }
@@ -3179,7 +3659,8 @@ impl ComputeRuntime {
         let expected_resource_version = sandbox_resource_version(sandbox);
         let reason = reason.to_string();
         let message = message.to_string();
-        self.store
+        let updated = self
+            .store
             .update_message_cas::<Sandbox, _>(
                 &sandbox_id,
                 expected_resource_version,
@@ -3194,7 +3675,9 @@ impl ComputeRuntime {
                     );
                 },
             )
-            .await
+            .await?;
+        self.notify_lifecycle_changed(&updated);
+        Ok(updated)
     }
 
     /// Commit the settled phase after the driver confirmed a stop or
@@ -3273,16 +3756,16 @@ impl ComputeRuntime {
             .as_ref()
             .and_then(|status| status.provisioning.clone());
         match self
-            .store
-            .update_message_cas::<Sandbox, _>(
-                &sandbox_id,
-                sandbox_resource_version(owned),
-                move |sandbox| *sandbox = previous.clone(),
-            )
+            .update_lifecycle_snapshot(owned, |sandbox| {
+                let mut restored = previous.clone();
+                copy_sandbox_fence(&mut restored, sandbox);
+                *sandbox = restored;
+            })
             .await
         {
             Ok(restored) => {
                 self.sandbox_index.update_from_sandbox(&restored);
+                self.notify_lifecycle_changed(&restored);
                 self.sandbox_watch_bus.notify(&sandbox_id);
                 true
             }
@@ -3290,6 +3773,37 @@ impl ComputeRuntime {
                 debug!(sandbox_id, error = %err, "Skipped lifecycle rollback after concurrent change");
                 false
             }
+        }
+    }
+
+    async fn update_lifecycle_snapshot(
+        &self,
+        owned: &Sandbox,
+        mut update: impl FnMut(&mut Sandbox),
+    ) -> Result<Sandbox, crate::persistence::PersistenceError> {
+        let sandbox_id = owned.object_id();
+        let mut version = sandbox_resource_version(owned);
+        let mut attempts = 0;
+        loop {
+            attempts += 1;
+            let result = self
+                .store
+                .update_message_cas::<Sandbox, _>(sandbox_id, version, &mut update)
+                .await;
+            if !matches!(
+                result,
+                Err(crate::persistence::PersistenceError::Conflict { .. })
+            ) || attempts == STOP_PHASE_CAS_RETRY_LIMIT
+            {
+                return result;
+            }
+            let Some(latest) = self.store.get_message::<Sandbox>(sandbox_id).await? else {
+                return result;
+            };
+            if !only_sandbox_fence_changed(owned, &latest) {
+                return result;
+            }
+            version = sandbox_resource_version(&latest);
         }
     }
 
@@ -3376,6 +3890,7 @@ impl ComputeRuntime {
                 return Ok(DeleteSandboxResult {
                     sandbox_id: String::new(),
                     outcome: openshell_core::proto::DeletionOutcome::AlreadyAbsent,
+                    labels: HashMap::new(),
                 });
             }
             return Err(Status::not_found("sandbox not found"));
@@ -3466,8 +3981,14 @@ impl ComputeRuntime {
             return Ok(DeleteSandboxResult {
                 sandbox_id: target.sandbox_id,
                 outcome: openshell_core::proto::DeletionOutcome::Completed,
+                labels: HashMap::new(),
             });
         };
+        let labels = current
+            .metadata
+            .as_ref()
+            .map(|metadata| metadata.labels.clone())
+            .unwrap_or_default();
         if current.object_name() != target.sandbox_name {
             return Err(Status::aborted(
                 "sandbox name changed while the delete request was waiting; retry explicitly",
@@ -3502,6 +4023,7 @@ impl ComputeRuntime {
                 return Ok(DeleteSandboxResult {
                     sandbox_id: target.sandbox_id,
                     outcome: openshell_core::proto::DeletionOutcome::Accepted,
+                    labels,
                 });
             }
             BeginDelete::Started(transition) => *transition,
@@ -3558,6 +4080,7 @@ impl ComputeRuntime {
                     } else {
                         openshell_core::proto::DeletionOutcome::Accepted
                     },
+                    labels,
                 })
             }
             Err(err) => {
@@ -4947,7 +5470,7 @@ impl ComputeRuntime {
     async fn watch_loop(self: Arc<Self>, mut cancel: watch::Receiver<bool>) {
         loop {
             let mut stream = match self.driver.watch().await {
-                Ok(response) => response.into_inner(),
+                Ok(stream) => stream,
                 Err(err) => {
                     warn!(error = %err, "Compute driver watch stream failed to start");
                     tokio::select! {
@@ -4995,7 +5518,8 @@ impl ComputeRuntime {
             if let Err(error) = self.recover_pending_sandbox_updates().await {
                 warn!(%error, "Sandbox update recovery sweep failed");
             }
-            if let Err(err) = self.reconcile_store_with_backend(ORPHAN_GRACE_PERIOD).await {
+            if let Err(err) = Box::pin(self.reconcile_store_with_backend(ORPHAN_GRACE_PERIOD)).await
+            {
                 warn!(error = %err, "Store reconciliation sweep failed");
             }
             tokio::select! {
@@ -5007,7 +5531,7 @@ impl ComputeRuntime {
 
     async fn restart_loop(self: Arc<Self>, mut cancel: watch::Receiver<bool>) {
         loop {
-            if let Err(err) = self.restart_due_sandboxes().await {
+            if let Err(err) = Box::pin(self.restart_due_sandboxes()).await {
                 warn!(error = %err, "Sandbox restart sweep failed");
             }
             tokio::select! {
@@ -5544,7 +6068,7 @@ impl ComputeRuntime {
         let backend_ids = backend_sandboxes
             .iter()
             .map(|sandbox| sandbox.id.clone())
-            .collect::<std::collections::HashSet<_>>();
+            .collect::<HashSet<_>>();
         tracing::Span::current().record("backend_count", backend_sandboxes.len());
 
         for sandbox in backend_sandboxes {
@@ -5563,6 +6087,7 @@ impl ComputeRuntime {
 
         let grace_ms = grace_period.as_millis().try_into().unwrap_or(i64::MAX);
 
+        let mut first_error = None;
         for record in records {
             let sandbox = match Sandbox::decode(record.payload.as_slice()) {
                 Ok(sandbox) => sandbox,
@@ -5576,12 +6101,18 @@ impl ComputeRuntime {
                 continue;
             }
 
-            Box::pin(self.prune_missing_sandbox(record, sweep_started_at_ms, grace_ms))
-                .await
-                .inspect_err(|_| crate::otel_tracing::mark_error(&tracing::Span::current()))?;
+            // Boxed so this sweep's future stays small for its callers.
+            if let Err(error) =
+                Box::pin(self.prune_missing_sandbox(record, sweep_started_at_ms, grace_ms)).await
+            {
+                warn!(sandbox_id = %sandbox.object_id(), error = %error, "Failed to reconcile missing sandbox");
+                first_error.get_or_insert(error);
+            }
         }
 
-        Ok(())
+        first_error
+            .map_or(Ok(()), Err)
+            .inspect_err(|_| crate::otel_tracing::mark_error(&tracing::Span::current()))
     }
 
     async fn apply_watch_event(&self, event: WatchSandboxesEvent) -> Result<(), String> {
@@ -5629,6 +6160,7 @@ impl ComputeRuntime {
                 }
             }
             Some(watch_sandboxes_event::Payload::Deleted(deleted)) => {
+                info!(sandbox_id = %deleted.sandbox_id, "Compute driver reported sandbox deleted");
                 self.apply_deleted(&deleted.sandbox_id).await?;
             }
             Some(watch_sandboxes_event::Payload::PlatformEvent(platform_event)) => {
@@ -5652,70 +6184,142 @@ impl ComputeRuntime {
         Ok(())
     }
 
-    async fn apply_sandbox_update(&self, mut incoming: DriverSandbox) -> Result<(), String> {
+    async fn apply_sandbox_update(&self, incoming: DriverSandbox) -> Result<(), String> {
+        // Each attempt re-reads the store and forces the revalidation path,
+        // which re-queries the driver, so a retry cannot apply a stale snapshot
+        // over a Starting, Ready, or Stopped transition: for those phases the
+        // path either applies the live driver snapshot or retains the current
+        // state. When the driver re-read fails or reports nothing and the fresh
+        // record's phase is outside those three (Provisioning, Error, Deleting,
+        // Unknown), the original event snapshot proceeds to
+        // `apply_sandbox_update_locked` exactly as on a first attempt, unless
+        // `snapshot_needs_live_check` still holds for it.
+        for attempt in 1..=WATCH_UPDATE_CAS_RETRY_LIMIT {
+            match self.apply_sandbox_update_once(&incoming, attempt > 1).await {
+                Ok(()) => return Ok(()),
+                Err(SandboxUpdateError::Conflict {
+                    current_resource_version,
+                }) if attempt < WATCH_UPDATE_CAS_RETRY_LIMIT => {
+                    info!(
+                        sandbox_id = %incoming.id,
+                        attempt,
+                        current_resource_version = current_resource_version.map_or_else(
+                            || "unknown".to_string(),
+                            |version| version.to_string()
+                        ),
+                        "Sandbox update lost a concurrent write; retrying"
+                    );
+                    // Never sleep here: watch events are processed sequentially,
+                    // and this must not delay other sandboxes. Immediate retry is
+                    // enough because each attempt re-reads the record, so a
+                    // competing write that already committed is absorbed by the
+                    // next attempt; a write still in flight is exactly the case
+                    // the exhaustion fallback defers to reconciliation for.
+                    tokio::task::yield_now().await;
+                }
+                Err(SandboxUpdateError::Conflict {
+                    current_resource_version,
+                }) => {
+                    warn!(
+                        sandbox_id = %incoming.id,
+                        attempt,
+                        current_resource_version = current_resource_version.map_or_else(
+                            || "unknown".to_string(),
+                            |version| version.to_string()
+                        ),
+                        "Sandbox update still conflicts after retries; leaving it to reconciliation"
+                    );
+                    return Ok(());
+                }
+                Err(SandboxUpdateError::Other(message)) => return Err(message),
+            }
+        }
+        Ok(())
+    }
+
+    async fn apply_sandbox_update_once(
+        &self,
+        incoming: &DriverSandbox,
+        revalidate: bool,
+    ) -> Result<(), SandboxUpdateError> {
         let guard = self.lock_sandbox_local(&incoming.id).await;
         let mut existing = self
             .store
             .get(Sandbox::object_type(), &incoming.id)
             .await
-            .map_err(|e| e.to_string())?;
-        let existing_sandbox = existing.as_ref().map(decode_sandbox_record).transpose()?;
+            .map_err(|e| SandboxUpdateError::Other(e.to_string()))?;
+        let existing_sandbox = existing
+            .as_ref()
+            .map(decode_sandbox_record)
+            .transpose()
+            .map_err(SandboxUpdateError::Other)?;
         let existing_phase = existing_sandbox
             .as_ref()
             .map_or(SandboxPhase::Unknown, |sandbox| {
                 SandboxPhase::try_from(sandbox.phase()).unwrap_or(SandboxPhase::Unknown)
             });
 
-        let ready_container_exit = existing_phase == SandboxPhase::Ready
-            && (driver_snapshot_confirms_stopped(&incoming)
-                || driver_snapshot_reports_runtime_restart(&incoming));
-        let stopped_bootstrap =
-            existing_phase == SandboxPhase::Stopped && driver_snapshot_confirms_starting(&incoming);
-        if existing_phase != SandboxPhase::Starting && !ready_container_exit && !stopped_bootstrap {
-            return self.apply_sandbox_update_locked(incoming, existing).await;
+        if !revalidate && !snapshot_needs_live_check(existing_phase, incoming) {
+            // Boxed so this update's future stays small for its callers.
+            return Box::pin(self.apply_sandbox_update_locked(incoming, existing)).await;
         }
 
-        // Any snapshot can already be queued when StartSandbox moves the
-        // durable phase to Starting. In particular, an old-generation Ready
-        // event followed by its terminal event can otherwise promote and then
-        // stop the new generation before the replacement supervisor connects.
-        // The replacement may already be Ready when the old exit arrives, so
-        // terminal container snapshots need the same check after readiness.
-        // A bootstrap event queued before Stop reached Stopped must also be
-        // revalidated so it cannot undo the completed stop.
-        // Release this sandbox's local mutation lock, wait for that lifecycle
-        // operation, and then reread both the driver and store before applying
-        // an authoritative observation. Taking the per-sandbox gate only for
-        // these ambiguous snapshots avoids delaying unrelated watch events behind
-        // slow lifecycle operations.
+        // The snapshot may describe a previous runtime generation
+        // (`snapshot_needs_live_check`). Release this sandbox's local mutation
+        // lock, wait for that lifecycle operation, and then reread both the
+        // driver and store before applying an authoritative observation. A
+        // first-attempt ambiguous snapshot waits on the per-sandbox gate as
+        // before. A retry only tries the gate without blocking: the sequential
+        // watch loop must never stall behind a lifecycle operation that holds
+        // the gate across a slow driver RPC, so a busy gate defers the stale
+        // retry to reconciliation instead.
         let existing_name = existing_sandbox.as_ref().map_or_else(
             || incoming.name.clone(),
             |sandbox| sandbox.object_name().to_string(),
         );
         drop(guard);
-        let _lifecycle_guard = self.lifecycle_gates.lock_for(&incoming.id).await;
+        let _lifecycle_guard = if revalidate {
+            let Some(guard) = self.lifecycle_gates.try_lock_for(&incoming.id) else {
+                warn!(
+                    sandbox_id = %incoming.id,
+                    "Sandbox update retry deferred to reconciliation: lifecycle gate is busy"
+                );
+                return Ok(());
+            };
+            guard
+        } else {
+            self.lifecycle_gates.lock_for(&incoming.id).await
+        };
         let observed = self.get_driver_sandbox(&incoming.id, &existing_name).await;
         let _guard = self.lock_sandbox_local(&incoming.id).await;
         existing = self
             .store
             .get(Sandbox::object_type(), &incoming.id)
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| SandboxUpdateError::Other(e.to_string()))?;
         let current_phase = existing
             .as_ref()
             .map(decode_sandbox_record)
-            .transpose()?
+            .transpose()
+            .map_err(SandboxUpdateError::Other)?
             .map_or(SandboxPhase::Unknown, |sandbox| {
                 SandboxPhase::try_from(sandbox.phase()).unwrap_or(SandboxPhase::Unknown)
             });
 
-        match observed {
-            Ok(Some(live)) if live.id == incoming.id && live.status.is_some() => incoming = live,
+        // Only an authoritative live read replaces the event snapshot; every
+        // other outcome keeps it, so a retry re-enters with the original
+        // snapshot and revalidates it against the fresh record. A snapshot
+        // that could not be verified is never applied over Starting, Ready or
+        // Stopped, nor where it still needs a live check.
+        let replacement;
+        let incoming = match observed {
+            Ok(Some(live)) if live.id == incoming.id && live.status.is_some() => {
+                replacement = live;
+                &replacement
+            }
             Ok(Some(_) | None) | Err(_)
-                if matches!(
-                    current_phase,
-                    SandboxPhase::Starting | SandboxPhase::Ready | SandboxPhase::Stopped
-                ) =>
+                if snapshot_needs_live_check(current_phase, incoming)
+                    || matches!(current_phase, SandboxPhase::Ready | SandboxPhase::Stopped) =>
             {
                 warn!(
                     sandbox_id = %incoming.id,
@@ -5723,17 +6327,17 @@ impl ComputeRuntime {
                 );
                 return Ok(());
             }
-            Ok(Some(_) | None) | Err(_) => {}
-        }
+            Ok(Some(_) | None) | Err(_) => incoming,
+        };
 
-        self.apply_sandbox_update_locked(incoming, existing).await
+        Box::pin(self.apply_sandbox_update_locked(incoming, existing)).await
     }
 
     async fn apply_sandbox_update_locked(
         &self,
-        incoming: DriverSandbox,
+        incoming: &DriverSandbox,
         existing_record: Option<ObjectRecord>,
-    ) -> Result<(), String> {
+    ) -> Result<(), SandboxUpdateError> {
         let Some(existing_record) = existing_record else {
             // The gateway store is authoritative. API creation persists the
             // complete row before asking the driver to create its resource, so
@@ -5745,7 +6349,8 @@ impl ComputeRuntime {
             );
             return Ok(());
         };
-        let existing = decode_sandbox_record(&existing_record)?;
+        let existing =
+            decode_sandbox_record(&existing_record).map_err(SandboxUpdateError::Other)?;
 
         if SandboxPhase::try_from(existing.phase()).unwrap_or(SandboxPhase::Unknown)
             == SandboxPhase::Deleting
@@ -5761,47 +6366,79 @@ impl ComputeRuntime {
             .await
     }
 
-    // Subsequent driver snapshot for an existing sandbox: apply a single-attempt CAS update.
-    // On conflict the next watch event will naturally retry.
+    // Subsequent driver snapshot for an existing sandbox: apply a CAS update.
+    // The watch-path caller (`apply_sandbox_update`) retries a conflict a
+    // bounded number of times, re-reading and revalidating the snapshot each
+    // pass; after that reconciliation owns the sandbox. The reconciliation
+    // sweep callers report the conflict through `SandboxUpdateError` without
+    // retrying.
     async fn update_sandbox_record(
         &self,
-        incoming: DriverSandbox,
+        incoming: &DriverSandbox,
         expected_resource_version: u64,
         existing_phase: SandboxPhase,
-    ) -> Result<(), String> {
-        let session_connected = self.supervisor_session_ready(&incoming.id).await?;
+    ) -> Result<(), SandboxUpdateError> {
+        let session_connected = self
+            .supervisor_session_ready(&incoming.id)
+            .await
+            .map_err(SandboxUpdateError::Other)?;
+        #[cfg(test)]
+        self.sandbox_update_conflict_hook
+            .maybe_inject(&self.store, incoming)
+            .await?;
         let sandbox = self
             .store
-            .update_message_cas::<Sandbox, _>(
-                &incoming.id,
-                expected_resource_version,
-                |sandbox| {
-                    apply_driver_snapshot(
-                        sandbox,
-                        &incoming,
-                        session_connected,
-                        self.driver_info.driver_reports_runtime_readiness,
-                    );
-                },
-            )
+            .update_message_cas::<Sandbox, _>(&incoming.id, expected_resource_version, |sandbox| {
+                if reports_earlier_runtime_termination(sandbox, incoming) {
+                    return;
+                }
+                apply_driver_snapshot(
+                    sandbox,
+                    incoming,
+                    session_connected,
+                    self.driver_info.driver_reports_runtime_readiness,
+                );
+            })
             .await
             .map_err(|e| match e {
                 crate::persistence::PersistenceError::Conflict {
                     current_resource_version,
-                } => format!(
-                    "concurrent modification detected during sandbox reconciliation (current resource_version: {})",
-                    current_resource_version
-                        .map_or_else(|| "unknown".to_string(), |v| v.to_string())
-                ),
-                other => other.to_string(),
+                } => SandboxUpdateError::Conflict {
+                    current_resource_version,
+                },
+                other => SandboxUpdateError::Other(other.to_string()),
             })?;
 
         self.sandbox_index.update_from_sandbox(&sandbox);
         self.sandbox_watch_bus.notify(sandbox.object_id());
+        if let Some(termination) = incoming
+            .status
+            .as_ref()
+            .and_then(|status| status.runtime_termination.clone())
+            && awaits_runtime_termination_result(&sandbox)
+            && termination_matches_runtime_generation(&sandbox, &termination)
+        {
+            let instance_id = sandbox
+                .status
+                .as_ref()
+                .map(|status| status.main_process_instance_id.clone())
+                .unwrap_or_default();
+            self.observed_runtime_terminations
+                .lock()
+                .expect("observed runtime terminations lock poisoned")
+                .insert(sandbox.object_id().to_string(), (instance_id, termination));
+            if !session_connected {
+                self.schedule_runtime_termination_resolution(sandbox.object_id(), false);
+            }
+        }
         if existing_phase != SandboxPhase::Stopped
             && sandbox.phase() == SandboxPhase::Stopped as i32
         {
-            self.cleanup_stopped_sandbox_sessions(&sandbox).await?;
+            // The CAS already applied the snapshot; retrying this cleanup would
+            // re-apply it, so a failure here must not be treated as a conflict.
+            self.cleanup_stopped_sandbox_sessions(&sandbox)
+                .await
+                .map_err(SandboxUpdateError::Other)?;
         }
         Ok(())
     }
@@ -5872,13 +6509,21 @@ impl ComputeRuntime {
             .get_message::<Sandbox>(sandbox_id)
             .await
             .map_err(|error| error.to_string())?;
-        self.set_supervisor_session_state_from_snapshot(
+        if existing
+            .as_ref()
+            .is_some_and(awaits_runtime_termination_result)
+        {
+            self.schedule_runtime_termination_resolution(sandbox_id, true);
+        } else {
+            self.forget_runtime_termination(sandbox_id);
+        }
+        Box::pin(self.set_supervisor_session_state_from_snapshot(
             sandbox_id,
             SupervisorSessionStateUpdate::Disconnected {
                 terminal_delivery_finalized,
             },
             existing,
-        )
+        ))
         .await?;
 
         // Ownership can move while the CAS above is in flight. Restore Ready
@@ -5893,7 +6538,7 @@ impl ComputeRuntime {
                 .get_message::<Sandbox>(sandbox_id)
                 .await
                 .map_err(|error| error.to_string())?;
-            self.set_supervisor_session_state_from_snapshot(
+            Box::pin(self.set_supervisor_session_state_from_snapshot(
                 sandbox_id,
                 SupervisorSessionStateUpdate::Connected {
                     instance_id: &instance_id,
@@ -5901,7 +6546,7 @@ impl ComputeRuntime {
                     runtime_ready: true,
                 },
                 existing,
-            )
+            ))
             .await?;
         }
         Ok(())
@@ -5966,6 +6611,9 @@ impl ComputeRuntime {
                     terminal_delivery_finalized,
                 } => (false, None, None, terminal_delivery_finalized, false),
             };
+        if runtime_ready {
+            self.forget_runtime_termination(sandbox_id);
+        }
         for attempt in 1..=SUPERVISOR_SESSION_CAS_RETRY_LIMIT {
             let Some(current) = existing else {
                 return Ok(());
@@ -5994,16 +6642,33 @@ impl ComputeRuntime {
                 self.schedule_ephemeral_sandbox_delete(&current);
                 return Ok(());
             }
-            if matches!(
-                current_phase,
-                SandboxPhase::Deleting
-                    | SandboxPhase::Error
-                    | SandboxPhase::Stopping
-                    | SandboxPhase::Stopped
-                    | SandboxPhase::Suspending
-                    | SandboxPhase::Suspended
-                    | SandboxPhase::Completed
-            ) {
+            // A container restart kills the supervisor together with the main
+            // process, so the supervisor that reconnects afterwards is a
+            // *fresh* instance. Its connect outlives the main-process exit
+            // report from the instance it replaces: accept the session and
+            // restore Ready instead of leaving the sandbox stuck in Error.
+            // A reconnect from the same instance (e.g. a main-process crash
+            // that is not being restarted) is still rejected, and Completed
+            // stays terminal.
+            let recovering_from_container_restart = connected
+                && current_phase == SandboxPhase::Error
+                && fresh_instance_may_recover_error(&current)
+                && current.status.as_ref().is_some_and(|status| {
+                    !status.main_process_instance_id.is_empty()
+                        && Some(status.main_process_instance_id.as_str()) != instance_id
+                });
+            if !recovering_from_container_restart
+                && matches!(
+                    current_phase,
+                    SandboxPhase::Deleting
+                        | SandboxPhase::Error
+                        | SandboxPhase::Stopping
+                        | SandboxPhase::Stopped
+                        | SandboxPhase::Suspending
+                        | SandboxPhase::Suspended
+                        | SandboxPhase::Completed
+                )
+            {
                 return Ok(());
             }
             if !connected && current_phase != SandboxPhase::Ready {
@@ -6205,7 +6870,7 @@ impl ComputeRuntime {
             .store
             .update_message_cas::<Sandbox, _>(sandbox_id, expected_resource_version, |sandbox| {
                 if restart {
-                    apply_main_process_restart(sandbox, instance_id, exit_code, now_ms);
+                    apply_main_process_restart(sandbox, instance_id, exit_code, now_ms, now_ms);
                 } else {
                     apply_main_process_exit(sandbox, instance_id, exit_code);
                 }
@@ -6314,6 +6979,139 @@ impl ComputeRuntime {
         Ok(())
     }
 
+    /// Give a main-process report time to arrive, then resolve the sandbox
+    /// once. A report still in flight retries for a few seconds at most.
+    /// Each disconnect restarts the wait; a driver observation joins a
+    /// pending one so periodic reconciliation cannot postpone it.
+    fn schedule_runtime_termination_resolution(&self, sandbox_id: &str, restart_wait: bool) {
+        let token = tokio::time::Instant::now();
+        {
+            let mut pending = self
+                .pending_runtime_terminations
+                .lock()
+                .expect("pending runtime terminations lock poisoned");
+            if !restart_wait && pending.contains_key(sandbox_id) {
+                return;
+            }
+            pending.insert(sandbox_id.to_string(), token);
+        }
+        let runtime = self.clone();
+        let sandbox_id = sandbox_id.to_string();
+        tokio::spawn(async move {
+            tokio::time::sleep(RUNTIME_TERMINATION_RESOLUTION_DELAY).await;
+            {
+                let mut pending = runtime
+                    .pending_runtime_terminations
+                    .lock()
+                    .expect("pending runtime terminations lock poisoned");
+                if pending.get(&sandbox_id) != Some(&token) {
+                    return;
+                }
+                pending.remove(&sandbox_id);
+            }
+            if let Err(error) = runtime.resolve_runtime_termination(&sandbox_id).await {
+                warn!(sandbox_id, %error, "Failed to resolve sandbox runtime termination");
+            }
+        });
+    }
+
+    fn forget_runtime_termination(&self, sandbox_id: &str) {
+        self.observed_runtime_terminations
+            .lock()
+            .expect("observed runtime terminations lock poisoned")
+            .remove(sandbox_id);
+    }
+
+    /// Record the runtime's termination as the main-process result when no
+    /// supervisor session can report one and the driver observed that this
+    /// main process's runtime terminated. A connection loss alone changes
+    /// nothing.
+    async fn resolve_runtime_termination(&self, sandbox_id: &str) -> Result<(), String> {
+        let sandbox = self
+            .store
+            .get_message::<Sandbox>(sandbox_id)
+            .await
+            .map_err(|error| error.to_string())?;
+        let Some(sandbox) = sandbox.filter(awaits_runtime_termination_result) else {
+            self.forget_runtime_termination(sandbox_id);
+            return Ok(());
+        };
+        if self.supervisor_session_ready(sandbox_id).await? {
+            return Ok(());
+        }
+        let instance_id = sandbox
+            .status
+            .as_ref()
+            .map(|status| status.main_process_instance_id.clone())
+            .unwrap_or_default();
+        let observed = self
+            .observed_runtime_terminations
+            .lock()
+            .expect("observed runtime terminations lock poisoned")
+            .get(sandbox_id)
+            .filter(|(observed_instance, _)| *observed_instance == instance_id)
+            .map(|(_, termination)| termination.clone());
+        let termination = match observed {
+            Some(termination) => Some(termination),
+            None => self
+                .get_driver_sandbox(sandbox_id, sandbox.object_name())
+                .await?
+                .and_then(|live| live.status)
+                .and_then(|status| status.runtime_termination),
+        };
+        let Some(termination) = termination
+            .filter(|termination| termination_matches_runtime_generation(&sandbox, termination))
+        else {
+            return Ok(());
+        };
+
+        let _guard = self.lock_sandbox_local(sandbox_id).await;
+        let Some(current) = self
+            .store
+            .get_message::<Sandbox>(sandbox_id)
+            .await
+            .map_err(|error| error.to_string())?
+        else {
+            return Ok(());
+        };
+        let same_instance = current
+            .status
+            .as_ref()
+            .zip(sandbox.status.as_ref())
+            .is_some_and(|(current, observed)| {
+                current.main_process_instance_id == observed.main_process_instance_id
+            });
+        if !same_instance
+            || !awaits_runtime_termination_result(&current)
+            || !termination_matches_runtime_generation(&current, &termination)
+            || self.supervisor_session_ready(sandbox_id).await?
+        {
+            return Ok(());
+        }
+        let now_ms = openshell_core::time::now_ms();
+        let updated = self
+            .store
+            .update_message_cas::<Sandbox, _>(
+                sandbox_id,
+                sandbox_resource_version(&current),
+                |sandbox| apply_runtime_termination(sandbox, &termination, now_ms),
+            )
+            .await
+            .map_err(|error| error.to_string())?;
+        info!(
+            sandbox_id,
+            exit_code = termination.exit_code,
+            reason = %termination.reason,
+            new_phase = ?SandboxPhase::try_from(updated.phase()).unwrap_or(SandboxPhase::Unknown),
+            "Sandbox runtime terminated without a main-process result"
+        );
+        self.forget_runtime_termination(sandbox_id);
+        self.sandbox_index.update_from_sandbox(&updated);
+        self.sandbox_watch_bus.notify(sandbox_id);
+        self.restart_notify.notify_one();
+        Ok(())
+    }
+
     fn schedule_ephemeral_sandbox_delete(&self, sandbox: &Sandbox) {
         if provisioning_deadline::timed_out(sandbox) {
             return;
@@ -6348,24 +7146,43 @@ impl ComputeRuntime {
     }
 
     async fn apply_deleted_locked(&self, sandbox_id: &str) -> Result<(), String> {
-        let sandbox = self
-            .store
-            .get_message::<Sandbox>(sandbox_id)
-            .await
-            .map_err(|e| e.to_string())?;
-        if let Some(sandbox) = sandbox.as_ref() {
+        // This event removes the record promptly after a driver-confirmed
+        // delete. The reconciliation sweep checks for absence if the event
+        // is missed. Other replicas keep writing the record until it is gone,
+        // e.g. the endpoint-status reset when the supervisor session ends, so
+        // retry the removal against a fresh snapshot after such a write.
+        for attempt in 1..=DELETE_PHASE_CAS_RETRY_LIMIT {
+            let Some(sandbox) = self
+                .store
+                .get_message::<Sandbox>(sandbox_id)
+                .await
+                .map_err(|e| e.to_string())?
+            else {
+                let _ = self
+                    .store
+                    .delete(Sandbox::object_type(), sandbox_id)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                self.cleanup_removed_sandbox_state(sandbox_id);
+                return Ok(());
+            };
             // Timeout cleanup can emit Deleted before an explicit stop exposes
             // Stopped for repair. A delayed (or repeated) event must retain that
             // recovery record too; explicit deletion still transitions to Deleting.
             if self
-                .pending_driver_operation_blocks_cleanup(sandbox)
+                .pending_driver_operation_blocks_cleanup(&sandbox)
                 .await?
-                || (provisioning_deadline::timed_out(sandbox)
+                || (provisioning_deadline::timed_out(&sandbox)
                     && matches!(
                         SandboxPhase::try_from(sandbox.phase()),
                         Ok(SandboxPhase::Error | SandboxPhase::Stopped)
                     ))
             {
+                info!(
+                    sandbox_id,
+                    phase = ?SandboxPhase::try_from(sandbox.phase()).unwrap_or(SandboxPhase::Unknown),
+                    "Retaining sandbox record after driver deletion for pending recovery"
+                );
                 return Ok(());
             }
             // The watcher told us this sandbox's compute resource is gone, so
@@ -6377,21 +7194,27 @@ impl ComputeRuntime {
             if self
                 .remove_sandbox_record_if_version_locked(
                     sandbox_id,
-                    sandbox_resource_version(sandbox),
+                    sandbox_resource_version(&sandbox),
                 )
                 .await?
             {
                 self.spawn_driver_sandbox_cleanup(sandbox.object_id(), sandbox.object_name());
+                return Ok(());
             }
-            return Ok(());
+            if attempt < DELETE_PHASE_CAS_RETRY_LIMIT {
+                info!(
+                    sandbox_id,
+                    attempt,
+                    expected_resource_version = sandbox_resource_version(&sandbox),
+                    "Sandbox removal after driver deletion did not complete; retrying"
+                );
+                tokio::task::yield_now().await;
+            }
         }
-
-        let _ = self
-            .store
-            .delete(Sandbox::object_type(), sandbox_id)
-            .await
-            .map_err(|e| e.to_string())?;
-        self.cleanup_removed_sandbox_state(sandbox_id);
+        warn!(
+            sandbox_id,
+            "Sandbox removal after driver deletion did not complete; leaving it to reconciliation"
+        );
         Ok(())
     }
 
@@ -6667,6 +7490,26 @@ impl ComputeRuntime {
         self.sandbox_watch_bus.remove(sandbox_id);
     }
 
+    /// Whether a sweep observes a `Starting` sandbox with an active start.
+    ///
+    /// `StartSandbox` holds the gate for the whole driver call, during which
+    /// the workload can still show its previous exit. The sweep skips the
+    /// sandbox instead of waiting, and the next tick or watch event
+    /// reports the settled state. The gate is probed, never retained, so
+    /// Deleted watches can still dispatch cleanup.
+    ///
+    /// The gate is local to this replica. A start owned by another replica is
+    /// visible through its durable driver-operation claim.
+    fn sweep_start_in_progress(&self, record: &ObjectRecord) -> Result<bool, String> {
+        let sandbox = decode_sandbox_record(record)?;
+        Ok(sandbox.phase() == SandboxPhase::Starting as i32
+            && (provisioning_deadline::driver_operation_pending(&sandbox)
+                || self
+                    .lifecycle_gates
+                    .try_lock_for(sandbox.object_id())
+                    .is_none()))
+    }
+
     async fn reconcile_snapshot_sandbox(
         &self,
         snapshot: DriverSandbox,
@@ -6707,12 +7550,14 @@ impl ComputeRuntime {
         };
         if existing.resource_version != expected_resource_version
             || existing.updated_at_ms > sweep_started_at_ms
+            || self.sweep_start_in_progress(&existing)?
         {
             return Ok(());
         }
 
-        self.apply_sandbox_update_locked(current, Some(existing))
+        self.apply_sandbox_update_locked(&current, Some(existing))
             .await
+            .map_err(|error| error.to_string())
     }
 
     async fn prune_missing_sandbox(
@@ -6746,7 +7591,10 @@ impl ComputeRuntime {
             let age_ms = openshell_core::time::now_ms()
                 .saturating_sub(current_record.created_at_ms)
                 .max(0);
-            if age_ms < grace_ms {
+            // A deletion can finish before the driver watch subscribes at
+            // startup. Check explicit deletes immediately, but still require
+            // a point lookup to confirm the driver no longer has the resource.
+            if age_ms < grace_ms && sandbox.phase() != SandboxPhase::Deleting as i32 {
                 return Ok(());
             }
 
@@ -6777,8 +7625,9 @@ impl ComputeRuntime {
 
         if let Some(current) = current {
             return self
-                .apply_sandbox_update_locked(current, Some(current_record))
-                .await;
+                .apply_sandbox_update_locked(&current, Some(current_record))
+                .await
+                .map_err(|error| error.to_string());
         }
 
         let sandbox = decode_sandbox_record(&current_record)?;
@@ -6842,6 +7691,7 @@ impl ComputeRuntime {
             sandbox_id = %sandbox_id,
             sandbox_name = %sandbox_name,
             age_secs = age_ms / 1000,
+            phase = ?phase,
             "Removing sandbox from store after it disappeared from the compute driver snapshot"
         );
         // The driver's own snapshot never reported this sandbox, so no
@@ -6854,44 +7704,6 @@ impl ComputeRuntime {
         self.spawn_driver_sandbox_cleanup(&sandbox_id, &sandbox_name);
         self.apply_deleted_if_version_locked(&sandbox, expected_resource_version)
             .await
-    }
-
-    /// Resolve app endpoints independently of ordinary sandbox observation.
-    pub(crate) async fn supervisor_app_endpoint(
-        &self,
-        sandbox: &Sandbox,
-    ) -> Result<Option<openshell_core::proto::compute::v1::SupervisorAppEndpoint>, Status> {
-        let Some(resolver) = self.app_endpoint_resolver.clone() else {
-            return Ok(None);
-        };
-        let id = sandbox.object_id().to_string();
-        let request = openshell_core::proto::compute::v1::ResolveSupervisorAppEndpointRequest {
-            sandbox_id: id.clone(),
-            name: sandbox.object_name().to_string(),
-        };
-        let response = match self
-            .driver
-            .call(
-                openshell_otel::rpc::RESOLVE_SUPERVISOR_APP_ENDPOINT,
-                Some(&id),
-                |_driver| async move {
-                    resolver
-                        .resolve_supervisor_app_endpoint(Request::new(request))
-                        .await
-                },
-            )
-            .await
-        {
-            Ok(response) => response.into_inner(),
-            Err(status) if status.code() == Code::Unimplemented => return Ok(None),
-            Err(status) => return Err(status),
-        };
-        if response.sandbox_id != id {
-            return Err(Status::failed_precondition(
-                "driver returned a different sandbox",
-            ));
-        }
-        Ok(response.supervisor_app_endpoint)
     }
 
     async fn get_driver_sandbox(
@@ -6976,16 +7788,33 @@ fn validate_driver_sandbox_timestamps(sandbox: &DriverSandbox) -> Result<(), Str
 fn apply_main_process_exit(sandbox: &mut Sandbox, instance_id: &str, exit_code: i32) {
     // A driver can observe the container exit before the supervisor's
     // authoritative main-process report arrives. In that ordering,
-    // ContainerExited is only a provisional classification: replace it with
-    // the canonical process result once its exit code is known. Preserve all
-    // other infrastructure errors.
-    let preserve_infrastructure_error = has_specific_infrastructure_error(sandbox);
+    // ContainerExited or PodFailed is only a provisional classification:
+    // replace it with the canonical process result once its exit code is
+    // known. Preserve all other infrastructure errors.
+    if has_specific_infrastructure_error(sandbox) {
+        let status = sandbox.status.get_or_insert_with(SandboxStatus::default);
+        status.main_process_instance_id = instance_id.to_string();
+        status.exit_code = Some(exit_code);
+    } else {
+        record_main_process_exit(sandbox, instance_id, exit_code);
+    }
+    record_main_process_termination(sandbox, exit_code);
+}
+
+fn record_main_process_termination(sandbox: &mut Sandbox, exit_code: i32) {
+    record_last_termination(
+        sandbox,
+        MAIN_PROCESS_EXITED_REASON,
+        format!("Canonical main process exited with status {exit_code}"),
+    );
+}
+
+/// Record a final main-process result: `Completed` for exit code 0,
+/// otherwise `Error`.
+fn record_main_process_exit(sandbox: &mut Sandbox, instance_id: &str, exit_code: i32) {
     let status = sandbox.status.get_or_insert_with(SandboxStatus::default);
     status.main_process_instance_id = instance_id.to_string();
     status.exit_code = Some(exit_code);
-    if preserve_infrastructure_error {
-        return;
-    }
     let (phase, reason, message) = if exit_code == 0 {
         (
             SandboxPhase::Completed,
@@ -7018,9 +7847,15 @@ fn has_specific_infrastructure_error(sandbox: &Sandbox) -> bool {
     sandbox.phase() == SandboxPhase::Error as i32
         && !sandbox.status.as_ref().is_some_and(|status| {
             status.conditions.iter().any(|condition| {
-                condition.r#type == "Ready" && condition.reason == "ContainerExited"
+                condition.r#type == "Ready" && is_runtime_exit_reason(&condition.reason)
             })
         })
+}
+
+/// Ready reasons a platform reports when the runtime itself stopped, rather
+/// than an infrastructure failure. A main-process result supersedes them.
+fn is_runtime_exit_reason(reason: &str) -> bool {
+    matches!(reason, "ContainerExited" | "PodFailed" | "PodSucceeded")
 }
 
 fn terminal_stop_exit_code(sandbox: &Sandbox) -> Option<i32> {
@@ -7042,6 +7877,31 @@ fn is_failed_main_process_result(sandbox: &Sandbox) -> bool {
                         && condition.status.eq_ignore_ascii_case("false")
                         && condition.reason == "MainProcessFailed"
                 })
+        })
+}
+
+/// Whether a fresh supervisor instance may adopt an errored sandbox. The error
+/// must record a runtime exit rather than an infrastructure failure, and a
+/// retained main-process result is discarded only when the restart policy
+/// would have replaced that process.
+fn fresh_instance_may_recover_error(sandbox: &Sandbox) -> bool {
+    let Some(status) = sandbox.status.as_ref() else {
+        return false;
+    };
+    let runtime_exit = status.conditions.iter().any(|condition| {
+        condition.r#type == "Ready"
+            && condition.status.eq_ignore_ascii_case("false")
+            && matches!(
+                condition.reason.as_str(),
+                "MainProcessFailed" | "ContainerExited" | "ContainerRuntimeRestart"
+            )
+    });
+    runtime_exit
+        && status.exit_code.is_none_or(|exit_code| {
+            sandbox
+                .spec
+                .as_ref()
+                .is_some_and(|spec| should_restart_main_process(spec.restart_policy, exit_code))
         })
 }
 
@@ -7094,10 +7954,18 @@ fn restart_is_due(status: &SandboxStatus, now_ms: i64) -> bool {
 }
 
 fn restart_ready_condition(restart_count: u32, delay_ms: i64) -> SandboxCondition {
+    restart_ready_condition_after("Canonical main process exited", restart_count, delay_ms)
+}
+
+fn restart_ready_condition_after(
+    cause: &str,
+    restart_count: u32,
+    delay_ms: i64,
+) -> SandboxCondition {
     let (reason, message) = if delay_ms == 0 {
         (
             "MainProcessRestartScheduled",
-            format!("Canonical main process exited; restart {restart_count} scheduled immediately"),
+            format!("{cause}; restart {restart_count} scheduled immediately"),
         )
     } else {
         let delay_seconds = delay_ms / 1_000;
@@ -7108,9 +7976,7 @@ fn restart_ready_condition(restart_count: u32, delay_ms: i64) -> SandboxConditio
         };
         (
             "MainProcessRestartBackoff",
-            format!(
-                "Canonical main process exited; restart {restart_count} scheduled in {delay_seconds} {delay_unit}"
-            ),
+            format!("{cause}; restart {restart_count} scheduled in {delay_seconds} {delay_unit}"),
         )
     };
     SandboxCondition {
@@ -7161,11 +8027,13 @@ fn apply_main_process_restart(
     sandbox: &mut Sandbox,
     instance_id: &str,
     exit_code: i32,
+    exited_at_ms: i64,
     now_ms: i64,
 ) {
     let status = sandbox.status.get_or_insert_with(SandboxStatus::default);
     let stable_run = main_process_started_at_ms(status) > 0
-        && now_ms.saturating_sub(main_process_started_at_ms(status)) >= RESTART_STABILITY_WINDOW_MS;
+        && exited_at_ms.saturating_sub(main_process_started_at_ms(status))
+            >= RESTART_STABILITY_WINDOW_MS;
     status.restart_count = if stable_run || status.restart_count == 0 {
         1
     } else {
@@ -7188,6 +8056,7 @@ fn apply_main_process_restart(
         },
     );
     sandbox.set_phase(SandboxPhase::Starting as i32);
+    record_main_process_termination(sandbox, exit_code);
 }
 
 /// Connect to an unmanaged remote compute driver that is already listening on
@@ -7233,17 +8102,96 @@ pub async fn connect_remote_compute_driver(
     Ok(AcquiredRemoteDriverEndpoint::unmanaged(name, channel))
 }
 
-#[cfg(not(unix))]
+/// Connect to an unmanaged remote compute driver that is already listening on
+/// the local Windows named pipe `pipe_path`, written `\\.\pipe\NAME`, and return
+/// the acquired endpoint.
+///
+/// The gateway does not spawn or own the driver process. The driver owns the
+/// pipe's access list; the gateway only connects. The channel reconnects
+/// through the same connector if the driver restarts.
+#[cfg(windows)]
+pub async fn connect_remote_compute_driver(
+    name: impl Into<String>,
+    pipe_path: &Path,
+) -> Result<AcquiredRemoteDriverEndpoint, ComputeError> {
+    // The driver owns its pipe as the account it runs as, and the gateway is expected
+    // to run as that same account.
+    let trusted = windows_pipe::current_user_sid()
+        .map_err(|error| ComputeError::Message(format!("read the gateway's account: {error}")))?;
+    connect_remote_compute_driver_trusting(name, pipe_path, trusted).await
+}
+
+/// As [`connect_remote_compute_driver`], talking only to a pipe owned by `trusted` (a
+/// SID in text form). The owner is checked every time the channel opens the pipe,
+/// including a reconnect after the driver restarts, so an account that creates the pipe
+/// under the driver's name never receives the gateway's requests. A refusal is final
+/// and is reported with its reason; it is not retried until the deadline.
+#[cfg(windows)]
+async fn connect_remote_compute_driver_trusting(
+    name: impl Into<String>,
+    pipe_path: &Path,
+    trusted: String,
+) -> Result<AcquiredRemoteDriverEndpoint, ComputeError> {
+    let pipe = windows_pipe::pipe_path(pipe_path).map_err(ComputeError::Message)?;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    let refusal = Arc::new(std::sync::Mutex::new(None::<String>));
+    let channel = loop {
+        let connector_pipe = pipe.clone();
+        let trusted = trusted.clone();
+        let refused = refusal.clone();
+        let attempt = Endpoint::from_static("http://[::]:50051")
+            .connect_with_connector(service_fn(move |_: tonic::transport::Uri| {
+                let connector_pipe = connector_pipe.clone();
+                let trusted = trusted.clone();
+                let refused = refused.clone();
+                async move {
+                    let client = windows_pipe::open_pipe(&connector_pipe).await?;
+                    if let Err(error) = windows_pipe::verify_pipe_owner(&client, &trusted) {
+                        *refused.lock().expect("refusal lock") = Some(error.to_string());
+                        return Err(error);
+                    }
+                    Ok(TokioIo::new(client))
+                }
+            }))
+            .await;
+        let refused_reason = refusal.lock().expect("refusal lock").take();
+        if let Some(reason) = refused_reason {
+            return Err(ComputeError::Message(format!(
+                "refusing the remote compute driver pipe '{pipe}': {reason}"
+            )));
+        }
+        match attempt {
+            Ok(channel) => break channel,
+            Err(error) if tokio::time::Instant::now() < deadline => {
+                tracing::debug!(
+                    pipe = %pipe,
+                    %error,
+                    "waiting for remote compute driver pipe"
+                );
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+            Err(error) => {
+                return Err(ComputeError::Message(format!(
+                    "failed to connect to remote compute driver pipe '{pipe}' within 30s: {error}"
+                )));
+            }
+        }
+    };
+    Ok(AcquiredRemoteDriverEndpoint::unmanaged(name, channel))
+}
+
+#[cfg(not(any(unix, windows)))]
 pub async fn connect_remote_compute_driver(
     _name: impl Into<String>,
     _socket_path: &Path,
 ) -> Result<AcquiredRemoteDriverEndpoint, ComputeError> {
     Err(ComputeError::Message(
-        "remote compute driver endpoints require unix domain socket support".to_string(),
+        "remote compute driver endpoints require unix domain socket or Windows named pipe support"
+            .to_string(),
     ))
 }
 
-fn driver_sandbox_from_public(
+pub fn driver_sandbox_from_public(
     sandbox: &Sandbox,
     driver_name: &str,
 ) -> Result<DriverSandbox, Box<Status>> {
@@ -7264,7 +8212,9 @@ fn driver_sandbox_from_public(
     })
 }
 
-fn driver_sandbox_spec_from_public(
+pub const WORKLOAD_TEMPLATE_ID_ANNOTATION: &str = "internal.openshell.ai/workload-template-id";
+
+pub fn driver_sandbox_spec_from_public(
     spec: &SandboxSpec,
     driver_name: &str,
 ) -> Result<DriverSandboxSpec, Box<Status>> {
@@ -7632,6 +8582,18 @@ fn sandbox_resource_version(sandbox: &Sandbox) -> u64 {
         .map_or(0, |metadata| metadata.resource_version)
 }
 
+/// Warm activation settles CREATE and binds compute in the same transaction.
+fn committed_warm_binding(sandbox: &Sandbox) -> Option<&str> {
+    let annotations = &sandbox.metadata.as_ref()?.annotations;
+    crate::auth::sandbox_session::PersistedSandboxIdentity::read(annotations)
+        .ok()?
+        .prepared_runtime?;
+    annotations
+        .get(COMPUTE_RUNTIME_IDENTITY_ANNOTATION)
+        .map(String::as_str)
+        .filter(|identity| !identity.is_empty())
+}
+
 fn sandbox_compute_runtime_identity(sandbox: &Sandbox) -> String {
     sandbox
         .metadata
@@ -7857,6 +8819,16 @@ fn apply_driver_snapshot(
             .clone_from(&current_status.configuration_admission);
         status.configuration_activated = current_status.configuration_activated;
         status.provisioning.clone_from(&current_status.provisioning);
+        if let Some(last_termination) = current_status
+            .conditions
+            .iter()
+            .find(|condition| condition.r#type == LAST_TERMINATION_CONDITION)
+        {
+            status
+                .conditions
+                .retain(|condition| condition.r#type != LAST_TERMINATION_CONDITION);
+            status.conditions.push(last_termination.clone());
+        }
     }
     if old_phase != phase {
         info!(
@@ -7894,6 +8866,163 @@ fn apply_driver_snapshot(
     sandbox.set_phase(phase as i32);
     sandbox.set_current_policy_version(cpv);
     apply_configuration_readiness(sandbox);
+}
+
+/// Whether the canonical main process was running and has no result yet, so a
+/// confirmed runtime termination may stand in for it. A start clears the
+/// running time and keeps the prior instance ID until the new supervisor
+/// connects, so the prior runtime's termination cannot apply meanwhile.
+fn awaits_runtime_termination_result(sandbox: &Sandbox) -> bool {
+    let Some(status) = sandbox.status.as_ref() else {
+        return false;
+    };
+    if status.exit_code.is_some()
+        || status.main_process_instance_id.is_empty()
+        || main_process_started_at_ms(status) == 0
+        || sandbox.spec.is_none()
+        || provisioning_deadline::timed_out(sandbox)
+        || provisioning_deadline::driver_operation_pending(sandbox)
+    {
+        return false;
+    }
+    match SandboxPhase::try_from(sandbox.phase()).unwrap_or(SandboxPhase::Unknown) {
+        SandboxPhase::Ready | SandboxPhase::Provisioning => true,
+        SandboxPhase::Error => status.conditions.iter().any(|condition| {
+            condition.r#type == "Ready"
+                && condition.status.eq_ignore_ascii_case("false")
+                && is_runtime_exit_reason(&condition.reason)
+        }),
+        _ => false,
+    }
+}
+
+/// Record a confirmed runtime termination as the main-process result and
+/// apply the restart policy to its exit code.
+fn apply_runtime_termination(
+    sandbox: &mut Sandbox,
+    termination: &DriverRuntimeTermination,
+    now_ms: i64,
+) {
+    let detail = runtime_termination_detail(termination);
+    let exit_code = termination.exit_code;
+    let restart = sandbox
+        .spec
+        .as_ref()
+        .is_some_and(|spec| should_restart_main_process(spec.restart_policy, exit_code));
+    let instance_id = sandbox
+        .status
+        .as_ref()
+        .map(|status| status.main_process_instance_id.clone())
+        .unwrap_or_default();
+    if restart {
+        apply_main_process_restart(
+            sandbox,
+            &instance_id,
+            exit_code,
+            runtime_termination_finished_at_ms(termination).unwrap_or(now_ms),
+            now_ms,
+        );
+        // The runtime is gone, so no terminal delivery remains to drain.
+        let restart_count = sandbox
+            .status
+            .as_ref()
+            .map_or(0, |status| status.restart_count);
+        upsert_ready_condition(
+            &mut sandbox.status,
+            restart_ready_condition_after(&detail, restart_count, restart_delay_ms(restart_count)),
+        );
+    } else {
+        record_main_process_exit(sandbox, &instance_id, exit_code);
+        if exit_code != 0 {
+            upsert_ready_condition(
+                &mut sandbox.status,
+                SandboxCondition {
+                    r#type: "Ready".to_string(),
+                    status: "False".to_string(),
+                    reason: "MainProcessFailed".to_string(),
+                    message: detail.clone(),
+                    transition_time: None,
+                },
+            );
+        }
+    }
+    record_last_termination(sandbox, runtime_termination_reason(termination), detail);
+}
+
+fn runtime_termination_finished_at_ms(termination: &DriverRuntimeTermination) -> Option<i64> {
+    termination
+        .finished_at
+        .as_ref()
+        .and_then(|time| openshell_core::time::timestamp_to_millis(time).ok())
+}
+
+/// Whether the snapshot reports the termination of an earlier runtime
+/// generation, so its status describes a runtime that was already replaced.
+fn reports_earlier_runtime_termination(sandbox: &Sandbox, incoming: &DriverSandbox) -> bool {
+    incoming
+        .status
+        .as_ref()
+        .and_then(|status| status.runtime_termination.as_ref())
+        .is_some_and(|termination| {
+            !termination.generation.is_empty()
+                && !termination_matches_runtime_generation(sandbox, termination)
+        })
+}
+
+/// Whether the termination belongs to the sandbox's current runtime
+/// generation. Every start replaces the generation, so an earlier runtime's
+/// termination never matches.
+fn termination_matches_runtime_generation(
+    sandbox: &Sandbox,
+    termination: &DriverRuntimeTermination,
+) -> bool {
+    !termination.generation.is_empty()
+        && sandbox
+            .metadata
+            .as_ref()
+            .and_then(|metadata| {
+                metadata
+                    .annotations
+                    .get(crate::auth::sandbox_session::RUNTIME_GENERATION_ANNOTATION)
+            })
+            .is_some_and(|generation| *generation == termination.generation)
+}
+
+fn runtime_termination_reason(termination: &DriverRuntimeTermination) -> &'static str {
+    match DriverRuntimeTerminationCause::try_from(termination.cause) {
+        Ok(DriverRuntimeTerminationCause::OutOfMemory) => "OOMKilled",
+        Ok(DriverRuntimeTerminationCause::Evicted) => "Evicted",
+        _ => "RuntimeExited",
+    }
+}
+
+/// Keep the latest main-process or runtime result as its own condition, so it
+/// stays visible after a restart clears `exit_code` and replaces `Ready`.
+fn record_last_termination(sandbox: &mut Sandbox, reason: &str, message: String) {
+    let status = sandbox.status.get_or_insert_with(SandboxStatus::default);
+    status
+        .conditions
+        .retain(|condition| condition.r#type != LAST_TERMINATION_CONDITION);
+    status.conditions.push(SandboxCondition {
+        r#type: LAST_TERMINATION_CONDITION.to_string(),
+        status: "True".to_string(),
+        reason: reason.to_string(),
+        message,
+        transition_time:
+            openshell_core::time::timestamp_from_millis(openshell_core::time::now_ms()).ok(),
+    });
+}
+fn runtime_termination_detail(termination: &DriverRuntimeTermination) -> String {
+    let exit_code = termination.exit_code;
+    match DriverRuntimeTerminationCause::try_from(termination.cause) {
+        Ok(DriverRuntimeTerminationCause::OutOfMemory) => format!(
+            "Sandbox runtime was killed for exceeding its memory limit (OOMKilled, exit code {exit_code})"
+        ),
+        Ok(DriverRuntimeTerminationCause::Evicted) => {
+            format!("Sandbox runtime was evicted (exit code {exit_code})")
+        }
+        _ => format!("Sandbox runtime exited with status {exit_code}"),
+    }
 }
 
 /// Record a supervisor session's admission as a polled configuration report
@@ -8015,6 +9144,56 @@ pub fn apply_configuration_readiness(sandbox: &mut Sandbox) {
         });
     }
     provisioning_deadline::reconcile_readiness(sandbox, openshell_core::time::now_ms());
+}
+
+/// Whether `incoming` may describe a previous runtime generation, and must be
+/// checked against the live driver before it is applied over a sandbox in
+/// `phase`. A snapshot that cannot be checked is dropped, so an out-of-band
+/// stop of a Ready or Provisioning sandbox is applied only once the live
+/// driver confirms it.
+fn snapshot_needs_live_check(phase: SandboxPhase, incoming: &DriverSandbox) -> bool {
+    match phase {
+        // Any snapshot can already be queued when StartSandbox moves the
+        // durable phase to Starting. An old-generation Ready event followed by
+        // its terminal event could promote and then stop the new generation.
+        SandboxPhase::Starting => true,
+        // The replacement may already be Ready when the old generation's exit
+        // or stop arrives (#6551).
+        SandboxPhase::Ready => {
+            driver_snapshot_confirms_stopped(incoming)
+                || driver_snapshot_reports_runtime_restart(incoming)
+                || driver_snapshot_reports_suspended(incoming)
+        }
+        // The stop that preceded a restart can arrive while the replacement
+        // awaits configuration admission (#6551).
+        SandboxPhase::Provisioning => driver_snapshot_reports_suspended(incoming),
+        // A bootstrap event queued before Stop completed must not undo it.
+        SandboxPhase::Stopped => driver_snapshot_confirms_starting(incoming),
+        _ => false,
+    }
+}
+
+/// Whether the driver reports the runtime suspended, which the gateway reads as
+/// `Stopped`, such as a Kubernetes stop's `Ready=False` with `Suspended=True`.
+fn driver_snapshot_reports_suspended(incoming: &DriverSandbox) -> bool {
+    incoming
+        .status
+        .as_ref()
+        .is_some_and(|status| !status.deleting && driver_status_is_suspended(status))
+}
+
+/// `Ready=True` wins over `Suspended=True`: Agent Sandbox v1beta1 sets
+/// `Suspended=True (PodTerminated)` on stop and does not clear it on resume, so
+/// a resumed CR carries both (issue #2932). A genuine stop leaves `Ready`
+/// unset or False.
+fn driver_status_is_suspended(status: &DriverSandboxStatus) -> bool {
+    let condition_true = |kind: &str| {
+        status.conditions.iter().any(|condition| {
+            condition.r#type.eq_ignore_ascii_case(kind)
+                && condition.status.eq_ignore_ascii_case("true")
+        })
+    };
+    !condition_true("Ready") && condition_true("Suspended")
 }
 
 fn driver_snapshot_confirms_stopped(incoming: &DriverSandbox) -> bool {
@@ -8158,6 +9337,20 @@ fn ensure_supervisor_not_ready_status(status: &mut Option<SandboxStatus>) {
     );
 }
 
+pub fn record_warm_create_failure(sandbox: &mut Sandbox) {
+    sandbox.set_phase(SandboxPhase::Error as i32);
+    upsert_ready_condition(
+        &mut sandbox.status,
+        SandboxCondition {
+            r#type: "Ready".into(),
+            status: "False".into(),
+            reason: "WarmClaimCancelled".into(),
+            message: "The reserved warm runtime was lost before activation".into(),
+            ..Default::default()
+        },
+    );
+}
+
 fn upsert_ready_condition(status: &mut Option<SandboxStatus>, condition: SandboxCondition) {
     let status = status.get_or_insert_with(SandboxStatus::default);
 
@@ -8199,24 +9392,9 @@ fn derive_phase(status: Option<&DriverSandboxStatus>) -> SandboxPhase {
             return SandboxPhase::Deleting;
         }
 
-        // `Ready=True` means the sandbox is usable through this gateway and must
-        // win over a `Suspended=True` condition. Agent Sandbox v1beta1 sets
-        // `Suspended=True (PodTerminated)` on stop and does not clear it on resume,
-        // so a resumed CR carries both `Ready=True` and a stale `Suspended=True`.
-        // Treating any `Suspended=True` as Stopped would pin the resumed sandbox at
-        // Starting forever (issue #2932). A genuine stop leaves `Ready` unset or
-        // False, so `Suspended` still resolves to Stopped in that case.
-        let ready = status.conditions.iter().any(|condition| {
-            condition.r#type.eq_ignore_ascii_case("Ready")
-                && condition.status.eq_ignore_ascii_case("true")
-        });
-
-        if !ready
-            && status.conditions.iter().any(|condition| {
-                condition.r#type.eq_ignore_ascii_case("Suspended")
-                    && condition.status.eq_ignore_ascii_case("true")
-            })
-        {
+        // Treating any `Suspended=True` as Stopped would pin a resumed sandbox
+        // at Starting forever (`driver_status_is_suspended`).
+        if driver_status_is_suspended(status) {
             return SandboxPhase::Stopped;
         }
 
@@ -8466,7 +9644,6 @@ fn is_terminal_failure_reason(reason: &str) -> bool {
 #[cfg(any(test, feature = "test-support"))]
 #[derive(Debug)]
 pub struct NoopTestDriver {
-    app_endpoint: Option<openshell_core::proto::compute::v1::SupervisorAppEndpoint>,
     workspace_delete_failures: std::sync::atomic::AtomicUsize,
     sandbox_authentication: Option<Result<(String, String), (Code, String)>>,
 }
@@ -8474,19 +9651,8 @@ pub struct NoopTestDriver {
 #[cfg(any(test, feature = "test-support"))]
 impl NoopTestDriver {
     #[cfg(test)]
-    pub fn with_app_endpoint(
-        endpoint: openshell_core::proto::compute::v1::SupervisorAppEndpoint,
-    ) -> Self {
-        Self {
-            app_endpoint: Some(endpoint),
-            ..Self::default()
-        }
-    }
-
-    #[cfg(test)]
     pub fn failing_workspace_deletes(count: usize) -> Self {
         Self {
-            app_endpoint: None,
             workspace_delete_failures: std::sync::atomic::AtomicUsize::new(count),
             sandbox_authentication: None,
         }
@@ -8495,7 +9661,6 @@ impl NoopTestDriver {
     #[cfg(test)]
     pub fn authenticating_sandbox(sandbox_id: impl Into<String>) -> Self {
         Self {
-            app_endpoint: None,
             workspace_delete_failures: std::sync::atomic::AtomicUsize::new(0),
             sandbox_authentication: Some(Ok((sandbox_id.into(), "test-runtime".to_string()))),
         }
@@ -8507,7 +9672,6 @@ impl NoopTestDriver {
         runtime_identity: impl Into<String>,
     ) -> Self {
         Self {
-            app_endpoint: None,
             workspace_delete_failures: std::sync::atomic::AtomicUsize::new(0),
             sandbox_authentication: Some(Ok((sandbox_id.into(), runtime_identity.into()))),
         }
@@ -8516,7 +9680,6 @@ impl NoopTestDriver {
     #[cfg(test)]
     pub fn failing_sandbox_authentication(code: Code, message: impl Into<String>) -> Self {
         Self {
-            app_endpoint: None,
             workspace_delete_failures: std::sync::atomic::AtomicUsize::new(0),
             sandbox_authentication: Some(Err((code, message.into()))),
         }
@@ -8527,7 +9690,6 @@ impl NoopTestDriver {
 impl Default for NoopTestDriver {
     fn default() -> Self {
         Self {
-            app_endpoint: None,
             workspace_delete_failures: std::sync::atomic::AtomicUsize::new(0),
             sandbox_authentication: None,
         }
@@ -8549,6 +9711,7 @@ impl ComputeDriver for NoopTestDriver {
                 openshell_core::proto::compute::v1::AuthenticateSandboxResponse {
                     sandbox_id: sandbox_id.clone(),
                     runtime_identity: runtime_identity.clone(),
+                    supervisor_registration: None,
                 },
             )),
             Some(Err((code, message))) => Err(Status::new(*code, message.clone())),
@@ -8707,7 +9870,7 @@ impl ComputeDriver for NoopTestDriver {
     ) -> Result<tonic::Response<DeleteWorkspaceResponse>, Status> {
         if self
             .workspace_delete_failures
-            .fetch_update(
+            .try_update(
                 std::sync::atomic::Ordering::Relaxed,
                 std::sync::atomic::Ordering::Relaxed,
                 |remaining| remaining.checked_sub(1),
@@ -8717,25 +9880,6 @@ impl ComputeDriver for NoopTestDriver {
             return Err(Status::unavailable("injected workspace cleanup failure"));
         }
         Ok(tonic::Response::new(DeleteWorkspaceResponse {}))
-    }
-}
-
-#[cfg(any(test, feature = "test-support"))]
-#[tonic::async_trait]
-impl openshell_core::proto::compute::v1::compute_driver_app_endpoints_server::ComputeDriverAppEndpoints for NoopTestDriver {
-    async fn resolve_supervisor_app_endpoint(
-        &self,
-        request: Request<openshell_core::proto::compute::v1::ResolveSupervisorAppEndpointRequest>,
-    ) -> Result<
-        tonic::Response<openshell_core::proto::compute::v1::ResolveSupervisorAppEndpointResponse>,
-        Status,
-    > {
-        Ok(tonic::Response::new(
-            openshell_core::proto::compute::v1::ResolveSupervisorAppEndpointResponse {
-                sandbox_id: request.into_inner().sandbox_id,
-                supervisor_app_endpoint: self.app_endpoint.clone(),
-            },
-        ))
     }
 }
 
@@ -8777,7 +9921,6 @@ pub fn new_test_runtime_with_driver(
         isolation_backend: None,
         driver: TracedDriver::new(driver, "test".to_string()),
         image_update_driver: None,
-        app_endpoint_resolver: None,
         admission: openshell_core::resource_admission::DriverAdmissionConfig {
             allow_driver_config: true,
             ..Default::default()
@@ -8800,7 +9943,6 @@ pub fn new_test_runtime_with_driver(
         default_image: "openshell/sandbox:test".to_string(),
         image_preparation_timeout_seconds: 1800,
         provisioning_repair_window_ms: 300_000,
-        sandbox_updates_enabled: false,
         update_recovery_sweep: Arc::new(tokio::sync::Semaphore::new(1)),
         update_recovery_backoff: Arc::default(),
         store,
@@ -8814,17 +9956,216 @@ pub fn new_test_runtime_with_driver(
         rootfs_tar_staging: Arc::new(rootfs_tar::RootfsTarStagingRegistry::disabled()),
         restart_authority: Arc::new(OnceLock::new()),
         restart_notify: Arc::new(Notify::new()),
+        pending_runtime_terminations: Arc::default(),
+        observed_runtime_terminations: Arc::default(),
         ssh_identities: Arc::new(OnceLock::new()),
         supervisor_otlp_headers: Arc::new(OnceLock::new()),
         supervisor_otlp_tls: Arc::new(OnceLock::new()),
         supervisor_host: None,
+        dedicated_warm_supervision: None,
         service_route_index: Arc::new(OnceLock::new()),
+        lifecycle_changed: Arc::new(OnceLock::new()),
+        #[cfg(test)]
+        sandbox_update_conflict_hook: Arc::new(
+            sandbox_update_conflict_hook::SandboxUpdateConflictHook::default(),
+        ),
+    }
+}
+
+/// Test-only failure injection at the sandbox snapshot-update CAS point.
+///
+/// Mirrors the `fail_next_store` credential hook. It injects at the shared
+/// snapshot-update CAS reached through `apply_sandbox_update_locked`, so both
+/// the watch loop (`apply_sandbox_update`) and the reconciliation sweep
+/// (`reconcile_snapshot_sandbox` and `prune_missing_sandbox`) fire it. The
+/// version the CAS pins is captured inside that chain, so no outside write can
+/// land between that read and the CAS.
+#[cfg(test)]
+mod sandbox_update_conflict_hook {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    use openshell_core::{ObjectId, ObjectLabels, ObjectName, ObjectWorkspace};
+    use prost::Message;
+
+    use super::{
+        DriverSandbox, Sandbox, SandboxPhase, SandboxUpdateError, Store, WriteCondition,
+        sandbox_resource_version,
+    };
+    use crate::persistence::ObjectType;
+
+    #[derive(Debug, Default)]
+    pub(super) struct SandboxUpdateConflictHook {
+        armed: AtomicBool,
+        /// Fires left before the hook disarms; zero fires on every attempt while armed.
+        remaining: AtomicUsize,
+        fired: AtomicUsize,
+        state: Mutex<HookState>,
+    }
+
+    /// Settings the arming methods replace together under one lock.
+    #[derive(Debug, Default)]
+    struct HookState {
+        /// When set, only snapshots for this sandbox fire the hook.
+        target: Option<String>,
+        mode: WatchUpdateConflictMode,
+        /// Phase written by a bumping hook, so a competing write can win a race
+        /// that the retry must revalidate against.
+        phase: Option<SandboxPhase>,
+    }
+
+    #[derive(Debug, Default, Clone, Copy)]
+    enum WatchUpdateConflictMode {
+        #[default]
+        Bump,
+        NonConflict,
+    }
+
+    impl SandboxUpdateConflictHook {
+        /// Fire `remaining` times, then disarm; zero keeps firing on every attempt.
+        pub(super) fn arm(&self, remaining: usize) {
+            self.arm_bump(None, remaining);
+        }
+
+        /// Arm the hook for one sandbox only, so another sandbox can still apply.
+        pub(super) fn arm_for(&self, sandbox_id: &str, remaining: usize) {
+            self.arm_bump(Some(sandbox_id.to_string()), remaining);
+        }
+
+        /// Fail the next CAS with a non-conflict error, which must not be retried.
+        pub(super) fn arm_non_conflict(&self) {
+            self.arm_state(None, WatchUpdateConflictMode::NonConflict, 1);
+        }
+
+        fn arm_bump(&self, target: Option<String>, remaining: usize) {
+            self.arm_state(target, WatchUpdateConflictMode::Bump, remaining);
+        }
+
+        fn arm_state(
+            &self,
+            target: Option<String>,
+            mode: WatchUpdateConflictMode,
+            remaining: usize,
+        ) {
+            self.armed.store(true, Ordering::SeqCst);
+            self.remaining.store(remaining, Ordering::SeqCst);
+            self.fired.store(0, Ordering::SeqCst);
+            let mut state = self
+                .state
+                .lock()
+                .expect("watch update hook state lock poisoned");
+            state.target = target;
+            state.mode = mode;
+            state.phase = None;
+        }
+
+        pub(super) fn set_conflicting_phase(&self, phase: SandboxPhase) {
+            self.state
+                .lock()
+                .expect("watch update hook state lock poisoned")
+                .phase = Some(phase);
+        }
+
+        pub(super) fn fired(&self) -> usize {
+            self.fired.load(Ordering::SeqCst)
+        }
+
+        /// Fire once if armed: perform a genuine competing write, or fail with a
+        /// synthetic non-conflict error.
+        pub(super) async fn maybe_inject(
+            &self,
+            store: &Store,
+            incoming: &DriverSandbox,
+        ) -> Result<(), SandboxUpdateError> {
+            if !self.armed.load(Ordering::SeqCst) {
+                return Ok(());
+            }
+            let (target, mode, conflicting_phase) = {
+                let state = self
+                    .state
+                    .lock()
+                    .expect("watch update hook state lock poisoned");
+                (state.target.clone(), state.mode, state.phase)
+            };
+            if let Some(target) = target.as_deref()
+                && target != incoming.id
+            {
+                return Ok(());
+            }
+
+            let remaining = self.remaining.load(Ordering::SeqCst);
+            self.fired.fetch_add(1, Ordering::SeqCst);
+            if remaining == 0 {
+                // Stay armed and fire on every attempt.
+            } else if remaining == 1 {
+                self.armed.store(false, Ordering::SeqCst);
+                self.remaining.store(0, Ordering::SeqCst);
+            } else {
+                self.remaining.store(remaining - 1, Ordering::SeqCst);
+            }
+
+            match mode {
+                WatchUpdateConflictMode::Bump => {
+                    self.apply_competing_write(store, incoming, conflicting_phase)
+                        .await?;
+                    Ok(())
+                }
+                WatchUpdateConflictMode::NonConflict => Err(SandboxUpdateError::Other(
+                    "injected non-conflict sandbox update failure".to_string(),
+                )),
+            }
+        }
+
+        /// Write the sandbox row the way another replica would, bumping its
+        /// resource version so the caller's CAS loses a genuine race.
+        async fn apply_competing_write(
+            &self,
+            store: &Store,
+            incoming: &DriverSandbox,
+            conflicting_phase: Option<SandboxPhase>,
+        ) -> Result<(), SandboxUpdateError> {
+            let Some(mut current) = store
+                .get_message::<Sandbox>(&incoming.id)
+                .await
+                .map_err(|error| SandboxUpdateError::Other(error.to_string()))?
+            else {
+                return Ok(());
+            };
+            let expected_version = sandbox_resource_version(&current);
+            if let Some(phase) = conflicting_phase {
+                current.set_phase(phase as i32);
+            }
+            let labels = current.object_labels();
+            let labels_json = if labels.as_ref().is_none_or(HashMap::is_empty) {
+                None
+            } else {
+                Some(
+                    serde_json::to_string(&labels)
+                        .map_err(|error| SandboxUpdateError::Other(error.to_string()))?,
+                )
+            };
+            store
+                .put_if(
+                    Sandbox::object_type(),
+                    current.object_id(),
+                    current.object_name(),
+                    current.object_workspace(),
+                    &current.encode_to_vec(),
+                    labels_json.as_deref(),
+                    WriteCondition::MatchResourceVersion(expected_version),
+                )
+                .await
+                .map_err(|error| SandboxUpdateError::Other(error.to_string()))?;
+            Ok(())
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     mod error_recovery;
+    mod stale_snapshots;
     mod suspend_resume;
 
     use super::*;
@@ -8842,6 +10183,452 @@ mod tests {
     use std::sync::{Arc, Mutex as TestMutex};
     use tokio::sync::{Notify, Semaphore, mpsc, oneshot};
     use tokio_stream::wrappers::UnboundedReceiverStream;
+
+    fn running_sandbox(policy: SandboxRestartPolicy) -> Sandbox {
+        let mut sandbox = sandbox_record("sb-1", "sandbox-a", SandboxPhase::Ready);
+        sandbox.spec = Some(SandboxSpec {
+            restart_policy: policy as i32,
+            ..Default::default()
+        });
+        let status = sandbox.status.as_mut().unwrap();
+        status.main_process_instance_id = "instance-1".to_string();
+        set_main_process_started_at_ms(status, openshell_core::time::now_ms());
+        sandbox
+    }
+
+    fn terminated_driver_sandbox(cause: DriverRuntimeTerminationCause) -> DriverSandbox {
+        let mut status = make_driver_status(make_driver_condition("PodFailed", ""));
+        status.runtime_termination = Some(DriverRuntimeTermination {
+            cause: cause as i32,
+            exit_code: 137,
+            reason: "OOMKilled".to_string(),
+            finished_at: None,
+            generation: "test-sb-1".to_string(),
+        });
+        DriverSandbox {
+            id: "sb-1".to_string(),
+            name: "sandbox-a".to_string(),
+            status: Some(status),
+            ..Default::default()
+        }
+    }
+
+    fn last_termination(sandbox: &Sandbox) -> &SandboxCondition {
+        sandbox
+            .status
+            .as_ref()
+            .unwrap()
+            .conditions
+            .iter()
+            .find(|condition| condition.r#type == LAST_TERMINATION_CONDITION)
+            .unwrap()
+    }
+
+    fn pod_failed_sandbox(policy: SandboxRestartPolicy) -> Sandbox {
+        let mut sandbox = running_sandbox(policy);
+        apply_driver_snapshot(
+            &mut sandbox,
+            &terminated_driver_sandbox(DriverRuntimeTerminationCause::OutOfMemory),
+            false,
+            false,
+        );
+        sandbox
+    }
+
+    fn oom_termination() -> DriverRuntimeTermination {
+        terminated_driver_sandbox(DriverRuntimeTerminationCause::OutOfMemory)
+            .status
+            .unwrap()
+            .runtime_termination
+            .unwrap()
+    }
+
+    async fn stored_sandbox(runtime: &ComputeRuntime) -> Sandbox {
+        runtime
+            .store
+            .get_message::<Sandbox>("sb-1")
+            .await
+            .unwrap()
+            .unwrap()
+    }
+
+    #[test]
+    fn runtime_termination_applies_the_restart_policy() {
+        for (policy, phase) in [
+            (SandboxRestartPolicy::OnFailure, SandboxPhase::Starting),
+            (SandboxRestartPolicy::Always, SandboxPhase::Starting),
+            (SandboxRestartPolicy::Never, SandboxPhase::Error),
+        ] {
+            let mut sandbox = running_sandbox(policy);
+            apply_runtime_termination(
+                &mut sandbox,
+                &oom_termination(),
+                openshell_core::time::now_ms(),
+            );
+
+            assert_eq!(sandbox.phase(), phase as i32, "{policy:?}");
+            let status = sandbox.status.as_ref().unwrap();
+            assert_eq!(status.exit_code, Some(137), "{policy:?}");
+            assert_eq!(
+                status.restart_count,
+                u32::from(phase == SandboxPhase::Starting),
+                "{policy:?}"
+            );
+            assert_eq!(last_termination(&sandbox).reason, "OOMKilled");
+            let ready = ready_condition(&sandbox).unwrap();
+            assert!(ready.message.contains("memory limit"), "{}", ready.message);
+        }
+
+        let mut sandbox = running_sandbox(SandboxRestartPolicy::OnFailure);
+        let mut termination = oom_termination();
+        termination.cause = DriverRuntimeTerminationCause::Exited as i32;
+        termination.exit_code = 0;
+        termination.reason = "Completed".to_string();
+        apply_runtime_termination(&mut sandbox, &termination, openshell_core::time::now_ms());
+        assert_eq!(sandbox.phase(), SandboxPhase::Completed as i32);
+        assert_eq!(sandbox.status.as_ref().unwrap().exit_code, Some(0));
+        assert_eq!(last_termination(&sandbox).reason, "RuntimeExited");
+    }
+
+    #[test]
+    fn runtime_termination_uses_the_platform_finish_time() {
+        let now_ms = openshell_core::time::now_ms();
+        let mut sandbox = running_sandbox(SandboxRestartPolicy::Always);
+        let status = sandbox.status.as_mut().unwrap();
+        status.restart_count = 1;
+        set_main_process_started_at_ms(status, now_ms - 60_000);
+        let mut termination = oom_termination();
+
+        // A process that died one second after starting was not stable, even
+        // though it is resolved later.
+        termination.finished_at = openshell_core::time::timestamp_from_millis(now_ms - 59_000).ok();
+        apply_runtime_termination(&mut sandbox, &termination, now_ms);
+        assert_eq!(sandbox.status.as_ref().unwrap().restart_count, 2);
+    }
+
+    #[test]
+    fn driver_snapshot_does_not_record_a_main_process_result() {
+        let sandbox = pod_failed_sandbox(SandboxRestartPolicy::OnFailure);
+        assert_eq!(sandbox.phase(), SandboxPhase::Error as i32);
+        let status = sandbox.status.as_ref().unwrap();
+        assert_eq!(status.exit_code, None);
+        assert_eq!(status.restart_count, 0);
+        assert!(awaits_runtime_termination_result(&sandbox));
+    }
+
+    #[test]
+    fn only_running_main_processes_await_a_runtime_result() {
+        assert!(awaits_runtime_termination_result(&running_sandbox(
+            SandboxRestartPolicy::Always
+        )));
+        for phase in [
+            SandboxPhase::Starting,
+            SandboxPhase::Stopping,
+            SandboxPhase::Stopped,
+            SandboxPhase::Deleting,
+            SandboxPhase::Suspended,
+            SandboxPhase::Completed,
+        ] {
+            let mut sandbox = running_sandbox(SandboxRestartPolicy::Always);
+            sandbox.set_phase(phase as i32);
+            assert!(!awaits_runtime_termination_result(&sandbox), "{phase:?}");
+        }
+
+        let mut never_started = running_sandbox(SandboxRestartPolicy::Always);
+        never_started
+            .status
+            .as_mut()
+            .unwrap()
+            .main_process_instance_id
+            .clear();
+        assert!(!awaits_runtime_termination_result(&never_started));
+
+        // A start keeps the prior instance ID until the new supervisor connects.
+        let mut starting = running_sandbox(SandboxRestartPolicy::Always);
+        set_main_process_started_at_ms(starting.status.as_mut().unwrap(), 0);
+        starting.set_phase(SandboxPhase::Provisioning as i32);
+        assert!(!awaits_runtime_termination_result(&starting));
+
+        let mut succeeded = running_sandbox(SandboxRestartPolicy::Always);
+        succeeded.set_phase(SandboxPhase::Error as i32);
+        upsert_ready_condition(
+            &mut succeeded.status,
+            SandboxCondition {
+                r#type: "Ready".to_string(),
+                status: "False".to_string(),
+                reason: "PodSucceeded".to_string(),
+                ..Default::default()
+            },
+        );
+        assert!(awaits_runtime_termination_result(&succeeded));
+
+        let mut reported = running_sandbox(SandboxRestartPolicy::Always);
+        apply_main_process_exit(&mut reported, "instance-1", 3);
+        assert!(!awaits_runtime_termination_result(&reported));
+
+        let mut image_error = running_sandbox(SandboxRestartPolicy::Always);
+        image_error.set_phase(SandboxPhase::Error as i32);
+        upsert_ready_condition(
+            &mut image_error.status,
+            SandboxCondition {
+                r#type: "Ready".to_string(),
+                status: "False".to_string(),
+                reason: "ImagePullBackOff".to_string(),
+                ..Default::default()
+            },
+        );
+        assert!(!awaits_runtime_termination_result(&image_error));
+    }
+
+    #[test]
+    fn last_termination_survives_the_replacement_runtime() {
+        let mut sandbox = running_sandbox(SandboxRestartPolicy::OnFailure);
+        apply_runtime_termination(
+            &mut sandbox,
+            &oom_termination(),
+            openshell_core::time::now_ms(),
+        );
+        sandbox.set_phase(SandboxPhase::Ready as i32);
+        let status = sandbox.status.as_mut().unwrap();
+        status.exit_code = None;
+        status.main_process_instance_id = "instance-2".to_string();
+
+        apply_driver_snapshot(
+            &mut sandbox,
+            &ready_driver_sandbox("sb-1", "sandbox-a"),
+            true,
+            true,
+        );
+
+        assert_eq!(sandbox.phase(), SandboxPhase::Ready as i32);
+        let last = last_termination(&sandbox);
+        assert_eq!(last.reason, "OOMKilled");
+        assert!(last.message.contains("exit code 137"), "{}", last.message);
+    }
+
+    #[tokio::test]
+    async fn runtime_termination_resolves_only_on_live_confirmation_without_a_session() {
+        let driver = ControlledDriver::new();
+        let runtime = test_runtime(driver.clone()).await;
+        let sandbox = pod_failed_sandbox(SandboxRestartPolicy::OnFailure);
+        runtime.store.put_message(&sandbox).await.unwrap();
+
+        // A lost connection or an unreadable driver is not a termination.
+        driver.set_get_outcome(ControlledGetOutcome::Sandbox(Box::new(
+            ready_driver_sandbox("sb-1", "sandbox-a"),
+        )));
+        runtime.resolve_runtime_termination("sb-1").await.unwrap();
+        driver.set_get_outcome(ControlledGetOutcome::Error("driver unavailable"));
+        assert!(runtime.resolve_runtime_termination("sb-1").await.is_err());
+        assert_eq!(
+            stored_sandbox(&runtime).await.status.unwrap().exit_code,
+            None
+        );
+
+        // A connected supervisor still owns the result.
+        driver.set_get_outcome(ControlledGetOutcome::Sandbox(Box::new(
+            terminated_driver_sandbox(DriverRuntimeTerminationCause::OutOfMemory),
+        )));
+        register_test_supervisor_session(&runtime, "sb-1");
+        runtime.resolve_runtime_termination("sb-1").await.unwrap();
+        assert_eq!(
+            stored_sandbox(&runtime).await.status.unwrap().exit_code,
+            None
+        );
+
+        runtime
+            .supervisor_sessions
+            .remove_if_current("sb-1", "session-1");
+        runtime.resolve_runtime_termination("sb-1").await.unwrap();
+        let stored = stored_sandbox(&runtime).await;
+        assert_eq!(stored.phase(), SandboxPhase::Starting as i32);
+        assert_eq!(stored.status.as_ref().unwrap().exit_code, Some(137));
+        assert_eq!(stored.status.as_ref().unwrap().restart_count, 1);
+
+        // The first result wins.
+        runtime.resolve_runtime_termination("sb-1").await.unwrap();
+        runtime
+            .report_main_process_exit("sb-1", "instance-1", 0)
+            .await
+            .unwrap();
+        let stored = stored_sandbox(&runtime).await;
+        assert_eq!(stored.phase(), SandboxPhase::Starting as i32);
+        assert_eq!(stored.status.as_ref().unwrap().exit_code, Some(137));
+        assert_eq!(stored.status.as_ref().unwrap().restart_count, 1);
+    }
+
+    #[tokio::test]
+    async fn observed_runtime_termination_resolves_after_the_runtime_is_removed() {
+        let driver = ControlledDriver::new();
+        let runtime = test_runtime(driver.clone()).await;
+        runtime
+            .store
+            .put_message(&running_sandbox(SandboxRestartPolicy::OnFailure))
+            .await
+            .unwrap();
+        register_test_supervisor_session(&runtime, "sb-1");
+        let incoming = terminated_driver_sandbox(DriverRuntimeTerminationCause::OutOfMemory);
+        driver.set_get_outcome(ControlledGetOutcome::Sandbox(Box::new(incoming.clone())));
+        runtime.apply_sandbox_update(incoming).await.unwrap();
+        driver.set_get_outcome(ControlledGetOutcome::Missing);
+        runtime
+            .supervisor_sessions
+            .remove_if_current("sb-1", "session-1");
+
+        // A replacement main process does not inherit the observation.
+        let mut replaced = stored_sandbox(&runtime).await;
+        replaced.status.as_mut().unwrap().main_process_instance_id = "instance-2".to_string();
+        runtime.store.put_message(&replaced).await.unwrap();
+        runtime.resolve_runtime_termination("sb-1").await.unwrap();
+        assert_eq!(
+            stored_sandbox(&runtime).await.status.unwrap().exit_code,
+            None
+        );
+
+        replaced.status.as_mut().unwrap().main_process_instance_id = "instance-1".to_string();
+        runtime.store.put_message(&replaced).await.unwrap();
+        runtime.resolve_runtime_termination("sb-1").await.unwrap();
+        let stored = stored_sandbox(&runtime).await;
+        assert_eq!(stored.phase(), SandboxPhase::Starting as i32);
+        assert_eq!(stored.status.as_ref().unwrap().exit_code, Some(137));
+        assert!(
+            runtime
+                .observed_runtime_terminations
+                .lock()
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn earlier_generation_termination_does_not_restart_its_replacement() {
+        let driver = ControlledDriver::new();
+        let runtime = test_runtime(driver.clone()).await;
+        let mut replacement = running_sandbox(SandboxRestartPolicy::OnFailure);
+        replacement.metadata.as_mut().unwrap().annotations.insert(
+            crate::auth::sandbox_session::RUNTIME_GENERATION_ANNOTATION.to_string(),
+            "test-sb-1-replacement".to_string(),
+        );
+        replacement
+            .status
+            .as_mut()
+            .unwrap()
+            .main_process_instance_id = "instance-2".to_string();
+        runtime.store.put_message(&replacement).await.unwrap();
+        register_test_supervisor_session(&runtime, "sb-1");
+
+        // The old Pod's termination arrives after the replacement is Ready.
+        let stale = terminated_driver_sandbox(DriverRuntimeTerminationCause::OutOfMemory);
+        driver.set_get_outcome(ControlledGetOutcome::Sandbox(Box::new(stale.clone())));
+        runtime.apply_sandbox_update(stale).await.unwrap();
+        assert!(
+            runtime
+                .observed_runtime_terminations
+                .lock()
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            stored_sandbox(&runtime).await.phase(),
+            SandboxPhase::Ready as i32
+        );
+
+        runtime
+            .supervisor_sessions
+            .remove_if_current("sb-1", "session-1");
+        runtime.resolve_runtime_termination("sb-1").await.unwrap();
+        let status = stored_sandbox(&runtime).await.status.unwrap();
+        assert_eq!(status.exit_code, None);
+        assert_eq!(status.restart_count, 0);
+        assert_eq!(next_restart_at_ms(&status), 0);
+    }
+
+    #[tokio::test]
+    async fn disconnect_restarts_the_runtime_termination_wait() {
+        let runtime = test_runtime(Arc::new(TestDriver::default())).await;
+        let token = |runtime: &ComputeRuntime| {
+            runtime
+                .pending_runtime_terminations
+                .lock()
+                .unwrap()
+                .get("sb-1")
+                .copied()
+        };
+        runtime.schedule_runtime_termination_resolution("sb-1", true);
+        let first = token(&runtime);
+        tokio::time::sleep(Duration::from_millis(5)).await;
+
+        runtime.schedule_runtime_termination_resolution("sb-1", false);
+        assert_eq!(token(&runtime), first);
+        runtime.schedule_runtime_termination_resolution("sb-1", true);
+        assert_ne!(token(&runtime), first);
+    }
+
+    #[tokio::test]
+    async fn main_process_report_resolves_a_failed_pod() {
+        let runtime = test_runtime(Arc::new(TestDriver::default())).await;
+        runtime
+            .store
+            .put_message(&pod_failed_sandbox(SandboxRestartPolicy::OnFailure))
+            .await
+            .unwrap();
+
+        runtime
+            .report_main_process_exit("sb-1", "instance-1", 1)
+            .await
+            .unwrap();
+
+        let stored = stored_sandbox(&runtime).await;
+        assert_eq!(stored.phase(), SandboxPhase::Starting as i32);
+        assert_eq!(stored.status.as_ref().unwrap().exit_code, Some(1));
+        assert_eq!(last_termination(&stored).reason, MAIN_PROCESS_EXITED_REASON);
+    }
+
+    #[tokio::test]
+    async fn runtime_termination_snapshot_schedules_resolution_without_a_session() {
+        for connected in [true, false] {
+            let driver = ControlledDriver::new();
+            let incoming = terminated_driver_sandbox(DriverRuntimeTerminationCause::OutOfMemory);
+            driver.set_get_outcome(ControlledGetOutcome::Sandbox(Box::new(incoming.clone())));
+            let runtime = test_runtime(driver).await;
+            runtime
+                .store
+                .put_message(&running_sandbox(SandboxRestartPolicy::OnFailure))
+                .await
+                .unwrap();
+            if connected {
+                register_test_supervisor_session(&runtime, "sb-1");
+            }
+
+            runtime.apply_sandbox_update(incoming).await.unwrap();
+
+            assert_eq!(
+                stored_sandbox(&runtime).await.status.unwrap().exit_code,
+                None
+            );
+            assert_eq!(
+                runtime
+                    .pending_runtime_terminations
+                    .lock()
+                    .unwrap()
+                    .contains_key("sb-1"),
+                !connected
+            );
+
+            // A connecting supervisor discards the observation.
+            runtime
+                .supervisor_session_connected("sb-1", "instance-2")
+                .await
+                .unwrap();
+            assert!(
+                runtime
+                    .observed_runtime_terminations
+                    .lock()
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+    }
 
     #[test]
     fn configuration_admission_survives_driver_ready_observations() {
@@ -8890,6 +10677,45 @@ mod tests {
                 .any(|condition| condition.reason == "ConfigurationAccepted"
                     && condition.status == "True")
         );
+    }
+
+    #[test]
+    fn cedar_readiness_waits_for_supervisor_configuration_admission() {
+        use openshell_core::proto::{
+            ConfigurationAdmissionState as Admission, SandboxConfigurationAdmission,
+        };
+        for connected in [false, true] {
+            let mut sandbox = Sandbox::default();
+            sandbox.set_phase(SandboxPhase::Provisioning as i32);
+            sandbox.spec.get_or_insert_with(Default::default).policy = Some(PublicSandboxPolicy {
+                cedar_policy: Some(openshell_core::proto::CedarPolicy {
+                    source: "permit(principal, action, resource);".to_string(),
+                }),
+                ..Default::default()
+            });
+            sandbox.status.as_mut().unwrap().configuration_admission =
+                Some(SandboxConfigurationAdmission {
+                    instance_id: "supervisor".to_string(),
+                    state: Admission::Pending.into(),
+                    ..Default::default()
+                });
+            let incoming = ready_driver_sandbox("sandbox", "sandbox");
+            apply_driver_snapshot(&mut sandbox, &incoming, connected, false);
+            assert_eq!(sandbox.phase(), SandboxPhase::Provisioning as i32);
+
+            if connected {
+                sandbox
+                    .status
+                    .as_mut()
+                    .unwrap()
+                    .configuration_admission
+                    .as_mut()
+                    .unwrap()
+                    .state = Admission::Accepted.into();
+                apply_driver_snapshot(&mut sandbox, &incoming, true, false);
+                assert_eq!(sandbox.phase(), SandboxPhase::Ready as i32);
+            }
+        }
     }
 
     #[test]
@@ -9189,9 +11015,6 @@ mod tests {
 
     #[derive(Debug, Default)]
     struct TestDriver {
-        endpoint_resolution: Option<
-            Result<openshell_core::proto::compute::v1::ResolveSupervisorAppEndpointResponse, Code>,
-        >,
         listed_sandboxes: Vec<DriverSandbox>,
         current_sandboxes: Vec<DriverSandbox>,
         workspace_rpcs_unimplemented: bool,
@@ -9382,27 +11205,6 @@ mod tests {
         }
     }
 
-    #[tonic::async_trait]
-    impl openshell_core::proto::compute::v1::compute_driver_app_endpoints_server::ComputeDriverAppEndpoints for TestDriver {
-        async fn resolve_supervisor_app_endpoint(
-            &self,
-            _request: Request<
-                openshell_core::proto::compute::v1::ResolveSupervisorAppEndpointRequest,
-            >,
-        ) -> Result<
-            tonic::Response<
-                openshell_core::proto::compute::v1::ResolveSupervisorAppEndpointResponse,
-            >,
-            Status,
-        > {
-            match self.endpoint_resolution.clone() {
-                Some(Ok(response)) => Ok(tonic::Response::new(response)),
-                Some(Err(code)) => Err(Status::new(code, "endpoint lookup failed")),
-                None => Err(Status::unimplemented("endpoint resolution unsupported")),
-            }
-        }
-    }
-
     #[tokio::test]
     async fn workspace_lifecycle_allows_legacy_driver_without_workspace_rpcs() {
         let runtime = test_runtime(Arc::new(TestDriver {
@@ -9415,83 +11217,18 @@ mod tests {
         runtime.delete_workspace("legacy").await.unwrap();
     }
 
-    #[tokio::test]
-    async fn app_endpoint_resolution_is_independent_of_sandbox_observation() {
-        use openshell_core::proto::compute::v1::{
-            ResolveSupervisorAppEndpointResponse, SupervisorAppEndpoint,
-        };
-        let endpoint = SupervisorAppEndpoint {
-            host: "10.0.0.7".into(),
-            port: 9443,
-            runtime_identity: "runtime-a".into(),
-            ..Default::default()
-        };
-        let sandbox = sandbox_record("sandbox", "demo", SandboxPhase::Ready);
-        let cases = [
-            (None, Ok(None)),
-            (Some(Err(Code::Unimplemented)), Ok(None)),
-            (Some(Err(Code::Unavailable)), Err(Code::Unavailable)),
-            (
-                Some(Ok(ResolveSupervisorAppEndpointResponse {
-                    sandbox_id: "sandbox".into(),
-                    supervisor_app_endpoint: None,
-                })),
-                Ok(None),
-            ),
-            (
-                Some(Ok(ResolveSupervisorAppEndpointResponse {
-                    sandbox_id: "other-sandbox".into(),
-                    supervisor_app_endpoint: Some(endpoint.clone()),
-                })),
-                Err(Code::FailedPrecondition),
-            ),
-            (
-                Some(Ok(ResolveSupervisorAppEndpointResponse {
-                    sandbox_id: "sandbox".into(),
-                    supervisor_app_endpoint: Some(endpoint.clone()),
-                })),
-                Ok(Some(endpoint)),
-            ),
-        ];
-        for (resolution, expected) in cases {
-            let driver = Arc::new(TestDriver {
-                endpoint_resolution: resolution,
-                current_sandboxes: vec![DriverSandbox {
-                    id: "sandbox".into(),
-                    name: "demo".into(),
-                    ..Default::default()
-                }],
-                ..Default::default()
-            });
-            let runtime = test_runtime(driver.clone())
-                .await
-                .with_app_endpoint_resolver(Some(driver));
-            assert_eq!(
-                runtime
-                    .supervisor_app_endpoint(&sandbox)
-                    .await
-                    .map_err(|s| s.code()),
-                expected
-            );
-            // An unsupported, failed, or invalid endpoint lookup must never fail
-            // ordinary sandbox observation.
-            let observed = runtime
-                .get_driver_sandbox("sandbox", "demo")
-                .await
-                .unwrap()
-                .unwrap();
-            assert_eq!(observed.id, "sandbox");
-        }
-    }
-
     #[derive(Clone)]
     enum ControlledDeleteOutcome {
         Ok(bool),
         Error(&'static str),
+        /// Panic inside the driver call, so the compensation worker's
+        /// `JoinHandle` fails the way a panicking worker would.
+        Panic,
     }
 
     #[derive(Clone)]
     enum ControlledGetOutcome {
+        UnavailableOnce,
         Sandbox(Box<DriverSandbox>),
         Missing,
         Error(&'static str),
@@ -9549,6 +11286,7 @@ mod tests {
         get_started: Notify,
         get_release: Semaphore,
         get_blocked: AtomicBool,
+        get_calls: AtomicUsize,
         get_outcome: TestMutex<ControlledGetOutcome>,
     }
 
@@ -9600,6 +11338,7 @@ mod tests {
                 get_started: Notify::new(),
                 get_release: Semaphore::new(0),
                 get_blocked: AtomicBool::new(false),
+                get_calls: AtomicUsize::new(0),
                 get_outcome: TestMutex::new(ControlledGetOutcome::Missing),
             })
         }
@@ -9728,6 +11467,10 @@ mod tests {
             self.start_calls.load(Ordering::SeqCst)
         }
 
+        fn get_calls(&self) -> usize {
+            self.get_calls.load(Ordering::SeqCst)
+        }
+
         fn start_requests(&self) -> Vec<(String, String)> {
             self.start_requests
                 .lock()
@@ -9812,6 +11555,7 @@ mod tests {
             &self,
             _request: Request<GetSandboxRequest>,
         ) -> Result<tonic::Response<GetSandboxResponse>, Status> {
+            self.get_calls.fetch_add(1, Ordering::SeqCst);
             self.get_started.notify_one();
             if self.get_blocked.load(Ordering::SeqCst) {
                 self.get_release
@@ -9830,6 +11574,10 @@ mod tests {
                     Ok(tonic::Response::new(GetSandboxResponse {
                         sandbox: Some(*sandbox),
                     }))
+                }
+                ControlledGetOutcome::UnavailableOnce => {
+                    self.set_get_outcome(ControlledGetOutcome::Missing);
+                    Err(Status::unavailable("allocation unresolved"))
                 }
                 ControlledGetOutcome::Missing => Err(Status::not_found("sandbox not found")),
                 ControlledGetOutcome::Error(message) => Err(Status::internal(message)),
@@ -10029,6 +11777,9 @@ mod tests {
                     Ok(tonic::Response::new(DeleteSandboxResponse { deleted }))
                 }
                 ControlledDeleteOutcome::Error(message) => Err(Status::internal(message)),
+                ControlledDeleteOutcome::Panic => {
+                    panic!("injected failed-create cleanup worker panic")
+                }
             }
         }
 
@@ -10076,7 +11827,6 @@ mod tests {
             isolation_backend: None,
             driver: TracedDriver::new(driver, "test-driver".to_string()),
             image_update_driver: None,
-            app_endpoint_resolver: None,
             admission: openshell_core::resource_admission::DriverAdmissionConfig {
                 allow_driver_config: true,
                 ..Default::default()
@@ -10099,7 +11849,6 @@ mod tests {
             default_image: "openshell/sandbox:test".to_string(),
             image_preparation_timeout_seconds: 1800,
             provisioning_repair_window_ms: 300_000,
-            sandbox_updates_enabled: false,
             update_recovery_sweep: Arc::new(Semaphore::new(1)),
             update_recovery_backoff: Arc::default(),
             store,
@@ -10113,11 +11862,18 @@ mod tests {
             rootfs_tar_staging: Arc::new(rootfs_tar::RootfsTarStagingRegistry::disabled()),
             restart_authority: Arc::new(OnceLock::new()),
             restart_notify: Arc::new(Notify::new()),
+            pending_runtime_terminations: Arc::default(),
+            observed_runtime_terminations: Arc::default(),
             ssh_identities: Arc::new(OnceLock::new()),
             supervisor_otlp_headers: Arc::new(OnceLock::new()),
             supervisor_otlp_tls: Arc::new(OnceLock::new()),
             supervisor_host: None,
+            dedicated_warm_supervision: None,
             service_route_index: Arc::new(OnceLock::new()),
+            lifecycle_changed: Arc::new(OnceLock::new()),
+            sandbox_update_conflict_hook: Arc::new(
+                sandbox_update_conflict_hook::SandboxUpdateConflictHook::default(),
+            ),
         }
     }
 
@@ -10377,6 +12133,49 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn create_releases_its_mutation_guard_before_the_ssh_identity_step() {
+        let driver = ControlledDriver::new();
+        driver.set_runtime_identity("test-runtime");
+        let mut runtime = test_runtime(driver.clone()).await;
+        let credentials = configure_test_ssh_credentials(&mut runtime);
+        let sandbox = sandbox_record(
+            "sb-guard-release",
+            "guard-release",
+            SandboxPhase::Provisioning,
+        );
+        let (entered, release) = credentials.gate_next_store();
+        let creating = {
+            let runtime = runtime.clone();
+            let sandbox = sandbox.clone();
+            tokio::spawn(async move {
+                runtime
+                    .create_sandbox_authenticated(
+                        sandbox.clone(),
+                        None,
+                        Some(test_launch_authentication(&sandbox)),
+                        false,
+                    )
+                    .await
+            })
+        };
+        entered.await.unwrap();
+
+        let guard = tokio::time::timeout(
+            Duration::from_secs(5),
+            runtime.mutation_guard(MutationScope::sandbox("default", sandbox.object_id())),
+        )
+        .await
+        .expect("the SSH identity step must not hold the sandbox mutation guard")
+        .unwrap();
+        drop(guard);
+
+        release.send(()).unwrap();
+        let created = creating.await.unwrap().unwrap();
+        assert!(!created.host_key_fingerprint.is_empty());
+        assert_eq!(driver.create_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
     async fn ssh_credential_delete_failure_keeps_failed_create_deleting_until_reconciliation() {
         for code in [
             Code::AlreadyExists,
@@ -10422,8 +12221,7 @@ mod tests {
                 .unwrap();
             assert_eq!(retained.phase(), SandboxPhase::Deleting as i32);
             assert_eq!(credentials.stored_credential_count(), Some(1));
-            runtime
-                .reconcile_store_with_backend(Duration::ZERO)
+            Box::pin(runtime.reconcile_store_with_backend(Duration::ZERO))
                 .await
                 .unwrap();
             assert!(
@@ -10521,8 +12319,7 @@ mod tests {
         assert_eq!(retained.phase(), SandboxPhase::Deleting as i32);
         assert_eq!(credentials.stored_credential_count(), Some(1));
         driver.set_get_outcome(ControlledGetOutcome::Missing);
-        runtime
-            .reconcile_store_with_backend(Duration::ZERO)
+        Box::pin(runtime.reconcile_store_with_backend(Duration::ZERO))
             .await
             .unwrap();
         assert!(
@@ -11146,6 +12943,7 @@ mod tests {
             auth_epoch: openshell_core::jwt::CredentialEpoch::new(1).expect("test auth epoch"),
             gateway_token_id: uuid::Uuid::new_v4(),
             refresh_replay: None,
+            prepared_runtime: None,
         }
         .write(&mut annotations);
         let mut sandbox = Sandbox {
@@ -11545,7 +13343,7 @@ mod tests {
             ..Default::default()
         });
 
-        apply_main_process_restart(&mut sandbox, "instance-6", 9, now_ms);
+        apply_main_process_restart(&mut sandbox, "instance-6", 9, now_ms, now_ms);
 
         let status = sandbox.status.unwrap();
         assert_eq!(status.restart_count, 1);
@@ -11562,7 +13360,7 @@ mod tests {
             ..Default::default()
         });
 
-        apply_main_process_restart(&mut sandbox, "instance-6", 9, now_ms);
+        apply_main_process_restart(&mut sandbox, "instance-6", 9, now_ms, now_ms);
 
         let status = sandbox.status.unwrap();
         assert_eq!(status.restart_count, 6);
@@ -11661,7 +13459,7 @@ mod tests {
         });
         runtime.store.put_message(&sandbox).await.unwrap();
 
-        runtime.restart_due_sandboxes().await.unwrap();
+        Box::pin(runtime.restart_due_sandboxes()).await.unwrap();
 
         assert_eq!(driver.stop_calls(), 1);
         assert_eq!(driver.start_calls(), 1);
@@ -12349,6 +14147,7 @@ mod tests {
             target_port: 8080,
             domain: true,
             authorization_mode: ServiceAuthorizationMode::Strip as i32,
+            backend_http_version: 0,
         }
     }
 
@@ -12522,6 +14321,25 @@ mod tests {
             .unwrap();
         assert_eq!(identity.reason, "DriverResolved");
         assert_eq!(identity.message, "Resolved workload UID:GID is 1000:1001");
+    }
+
+    /// A Kubernetes stop: `Ready=False` with `Suspended=True (PodTerminated)`.
+    fn suspended_driver_sandbox(id: &str, name: &str) -> DriverSandbox {
+        let mut status = make_driver_status(make_driver_condition(
+            "SandboxSuspended",
+            "Sandbox is suspended",
+        ));
+        status.conditions.push(DriverCondition {
+            r#type: "Suspended".to_string(),
+            status: "True".to_string(),
+            reason: "PodTerminated".to_string(),
+            message: "Pod terminated".to_string(),
+            transition_time: None,
+        });
+        DriverSandbox {
+            status: Some(status),
+            ..ready_driver_sandbox(id, name)
+        }
     }
 
     fn ready_driver_sandbox(id: &str, name: &str) -> DriverSandbox {
@@ -13079,7 +14897,7 @@ mod tests {
 
         let traced = test_exporter::install_traced();
         let driver = TracedDriver::new(Arc::new(TestDriver::default()), "test-driver".to_string());
-        let response = driver.watch().await.expect("watch opens");
+        let mut stream = driver.watch().await.expect("watch opens");
         assert!(
             traced
                 .finished_spans()
@@ -13088,7 +14906,6 @@ mod tests {
             "the client span must remain open while the response stream is alive"
         );
 
-        let mut stream = response.into_inner();
         assert!(stream.next().await.is_none());
         drop(stream);
 
@@ -14090,6 +15907,173 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn regression_discovery_failed_stop_republishes_rolled_back_ready_sandbox() {
+        assert_failed_stop_republishes_discovery(false, &[]).await;
+    }
+
+    #[tokio::test]
+    async fn regression_discovery_cancelled_stop_request_republishes_after_worker_rollback() {
+        assert_failed_stop_republishes_discovery(true, &[]).await;
+    }
+
+    #[tokio::test]
+    async fn failed_stop_rolls_back_after_same_process_reconnect() {
+        assert_failed_stop_republishes_discovery(false, &["instance"]).await;
+    }
+
+    #[tokio::test]
+    async fn failed_stop_rolls_back_without_reviving_replaced_supervisor_routes() {
+        assert_failed_stop_republishes_discovery(false, &["replacement"]).await;
+    }
+
+    #[tokio::test]
+    async fn failed_stop_rolls_back_when_the_original_supervisor_returns() {
+        assert_failed_stop_republishes_discovery(false, &["replacement", "instance"]).await;
+    }
+
+    async fn assert_failed_stop_republishes_discovery(
+        cancel_request: bool,
+        next_instances: &[&str],
+    ) {
+        use crate::grpc::service_advertisement::{accept, test_support::installed_fixture};
+        use crate::grpc::test_support::authed_request;
+        use openshell_core::proto::open_shell_server::OpenShell;
+
+        async fn discovered(
+            state: &Arc<crate::ServerState>,
+        ) -> Vec<openshell_core::proto::DiscoveredServiceRoute> {
+            crate::grpc::service_discovery::get_snapshot(
+                state,
+                authed_request(openshell_core::proto::GetServiceRouteSnapshotRequest {
+                    workspace_scope: Some(openshell_core::proto::workspace_selector("default")),
+                }),
+            )
+            .await
+            .unwrap()
+            .into_inner()
+            .snapshot
+            .unwrap()
+            .routes
+        }
+
+        let driver = ControlledDriver::new();
+        driver.block_stop();
+        driver.set_stop_outcome(ControlledLifecycleOutcome::Error("stop rejected"));
+        driver.set_get_outcome(ControlledGetOutcome::Sandbox(Box::new(
+            ready_driver_sandbox("sandbox", "demo"),
+        )));
+        let (mut state, owner, report) = installed_fixture().await;
+        Arc::get_mut(&mut state).unwrap().compute.driver =
+            TracedDriver::new(driver.clone(), "controlled-test-driver".into());
+        state.configure_lifecycle_notifications();
+        let mut sandbox = state
+            .store
+            .get_message::<Sandbox>("sandbox")
+            .await
+            .unwrap()
+            .unwrap();
+        sandbox.set_phase(SandboxPhase::Ready as i32);
+        state.store.put_message(&sandbox).await.unwrap();
+        accept(&state, &owner, &report).await.unwrap();
+        assert_eq!(discovered(&state).await.len(), 1);
+
+        let service = crate::grpc::OpenShellService::new(state.clone());
+        let stop = tokio::spawn(async move {
+            service
+                .stop_sandbox(authed_request(openshell_core::proto::StopSandboxRequest {
+                    name: "demo".into(),
+                    workspace_scope: Some(openshell_core::proto::workspace_selector("default")),
+                    ..Default::default()
+                }))
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(5), driver.stop_started.notified())
+            .await
+            .expect("stop did not reach the controlled driver");
+        let stopping = state
+            .store
+            .get_message::<Sandbox>("sandbox")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stopping.phase(), SandboxPhase::Stopping as i32);
+
+        // Committing Stopping must withdraw the route without waiting for the
+        // driver response or another service's notification in this workspace.
+        assert!(discovered(&state).await.is_empty());
+
+        let installed_instance = owner.supervisor_instance_id.clone();
+        let mut owner = owner;
+        let owners = SupervisorOwnerIndex::new(state.store.clone(), OWNER_TTL);
+        let mut expected_sandbox_version = sandbox_resource_version(&stopping);
+        for (index, &instance) in next_instances.iter().enumerate() {
+            let replaced = instance != owner.supervisor_instance_id;
+            if replaced {
+                owners.release_if_current(&owner).await.unwrap();
+            }
+            owner = owners
+                .publish(
+                    "sandbox",
+                    &format!("session-{index}"),
+                    instance,
+                    (index + 2) as u64,
+                    "other",
+                    "local://other",
+                )
+                .await
+                .unwrap();
+            expected_sandbox_version += u64::from(replaced);
+        }
+        let current = state
+            .store
+            .get_message::<Sandbox>("sandbox")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(sandbox_resource_version(&current), expected_sandbox_version);
+        let replaced = owner.supervisor_instance_id != installed_instance;
+        if !next_instances.is_empty() {
+            owners.release_if_current(&owner).await.unwrap();
+        }
+
+        if cancel_request {
+            let mut changes = state.compute.sandbox_watch_bus.subscribe("sandbox");
+            stop.abort();
+            assert!(stop.await.unwrap_err().is_cancelled());
+            driver.release_stop();
+            tokio::time::timeout(Duration::from_secs(5), changes.recv())
+                .await
+                .expect("the detached stop worker did not finish its rollback")
+                .unwrap();
+        } else {
+            driver.release_stop();
+            let error = tokio::time::timeout(Duration::from_secs(5), stop)
+                .await
+                .expect("stop did not finish")
+                .unwrap()
+                .unwrap_err();
+            assert!(error.message().contains("stop rejected"));
+        }
+        let restored = state
+            .store
+            .get_message::<Sandbox>("sandbox")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(restored.phase(), SandboxPhase::Ready as i32);
+        assert_eq!(
+            restored.metadata.as_ref().unwrap().annotations[SUPERVISOR_INSTANCE_ANNOTATION],
+            owner.supervisor_instance_id,
+        );
+
+        assert_eq!(
+            discovered(&state).await.len(),
+            usize::from(!replaced),
+            "rolling back a failed stop must preserve the current supervisor's route authority"
+        );
+    }
+
+    #[tokio::test]
     async fn failed_stop_reconciles_backend_that_already_stopped() {
         let driver = ControlledDriver::new();
         driver.set_stop_outcome(ControlledLifecycleOutcome::Error("response lost"));
@@ -14402,6 +16386,129 @@ mod tests {
             matches!(phase, SandboxPhase::Starting | SandboxPhase::Provisioning),
             "the queued Ready event must not promote the sandbox; got {phase:?}"
         );
+    }
+
+    // Regression for #5258. The reconcile sweep polls the driver without
+    // waiting for a start, and a restarting workload still shows its previous
+    // exit until the driver starts it. The sweep skips a sandbox whose start
+    // holds the lifecycle gate; the settled state is reported afterwards.
+    // Another replica cannot see that gate, so it relies on the start's
+    // durable driver-operation claim.
+    #[tokio::test]
+    async fn reconcile_sweep_skips_a_sandbox_while_its_start_is_in_progress() {
+        for other_replica in [false, true] {
+            let driver = ControlledDriver::new();
+            driver.block_start();
+            let sandbox = sandbox_record(
+                "sb-start-reconcile",
+                "sandbox-start-reconcile",
+                SandboxPhase::Stopped,
+            );
+            let mut polled = ready_driver_sandbox(sandbox.object_id(), sandbox.object_name());
+            polled.status = Some(make_driver_status(make_driver_condition(
+                "ContainerExited",
+                "Container exited with code 0",
+            )));
+            driver.set_get_outcome(ControlledGetOutcome::Sandbox(Box::new(polled.clone())));
+            let runtime = test_runtime(driver.clone()).await;
+            runtime.store.put_message(&sandbox).await.unwrap();
+
+            let start_runtime = runtime.clone();
+            let sandbox_name = sandbox.object_name().to_string();
+            let start =
+                tokio::spawn(
+                    async move { start_runtime.start_sandbox("default", &sandbox_name).await },
+                );
+            tokio::time::timeout(Duration::from_secs(1), driver.start_started.notified())
+                .await
+                .expect("start did not reach the driver");
+
+            let mut observer = runtime.clone();
+            if other_replica {
+                // Replicas share the store but not lifecycle gates.
+                observer.lifecycle_gates = Arc::new(LifecycleGateRegistry::default());
+            }
+            tokio::time::timeout(
+                Duration::from_secs(1),
+                observer.reconcile_snapshot_sandbox(polled.clone(), i64::MAX),
+            )
+            .await
+            .expect("reconciliation must not wait for the start")
+            .unwrap();
+            let phase_during_start = runtime
+                .store
+                .get_message::<Sandbox>(sandbox.object_id())
+                .await
+                .unwrap()
+                .unwrap()
+                .phase();
+            assert_eq!(
+                phase_during_start,
+                SandboxPhase::Starting as i32,
+                "other_replica={other_replica}"
+            );
+
+            driver.release_start();
+            start.await.unwrap().unwrap();
+
+            // Once the start settles, a genuine exit of the restarted
+            // workload still surfaces through the sweep.
+            observer
+                .reconcile_snapshot_sandbox(polled, i64::MAX)
+                .await
+                .unwrap();
+            let settled = runtime
+                .store
+                .get_message::<Sandbox>(sandbox.object_id())
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(
+                !provisioning_deadline::driver_operation_pending(&settled),
+                "other_replica={other_replica}"
+            );
+            assert_eq!(
+                settled.phase(),
+                SandboxPhase::Error as i32,
+                "other_replica={other_replica}"
+            );
+        }
+    }
+
+    // A start writes `Starting` before it records its driver-operation claim.
+    // In between, only the local lifecycle gate defers this replica's sweep.
+    #[tokio::test]
+    async fn reconcile_sweep_skips_a_starting_sandbox_whose_gate_is_held_before_its_claim() {
+        let driver = ControlledDriver::new();
+        let sandbox = sandbox_record(
+            "sb-start-gate",
+            "sandbox-start-gate",
+            SandboxPhase::Starting,
+        );
+        let mut polled = ready_driver_sandbox(sandbox.object_id(), sandbox.object_name());
+        polled.status = Some(make_driver_status(make_driver_condition(
+            "ContainerExited",
+            "Container exited with code 0",
+        )));
+        driver.set_get_outcome(ControlledGetOutcome::Sandbox(Box::new(polled.clone())));
+        let runtime = test_runtime(driver).await;
+        runtime.store.put_message(&sandbox).await.unwrap();
+
+        let gate = runtime.lifecycle_gates.lock_for(sandbox.object_id()).await;
+        runtime
+            .reconcile_snapshot_sandbox(polled, i64::MAX)
+            .await
+            .unwrap();
+        drop(gate);
+
+        let stored = runtime
+            .store
+            .get_message::<Sandbox>(sandbox.object_id())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!provisioning_deadline::driver_operation_pending(&stored));
+        assert_eq!(stored.phase(), SandboxPhase::Starting as i32);
     }
 
     #[tokio::test]
@@ -15926,6 +18033,91 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn prune_sweep_continues_after_unavailable_lookup() {
+        let driver = ControlledDriver::new();
+        driver.set_get_outcome(ControlledGetOutcome::UnavailableOnce);
+        let runtime = test_runtime(driver.clone()).await;
+        for id in ["sb-a", "sb-b"] {
+            let sandbox = sandbox_record(id, id, SandboxPhase::Deleting);
+            runtime.store.put_message(&sandbox).await.unwrap();
+        }
+
+        let error = Box::pin(runtime.reconcile_store_with_backend(Duration::ZERO))
+            .await
+            .unwrap_err();
+        assert!(error.contains("allocation unresolved"), "{error}");
+        let records = runtime
+            .store
+            .collect_records(Sandbox::object_type(), ObjectListQuery::AllWorkspaces)
+            .await
+            .unwrap();
+        assert_eq!(records.len(), 1, "retain only the unresolved allocation");
+        tokio::time::timeout(Duration::from_secs(1), driver.delete_started.notified())
+            .await
+            .expect("background driver cleanup did not run");
+        let requests = driver.delete_requests();
+        assert_eq!(requests.len(), 1);
+        assert_ne!(requests[0].0, records[0].id);
+    }
+
+    #[tokio::test]
+    async fn sweep_finishes_confirmed_delete_without_watch_event() {
+        let driver = ControlledDriver::new();
+        let runtime = test_runtime(driver.clone()).await;
+        let stopped = sandbox_record("sb-1", "sandbox-a", SandboxPhase::Stopped);
+        let provisioning = sandbox_record("sb-2", "sandbox-b", SandboxPhase::Provisioning);
+        runtime.store.put_message(&stopped).await.unwrap();
+        runtime.store.put_message(&provisioning).await.unwrap();
+
+        let result = runtime
+            .delete_sandbox("default", "sandbox-a")
+            .await
+            .unwrap();
+        assert_eq!(
+            result.outcome,
+            openshell_core::proto::DeletionOutcome::Accepted
+        );
+
+        driver.set_get_outcome(ControlledGetOutcome::Sandbox(Box::new(
+            ready_driver_sandbox("sb-1", "sandbox-a"),
+        )));
+        Box::pin(runtime.reconcile_store_with_backend(ORPHAN_GRACE_PERIOD))
+            .await
+            .unwrap();
+        let stored = runtime
+            .store
+            .get_message::<Sandbox>("sb-1")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.phase(), SandboxPhase::Deleting as i32);
+
+        // A startup delete can complete in the driver before the gateway
+        // subscribes to its watch stream.
+        driver.set_get_outcome(ControlledGetOutcome::Missing);
+        Box::pin(runtime.reconcile_store_with_backend(ORPHAN_GRACE_PERIOD))
+            .await
+            .unwrap();
+
+        assert!(
+            runtime
+                .store
+                .get_message::<Sandbox>("sb-1")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            runtime
+                .store
+                .get_message::<Sandbox>("sb-2")
+                .await
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[tokio::test]
     async fn prune_missing_sandbox_releases_driver_resources() {
         // Regression test for #2352's second reproduction: a sandbox whose
         // container never survived to exist at all (e.g. the gateway was
@@ -15937,8 +18129,7 @@ mod tests {
         let sandbox = sandbox_record("sb-1", "sandbox-a", SandboxPhase::Provisioning);
         runtime.store.put_message(&sandbox).await.unwrap();
 
-        runtime
-            .reconcile_store_with_backend(Duration::ZERO)
+        Box::pin(runtime.reconcile_store_with_backend(Duration::ZERO))
             .await
             .unwrap();
 
@@ -16473,6 +18664,49 @@ mod tests {
         stop_watch_loop(shutdown_tx, watch_handle).await;
     }
 
+    // The sweep's start probe must not hold the lifecycle gate across the
+    // driver poll, or a Deleted watch for a `Starting` sandbox could not
+    // dispatch driver cleanup.
+    #[tokio::test]
+    async fn deleted_watch_during_sweep_poll_of_starting_sandbox_dispatches_cleanup() {
+        let driver = ControlledDriver::new();
+        driver.block_get();
+        driver.set_get_outcome(ControlledGetOutcome::Missing);
+        let runtime = test_runtime(driver.clone()).await;
+        let sandbox = sandbox_record("sb-a", "sandbox-a", SandboxPhase::Starting);
+        runtime.store.put_message(&sandbox).await.unwrap();
+
+        let (shutdown_tx, watch_handle) = start_watch_loop(&runtime, &driver).await;
+        let mut deleted_rx = runtime.sandbox_watch_bus.subscribe("sb-a");
+        let reconcile_runtime = runtime.clone();
+        let snapshot = ready_driver_sandbox("sb-a", "sandbox-a");
+        let reconcile = tokio::spawn(async move {
+            reconcile_runtime
+                .reconcile_snapshot_sandbox(snapshot, i64::MAX)
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(1), driver.get_started.notified())
+            .await
+            .expect("reconciliation did not reach the driver lookup");
+
+        driver.send_event(deleted_watch_event("sb-a"));
+        tokio::time::timeout(Duration::from_secs(1), deleted_rx.recv())
+            .await
+            .expect("watch event was blocked by reconciliation lookup")
+            .expect("sandbox watch bus closed before notification");
+        tokio::time::timeout(Duration::from_secs(1), driver.delete_started.notified())
+            .await
+            .expect("the sweep must not suppress deletion-watch driver cleanup");
+        driver.release_get();
+        tokio::time::timeout(Duration::from_secs(1), reconcile)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(driver.delete_calls(), 1);
+        stop_watch_loop(shutdown_tx, watch_handle).await;
+    }
+
     #[tokio::test]
     async fn non_deleting_container_exit_still_transitions_to_error() {
         let runtime = test_runtime(Arc::new(TestDriver::default())).await;
@@ -16730,6 +18964,236 @@ mod tests {
         assert_eq!(
             SandboxPhase::try_from(stored.phase()).unwrap(),
             SandboxPhase::Ready
+        );
+    }
+
+    #[tokio::test]
+    async fn container_restart_fresh_supervisor_restores_ready_from_main_process_error() {
+        let runtime = test_runtime(Arc::new(TestDriver::default())).await;
+        let mut sandbox = sandbox_record("sb-1", "sandbox-a", SandboxPhase::Error);
+        sandbox.spec = Some(SandboxSpec {
+            restart_policy: SandboxRestartPolicy::OnFailure as i32,
+            ..Default::default()
+        });
+        sandbox.status = Some(SandboxStatus {
+            phase: SandboxPhase::Error as i32,
+            main_process_instance_id: "instance-1".into(),
+            exit_code: Some(143),
+            conditions: vec![SandboxCondition {
+                r#type: "Ready".into(),
+                status: "False".into(),
+                reason: "MainProcessFailed".into(),
+                message: "Canonical main process exited with status 143".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        runtime.store.put_message(&sandbox).await.unwrap();
+
+        // After the container restarts, a fresh supervisor instance connects.
+        runtime
+            .supervisor_session_connected("sb-1", "instance-2")
+            .await
+            .unwrap();
+
+        let stored = runtime
+            .store
+            .get_message::<Sandbox>("sb-1")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            SandboxPhase::try_from(stored.phase()).unwrap(),
+            SandboxPhase::Ready
+        );
+        let status = stored.status.unwrap();
+        assert_eq!(status.main_process_instance_id, "instance-2");
+        assert_eq!(status.exit_code, None);
+        assert!(status.conditions.iter().any(|condition| {
+            condition.r#type == "Ready"
+                && condition.status == "True"
+                && condition.reason == "DependenciesReady"
+        }));
+    }
+
+    #[tokio::test]
+    async fn container_restart_same_instance_reconnect_keeps_sandbox_in_error() {
+        let runtime = test_runtime(Arc::new(TestDriver::default())).await;
+        let mut sandbox = sandbox_record("sb-1", "sandbox-a", SandboxPhase::Error);
+        sandbox.status = Some(SandboxStatus {
+            phase: SandboxPhase::Error as i32,
+            main_process_instance_id: "instance-1".into(),
+            exit_code: Some(9),
+            conditions: vec![SandboxCondition {
+                r#type: "Ready".into(),
+                status: "False".into(),
+                reason: "MainProcessFailed".into(),
+                message: "Canonical main process exited with status 9".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        runtime.store.put_message(&sandbox).await.unwrap();
+
+        // The same supervisor instance reconnecting (e.g. a gateway restart
+        // after a main-process crash that is not being restarted) must not
+        // resurrect a failed sandbox.
+        runtime
+            .supervisor_session_connected("sb-1", "instance-1")
+            .await
+            .unwrap();
+
+        let stored = runtime
+            .store
+            .get_message::<Sandbox>("sb-1")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.phase(), SandboxPhase::Error as i32);
+        assert_eq!(stored.status.unwrap().exit_code, Some(9));
+    }
+
+    #[tokio::test]
+    async fn container_restart_reconnect_does_not_revive_completed_sandbox() {
+        let runtime = test_runtime(Arc::new(TestDriver::default())).await;
+        let mut sandbox = sandbox_record("sb-1", "sandbox-a", SandboxPhase::Completed);
+        sandbox.status = Some(SandboxStatus {
+            phase: SandboxPhase::Completed as i32,
+            main_process_instance_id: "instance-1".into(),
+            exit_code: Some(0),
+            ..Default::default()
+        });
+        runtime.store.put_message(&sandbox).await.unwrap();
+
+        runtime
+            .supervisor_session_connected("sb-1", "instance-2")
+            .await
+            .unwrap();
+
+        let stored = runtime
+            .store
+            .get_message::<Sandbox>("sb-1")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.phase(), SandboxPhase::Completed as i32);
+        assert_eq!(stored.status.unwrap().exit_code, Some(0));
+    }
+
+    fn errored_sandbox(
+        reason: &str,
+        exit_code: Option<i32>,
+        policy: SandboxRestartPolicy,
+    ) -> Sandbox {
+        let mut sandbox = sandbox_record("sb-1", "sandbox-a", SandboxPhase::Error);
+        sandbox.spec = Some(SandboxSpec {
+            restart_policy: policy as i32,
+            ..Default::default()
+        });
+        sandbox.status = Some(SandboxStatus {
+            phase: SandboxPhase::Error as i32,
+            main_process_instance_id: "instance-1".into(),
+            exit_code,
+            conditions: vec![SandboxCondition {
+                r#type: "Ready".into(),
+                status: "False".into(),
+                reason: reason.into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        sandbox
+    }
+
+    #[tokio::test]
+    async fn fresh_supervisor_keeps_failed_result_without_restart_policy() {
+        let runtime = test_runtime(Arc::new(TestDriver::default())).await;
+        runtime
+            .store
+            .put_message(&errored_sandbox(
+                "MainProcessFailed",
+                Some(143),
+                SandboxRestartPolicy::Never,
+            ))
+            .await
+            .unwrap();
+
+        runtime
+            .supervisor_session_connected("sb-1", "instance-2")
+            .await
+            .unwrap();
+
+        let stored = runtime
+            .store
+            .get_message::<Sandbox>("sb-1")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.phase(), SandboxPhase::Error as i32);
+        let status = stored.status.unwrap();
+        assert_eq!(status.exit_code, Some(143));
+        assert_eq!(status.main_process_instance_id, "instance-1");
+    }
+
+    #[tokio::test]
+    async fn fresh_supervisor_recovers_runtime_restart_without_result() {
+        let runtime = test_runtime(Arc::new(TestDriver::default())).await;
+        runtime
+            .store
+            .put_message(&errored_sandbox(
+                "ContainerRuntimeRestart",
+                None,
+                SandboxRestartPolicy::Never,
+            ))
+            .await
+            .unwrap();
+
+        runtime
+            .supervisor_session_connected("sb-1", "instance-2")
+            .await
+            .unwrap();
+
+        let stored = runtime
+            .store
+            .get_message::<Sandbox>("sb-1")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.phase(), SandboxPhase::Ready as i32);
+        assert_eq!(
+            stored.status.unwrap().main_process_instance_id,
+            "instance-2"
+        );
+    }
+
+    #[tokio::test]
+    async fn fresh_supervisor_does_not_recover_infrastructure_error() {
+        let runtime = test_runtime(Arc::new(TestDriver::default())).await;
+        runtime
+            .store
+            .put_message(&errored_sandbox(
+                "StartFailed",
+                None,
+                SandboxRestartPolicy::Always,
+            ))
+            .await
+            .unwrap();
+
+        runtime
+            .supervisor_session_connected("sb-1", "instance-2")
+            .await
+            .unwrap();
+
+        let stored = runtime
+            .store
+            .get_message::<Sandbox>("sb-1")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.phase(), SandboxPhase::Error as i32);
+        assert_eq!(
+            stored.status.unwrap().main_process_instance_id,
+            "instance-1"
         );
     }
 
@@ -17346,8 +19810,7 @@ mod tests {
         runtime.sandbox_index.update_from_sandbox(&sandbox);
         register_test_supervisor_session(&runtime, "sb-1");
 
-        runtime
-            .reconcile_store_with_backend(Duration::ZERO)
+        Box::pin(runtime.reconcile_store_with_backend(Duration::ZERO))
             .await
             .unwrap();
 
@@ -17364,6 +19827,70 @@ mod tests {
         assert!(stored.spec.as_ref().is_some_and(|spec| {
             openshell_core::gpu::sandbox_gpu_requested(spec.resource_requirements.as_ref())
         }));
+    }
+
+    /// Another replica can write a deleting sandbox while the watch deletion
+    /// removes it, e.g. when the supervisor session ends. The removal must
+    /// retry, not wait for the orphan grace period.
+    #[tokio::test]
+    async fn watch_deletion_retries_after_concurrent_replica_write() {
+        let directory = tempfile::tempdir().expect("temporary database directory");
+        let database_url = format!("sqlite://{}", directory.path().join("gateway.db").display());
+        let store = Arc::new(Store::connect(&database_url).await.expect("connect store"));
+        let pool = sqlx::SqlitePool::connect(&database_url)
+            .await
+            .expect("connect conflict injector");
+        sqlx::query("CREATE TABLE injected_conflicts (id TEXT PRIMARY KEY)")
+            .execute(&pool)
+            .await
+            .expect("create conflict marker table");
+        // Another replica writes the sandbox between the removal's version
+        // check and its delete, once.
+        sqlx::query(
+            "CREATE TRIGGER inject_replica_write \
+             AFTER DELETE ON objects \
+             WHEN OLD.object_type = 'sandbox_settings' \
+               AND NOT EXISTS (SELECT 1 FROM injected_conflicts) \
+             BEGIN \
+               INSERT INTO injected_conflicts (id) VALUES (OLD.id); \
+               UPDATE objects SET resource_version = resource_version + 1 \
+                 WHERE object_type = 'sandbox' AND id = 'sb-race'; \
+             END",
+        )
+        .execute(&pool)
+        .await
+        .expect("install conflict trigger");
+
+        let driver = ControlledDriver::new();
+        let mut runtime = test_runtime(driver.clone()).await;
+        runtime.store = store;
+        let sandbox = sandbox_record("sb-race", "race", SandboxPhase::Deleting);
+        runtime.store.put_message(&sandbox).await.unwrap();
+        seed_sandbox_owned_records(&runtime, &sandbox).await;
+
+        runtime.apply_deleted("sb-race").await.unwrap();
+
+        let injected = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM injected_conflicts")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(injected, 1, "the removal must hit the injected write");
+        pool.close().await;
+        assert!(
+            runtime
+                .store
+                .get_message::<Sandbox>("sb-race")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while driver.delete_calls() == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the successful retry must reclaim driver-owned resources");
     }
 
     /// Driver watch events arrive on a background stream, so the store writes
@@ -17415,8 +19942,7 @@ mod tests {
         runtime.sandbox_index.update_from_sandbox(&sandbox);
 
         let traced = test_exporter::install_traced();
-        runtime
-            .reconcile_store_with_backend(Duration::ZERO)
+        Box::pin(runtime.reconcile_store_with_backend(Duration::ZERO))
             .await
             .unwrap();
 
@@ -17494,8 +20020,7 @@ mod tests {
         }))
         .await;
 
-        runtime
-            .reconcile_store_with_backend(Duration::ZERO)
+        Box::pin(runtime.reconcile_store_with_backend(Duration::ZERO))
             .await
             .unwrap();
 
@@ -17543,8 +20068,7 @@ mod tests {
         runtime.sandbox_index.update_from_sandbox(&sandbox);
         register_test_supervisor_session(&runtime, "sb-1");
 
-        runtime
-            .reconcile_store_with_backend(Duration::ZERO)
+        Box::pin(runtime.reconcile_store_with_backend(Duration::ZERO))
             .await
             .unwrap();
 
@@ -17607,8 +20131,7 @@ mod tests {
 
         let mut watch_rx = runtime.sandbox_watch_bus.subscribe(sandbox.object_id());
 
-        runtime
-            .reconcile_store_with_backend(Duration::ZERO)
+        Box::pin(runtime.reconcile_store_with_backend(Duration::ZERO))
             .await
             .unwrap();
 
@@ -18392,6 +20915,164 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(windows)]
+    async fn remote_compute_driver_connects_over_a_windows_named_pipe() {
+        use crate::test_support::FakeComputeDriver;
+
+        let pipe = format!(
+            r"\\.\pipe\openshell-test-driver-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let driver = FakeComputeDriver::new();
+        let _server = driver.serve_named_pipe(&pipe).unwrap();
+
+        // Trust the account that actually owns the test's pipe. (A pipe created by an
+        // elevated process is owned by the Administrators group, not by the user, so the
+        // gateway's own account cannot be assumed here.)
+        let owner = test_pipe_owner(&pipe);
+        let endpoint = connect_remote_compute_driver_trusting("pipe-test", Path::new(&pipe), owner)
+            .await
+            .expect("connect over the named pipe");
+        assert_eq!(endpoint.name, "pipe-test");
+        let remote = RemoteComputeDriver::new(endpoint.channel);
+        let capabilities = remote
+            .get_capabilities(Request::new(GetCapabilitiesRequest {
+                gateway: Some(gateway_metadata(ExtensionFamily::Compute)),
+            }))
+            .await
+            .expect("an RPC crosses the named pipe")
+            .into_inner();
+        assert!(
+            capabilities.extension.is_some(),
+            "the driver's reply, not a transport default, came back"
+        );
+    }
+
+    /// The account that owns the named pipe `pipe`, as the gateway would see it.
+    #[cfg(windows)]
+    fn test_pipe_owner(pipe: &str) -> String {
+        let client = tokio::net::windows::named_pipe::ClientOptions::new()
+            .open(pipe)
+            .expect("open the test pipe");
+        windows_pipe::pipe_owner_sid(&client).expect("read the pipe's owner")
+    }
+
+    #[tokio::test]
+    #[cfg(windows)]
+    async fn the_channel_reconnects_after_the_driver_restarts() {
+        use crate::test_support::{FakeComputeDriver, FakeComputeDriverCall};
+
+        let pipe = unique_test_pipe("reconnect");
+        let first = FakeComputeDriver::new();
+        let first_server = first.serve_named_pipe(&pipe).unwrap();
+        let owner = test_pipe_owner(&pipe);
+        let endpoint =
+            connect_remote_compute_driver_trusting("reconnect-test", Path::new(&pipe), owner)
+                .await
+                .expect("connect over the named pipe");
+        let remote = RemoteComputeDriver::new(endpoint.channel);
+        let capabilities = || {
+            remote.get_capabilities(Request::new(GetCapabilitiesRequest {
+                gateway: Some(gateway_metadata(ExtensionFamily::Compute)),
+            }))
+        };
+        capabilities().await.expect("the first driver answers");
+        assert_eq!(first.calls(), vec![FakeComputeDriverCall::GetCapabilities]);
+
+        // The driver stops and a new one starts on the same pipe.
+        drop(first_server);
+        let second = FakeComputeDriver::new();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let _second_server = loop {
+            match second.serve_named_pipe(&pipe) {
+                Ok(server) => break server,
+                Err(error) => {
+                    assert!(
+                        Instant::now() < deadline,
+                        "the pipe was never released: {error}"
+                    );
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            }
+        };
+
+        // The gateway's existing channel finds the new driver without being rebuilt.
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while second.calls().is_empty() {
+            let _ = capabilities().await;
+            assert!(
+                Instant::now() < deadline,
+                "the channel did not reconnect to the restarted driver"
+            );
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        assert_eq!(
+            second.calls().first(),
+            Some(&FakeComputeDriverCall::GetCapabilities)
+        );
+    }
+
+    #[cfg(windows)]
+    fn unique_test_pipe(label: &str) -> String {
+        format!(
+            r"\\.\pipe\openshell-test-{label}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        )
+    }
+
+    #[tokio::test]
+    #[cfg(windows)]
+    async fn a_pipe_owned_by_another_account_is_refused_at_once() {
+        use crate::test_support::FakeComputeDriver;
+
+        let pipe = unique_test_pipe("owner");
+        let driver = FakeComputeDriver::new();
+        let _server = driver.serve_named_pipe(&pipe).unwrap();
+        // The Everyone SID stands in for "the account the gateway trusts", so the account
+        // that really owns this pipe is the other one.
+        let started = Instant::now();
+        let refused = connect_remote_compute_driver_trusting(
+            "owner-test",
+            Path::new(&pipe),
+            "S-1-1-0".to_string(),
+        )
+        .await;
+        let error = refused.expect_err("a pipe owned by another account is refused");
+        assert!(error.to_string().contains("owned by"), "{error}");
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "a refusal must not be retried until the 30 s connect deadline, took {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn the_gateways_own_account_is_a_sid() {
+        let sid = windows_pipe::current_user_sid().expect("read the gateway's account");
+        assert!(sid.starts_with("S-1-"), "{sid}");
+    }
+
+    #[tokio::test]
+    #[cfg(windows)]
+    async fn remote_compute_driver_rejects_a_path_that_is_not_a_local_named_pipe() {
+        for path in [r"C:\run\openshell\driver.sock", r"\\server\pipe\driver"] {
+            let error = connect_remote_compute_driver("pipe-test", Path::new(path))
+                .await
+                .expect_err("only a local named pipe is accepted on Windows");
+            assert!(error.to_string().contains(r"\\.\pipe\NAME"), "{error}");
+        }
+    }
+
+    #[tokio::test]
     #[cfg(unix)]
     async fn remote_compute_driver_interceptor_propagates_every_rpc() {
         use crate::otel_tracing::test_exporter;
@@ -18439,16 +21120,6 @@ mod tests {
                 }))
                 .await
                 .unwrap();
-            let error = remote
-                .resolve_supervisor_app_endpoint(Request::new(
-                    openshell_core::proto::compute::v1::ResolveSupervisorAppEndpointRequest {
-                        sandbox_id: sandbox.id.clone(),
-                        name: sandbox.name.clone(),
-                    },
-                ))
-                .await
-                .unwrap_err();
-            assert_eq!(error.code(), Code::Unimplemented);
             remote
                 .list_sandboxes(Request::new(ListSandboxesRequest {}))
                 .await
@@ -18496,7 +21167,7 @@ mod tests {
         let traceparents = driver.traceparents();
         assert_eq!(
             traceparents.len(),
-            13,
+            12,
             "the client interceptor should cover every RPC"
         );
         assert!(
@@ -19155,7 +21826,7 @@ endpoint = { kind = "unix", socket_path = "/run/agent-substrate/isolation.sock" 
                 .unwrap();
             let store = Arc::new(crate::persistence::test_store().await);
             crate::ensure_default_workspace(&store).await.unwrap();
-            let mut runtime = ComputeRuntime::new_remote_driver(
+            let runtime = ComputeRuntime::new_remote_driver(
                 endpoint,
                 store.clone(),
                 SandboxIndex::new(),
@@ -19165,7 +21836,6 @@ endpoint = { kind = "unix", socket_path = "/run/agent-substrate/isolation.sock" 
             )
             .await
             .unwrap();
-            runtime.sandbox_updates_enabled = true;
             assert!(
                 !runtime
                     .driver_info
@@ -19258,9 +21928,7 @@ endpoint = { kind = "unix", socket_path = "/run/agent-substrate/isolation.sock" 
     #[tokio::test]
     async fn in_process_driver_defaults_image_updates_to_unimplemented() {
         // NoopTestDriver implements only the baseline generated trait.
-        let mut runtime = test_runtime(Arc::new(NoopTestDriver::default()))
-            .await
-            .with_sandbox_updates(true);
+        let mut runtime = test_runtime(Arc::new(NoopTestDriver::default())).await;
         runtime
             .driver_info
             .negotiated_extension
@@ -20227,6 +22895,8 @@ endpoint = { kind = "unix", socket_path = "/run/agent-substrate/isolation.sock" 
                 )
                 .await;
             if generation_changed {
+                // The begin-delete outcome stays authoritative for a create
+                // failure that is not a mutation lock timeout.
                 assert_eq!(error.code(), Code::Aborted);
             } else {
                 assert!(
@@ -20250,6 +22920,244 @@ endpoint = { kind = "unix", socket_path = "/run/agent-substrate/isolation.sock" 
                 retained
             );
         }
+    }
+
+    /// A create that lost the mutation lock budget, as the grpc layer reports
+    /// it: `UNAVAILABLE` with the shared reason and retry delay.
+    fn lock_timeout_status() -> Status {
+        openshell_core::rpc_error::unavailable(
+            openshell_core::rpc_error::MUTATION_LOCK_TIMEOUT,
+            "create sandbox timed out waiting for a concurrent mutation; retry the request",
+            Duration::from_secs(1),
+        )
+    }
+
+    fn assert_retryable_lock_timeout(status: &Status, what: &str) {
+        assert_eq!(status.code(), Code::Unavailable, "{what}: {status:?}");
+        let details = openshell_core::rpc_error::decode_details(status)
+            .unwrap_or_else(|| panic!("{what}: details must survive: {status:?}"));
+        assert_eq!(
+            details.error_info().expect("error info").reason,
+            openshell_core::rpc_error::MUTATION_LOCK_TIMEOUT,
+            "{what}"
+        );
+        assert_eq!(
+            details.retry_info().expect("retry info").retry_delay,
+            Some(Duration::from_secs(1)),
+            "{what}"
+        );
+    }
+
+    async fn compensate_lock_timeout(runtime: &ComputeRuntime, created: &Sandbox) -> Status {
+        let gate = runtime.lifecycle_gates.lock_for(created.object_id()).await;
+        let sandbox_guard = runtime.lock_sandbox_for_lifecycle(&gate).await;
+        runtime
+            .compensate_failed_create(created, gate, Some(sandbox_guard), lock_timeout_status())
+            .await
+    }
+
+    /// Every branch that rebuilds a failed create's status keeps the retry
+    /// contract the create failure carried.
+    #[tokio::test]
+    async fn compensate_failed_create_keeps_lock_timeout_details() {
+        // Another request already claimed the cleanup.
+        let driver = ControlledDriver::new();
+        let runtime = test_runtime(driver.clone()).await;
+        let sandbox = sandbox_record("sb-lock-claimed", "lock-claimed", SandboxPhase::Deleting);
+        runtime.store.put_message(&sandbox).await.unwrap();
+        let error = compensate_lock_timeout(&runtime, &sandbox).await;
+        assert!(
+            error.message().contains("was already claimed"),
+            "{}",
+            error.message()
+        );
+        assert_retryable_lock_timeout(&error, "already claimed");
+        assert_eq!(driver.delete_calls(), 0);
+
+        // A concurrent operation replaced the attempt, so begin-delete fails.
+        let driver = ControlledDriver::new();
+        let runtime = test_runtime(driver.clone()).await;
+        let sandbox = sandbox_record(
+            "sb-lock-replaced",
+            "lock-replaced",
+            SandboxPhase::Provisioning,
+        );
+        runtime.store.put_message(&sandbox).await.unwrap();
+        let owned = runtime
+            .store
+            .get_message::<Sandbox>(sandbox.object_id())
+            .await
+            .unwrap()
+            .unwrap();
+        runtime
+            .store
+            .update_message_cas::<Sandbox, _>(
+                sandbox.object_id(),
+                sandbox_resource_version(&owned),
+                |current| {
+                    current.metadata.as_mut().unwrap().annotations.insert(
+                        crate::auth::sandbox_session::RUNTIME_GENERATION_ANNOTATION.into(),
+                        "replacement-generation".into(),
+                    );
+                },
+            )
+            .await
+            .unwrap();
+        let error = compensate_lock_timeout(&runtime, &owned).await;
+        assert!(
+            error.message().contains("could not proceed"),
+            "{}",
+            error.message()
+        );
+        assert_retryable_lock_timeout(&error, "superseded");
+        assert_eq!(driver.delete_calls(), 0);
+
+        // The store rejects the claim to Deleting.
+        let driver = ControlledDriver::new();
+        let directory = tempfile::tempdir().unwrap();
+        let database_url = format!("sqlite://{}", directory.path().join("gateway.db").display());
+        let mut runtime = test_runtime(driver.clone()).await;
+        runtime.store = Arc::new(Store::connect(&database_url).await.unwrap());
+        let pool = sqlx::SqlitePool::connect(&database_url).await.unwrap();
+        let sandbox = sandbox_record(
+            "sb-lock-unclaimed",
+            "lock-unclaimed",
+            SandboxPhase::Provisioning,
+        );
+        runtime.store.put_message(&sandbox).await.unwrap();
+        let owned = runtime
+            .store
+            .get_message::<Sandbox>(sandbox.object_id())
+            .await
+            .unwrap()
+            .unwrap();
+        sqlx::query("CREATE TRIGGER reject_cleanup_claim BEFORE UPDATE ON objects BEGIN SELECT RAISE(ABORT, 'transient store failure'); END").execute(&pool).await.unwrap();
+        let error = compensate_lock_timeout(&runtime, &owned).await;
+        assert!(
+            error
+                .message()
+                .contains("could not claim the sandbox record"),
+            "{}",
+            error.message()
+        );
+        assert_retryable_lock_timeout(&error, "unclaimed");
+
+        // The driver rejects the backend deletion.
+        let driver = ControlledDriver::new();
+        driver.set_delete_outcome(ControlledDeleteOutcome::Error("driver delete failed"));
+        let runtime = test_runtime(driver.clone()).await;
+        let sandbox = sandbox_record(
+            "sb-lock-pending",
+            "lock-pending",
+            SandboxPhase::Provisioning,
+        );
+        runtime.store.put_message(&sandbox).await.unwrap();
+        let error = compensate_lock_timeout(&runtime, &sandbox).await;
+        assert!(
+            error
+                .message()
+                .contains("remains pending: driver delete failed"),
+            "{}",
+            error.message()
+        );
+        assert_retryable_lock_timeout(&error, "pending delete");
+        assert_eq!(driver.delete_calls(), 1);
+
+        // Compensation that changes nothing returns the create failure as is.
+        let driver = ControlledDriver::new();
+        driver.set_delete_outcome(ControlledDeleteOutcome::Ok(false));
+        let runtime = test_runtime(driver.clone()).await;
+        let sandbox = sandbox_record("sb-lock-absent", "lock-absent", SandboxPhase::Provisioning);
+        runtime.store.put_message(&sandbox).await.unwrap();
+        let error = compensate_lock_timeout(&runtime, &sandbox).await;
+        assert_eq!(error.message(), lock_timeout_status().message());
+        assert_retryable_lock_timeout(&error, "unchanged");
+        assert!(
+            runtime
+                .store
+                .get_message::<Sandbox>(sandbox.object_id())
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    /// A compensation worker that panics never returns a status of its own, so
+    /// the fallback must rebuild the create failure instead of replacing it.
+    /// Losing the details here would silently disable client retry.
+    #[tokio::test]
+    async fn compensate_failed_create_worker_panic_keeps_lock_timeout_details() {
+        let driver = ControlledDriver::new();
+        driver.set_delete_outcome(ControlledDeleteOutcome::Panic);
+        let runtime = test_runtime(driver.clone()).await;
+        let sandbox = sandbox_record(
+            "sb-lock-worker-panic",
+            "lock-worker-panic",
+            SandboxPhase::Provisioning,
+        );
+        runtime.store.put_message(&sandbox).await.unwrap();
+        let error = compensate_lock_timeout(&runtime, &sandbox).await;
+        assert!(
+            error
+                .message()
+                .contains("failed-create cleanup worker failed"),
+            "{}",
+            error.message()
+        );
+        assert_retryable_lock_timeout(&error, "worker panic");
+        assert_eq!(driver.delete_calls(), 1);
+    }
+
+    /// A create that lost the mutation lock and whose compensation then hits
+    /// the provisioning deadline must still surface the lock-timeout retry
+    /// signal: the deadline is the cleanup outcome, not the create failure.
+    #[tokio::test]
+    async fn compensate_failed_create_keeps_lock_timeout_details_on_cleanup_deadline() {
+        let driver = ControlledDriver::new();
+        let runtime = test_runtime(driver.clone()).await;
+        let now = openshell_core::time::now_ms();
+        let mut sandbox = sandbox_record(
+            "sb-lock-cleanup-deadline",
+            "lock-cleanup-deadline",
+            SandboxPhase::Provisioning,
+        );
+        sandbox.status.as_mut().unwrap().provisioning = Some(
+            provisioning_deadline::new_preparation_record(now, 300, 300_000),
+        );
+        runtime.store.put_message(&sandbox).await.unwrap();
+        let owned = runtime
+            .store
+            .get_message::<Sandbox>(sandbox.object_id())
+            .await
+            .unwrap()
+            .unwrap();
+        runtime
+            .store
+            .update_message_cas::<Sandbox, _>(
+                sandbox.object_id(),
+                sandbox_resource_version(&owned),
+                |current| {
+                    current
+                        .status
+                        .as_mut()
+                        .unwrap()
+                        .provisioning
+                        .as_mut()
+                        .unwrap()
+                        .timeout_time =
+                        openshell_core::time::timestamp_from_millis(now + 1_000).ok();
+                },
+            )
+            .await
+            .unwrap();
+        let error = compensate_lock_timeout(&runtime, &owned).await;
+        assert!(
+            error.message().contains("provisioning deadline expired"),
+            "{}",
+            error.message()
+        );
+        assert_retryable_lock_timeout(&error, "cleanup deadline");
+        assert_eq!(driver.delete_calls(), 0);
     }
 
     #[tokio::test]
@@ -20493,6 +23401,36 @@ endpoint = { kind = "unix", socket_path = "/run/agent-substrate/isolation.sock" 
         })
         .await
         .expect("actual rejection cleans the upload");
+    }
+
+    #[tokio::test]
+    async fn create_rejected_for_capacity_keeps_resource_exhausted() {
+        let driver = ControlledDriver::new();
+        *driver.create_error.lock().unwrap() =
+            Some(Status::resource_exhausted("no room for another sandbox"));
+        // Rejection left no compute resource, so DELETE confirms absence.
+        driver.set_delete_outcome(ControlledDeleteOutcome::Ok(false));
+        let runtime = test_runtime(driver).await;
+        let sandbox = sandbox_record("sb-no-room", "no-room", SandboxPhase::Provisioning);
+        let error = runtime
+            .create_sandbox(sandbox, None, false)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), Code::ResourceExhausted);
+        assert_eq!(
+            error.message(),
+            "create sandbox failed: no room for another sandbox"
+        );
+        assert!(
+            runtime
+                .store
+                .get_message::<Sandbox>("sb-no-room")
+                .await
+                .unwrap()
+                .is_none(),
+            "failed-create cleanup did not finish: {}",
+            error.message()
+        );
     }
 
     #[tokio::test]

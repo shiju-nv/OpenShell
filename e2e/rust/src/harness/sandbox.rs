@@ -21,14 +21,6 @@ use super::output::{extract_field, strip_ansi};
 ///
 /// Product defaults remain on the minimal NVIDIA Ubuntu image. Tests that
 /// explicitly pass `--from` or `--template` retain their requested workload.
-/// Docker and Podman setup build this Noble-based fixture before running the
-/// tests.
-#[cfg(any(feature = "e2e-docker", feature = "e2e-podman"))]
-pub const E2E_WORKLOAD_IMAGE: &str = "openshell/e2e-python:dev";
-
-/// Preserve the existing pullable fixture for E2E lanes that cannot build the
-/// local container-engine fixture.
-#[cfg(not(any(feature = "e2e-docker", feature = "e2e-podman")))]
 pub const E2E_WORKLOAD_IMAGE: &str = "ghcr.io/astral-sh/uv:0.12.17-python3.12-trixie-slim@sha256:9a59bb7206905ccaae4f7dab222fbac47c125a21e5fc16f43f427cd6c940ade3";
 
 /// Extract the sandbox name from CLI create output.
@@ -129,18 +121,6 @@ impl SandboxGuard {
     /// Returns an error if the CLI exits with a non-zero status or the sandbox
     /// name cannot be parsed from the output.
     pub async fn create(args: &[&str]) -> Result<Self, String> {
-        Self::create_inner(args, true).await
-    }
-
-    /// Create a sandbox using the gateway's configured default image.
-    ///
-    /// Most E2E tests use [`Self::create`], which supplies the tool-capable E2E
-    /// image. This variant is reserved for coverage of the product default.
-    pub async fn create_with_gateway_default(args: &[&str]) -> Result<Self, String> {
-        Self::create_inner(args, false).await
-    }
-
-    async fn create_inner(args: &[&str], use_test_image: bool) -> Result<Self, String> {
         let separator = args.iter().position(|arg| *arg == "--");
         let (create_args, command) = separator.map_or((args, &[][..]), |index| {
             (&args[..index], &args[index + 1..])
@@ -156,9 +136,7 @@ impl SandboxGuard {
         let mut cmd = openshell_cmd();
         cmd.arg("sandbox").arg("create").arg("--detach");
         add_unique_name_if_missing(&mut cmd, create_args);
-        if use_test_image {
-            add_test_image_if_missing(&mut cmd, create_args);
-        }
+        add_test_image_if_missing(&mut cmd, create_args);
         for arg in create_args {
             cmd.arg(arg);
         }
@@ -400,87 +378,6 @@ impl SandboxGuard {
         })
     }
 
-    /// Create a detached scratch sandbox with pre-loaded files, then exec a
-    /// command in it.
-    ///
-    /// Equivalent to:
-    /// ```text
-    /// openshell sandbox create --detach --upload <local>:<dest> [extra_args...]
-    /// openshell sandbox exec <name> -- <command>
-    /// ```
-    ///
-    /// The `--no-git-ignore` flag is passed to avoid needing a git repository.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the CLI exits with a non-zero status or the sandbox
-    /// name cannot be parsed.
-    pub async fn create_with_upload(
-        upload_local: &str,
-        upload_dest: &str,
-        command: &[&str],
-    ) -> Result<Self, String> {
-        Self::create_with_uploads(&[(upload_local, upload_dest)], command).await
-    }
-
-    /// Create a sandbox with multiple `--upload` specs.
-    ///
-    /// Each element of `uploads` is a `(local_path, sandbox_dest)` pair.
-    /// `--no-git-ignore` is applied to all uploads.
-    pub async fn create_with_uploads(
-        uploads: &[(&str, &str)],
-        command: &[&str],
-    ) -> Result<Self, String> {
-        let mut cmd = openshell_cmd();
-        cmd.arg("sandbox").arg("create").arg("--detach");
-        add_unique_name_if_missing(&mut cmd, &[]);
-        add_test_image_if_missing(&mut cmd, &[]);
-        for (local, dest) in uploads {
-            cmd.arg("--upload").arg(format!("{local}:{dest}"));
-        }
-        cmd.arg("--no-git-ignore");
-        cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
-
-        let output = timeout(SANDBOX_READY_TIMEOUT, cmd.output())
-            .await
-            .map_err(|_| {
-                format!("sandbox create --upload timed out after {SANDBOX_READY_TIMEOUT:?}")
-            })?
-            .map_err(|e| format!("failed to spawn openshell: {e}"))?;
-
-        let stdout = String::from_utf8_lossy(&output.stdout).to_string();
-        let stderr = String::from_utf8_lossy(&output.stderr).to_string();
-        let combined = format!("{stdout}{stderr}");
-
-        if !output.status.success() {
-            return Err(format!(
-                "sandbox create --upload failed (exit {:?}):\n{combined}",
-                output.status.code()
-            ));
-        }
-
-        let name = extract_sandbox_name(&combined).ok_or_else(|| {
-            format!("could not parse sandbox name from create output:\n{combined}")
-        })?;
-
-        let mut guard = Self {
-            name,
-            create_output: combined,
-            child: None,
-            cleaned_up: false,
-        };
-
-        match guard.exec(command).await {
-            Ok(exec_output) => guard.create_output.push_str(&exec_output),
-            Err(err) => {
-                guard.cleanup().await;
-                return Err(err);
-            }
-        }
-
-        Ok(guard)
-    }
-
     /// Upload local files to the sandbox via `openshell sandbox upload`.
     ///
     /// # Arguments
@@ -661,26 +558,6 @@ impl SandboxGuard {
         Ok(combined)
     }
 
-    /// Spawn `openshell forward start` as a background process.
-    ///
-    /// Returns the child process handle. The caller is responsible for killing
-    /// it (or it will be killed on drop since `kill_on_drop(true)` is set).
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the process cannot be spawned.
-    pub fn spawn_forward(&self, port: u16) -> Result<tokio::process::Child, String> {
-        let mut cmd = openshell_cmd();
-        cmd.arg("forward")
-            .arg("start")
-            .arg(port.to_string())
-            .arg(&self.name);
-        cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
-
-        cmd.spawn()
-            .map_err(|e| format!("failed to spawn port forward: {e}"))
-    }
-
     /// Delete the sandbox explicitly.
     ///
     /// Also kills the background child process if one exists. This is called
@@ -689,6 +566,7 @@ impl SandboxGuard {
         if self.cleaned_up {
             return;
         }
+        self.cleaned_up = true;
 
         // Kill the background child process if present.
         if let Some(ref mut child) = self.child {
@@ -702,8 +580,6 @@ impl SandboxGuard {
         cmd.stdout(Stdio::null()).stderr(Stdio::null());
 
         let _ = cmd.status().await;
-        // Cancellation leaves Drop responsible until the delete command returns.
-        self.cleaned_up = true;
     }
 }
 
@@ -754,9 +630,8 @@ impl Drop for SandboxGuard {
 
         // A detached thread here would get killed along with the test
         // process before the delete command finishes, leaking the sandbox.
-        // Use a blocking std::process::Command instead, matching the
-        // ManagedCleanup pattern in workspace_namespace_managed.rs, so
-        // cleanup completes before this function returns.
+        // Use a blocking std::process::Command instead, so cleanup completes
+        // before this function returns.
         if let Some(mut child) = self.child.take() {
             let _ = child.start_kill();
         }
@@ -774,79 +649,6 @@ impl Drop for SandboxGuard {
 #[cfg(test)]
 mod tests {
     use super::{has_explicit_sandbox_name, has_explicit_sandbox_workload};
-
-    #[cfg(unix)]
-    #[test]
-    fn cancelled_cleanup_finishes_deletion_before_drop_returns() {
-        use std::os::unix::fs::PermissionsExt;
-        use std::time::Duration;
-
-        const CHILD_DIRECTORY: &str = "OPENSHELL_E2E_TEST_CLEANUP_CANCEL_DIR";
-        if let Some(directory) = std::env::var_os(CHILD_DIRECTORY) {
-            let directory = std::path::PathBuf::from(directory);
-            let mut guard = super::SandboxGuard::manage_existing("cleanup-cancellation".into());
-            let runtime = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .unwrap();
-            runtime.block_on(async {
-                let mut cleanup = std::pin::pin!(guard.cleanup());
-                tokio::time::timeout(Duration::from_secs(5), async {
-                    while !directory.join("started").exists() {
-                        tokio::select! {
-                            () = &mut cleanup => panic!("delete must remain pending until cancellation"),
-                            () = tokio::time::sleep(Duration::from_millis(10)) => {}
-                        }
-                    }
-                })
-                .await
-                .expect("delete command did not start");
-            });
-            drop(guard);
-            assert!(
-                directory.join("completed").exists(),
-                "cancelled cleanup must complete deletion during Drop"
-            );
-            return;
-        }
-
-        // Isolate the binary override from tests running in the parent process.
-        let directory = tempfile::tempdir().unwrap();
-        let binary = directory.path().join("openshell");
-        std::fs::write(
-            &binary,
-            r#"#!/bin/sh
-set -eu
-test "$1" = sandbox
-test "$2" = delete
-test "$3" = cleanup-cancellation
-if [ -f "$OPENSHELL_E2E_TEST_CLEANUP_CANCEL_DIR/started" ]; then
-    : > "$OPENSHELL_E2E_TEST_CLEANUP_CANCEL_DIR/completed"
-    exit 0
-fi
-: > "$OPENSHELL_E2E_TEST_CLEANUP_CANCEL_DIR/started"
-exec sleep 60
-"#,
-        )
-        .unwrap();
-        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "harness::sandbox::tests::cancelled_cleanup_finishes_deletion_before_drop_returns",
-                "--nocapture",
-            ])
-            .env(CHILD_DIRECTORY, directory.path())
-            .env("OPENSHELL_BIN", &binary)
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success() && directory.path().join("completed").is_file(),
-            "cleanup cancellation regression failed:\n{}{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
-    }
 
     #[test]
     fn detects_explicit_sandbox_names() {

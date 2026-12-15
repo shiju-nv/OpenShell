@@ -14,10 +14,12 @@ fn allowed_decision(intent: EgressIntent) -> EgressDecision {
             matched_policy: Some("proxy_compatibility".to_string()),
         },
         policy_generation: 0,
+        engine: "opa",
         identity: ProcessIdentityEvidence::Available,
         endpoint: EndpointDecision::default(),
         binary: Some(PathBuf::from("/usr/bin/curl")),
         binary_pid: Some(42),
+        process: None,
         ancestors: vec![PathBuf::from("/usr/bin/sh")],
         cmdline_paths: vec![],
     }
@@ -37,6 +39,7 @@ fn assert_json_response(
     expected_status: &str,
     expected_error: &str,
     expected_detail: &str,
+    expected_request_id: Option<&str>,
 ) {
     let (headers, body) = response
         .windows(4)
@@ -48,12 +51,16 @@ fn assert_json_response(
     assert!(headers.contains("Content-Type: application/json\r\n"));
     assert!(headers.contains(&format!("Content-Length: {}\r\n", body.len())));
     assert!(headers.contains("Connection: close\r\n"));
+    if let Some(request_id) = expected_request_id {
+        assert!(headers.contains(&format!("x-openshell-request-id: {request_id}\r\n")));
+    }
+    let expected = serde_json::json!({
+        "error": expected_error,
+        "detail": expected_detail,
+    });
     assert_eq!(
         serde_json::from_slice::<serde_json::Value>(body).unwrap(),
-        serde_json::json!({
-            "error": expected_error,
-            "detail": expected_detail,
-        })
+        expected
     );
 }
 
@@ -94,9 +101,7 @@ async fn destination_denials_preserve_adapter_specific_wire_contracts() {
             "target.example",
             8443,
             "/usr/bin/curl",
-            "42",
-            "/usr/bin/sh",
-            "curl",
+            &Process::from_bypass("/usr/bin/curl", "42", "/usr/bin/sh").with_cmd_line("curl"),
             &allowed_decision(EgressIntent::connect("target.example".to_string(), 8443)),
             &None,
             &None,
@@ -111,9 +116,26 @@ async fn destination_denials_preserve_adapter_specific_wire_contracts() {
             "HTTP/1.1 403 Forbidden\r\n",
             "ssrf_denied",
             &format!("CONNECT target.example:8443 blocked: {detail}"),
+            None,
         );
 
         let (mut app, mut proxy) = tcp_pair().await;
+        let request = crate::l7::provider::L7Request {
+            action: "POST".to_string(),
+            target: "/v1/items".to_string(),
+            query_params: std::collections::HashMap::new(),
+            raw_header: b"POST /v1/items HTTP/1.1\r\nHost: target.example:8080\r\n\r\n".to_vec(),
+            body_length: crate::l7::provider::BodyLength::None,
+        };
+        let correlation = crate::l7::correlation::RequestCorrelation::with_request_id(
+            &request,
+            &crate::l7::relay::L7EvalContext {
+                host: "target.example".to_string(),
+                port: 8080,
+                ..Default::default()
+            },
+            "test-request-id".to_string(),
+        );
         deny_forward_destination(
             &mut proxy,
             &tracing::Span::none(),
@@ -124,9 +146,7 @@ async fn destination_denials_preserve_adapter_specific_wire_contracts() {
             8080,
             "/v1/items",
             "/usr/bin/curl",
-            "42",
-            "/usr/bin/sh",
-            "curl",
+            &Process::from_bypass("/usr/bin/curl", "42", "/usr/bin/sh").with_cmd_line("curl"),
             "proxy_compatibility",
             &allowed_decision(EgressIntent::forward_http(
                 "target.example".to_string(),
@@ -134,6 +154,7 @@ async fn destination_denials_preserve_adapter_specific_wire_contracts() {
             )),
             None,
             None,
+            Some(&correlation),
         )
         .await
         .unwrap();
@@ -145,6 +166,7 @@ async fn destination_denials_preserve_adapter_specific_wire_contracts() {
             "HTTP/1.1 403 Forbidden\r\n",
             "ssrf_denied",
             &format!("POST target.example:8080 blocked: {detail}"),
+            Some("test-request-id"),
         );
     }
 }
@@ -166,10 +188,8 @@ fn representative_adapter_denials_preserve_ocsf_fields() {
         peer,
         "target.example",
         8443,
-        "/usr/bin/curl",
-        "42",
-        "/usr/bin/sh",
-        "curl --proxy",
+        &Process::from_bypass("/usr/bin/curl", "42", "/usr/bin/sh").with_cmd_line("curl --proxy"),
+        7,
     ))
     .unwrap();
     assert_eq!(connect["class_name"], "Network Activity");
@@ -184,6 +204,7 @@ fn representative_adapter_denials_preserve_ocsf_fields() {
     assert_eq!(connect["actor"]["process"]["pid"], 42);
     assert_eq!(connect["firewall_rule"]["name"], "-");
     assert_eq!(connect["firewall_rule"]["type"], "ssrf");
+    assert_eq!(connect["firewall_rule"]["version"], "7");
     assert_eq!(
         connect["message"],
         "CONNECT blocked: internal address target.example:8443"
@@ -197,11 +218,9 @@ fn representative_adapter_denials_preserve_ocsf_fields() {
         "target.example",
         8080,
         "/v1/items",
-        "/usr/bin/curl",
-        "42",
-        "/usr/bin/sh",
-        "curl --proxy",
+        &Process::from_bypass("/usr/bin/curl", "42", "/usr/bin/sh").with_cmd_line("curl --proxy"),
         "proxy_compatibility",
+        7,
     ))
     .unwrap();
     assert_eq!(forward["class_name"], "HTTP Activity");
@@ -215,6 +234,7 @@ fn representative_adapter_denials_preserve_ocsf_fields() {
     assert_eq!(forward["http_request"]["http_method"], "POST");
     assert_eq!(forward["firewall_rule"]["name"], "proxy_compatibility");
     assert_eq!(forward["firewall_rule"]["type"], "ssrf");
+    assert_eq!(forward["firewall_rule"]["version"], "7");
     assert_eq!(
         forward["message"],
         "FORWARD blocked: internal IP without allowed_ips for target.example:8080"
@@ -229,11 +249,9 @@ fn representative_adapter_allows_preserve_ocsf_fields() {
         peer,
         "target.example",
         8443,
-        "/usr/bin/curl",
-        "42",
-        "/usr/bin/sh",
-        "curl --proxy",
+        &Process::from_bypass("/usr/bin/curl", "42", "/usr/bin/sh").with_cmd_line("curl --proxy"),
         "proxy_compatibility",
+        DecisionProvenance::new("opa", 5),
         true,
     ))
     .unwrap();
@@ -248,6 +266,7 @@ fn representative_adapter_allows_preserve_ocsf_fields() {
     assert_eq!(connect["actor"]["process"]["name"], "/usr/bin/curl");
     assert_eq!(connect["firewall_rule"]["name"], "proxy_compatibility");
     assert_eq!(connect["firewall_rule"]["type"], "opa");
+    assert_eq!(connect["firewall_rule"]["version"], "5");
     assert_eq!(connect["message"], "CONNECT_L7 allowed target.example:8443");
 
     let forward = serde_json::to_value(build_forward_allow_ocsf_event(
@@ -256,11 +275,9 @@ fn representative_adapter_allows_preserve_ocsf_fields() {
         "target.example",
         8080,
         "/v1/items",
-        "/usr/bin/curl",
-        "42",
-        "/usr/bin/sh",
-        "curl --proxy",
+        &Process::from_bypass("/usr/bin/curl", "42", "/usr/bin/sh").with_cmd_line("curl --proxy"),
         "proxy_compatibility",
+        DecisionProvenance::new("opa", 5),
     ))
     .unwrap();
     assert_eq!(forward["class_name"], "HTTP Activity");
@@ -274,6 +291,7 @@ fn representative_adapter_allows_preserve_ocsf_fields() {
     assert_eq!(forward["http_request"]["http_method"], "GET");
     assert_eq!(forward["firewall_rule"]["name"], "proxy_compatibility");
     assert_eq!(forward["firewall_rule"]["type"], "opa");
+    assert_eq!(forward["firewall_rule"]["version"], "5");
     assert_eq!(
         forward["message"],
         "FORWARD allowed GET target.example:8080/v1/items"
@@ -328,7 +346,7 @@ network_policies:
     // combined authorization query must deny rather than preserve the old
     // multi-query behavior that could fall back to an L4-only allow.
     let decision = evaluate_endpoint_only_opa(
-        &engine,
+        &PolicyEngine::from(Arc::new(engine)),
         EgressIntent::connect("sub\0.example.com".to_string(), 443),
     );
 
@@ -357,7 +375,7 @@ network_policies:
 "#,
     )
     .unwrap();
-    let input = |binary_path: PathBuf| crate::opa::NetworkInput {
+    let input = |binary_path: PathBuf| crate::policy_types::NetworkInput {
         host: "target.example".to_string(),
         port: 443,
         binary_path,
@@ -393,7 +411,7 @@ fn identity_required_mode_is_explicitly_unsupported_off_linux() {
             "127.0.0.1:41000".parse().unwrap(),
             "127.0.0.1:3000".parse().unwrap(),
         ),
-        &engine,
+        &PolicyEngine::from(Arc::new(engine)),
         &BinaryIdentityCache::new(),
         &AtomicU32::new(1),
         EgressIntent::connect("target.example".to_string(), 443),
@@ -567,7 +585,7 @@ network_policies:
                 .unwrap_or(25);
             let mut results = serde_json::Map::new();
             for (name, connect) in [("connect", true), ("forward", false)] {
-                crate::test_alloc::reset();
+                crate::test_support::alloc::reset();
                 crate::opa::reset_test_opa_query_count();
                 let started = std::time::Instant::now();
                 for _ in 0..iterations {
@@ -575,7 +593,7 @@ network_policies:
                 }
                 let elapsed = started.elapsed();
                 let queries = crate::opa::test_opa_query_count();
-                let (allocations, allocated_bytes) = crate::test_alloc::snapshot();
+                let (allocations, allocated_bytes) = crate::test_support::alloc::snapshot();
                 // One endpoint-policy query precedes the loopback-address
                 // rejection; this denied path never reaches upstream stages.
                 let expected_queries = 1;

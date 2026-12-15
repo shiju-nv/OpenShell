@@ -1,0 +1,410 @@
+#!/usr/bin/env bash
+
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Run the generalist, then the specialists it requests within budget. For replay
+# comparisons, --full runs the original parallel roster.
+
+set -euo pipefail
+
+usage() {
+    cat >&2 <<'EOF'
+Usage: review-team [--full] --task TASK.md --ledger LEDGER.json --diff REVIEW.diff --out REVIEW_FINDINGS.raw.json
+
+Environment:
+  OPENSHELL_AGENT_PAYLOAD_DIR  Agent payload (default: /etc/openshell/agent-payload)
+  REVIEW_TEAM_WORKDIR          Keep member prompts and outputs here (default: temporary)
+  REVIEW_TEAM_SUBAGENT         Sub-agent command, called as `CMD ID < PROMPT`
+                               (default: bash $PAYLOAD/runtime/subagent.sh)
+  REVIEW_TEAM_MEMBERS          Space-separated specialist roster override for --full
+  OPENSHELL_AGENT_OPTION_SPECIALIST_BUDGET
+                                Maximum consults (default 1; any or -1 for no cap)
+  REVIEW_TEAM_MEMBER_REASONING Reasoning effort for focused members, overriding
+                               the config's member_reasoning; passed to the
+                               sub-agent adapter as OPENSHELL_SUBAGENT_REASONING
+EOF
+    exit 2
+}
+
+task="" ledger="" diff="" out="" full=0
+while [[ "$#" -gt 0 ]]; do
+    case "$1" in
+        --task) task="${2:?}"; shift 2 ;;
+        --ledger) ledger="${2:?}"; shift 2 ;;
+        --diff) diff="${2:?}"; shift 2 ;;
+        --out) out="${2:?}"; shift 2 ;;
+        --full) full=1; shift ;;
+        *) usage ;;
+    esac
+done
+[[ -r "$task" && -r "$ledger" && -r "$diff" && -n "$out" ]] || usage
+
+payload="${OPENSHELL_AGENT_PAYLOAD_DIR:-/etc/openshell/agent-payload}"
+refs="$payload/skills/gator-gate/references"
+config="$refs/review-team.json"
+[[ -r "$config" ]] || { echo "review-team: missing $config" >&2; exit 1; }
+subagent="${REVIEW_TEAM_SUBAGENT:-bash $(printf '%q' "$payload/runtime/subagent.sh")}"
+validator="$(dirname "${BASH_SOURCE[0]}")/validate-review-findings"
+
+if [[ -n "${REVIEW_TEAM_WORKDIR:-}" ]]; then
+    work="$REVIEW_TEAM_WORKDIR"
+    mkdir -p "$work"
+else
+    work="$(mktemp -d "${TMPDIR:-/tmp}/review-team.XXXXXX")"
+    trap 'rm -rf "$work"' EXIT
+fi
+work="$(cd "$work" && pwd)"
+
+mode="$(jq -r '.review_scope.mode' "$ledger")"
+head_sha="$(jq -r '.review_scope.current_head_sha' "$ledger")"
+[[ "$mode" =~ ^(initial|follow_up|critical_only)$ ]] || {
+    echo "review-team: ledger review mode '$mode' does not need a review" >&2
+    exit 1
+}
+[[ "$head_sha" =~ ^[0-9a-f]{40}$ ]] || { echo "review-team: ledger has no head SHA" >&2; exit 1; }
+
+# A Git diff header identifies each file section. Match specialist paths to
+# those sections, so a consult cannot expand the review to unrelated changes.
+diff_scope() {
+    awk -v selection="${1:-}" '
+        BEGIN {
+            if (selection != "") {
+                while ((getline path < selection) > 0) paths[path] = 1
+                close(selection)
+            }
+        }
+        /^diff --git / {
+            path = $0
+            if (!sub(/^diff --git "?a\/.* "?b\//, "", path)) {
+                include = 0
+                next
+            }
+            sub(/"$/, "", path)
+            if (selection == "") print path
+            include = path in paths
+        }
+        include { print }
+    ' "$diff"
+}
+diff_scope | sort -u > "$work/changed-paths.txt"
+generalist="$(jq -r .generalist "$config")"
+members=("$generalist")
+if (( full )); then
+    grep '^+' "$diff" | grep -v '^+++' > "$work/added-lines.txt" || true
+    jq -r --arg mode "$mode" --arg only "${REVIEW_TEAM_MEMBERS:-}" \
+        --rawfile paths "$work/changed-paths.txt" --rawfile added "$work/added-lines.txt" '
+        ($paths | split("\n") | map(select(. != ""))) as $p |
+        ($only | split(" ") | map(select(. != ""))) as $o |
+        .members[] | select(.modes | index($mode)) |
+        select(if $o == [] then ((.default_modes // .modes) | index($mode)) else (.id as $id | $o | index($id)) end) |
+        select(
+            .when == null or
+            (.when.paths // [] | any(. as $re | $p | any(test($re)))) or
+            (.when.added_lines as $re | $re != null and ($added | test($re)))
+        ) | .id' "$config" > "$work/members.txt"
+    while read -r m; do
+        members+=("$m")
+    done < "$work/members.txt"
+else
+    jq -r --arg mode "$mode" '.members[] | select(.modes | index($mode)) | .id' \
+        "$config" > "$work/members.txt"
+    budget="${OPENSHELL_AGENT_OPTION_SPECIALIST_BUDGET:-1}"
+    eligible="$(wc -l < "$work/members.txt")"
+    if [[ "$budget" == any || "$budget" == -1 ]]; then
+        consult_limit="$eligible"
+    elif [[ "$budget" =~ ^(0|[1-9][0-9]*)$ ]]; then
+        # The effective limit never exceeds the roster, even for a huge input.
+        consult_limit="$(jq -n --arg budget "$budget" --argjson eligible "$eligible" \
+            '[($budget | tonumber), $eligible] | min')"
+    else
+        echo "review-team: specialist_budget must be a nonnegative integer, any, or -1" >&2
+        exit 2
+    fi
+fi
+
+# Open Gator findings need a fix check before Gator may resolve them. A fix is
+# new code: the generalist checks it against the finding's invariant and
+# reports a defect the fix introduces as a new finding.
+if [[ "$mode" == initial ]]; then
+    printf '[]' > "$work/open-findings.json"
+else
+    jq '[.threads[]? | select(.is_resolved == false) | .finding_id] | unique' \
+        "$ledger" > "$work/open-findings.json"
+fi
+
+envelope_ok() {
+    jq -e --arg head "$head_sha" --arg mode "$mode" '
+        .schema_version == 1 and .reviewed_head_sha == $head and
+        .review_mode == $mode and (.findings | type == "array") and
+        all(.findings[]; (.id | type == "string" and length > 0))
+    ' "$1" >/dev/null 2>&1
+}
+
+# Focused members must show the scenarios they checked, and checklist members
+# must give a verdict for every rule; otherwise the member is retried.
+member_ok() {
+    local id="$1" output="$2" rules=0 checklist
+    if [[ "$id" == "$generalist" ]]; then
+        "$validator" "$output" "$ledger" >/dev/null || return 1
+        (( full )) && return 0
+        jq -e --argjson limit "$consult_limit" \
+            --rawfile members "$work/members.txt" --rawfile changed "$work/changed-paths.txt" '
+            def nonempty: type == "string" and test("\\S");
+            ($members | split("\n") | map(select(length > 0))) as $roster |
+            ($changed | split("\n") | map(select(length > 0))) as $paths |
+            .consults as $consults |
+            ($consults | type == "array" and length <= $limit) and
+            ([$consults[].member] | length == (unique | length)) and
+            all($consults[]; . as $c |
+                ($roster | index($c.member) != null) and
+                (.question | nonempty and length <= 1000) and
+                (.paths | type == "array" and length > 0 and length <= 8 and length == (unique | length)) and
+                all(.paths[]; . as $p | $paths | index($p) != null)
+            )
+        ' "$output" >/dev/null
+        return
+    fi
+    envelope_ok "$output" || return 1
+    checklist="$(jq -r --arg id "$id" '.members[] | select(.id == $id) | .checklist // empty' "$config")"
+    [[ -z "$checklist" ]] || rules="$(grep -cE '^[0-9]+\. ' "$refs/$checklist")"
+    jq -e --argjson rules "$rules" '
+        (.analysis | type == "array" and length > 0) and
+        all(.analysis[]; (.scenarios | type == "array" and length > 0) and
+            all(.scenarios[]; (.checked_at | type == "array" and length > 0) and
+                (.verdict | IN("ok", "defect", "unclear")))) and
+        ($rules == 0 or (
+            (.checklist | type == "array") and
+            ([.checklist[].rule] | sort) == [range(1; $rules + 1)]
+        ))
+    ' "$output" >/dev/null 2>&1
+}
+
+run_member() {
+    local id="$1" prompt="$2" output="$3" log="$4" attempt
+    local retries reasoning="" status
+    local deadline=()
+    retries="$(jq -r '.retries // 0' "$config")"
+    if [[ "$id" != "$generalist" ]]; then
+        reasoning="${REVIEW_TEAM_MEMBER_REASONING:-$(jq -r '.member_reasoning // empty' "$config")}"
+        if (( ! full )); then
+            deadline=(timeout --kill-after=5 "$(jq -er '.consult_timeout_seconds' "$config")")
+        fi
+    fi
+    for (( attempt = 0; attempt <= retries; attempt++ )); do
+        rm -f "$output"
+        status=0
+        if ( [[ -z "$reasoning" ]] || export OPENSHELL_SUBAGENT_REASONING="$reasoning"
+              "${deadline[@]}" bash -c "$subagent $(printf '%q' "$id") < $(printf '%q' "$prompt")" ) \
+             >> "$log" 2>&1; then
+            member_ok "$id" "$output" >> "$log" 2>&1 && return 0
+        else
+            status=$?
+        fi
+        if (( ${#deadline[@]} )) && [[ "$status" == 124 || "$status" == 137 ]]; then
+            echo "review-team: $id consult timed out" >> "$log"
+            return 1
+        fi
+        echo "review-team: $id attempt $((attempt + 1)) failed" >> "$log"
+    done
+    return 1
+}
+
+fix_check_section() {
+    (( $(jq length "$work/open-findings.json") > 0 )) || return 0
+    cat <<'SECTION'
+## Fix checks
+
+Gator resolves an open finding only when your fix check says it is fixed.
+Treat each change that addresses an open finding as new code: check it against
+the finding's invariant for every case the invariant covers, not only the
+example in the finding, and check that it introduces no new defect. A defect
+the fix introduces is a new finding with scope `latest_delta`.
+
+Add a `fix_checks` array to your envelope with one entry for each open finding
+below:
+
+```json
+{"fix_checks": [{"finding_id": "GATOR-1a2b3c4d-01", "verdict": "fixed", "checked_at": ["crates/x/src/lib.rs:42"], "note": "Cursor now advances after the write on both branches."}]}
+```
+
+`verdict` is `fixed`, `not_fixed`, `regressed`, `waived` (a verified
+maintainer waived it), or `unclear`. A `regressed` entry names the new finding
+in `new_finding`. `checked_at` lists the locations you read.
+
+Open findings:
+
+SECTION
+    jq -r '.[] | "- `\(.)`"' "$work/open-findings.json"
+    printf '\n'
+}
+
+member_prompt() {
+    local id="$1" output="$2"
+    {
+        printf '# Review team assignment\n\n'
+        printf 'You are the `%s` member of the Gator review team.\n\n' "$id"
+        printf 'Write your JSON envelope to `%s`. This replaces any output path named\n' "$output"
+        printf 'in the task below. Do not write any other file.\n\n'
+        if [[ "$id" == "$generalist" ]]; then
+            printf 'Use final Gator finding IDs as the task describes.\n\n'
+            if (( ! full )); then
+                printf '## Specialist consult available\n\n'
+                printf 'Maximum specialist consults: %s (zero means return an empty array).\n\n' "$consult_limit"
+                printf 'Eligible specialists: %s\n\n' "$(jq -Rrs 'split("\n") | map(select(length > 0)) | join(", ")' "$work/members.txt")"
+                printf 'Mode-appropriate diff: `%s`\n\n' "$diff"
+                printf 'Exact consult paths are listed in `%s`.\n\n' "$work/changed-paths.txt"
+            fi
+            fix_check_section
+        else
+            printf 'Use the provisional finding ID prefix `%s`.\n\n' \
+                "$(jq -r --arg id "$id" '.members[] | select(.id == $id) | .prefix' "$config")"
+            cat "$refs/$(jq -r .member_rules "$config")"
+            while read -r ref; do
+                printf '\n'
+                cat "$refs/$ref"
+            done < <(jq -r --arg id "$id" '.members[] | select(.id == $id) | .references // [] | .[]' "$config")
+            printf '\n'
+        fi
+        printf -- '---\n\n'
+        if (( full )) || [[ "$id" == "$generalist" ]]; then
+            cat "$task"
+        else
+            printf '## Scoped specialist consult\n\n'
+            printf 'Review mode: `%s`\nHead SHA: `%s`\n\n' "$mode" "$head_sha"
+            jq -r '.review_scope |
+                (if .mode == "initial" then (.current_merge_base_sha // .current_base_sha)
+                 else .previous_reviewed_sha end) |
+                if . then "Review base SHA: `\(.)`\n" else empty end' "$ledger"
+            printf 'Review the selected changes in `%s`. Read callers and sibling code as needed.\n' "$work/$id.diff"
+            printf 'If the checkout is not the current directory, use the pinned repository in `repo/` when present.\n'
+            printf 'Do not perform a full PR review or run tests. Apply the scope and evidence rules below.\n\n'
+            jq -r --arg id "$id" '.consults[] | select(.member == $id) |
+                "Question or coverage request: \(.question)\n\nChanged paths:\n" + (.paths | map("- " + .) | join("\n"))' \
+                "$work/$generalist.json"
+            printf '\nFeedback ledger: `%s`\n\n' "$ledger"
+            cat "$refs/review-findings-schema.md"
+        fi
+    } > "$work/$id.prompt.md"
+}
+
+failed=()
+pids=()
+if (( full )); then
+    for id in "${members[@]}"; do
+        member_prompt "$id" "$work/$id.json"
+        run_member "$id" "$work/$id.prompt.md" "$work/$id.json" "$work/$id.log" &
+        pids+=("$!")
+    done
+else
+    member_prompt "$generalist" "$work/$generalist.json"
+    if run_member "$generalist" "$work/$generalist.prompt.md" "$work/$generalist.json" "$work/$generalist.log"; then
+        jq -r '.consults[].member' "$work/$generalist.json" > "$work/consults.txt"
+        if [[ ! -s "$work/consults.txt" ]]; then
+            echo "review-team: no specialist requested (mode=$mode)" >&2
+        fi
+        while read -r specialist; do
+            jq -r --arg id "$specialist" '.consults[] | select(.member == $id) | .paths[]' \
+                "$work/$generalist.json" > "$work/$specialist.paths"
+            diff_scope "$work/$specialist.paths" > "$work/$specialist.diff"
+            member_prompt "$specialist" "$work/$specialist.json"
+            members+=("$specialist")
+            echo "review-team: consulting $specialist (mode=$mode)" >&2
+            run_member "$specialist" "$work/$specialist.prompt.md" "$work/$specialist.json" \
+                "$work/$specialist.log" &
+            pids[${#members[@]}-1]=$!
+        done < "$work/consults.txt"
+    else
+        failed+=("$generalist")
+    fi
+fi
+for i in "${!pids[@]}"; do
+    wait "${pids[$i]}" || failed+=("${members[$i]}")
+done
+for id in "${members[@]}"; do
+    printf '== review-team member %s\n' "$id" >&2
+    cat "$work/$id.log" >&2
+done
+if (( ${#failed[@]} )); then
+    echo "review-team: members failed: ${failed[*]}" >&2
+    exit 1
+fi
+
+# Skip the merge when no focused member found anything.
+write_review() {
+    jq --rawfile members <(printf '%s\n' "${members[@]:1}") '
+        del(.consults) |
+        .specialist_consults = ($members | split("\n") | map(select(length > 0)))
+    ' "$1" > "$out"
+}
+focused_findings=0
+for id in "${members[@]:1}"; do
+    focused_findings=$(( focused_findings + $(jq '.findings | length' "$work/$id.json") ))
+done
+if (( focused_findings == 0 )); then
+    write_review "$work/$generalist.json"
+    exit 0
+fi
+
+merge="$(jq -r .merge "$config")"
+merge_out="$work/$merge.json"
+{
+    printf '# Review merge task\n\n'
+    printf 'Head SHA: %s\nReview mode: `%s`\n\n' "$head_sha" "$mode"
+    printf 'Write the merged envelope to `%s`. Do not write any other file.\n\n' "$merge_out"
+    printf '## Feedback ledger\n\n```json\n'
+    cat "$ledger"
+    printf '\n```\n'
+    for id in "${members[@]}"; do
+        printf '\n## Member `%s`\n\n```json\n' "$id"
+        cat "$work/$id.json"
+        printf '\n```\n'
+    done
+} > "$work/$merge.prompt.md"
+
+for id in "${members[@]}"; do
+    jq -r --arg m "$id" '.findings[] | "\($m):\(.id)"' "$work/$id.json"
+done | sort > "$work/merge-inputs.txt"
+
+prepare_merged_review() {
+    envelope_ok "$merge_out" && jq -e --rawfile inputs "$work/merge-inputs.txt" \
+        --arg generalist "$generalist" --slurpfile g "$work/$generalist.json" '
+        ($inputs | split("\n") | map(select(. != "")) | sort) as $in |
+        .merge_report as $report |
+        ([ $report.merged[].sources[] ] + [ $report.dropped[].source ]) as $seen |
+        ([.findings[].id] | sort) as $ids |
+        if ($seen | sort) != $in or
+           $ids != ($ids | unique) or
+           ([$report.merged[].id] | sort) != $ids or
+           any($report.merged[]; (.sources | type != "array" or length == 0)) or
+           any($report.dropped[]; (.reason | type != "string" or (test("\\S") | not)))
+        then error("invalid merge report") else . end |
+        if $g[0].fix_checks then
+            .fix_checks = ($g[0].fix_checks | map(
+                if .verdict == "regressed" then
+                    ($generalist + ":" + .new_finding) as $source |
+                    .new_finding = (first($report.merged[] | select(.sources | index($source)) | .id)
+                        // error("merge dropped a regression named in a fix check"))
+                else . end
+            ))
+        else . end
+    ' "$merge_out" > "$work/final.json" &&
+        "$validator" "$work/final.json" "$ledger" >/dev/null
+}
+
+retries="$(jq -r '.retries // 0' "$config")"
+for (( attempt = 0; attempt <= retries; attempt++ )); do
+    rm -f "$merge_out"
+    if bash -c "$subagent $(printf '%q' "$merge") < $(printf '%q' "$work/$merge.prompt.md")" \
+        >> "$work/$merge.log" 2>&1 && prepare_merged_review >> "$work/$merge.log" 2>&1; then
+        printf '== review-team merge\n' >&2
+        cat "$work/$merge.log" >&2
+        write_review "$work/final.json"
+        exit 0
+    fi
+    echo "review-team: merge attempt $((attempt + 1)) failed or did not account for every finding" >> "$work/$merge.log"
+done
+printf '== review-team merge\n' >&2
+cat "$work/$merge.log" >&2
+echo "review-team: merge failed" >&2
+exit 1

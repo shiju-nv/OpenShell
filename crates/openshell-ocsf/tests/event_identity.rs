@@ -15,11 +15,13 @@ fn sandbox_ctx(container_image: &str) -> EventContext {
         sandbox_name: "agent-01".to_string(),
         container_image: container_image.to_string(),
         container_image_uid: None,
+        workload_user: std::sync::Arc::default(),
         hostname: "openshell-sb-1".to_string(),
         product_version: "0.42.1".to_string(),
         proxy_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
         proxy_port: 8888,
         origin: EventOrigin::Supervisor,
+        container_tags: openshell_ocsf::SandboxTags::default(),
     }
 }
 

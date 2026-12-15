@@ -1,0 +1,7 @@
+# SPDX-License-Identifier: Apache-2.0
+
+# The gateway pushes configuration to supervisors instead of their polling
+# for it (the chart default).
+gatewayConfig:
+  openshell.gateway:
+    config_delivery_mode: push

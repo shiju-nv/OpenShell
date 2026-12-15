@@ -80,6 +80,30 @@ supervisor nor runs workload code. Policy discovery is followed by the existing
 attach, mediation setup, confirm, and explicit start sequence. The existing
 connection registry continues to govern supervisor replacement and recovery.
 
+## Delayed sandbox assignment
+
+A runtime may bootstrap with an empty logical sandbox ID and nonempty physical
+resource claims. Its TLS identity and runtime generation are fixed at creation.
+TLS alone cannot assign it: its first accepted Sandbox Protocol bearer must be
+gateway-signed, carry the exact `resource_binding` claims, match the generation,
+and have a credential epoch at least as high as the launch epoch. A higher epoch
+allows recovery when the launch owner dies before assignment; attachment still
+requires a valid supervisor takeover grant. `mint_bound_sandbox_token` creates this
+initial credential. Authentication permanently fixes the sandbox ID; subsequent
+renewals may omit the physical binding and must retain that logical identity.
+The usual epoch and supervisor takeover checks continue to apply.
+
+`OpenBoundary` additionally checks the descriptor's sandbox ID against the
+authenticated principal, including when the bootstrap has no logical ID.
+The runtime's physical coordinates must still match the protected bootstrap.
+Assignment does not start a workload: attach, policy installation, confirmation,
+and start retain their existing checks.
+
+An unassigned routed runtime keeps its authenticated spare connection idle.
+In a shared supervisor pool, bounded owner discovery continues while the runtime
+awaits assignment so a replacement supervisor can authenticate on its own connection.
+There is no runtime-to-gateway connection in this flow.
+
 ## Supervisor takeover
 
 `sandbox_auth::SandboxConnectionRegistry` pins the first supervisor process
@@ -211,13 +235,16 @@ In a supervisor pool, one member hosts each route, but a runtime reaches an
 arbitrary member. A routed runtime therefore sends preface version `2` on every
 dial, which the supervisor answers before any TLS with a status byte, a
 length byte, and a runtime listener address as ASCII `ip:port` (IPv6
-bracketed): `1` accepts, naming the member itself (empty before it has a
-route directory), and the handshake proceeds as for version 1; `2` redirects
+bracketed): `1` accepts, naming the member itself (empty before it knows its
+pool address), and the handshake proceeds as for version 1; `2` redirects
 to the owner; `3` reports the route unknown and carries no address. A member
-redirects routes it does not host according to the gateway's route directory
-(`RuntimeRouter::set_directory`), never to its own address, and the directory
-also wins over a local registration it no longer agrees with, which is being
-released. Replies are unauthenticated hints like the handle: the member must
+knows only the routes it owns (`RuntimeRouter::set_owned`). For any other
+route it asks a resolver (`RuntimeRouter::set_resolver`; a pool member asks
+the gateway) and redirects to the owner it names, never to its own address.
+The answer also wins over a local registration the member no longer owns,
+which is being released. A lookup that times out or names no owner falls back
+to the local registration, or reports the route unknown. Replies are
+unauthenticated hints like the handle: the member must
 still complete the pinned TLS handshake, and every request still carries the
 bearer token. A lone shared supervisor accepts without naming itself, which
 tells the runtime there is no pool to probe. Version 1 prefaces, from runtimes

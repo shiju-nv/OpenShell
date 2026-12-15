@@ -18,14 +18,11 @@
     "plans/**",
     "architecture/plans/**",
     "**/node_modules/**",
+    "deploy/openshell-mixin/vendor/**",
     "target/**",
     ".pytest_cache/**",
     "THIRD-PARTY-NOTICES/**",
-    "CLAUDE.md",
-    // Man page sources use pandoc markdown with multiple H1 sections
-    // (NAME, SYNOPSIS, DESCRIPTION, etc.) which is standard for man
-    // pages but violates MD025.
-    "deploy/man/**"
+    "CLAUDE.md"
   ],
   "config": {
     "default": true,

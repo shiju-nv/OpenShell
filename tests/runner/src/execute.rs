@@ -12,6 +12,7 @@
 //! [`crate::test_env`]).
 
 use std::fmt;
+use std::io::Write;
 use std::path::Path;
 use std::process::{ExitCode, ExitStatus, Output};
 use std::time::Duration;
@@ -21,20 +22,23 @@ use tmachine::Session;
 use tmachine::config::Config;
 
 use crate::bundle::{Bundle, Kind, PROFILE, PROGRAM_BINARY, READY_BINARY};
+use crate::disruption::Disruption;
 use crate::test_env;
 
 const GUEST_DIR: &str = "/var/tmp/openshell-tests";
-/// The test log's name, in the guest directory and in the results. A program
-/// bundle's log keeps the name, so consumers of the results see one layout.
+/// The run's nextest config in the guest, outside the bundle so no bundle
+/// entry can take its place.
+const GUEST_CONFIG: &str = "/var/tmp/openshell-tests.nextest.toml";
+/// The test log's name, in the guest directory and in the results.
 const NEXTEST_LOG: &str = "nextest.log";
 /// How long the gateway has to become healthy after the environment is up.
 // Matches the installers' own wait: an HA k3s gateway booted from a cached
 // disk can take minutes to report healthy.
 const READY_TIMEOUT_SECS: u64 = 300;
-/// How long the nextest run may take in total. Individual tests are bounded
-/// by the nextest profile's slow-timeout; this catches a run that stops
-/// making progress some other way.
-const RUN_TIMEOUT: Duration = Duration::from_mins(45);
+/// How long the test run may take in total. Individual tests are bounded by
+/// the nextest profile's slow-timeout; this catches a run that stops making
+/// progress some other way.
+pub const RUN_TIMEOUT: Duration = Duration::from_mins(45);
 /// Slack beyond the readiness check's own timeout for SSH and process start.
 const READY_SLACK: Duration = Duration::from_mins(1);
 /// nextest's exit code when a test failed, as opposed to nextest itself
@@ -42,12 +46,16 @@ const READY_SLACK: Duration = Duration::from_mins(1);
 const NEXTEST_TEST_FAILED: i32 = 100;
 /// nextest's exit code when `--no-tests fail` found no tests to run.
 const NEXTEST_NO_TESTS_RUN: i32 = 4;
-/// A testkit program's exit code when a test failed. It exits 2 when tests
-/// could not run.
-const PROGRAM_TEST_FAILED: i32 = 1;
 /// How much of the end of the nextest log to print after a failure. nextest
 /// ends its output with a summary that names the failed tests.
 const LOG_TAIL_LINES: usize = 40;
+
+/// The nextest filtersets that select the `seed` and `verify` tests of every
+/// scenario in the `continuity` family.
+const SEED_FILTER: &str = "test(/::seed$/)";
+const VERIFY_FILTER: &str = "test(/::verify$/)";
+/// How long a disruption may take to make its change.
+const DISRUPTION_TIMEOUT: Duration = Duration::from_mins(10);
 
 /// The runner's exit code when a test failed.
 const TEST_FAILED_EXIT: u8 = 1;
@@ -95,18 +103,6 @@ impl Status {
             )),
         }
     }
-
-    /// The status of a testkit program's `run` that exited with `status`.
-    fn of_program(status: ExitStatus, log: &Path) -> Self {
-        match status.code() {
-            Some(0) => Self::Passed,
-            Some(PROGRAM_TEST_FAILED) => Self::Failed,
-            _ => Self::Error(format!(
-                "the test program exited with {status}; see {}",
-                log.display()
-            )),
-        }
-    }
 }
 
 impl fmt::Display for Status {
@@ -121,9 +117,9 @@ impl fmt::Display for Status {
 
 /// One run: a bundle in one tmachine environment.
 pub struct Run<'a> {
-    /// The tmachine environment, e.g. `ubuntu-docker-rootful`.
+    /// The tmachine environment, e.g. `ubuntu-k3s`.
     pub environment: &'a str,
-    /// The tmachine installer, e.g. `deb`.
+    /// The tmachine installer, e.g. `k3s`.
     pub installer: &'a str,
     /// The gateway name the installer registers with the CLI.
     pub gateway: &'a str,
@@ -131,11 +127,19 @@ pub struct Run<'a> {
     /// Narrowing the tests in the bundle: nextest filtersets (`-E`) for a
     /// nextest bundle, parts of test names for a program bundle.
     pub filters: &'a [String],
+    /// Concurrency override for nextest.
+    pub test_threads: Option<std::num::NonZeroUsize>,
+    /// Seconds after which nextest terminates each test, instead of two
+    /// minutes.
+    pub test_timeout: Option<std::num::NonZeroU64>,
     /// Where `junit.xml`, `nextest.log` and, after a failure, the guest's
     /// `diagnostics/` go.
     pub results: &'a Path,
     /// Keep the VM running after the tests until Enter is pressed.
     pub keep: bool,
+    /// Run the bundle's `seed` tests, apply this disruption, and then run its
+    /// `verify` tests, instead of running every test once.
+    pub disruption: Option<&'a Disruption>,
 }
 
 /// Run the tests. Every failure, including provisioning, becomes a status.
@@ -241,10 +245,18 @@ async fn run_tests(session: &Session, run: &Run<'_>) -> Result<Status> {
         !openshell_bin.is_empty(),
         "the installer did not put openshell on the guest's PATH"
     );
-    let env = [
+    let mut env = vec![
         format!("OPENSHELL_GATEWAY={}", run.gateway),
         format!("OPENSHELL_BIN={openshell_bin}"),
     ];
+    // The tests the environment can't pass yet, for the program to skip. The
+    // guest doesn't inherit the runner's environment, so pass it on.
+    if let Some(unsupported) = std::env::var("OPENSHELL_TEST_UNSUPPORTED")
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+    {
+        env.push(format!("OPENSHELL_TEST_UNSUPPORTED={unsupported}"));
+    }
     test_env::check(session)
         .await
         .context("check the variables the environment publishes for tests")?;
@@ -252,20 +264,80 @@ async fn run_tests(session: &Session, run: &Run<'_>) -> Result<Status> {
     let guest = GUEST_DIR;
     checked(
         "clear guest directory",
-        session.exec(&["rm", "-rf", guest]).await?,
+        session.exec(&["rm", "-rf", guest, GUEST_CONFIG]).await?,
     )?;
     session.copy_in(run.bundle.path(), guest).await?;
+    let mut config = tempfile::NamedTempFile::new().context("create the nextest config")?;
+    config
+        .write_all(run.bundle.nextest_config(run.test_timeout)?.as_bytes())
+        .context("write the nextest config")?;
+    session.copy_in(config.path(), GUEST_CONFIG).await?;
     checked(
         "prepare guest directory",
         session
             .exec(&["mkdir", "-p", &format!("{guest}/extract")])
             .await?,
     )?;
-    let kind = run.bundle.kind();
 
     // A booted guest restarts its gateway, so wait for it once here rather
     // than in every test. Failing here is an environment error, not a test
     // failure.
+    wait_for_gateway(session, run.bundle.kind(), &env).await?;
+
+    match run.disruption {
+        Some(disruption) => run_disruption(session, run, disruption, env).await,
+        None => run_selected(session, run, &env, run.filters, false).await,
+    }
+}
+
+/// A continuity run: seed, apply `disruption`, then verify, with one id shared
+/// by the phases (see the `continuity` family). The caller has already waited
+/// for the gateway.
+async fn run_disruption(
+    session: &Session,
+    run: &Run<'_>,
+    disruption: &Disruption,
+    mut env: Vec<String>,
+) -> Result<Status> {
+    ensure!(
+        run.bundle.kind() == Kind::Nextest,
+        "--disruption runs a nextest bundle, not a program"
+    );
+    let label = format!("{} / {}", run.environment, run.installer);
+    // The installer provides the disruption. Check that it does before seeding.
+    let step = disruption.path();
+    let provided = session.exec(&["test", "-x", &step]).await?.status.success();
+    ensure!(
+        provided,
+        "the {} installer does not provide the {} disruption: {step} is not an executable in the guest",
+        run.installer,
+        disruption.name
+    );
+    env.push(format!("CONTINUITY_RUN_ID={}", continuity_id()));
+
+    eprintln!("==> {label}: seeding");
+    let seeded = run_selected(session, run, &env, &[SEED_FILTER.to_string()], false).await?;
+    if seeded != Status::Passed {
+        return Ok(seeded);
+    }
+
+    eprintln!("==> {label}: applying {}", disruption.name);
+    checked(
+        &format!("apply the {} disruption", disruption.name),
+        session
+            .exec_timeout(&[step.as_str()], DISRUPTION_TIMEOUT)
+            .await?,
+    )?;
+    wait_for_gateway(session, run.bundle.kind(), &env).await?;
+
+    eprintln!("==> {label}: verifying");
+    run_selected(session, run, &env, &[VERIFY_FILTER.to_string()], true).await
+}
+
+/// Wait for the gateway to report healthy, and on a k3s guest for the Agent
+/// Sandbox controller.
+async fn wait_for_gateway(session: &Session, kind: Kind, env: &[String]) -> Result<()> {
+    let guest = GUEST_DIR;
     let program = format!("{guest}/{PROGRAM_BINARY}");
     let ready_binary = format!("{guest}/{READY_BINARY}");
     let ready_timeout = READY_TIMEOUT_SECS.to_string();
@@ -303,19 +375,55 @@ async fn run_tests(session: &Session, run: &Run<'_>) -> Result<Status> {
                 .await?,
         )?;
     }
+    Ok(())
+}
 
-    let junit = format!("{guest}/junit.xml");
+/// The id a continuity run's phases share: the start time in hex, which is
+/// short enough for sandbox names and distinct between runs on a guest.
+fn continuity_id() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs());
+    format!("{secs:x}")
+}
+
+/// Run the tests selected by `filters` once. With `append`, the output is added
+/// to the existing log instead of replacing it.
+async fn run_selected(
+    session: &Session,
+    run: &Run<'_>,
+    env: &[String],
+    filters: &[String],
+    append: bool,
+) -> Result<Status> {
+    let guest = GUEST_DIR;
+    let kind = run.bundle.kind();
+    let program = format!("{guest}/{PROGRAM_BINARY}");
     let archive = format!("{guest}/tests.tar.zst");
     let extract = format!("{guest}/extract");
-    let config = format!("{guest}/nextest.toml");
-    let mut tests = vec!["env"];
-    tests.extend(env.iter().map(String::as_str));
+    let test_threads = run
+        .test_threads
+        .map_or(1, std::num::NonZeroUsize::get)
+        .to_string();
+    let metadata = format!("{guest}/metadata");
+    let cargo_metadata = format!("{metadata}/cargo-metadata.json");
+    let binaries_metadata = format!("{metadata}/binaries-metadata.json");
+    let export = test_env::export_script(test_env::ENV_DIR);
+    let mut args: Vec<&str> = vec!["--config-file", GUEST_CONFIG, "--profile", PROFILE];
+    let env_args = std::iter::once("env").chain(env.iter().map(String::as_str));
+    let mut tests: Vec<_> = env_args.clone().collect();
+    tests.extend([
+        "cargo-nextest",
+        "nextest",
+        "run",
+        "--test-threads",
+        &test_threads,
+        "--no-tests",
+        "fail",
+    ]);
     match kind {
         Kind::Nextest => {
-            tests.extend([
-                "cargo-nextest",
-                "nextest",
-                "run",
+            args.extend([
                 "--archive-file",
                 &archive,
                 "--workspace-remap",
@@ -323,51 +431,71 @@ async fn run_tests(session: &Session, run: &Run<'_>) -> Result<Status> {
                 "--extract-to",
                 &extract,
                 "--extract-overwrite",
-                "--config-file",
-                &config,
-                "--profile",
-                PROFILE,
-                "--no-capture",
-                // Tests share one gateway and the guest has 4 GiB; run them
-                // serially whatever --no-capture implies.
-                "--test-threads",
-                "1",
-                "--no-tests",
-                "fail",
             ]);
-            for filter in run.filters {
-                tests.extend(["-E", filter]);
+            for filter in filters {
+                args.extend(["-E", filter]);
+            }
+            if run.test_threads.is_none_or(|count| count.get() == 1) {
+                tests.push("--no-capture");
             }
         }
-        // The program runs its tests one at a time, and writes the report
-        // where `collect_results` looks for it.
         Kind::Program => {
-            tests.extend([program.as_str(), "run", "--junit", &junit]);
-            // `run` takes name filters as arguments, after `--` so that one
-            // starting with a dash isn't read as an option.
-            if !run.filters.is_empty() {
-                tests.push("--");
-                tests.extend(run.filters.iter().map(String::as_str));
-            }
+            checked(
+                "write nextest metadata",
+                session
+                    .exec(&[&program, "nextest-metadata", &metadata])
+                    .await?,
+            )?;
+            args.extend([
+                "--cargo-metadata",
+                &cargo_metadata,
+                "--binaries-metadata",
+                &binaries_metadata,
+            ]);
         }
+    }
+    tests.extend(&args);
+    // Prebuilt programs keep substring filters, unlike archive filtersets.
+    if kind == Kind::Program && !filters.is_empty() {
+        tests.push("--");
+        tests.extend(filters.iter().map(String::as_str));
     }
     // nextest writes its output to a file in the guest, so a run that times
     // out or loses SSH still leaves a log for `collect_results`. The guest
     // shell exports the published variables itself, so their values, which
     // can be credentials, never appear in the command (or its errors).
     let log = format!("{guest}/{NEXTEST_LOG}");
-    let script = format!(
-        r#"exec >"$0" 2>&1; {}; exec "$@""#,
-        test_env::export_script(test_env::ENV_DIR)
-    );
+    let redirect = if append { ">>" } else { ">" };
+    let script = format!(r#"exec {redirect}"$0" 2>&1; {export}; exec "$@""#);
     let mut command = vec!["sh", "-c", &script, &log];
     command.extend(tests);
     let output = session.exec_timeout(&command, RUN_TIMEOUT).await?;
+    if kind == Kind::Nextest
+        && output.status.code() == Some(NEXTEST_NO_TESTS_RUN)
+        && env
+            .iter()
+            .any(|entry| entry.starts_with("OPENSHELL_TEST_UNSUPPORTED="))
+    {
+        // Nothing ran. Ask nextest whether the same filters match ignored
+        // tests, so a mistyped filter still fails.
+        let script = format!(r#"{export}; exec "$@""#);
+        let mut list = vec!["sh", "-c", &script, "list-tests"];
+        list.extend(env_args);
+        list.extend(["cargo-nextest", "nextest", "list"]);
+        list.extend(args);
+        list.extend(["--run-ignored", "only", "--message-format", "oneline"]);
+        let ignored = checked(
+            "list selected ignored tests",
+            session.exec_timeout(&list, RUN_TIMEOUT).await?,
+        )?;
+        if !ignored.trim().is_empty() {
+            let ignored = ignored.trim_end();
+            eprintln!("==> all selected tests are ignored:\n{ignored}");
+            return Ok(Status::Passed);
+        }
+    }
     let log = run.results.join(NEXTEST_LOG);
-    Ok(match kind {
-        Kind::Nextest => Status::of_nextest(output.status, &log),
-        Kind::Program => Status::of_program(output.status, &log),
-    })
+    Ok(Status::of_nextest(output.status, &log))
 }
 
 /// Copy the nextest log and the JUnit report out of the guest, whether or not
@@ -427,8 +555,31 @@ const WAIT_K3S_CONTROLLER: &str = include_str!("wait-k3s-controller.sh");
 /// The script retries for up to ten minutes; this catches one that stalls.
 const WAIT_K3S_CONTROLLER_TIMEOUT: Duration = Duration::from_mins(12);
 
-/// Where the guest keeps the script's output until it is copied out.
-const COLLECT_K3S_OUTPUT: &str = "/var/tmp/openshell-k3s-diagnostics.txt";
+/// A collection the script makes: its mode argument, a label for errors,
+/// where the guest keeps its output until it is copied out, and the local
+/// file name.
+struct K3sCollection {
+    mode: &'static str,
+    label: &'static str,
+    guest_output: &'static str,
+    local_name: &'static str,
+}
+
+/// The general report. It runs concurrently with [`K3S_GATEWAY_LOGS`], each
+/// with its own deadline, so a slow report cannot cut off the gateway logs.
+const K3S_REPORT: K3sCollection = K3sCollection {
+    mode: "report",
+    label: "the k3s diagnostics",
+    guest_output: "/var/tmp/openshell-k3s-diagnostics.txt",
+    local_name: "k3s.txt",
+};
+/// The gateway Pods' logs.
+const K3S_GATEWAY_LOGS: K3sCollection = K3sCollection {
+    mode: "gateway-logs",
+    label: "the k3s gateway logs",
+    guest_output: "/var/tmp/openshell-k3s-gateway.log",
+    local_name: "k3s-gateway.log",
+};
 /// How long the guest lets the script run before stopping it. The script
 /// bounds each command itself; this bounds the whole run, so a stalled API
 /// server leaves partial output instead of nothing.
@@ -437,8 +588,9 @@ const COLLECT_K3S_GUEST_LIMIT: Duration = Duration::from_mins(4);
 const COLLECT_K3S_SLACK: Duration = Duration::from_secs(60);
 
 /// Write the OpenShell gateway's journal to `dir/gateway.log`, and on a k3s
-/// guest the k3s diagnostics to `dir/k3s.txt`. Each is collected even if the
-/// other fails; a k3s failure is reported, and a journal failure returned.
+/// guest the k3s diagnostics to `dir/k3s.txt` and the gateway Pods' logs to
+/// `dir/k3s-gateway.log`. Each is collected even if the other fails; a k3s
+/// failure is reported, and a journal failure returned.
 async fn collect_diagnostics(session: &Session, dir: &Path) -> Result<()> {
     std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
     let journal = collect_gateway_journal(session, dir).await;
@@ -469,33 +621,51 @@ async fn collect_gateway_journal(session: &Session, dir: &Path) -> Result<()> {
     std::fs::write(&log, contents).with_context(|| format!("write {}", log.display()))
 }
 
-/// Write the k3s diagnostics to `dir/k3s.txt` when the guest runs k3s. The
-/// script writes to a file in the guest, which is copied out even when the
-/// script ran out of time.
+/// Write the k3s diagnostics to `dir/k3s.txt` and the gateway Pods' logs to
+/// `dir/k3s-gateway.log` when the guest runs k3s. A failure to collect the
+/// gateway logs is reported, and one to collect the diagnostics returned.
 async fn collect_k3s_diagnostics(session: &Session, dir: &Path) -> Result<()> {
     let probe = session.exec(&["test", "-x", K3S_BINARY]).await?;
     if !probe.status.success() {
         return Ok(());
     }
+    let (report, gateway) = tokio::join!(
+        run_k3s_collection(session, &K3S_REPORT, dir),
+        run_k3s_collection(session, &K3S_GATEWAY_LOGS, dir),
+    );
+    if let Err(error) = gateway {
+        eprintln!("==> collecting the k3s gateway logs failed: {error:#}");
+    }
+    report
+}
+
+/// Run one collection as root on the guest and copy its output into `dir`.
+/// The output is copied out even when the script ran out of time.
+async fn run_k3s_collection(
+    session: &Session,
+    collection: &K3sCollection,
+    dir: &Path,
+) -> Result<()> {
     let guest_limit = COLLECT_K3S_GUEST_LIMIT.as_secs().to_string();
     let run = session
         .exec_timeout(
             &[
                 "sh",
                 "-c",
-                r#"timeout "$1" sudo -n bash -c "$2" >"$0" 2>&1"#,
-                COLLECT_K3S_OUTPUT,
+                r#"timeout "$1" sudo -n bash -c "$2" collect-k3s "$3" >"$0" 2>&1"#,
+                collection.guest_output,
                 &guest_limit,
                 COLLECT_K3S,
+                collection.mode,
             ],
             COLLECT_K3S_GUEST_LIMIT + COLLECT_K3S_SLACK,
         )
         .await;
     if let Err(error) = &run {
-        eprintln!("==> running the k3s diagnostics failed: {error:#}");
+        eprintln!("==> running {} failed: {error:#}", collection.label);
     }
     session
-        .copy_out(COLLECT_K3S_OUTPUT, &dir.join("k3s.txt"))
+        .copy_out(collection.guest_output, &dir.join(collection.local_name))
         .await
 }
 
@@ -525,15 +695,6 @@ mod tests {
             Status::Error("no test ran; see log".to_string())
         );
         assert!(matches!(status(1), Status::Error(_)));
-    }
-
-    #[test]
-    fn status_follows_the_program_exit_code() {
-        let status = |code| Status::of_program(ExitStatus::from_raw(code << 8), Path::new("log"));
-        assert_eq!(status(0), Status::Passed);
-        assert_eq!(status(PROGRAM_TEST_FAILED), Status::Failed);
-        // Exit 2: tests could not run.
-        assert!(matches!(status(2), Status::Error(_)));
     }
 
     #[test]

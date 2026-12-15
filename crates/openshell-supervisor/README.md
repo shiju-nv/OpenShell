@@ -79,8 +79,9 @@ is a single path component, then, under the registry lock, accepts the same
 launch fingerprint for an occupied key again, rejects a different one, and
 rejects any admission while the key is being removed. A new instance gets an
 empty private directory under the host root, and `sandbox_instance_launch`
-prepares its bindings and body there. A failed admission leaves no entry and
-no files.
+prepares its bindings and body there. A failed admission retains no entry;
+its directory is deleted on a best-effort basis, and the next admission of the
+key must delete any stale files before reusing it.
 
 Removing an instance stops its workload, shuts down only its runtime, which
 drops its runtime route, and revokes its gateway credentials; only then is its
@@ -124,6 +125,8 @@ reported only after `StartAgent` succeeds. No retention state or policy is carri
 in the shared supervisor bootstrap metadata.
 
 ## Console logging
+
+Dedicated warm supervisors log the claim wait and registration retries to stderr and optional log files before assignment. Sandbox log push and OTLP export start after the claim supplies the sandbox identity and credentials. Pre-claim diagnostics are not replayed into sandbox logs.
 
 Diagnostics and OCSF shorthand share a bounded, nonblocking stderr writer. With `ocsf_json_enabled=true`, the same writer also receives timestamped `OCSF-JSON` records. Each formatter submits a complete line in one write so concurrent producers cannot interleave records in the queue. The 1,024-line queue drops new lines when full rather than waiting for stderr.
 
@@ -191,7 +194,11 @@ control listener: it dials the gateway and receives its assignments from it.
   expired token as a reason to retry later, and the gateway ends a stream
   when the token that opened it expires, so the host reconnects with the
   renewed one. The host never acts with any other identity and has no
-  Kubernetes identity. The stream starts with a hello carrying a per-process
+  Kubernetes API access. With `--identity-token-file`, the host also sends
+  its Pod's projected `ServiceAccount` token, which the gateway verifies and
+  which ends the stream when it expires. `--node-supervisor` requires it: the
+  host serves only its node's sandboxes, as the member named after the node.
+  The stream starts with a hello carrying a per-process
   instance id and a connection epoch; the gateway supersedes an older stream
   of the same process and refuses a delayed older connection.
 - **Assignments.** The gateway owns the desired set and sends it as complete
@@ -258,15 +265,19 @@ control listener: it dials the gateway and receives its assignments from it.
   deferred, reported as starting, and retried at the heartbeat cadence. The
   host follows the gateway's heartbeat interval, offers each instance's
   runtime the recovery deadline of the latest snapshot
-  (`recovery_timeout_secs`) when it attaches, feeds the route directory to the
-  runtime router for redirects, and on SIGTERM announces that it is
+  (`recovery_timeout_secs`) when it attaches, redirects a runtime that reaches
+  it for a route it does not own to the owner the gateway names
+  (`RouteLookup`), and on SIGTERM announces that it is
   leaving, waits up to 40 seconds for the gateway to move its instances, and
   relinquishes what remains.
 
-Sandbox instances get no upstream proxy, extra CA bundle, or provider workload identity:
-the Kubernetes driver refuses the topology when an upstream proxy or provider
-SPIFFE identity is configured, so a workload never silently loses them. The
-host also initializes no OTLP trace or OCSF exporters, because one process
+Sandbox instances get no upstream proxy or extra CA bundle: the Kubernetes driver
+refuses the topology when an upstream proxy is configured, so a workload never
+silently loses it. The process's own SPIFFE identity never stands in for a
+sandbox. Shared sandbox instances obtain final provider access tokens through the gateway's
+`GetSandboxProviderAccessToken` RPC. They hold no SPIRE socket, SVID, or
+intermediate token. The gateway owns identity authorization, acquisition,
+exchange, and caching. The host also initializes no OTLP trace or OCSF exporters, because one process
 cannot export each instance's records with that instance's collector headers and
 identity. Its console logs and each instance's gateway log push remain, and the
 Kubernetes driver warns at startup when the gateway configures supervisor
@@ -282,26 +293,43 @@ policy state, limits, and OCSF context. Stopping an instance unregisters only it
 routes and closes its streams; it does not stop another instance's ingress.
 
 Gateway configuration snapshots carry the declared-service allowlist. Successful
-poll and push application installs that allowlist; rejected configuration
-suspends it. Polling renews a 30-second freshness lease. In push mode, an accepted
-live supervisor session renews already installed, unexpired routes even when no
-configuration changes. Rejection or a lease lapse cannot revive an old stream.
-With the listener enabled, both polling and push maintenance cap their sleep at
-five seconds, even if the configured polling interval is longer. Failed polls
-do not renew routes. Ending the configuration loop suspends routes.
+poll and push application installs it; rejected configuration suspends it. Routes
+remain installed while the sandbox attachment is owned, including during gateway
+or configuration-channel outages. Polling keeps its configured interval. A route
+edit, explicit stop/detach or ownership fence revokes affected streams; reconnect
+alone does not. A missed control-plane revocation takes effect when the supervisor
+receives the current configuration again.
+Initial gateway connection failures retry with backoff capped at four seconds,
+retaining the configuration-update receiver while the gateway recovers. Each
+connection attempt is bounded to ten seconds; terminal gRPC errors are returned.
+
+Rejected route installations emit an OCSF configuration-change failure with
+the reason, configuration revision, and sandbox/workspace identity when available.
+Identical rejections are logged once per configuration instance/revision and
+reason until installation succeeds. Normal shutdown does not emit a rejection.
 
 `OPENSHELL_APP_LISTENER_ENABLED=true` explicitly enables the process listener.
-`OPENSHELL_APP_LISTEN_ADDRESS`, `OPENSHELL_APP_SERVICE_DOMAIN`,
-`OPENSHELL_APP_TLS_CERT`, and `OPENSHELL_APP_TLS_KEY` are then required. Hosted
+`OPENSHELL_APP_LISTEN_ADDRESS`, `OPENSHELL_APP_BASE_URL`,
+`OPENSHELL_APP_TLS_CERT`, and `OPENSHELL_APP_TLS_KEY` are then required. The domain
+is derived from the HTTPS base URL; its public port does not change the listen
+address. Hosted
 instances receive the process router explicitly and never read another
 instance's configuration from process environment. TLS configuration uses
 `openshell-crypto`; certificates are read at process startup. Restart the
 supervisor to reload application certificates.
 
+`OPENSHELL_APP_MAX_CONNECTIONS` bounds accepted connections for the process
+listener (default 1024). `OPENSHELL_APP_MAX_CONNECTIONS_PER_SANDBOX` bounds each
+sandbox's connections and backend relays (default 64). Both must be positive,
+and the per-sandbox limit cannot exceed the process limit. The gateway's
+`supervisor.app_listener` configuration and Kubernetes Helm templates propagate
+these budgets; increase supervisor resources before raising them.
+
 This path uses application or trusted-edge authentication independently from
 gateway authentication. It validates Host against SNI, preserves public
 Host/Origin and application cookies, strips gateway/edge identity material, and
-retains service-specific bearer passthrough. Hop-by-hop headers are removed from
+retains service-specific bearer passthrough. Reserved gateway authentication cookies
+are removed from both requests and responses. Hop-by-hop headers are removed from
 requests and responses, preserving successful WebSocket upgrades. An application
 closing its upstream HTTP connection does not close the client connection.
 It has no discovery API or public
@@ -312,23 +340,22 @@ are not migrated. Runtime ownership fencing must reject stale connectors.
 
 ### Installed-route evidence
 
-An enabled listener offers an installation view to the existing authenticated
-sandbox supervisor session. The gateway issues a single-use lease challenge
-every five seconds. The instance reports the complete installed allowlist only
-when its remaining serving freshness covers the challenge's fifteen-second
-lease. Expiry starts at gateway challenge issuance, so transport delay cannot
-extend publication past confirmed listener freshness. Empty reports withdraw
-installation evidence; suspended, expired, stopped, or not-yet-serving instances
-cannot report live routes.
+An enabled listener exposes its current installed allowlist and change
+notifications to the authenticated sandbox session. The session reports on changes
+and reconnects, and retries until the gateway acknowledges acceptance. Suspended,
+stopped or not-yet-serving instances report no active routes. An acknowledgement
+has no serving-expiry deadline; quiet sessions do not generate route renewals.
 
 Reports contain declaration identities/revisions and configuration identity,
-not backend addresses. The gateway obtains endpoints from the compute driver
-and validates runtime identity, declarations, and session ownership before
-persisting ephemeral records. Shared Kubernetes pools resolve the acknowledged
-owner's Pod IP and app port. Durable pool ownership, credential epoch, membership,
-and acknowledged reports fence installation acceptance and discovery. Shared
-listeners additionally require a gateway-issued serving lease, capped at fifteen
-seconds from issuance, independently of configuration freshness. Expiry closes
-streams; later renewal cannot revive them. Takeover preserves the workload and
-public hostname while replacing the app endpoint. Clients reconnect after an
-interruption; sockets are not migrated.
+not backend addresses. The gateway resolves trusted endpoints through the compute
+driver and checks attachment authority before storing a snapshot. Shared pools
+publish the acknowledged owner's Pod IP and app port. Ownership epochs fence a
+superseded attachment at the Sandbox Protocol boundary: confirming a takeover
+closes the previous owner's connections. Takeover preserves the workload and
+public hostname while replacing the endpoint; sockets are not migrated.
+
+The gateway supplies a canonical `application_hostname` with each installed
+service route. The listener dispatches exact hashed or readable SNI names to
+the correct sandbox instance, validates HTTP Host against SNI, and fences old
+streams when a hostname changes. Readable aliases remain accepted during
+migration; an older gateway omitting the field retains readable routing.

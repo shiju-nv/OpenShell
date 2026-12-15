@@ -1,0 +1,32 @@
+# SPDX-License-Identifier: Apache-2.0
+
+# A k3s installer fixture: an image pull Secret sandboxes may attach, for a
+# gateway configured with `image_pull_secrets: [e2e-regcred]`. The registry is
+# never contacted; tests check where the driver copies the Secret.
+---
+- name: Stage an image pull Secret for sandboxes
+  hosts: all
+  become: true
+  gather_facts: false
+  tasks:
+    - name: Wait for SSH
+      ansible.builtin.wait_for_connection:
+
+    - name: Create the OpenShell namespace
+      ansible.builtin.include_tasks: k3s-namespace.yaml
+      vars:
+        k3s_namespace: openshell
+
+    - name: Apply the image pull Secret
+      ansible.builtin.command:
+        argv: [/usr/local/bin/k3s, kubectl, --namespace, openshell, apply, --filename, "-"]
+        stdin: |
+          apiVersion: v1
+          kind: Secret
+          metadata:
+            name: e2e-regcred
+            labels:
+              openshell.ai/sandbox-attachable: "true"
+          type: kubernetes.io/dockerconfigjson
+          stringData:
+            .dockerconfigjson: '{"auths":{"registry.example.test":{"username":"e2e-user","password":"e2e-password","auth":"ZTJlLXVzZXI6ZTJlLXBhc3N3b3Jk"}}}'

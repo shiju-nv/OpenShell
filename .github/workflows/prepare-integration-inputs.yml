@@ -16,21 +16,16 @@ on:
         required: false
         type: string
         default: ""
-      deb-artifact-name:
-        description: Debian package artifact to include in the tmachine inputs
-        required: false
-        type: string
-        default: ""
-      rpm-artifact-name:
-        description: RPM package artifact to include in the tmachine inputs
-        required: false
-        type: string
-        default: ""
       test-inputs-artifact-name:
         description: Prebuilt test archives, test workload images, and Helm chart; built here when empty
         required: false
         type: string
         default: ""
+      kubernetes-driver:
+        description: Include the standalone Kubernetes compute driver (the openshell-driver-kubernetes artifact) for the installers that run it as an external driver
+        required: false
+        type: boolean
+        default: false
     outputs:
       source_sha:
         description: Source revision of the candidate artifacts
@@ -89,55 +84,19 @@ jobs:
           github-token: ${{ github.token }}
           run-id: ${{ inputs['artifact-run-id'] || github.run_id }}
 
-      - name: Download Debian package artifact
-        if: inputs['deb-artifact-name'] != ''
+      - name: Download Kubernetes driver artifact
+        if: inputs['kubernetes-driver']
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
-          name: ${{ inputs['deb-artifact-name'] }}
-          path: artifacts/packages/download
+          name: openshell-driver-kubernetes-x86_64-unknown-linux-gnu
+          path: artifacts/binaries/x86_64-unknown-linux-gnu
           github-token: ${{ github.token }}
           run-id: ${{ inputs['artifact-run-id'] || github.run_id }}
 
-      - name: Stage Debian package input
-        if: inputs['deb-artifact-name'] != ''
-        run: |
-          set -euo pipefail
-          mv artifacts/packages/download/*.deb artifacts/packages/openshell.deb
-          rmdir artifacts/packages/download
-
-      - name: Download RPM package artifact
-        if: inputs['rpm-artifact-name'] != ''
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+      - uses: ./.github/actions/load-e2e-images
         with:
-          name: ${{ inputs['rpm-artifact-name'] }}
-          path: artifacts/packages/rpm/download
-          github-token: ${{ github.token }}
-          run-id: ${{ inputs['artifact-run-id'] || github.run_id }}
-
-      - name: Stage RPM package inputs
-        if: inputs['rpm-artifact-name'] != ''
-        run: |
-          set -euo pipefail
-          shopt -s nullglob
-          download_dir=artifacts/packages/rpm/download
-          cli_rpms=("$download_dir"/openshell-[0-9]*.rpm)
-          gateway_rpms=("$download_dir"/openshell-gateway-[0-9]*.rpm)
-          if [[ ${#cli_rpms[@]} -ne 1 || ${#gateway_rpms[@]} -ne 1 ]]; then
-            echo "candidate artifact must contain exactly one CLI and one gateway RPM" >&2
-            exit 1
-          fi
-          cli_identity=${cli_rpms[0]%.rpm}
-          gateway_identity=${gateway_rpms[0]%.rpm}
-          if [[ ${cli_identity##*.} != "${gateway_identity##*.}" ]]; then
-            echo "candidate CLI and gateway RPM architectures must match" >&2
-            exit 1
-          fi
-          mv "${cli_rpms[0]}" artifacts/packages/rpm/openshell.rpm
-          mv "${gateway_rpms[0]}" artifacts/packages/rpm/openshell-gateway.rpm
-          rm -rf "$download_dir"
-
-      - name: Log in to GHCR
-        run: echo "${{ github.token }}" | docker login ghcr.io -u "${GITHUB_ACTOR}" --password-stdin
+          platform-arch: amd64
+          run-id: ${{ inputs['artifact-run-id'] }}
 
       - name: Export OpenShell images
         env:
@@ -145,16 +104,13 @@ jobs:
         run: |
           mkdir -p artifacts/images
 
-          docker pull "ghcr.io/nvidia/openshell/gateway:${IMAGE_TAG}"
-          docker tag "ghcr.io/nvidia/openshell/gateway:${IMAGE_TAG}" openshell/gateway:tmachine
+          docker tag "ghcr.io/ai-openshell/openshell/gateway:${IMAGE_TAG}" openshell/gateway:tmachine
           docker save --output artifacts/images/openshell-gateway-tmachine.tar openshell/gateway:tmachine
 
-          docker pull "ghcr.io/nvidia/openshell/sandbox:${IMAGE_TAG}"
-          docker tag "ghcr.io/nvidia/openshell/sandbox:${IMAGE_TAG}" openshell/sandbox:tmachine
+          docker tag "ghcr.io/ai-openshell/openshell/sandbox:${IMAGE_TAG}" openshell/sandbox:tmachine
           docker save --output artifacts/images/openshell-sandbox-tmachine.tar openshell/sandbox:tmachine
 
-          docker pull "ghcr.io/nvidia/openshell/supervisor:${IMAGE_TAG}"
-          docker tag "ghcr.io/nvidia/openshell/supervisor:${IMAGE_TAG}" openshell/supervisor:tmachine
+          docker tag "ghcr.io/ai-openshell/openshell/supervisor:${IMAGE_TAG}" openshell/supervisor:tmachine
           docker save --output artifacts/images/openshell-supervisor-tmachine.tar openshell/supervisor:tmachine
 
       - name: Download test inputs
