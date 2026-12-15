@@ -1306,6 +1306,8 @@ fn network_endpoint_from_json(
 
     Ok(NetworkEndpoint {
         token_grant_owner: String::new(),
+        forward_request_id: false,
+        forward_trace_context: false,
         host: endpoint.host,
         port,
         protocol: endpoint.protocol,

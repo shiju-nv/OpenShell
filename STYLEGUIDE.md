@@ -2,10 +2,16 @@
 
 ## License Headers
 
-All source files must include SPDX copyright headers.
+All source files must include an SPDX license identifier:
+
+```text
+# SPDX-License-Identifier: Apache-2.0
+```
+
+Do not add an `SPDX-FileCopyrightText` line to new files, and do not remove one from an existing file.
 
 ```bash
-# Add/update headers
+# Add missing headers
 mise run license:update
 
 # Check headers

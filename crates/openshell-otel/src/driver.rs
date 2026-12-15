@@ -4,15 +4,13 @@
 //! Shared compute-driver tracing setup and in-process RPC instrumentation.
 
 use std::future::Future;
-use std::pin::Pin;
+use std::sync::{Arc, Mutex, OnceLock};
 
-use futures::Stream;
-use tracing::Instrument as _;
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::prelude::*;
 use tracing_subscriber::registry::LookupSpan;
 
-use crate::{OtlpExportConfig, SdkTracerProvider, ServiceName, SetupError};
+use crate::{BoxGrpcStream, OtlpExportConfig, SdkTracerProvider, ServiceName, SetupError};
 
 /// Target used by every in-process compute-driver RPC boundary.
 pub const IN_PROCESS_COMPUTE_DRIVER_TARGET: &str = "openshell_otel::in_process_compute_driver";
@@ -154,9 +152,7 @@ impl InProcessRpcTracer {
         let Some(span) = self.span(rpc) else {
             return future.await;
         };
-        let result = future.instrument(span.clone()).await;
-        record_result(&span, &result);
-        result
+        crate::grpc::trace_rpc(span, future).await
     }
 
     pub async fn trace_stream<T>(
@@ -170,25 +166,8 @@ impl InProcessRpcTracer {
         let Some(span) = self.span(rpc) else {
             return future.await;
         };
-        match future.instrument(span.clone()).await {
-            Ok(stream) => Ok(Box::pin(crate::TracedGrpcStream::new(stream, span))),
-            Err(status) => {
-                crate::record_grpc_status(&span, status.code());
-                Err(status)
-            }
-        }
+        crate::grpc::trace_rpc_stream(span, future).await
     }
-}
-
-pub type BoxGrpcStream<T> = Pin<Box<dyn Stream<Item = Result<T, tonic::Status>> + Send + 'static>>;
-
-fn record_result<T>(span: &tracing::Span, result: &Result<T, tonic::Status>) {
-    crate::record_grpc_status(
-        span,
-        result
-            .as_ref()
-            .map_or_else(tonic::Status::code, |_| tonic::Code::Ok),
-    );
 }
 
 /// Owns and shuts down a standalone compute driver's tracer provider.
@@ -205,6 +184,8 @@ pub struct DriverTracingConfig<'a> {
     pub ca_file: Option<&'a std::path::Path>,
     pub cert_file: Option<&'a std::path::Path>,
     pub key_file: Option<&'a std::path::Path>,
+    /// How often the PEM files are read again, if ever.
+    pub tls_reload_interval: Option<std::time::Duration>,
     pub gateway_name: Option<&'a str>,
     pub service_version: &'static str,
     pub log_level: &'a str,
@@ -224,14 +205,35 @@ impl Drop for DriverTracingHandle {
 }
 
 impl DriverTracingConfig<'_> {
-    /// The collector transport, with headers from the environment only.
-    pub fn transport(&self) -> Result<crate::CollectorTransport, crate::TlsFileError> {
+    /// The collector transport, with headers from the environment only. Its
+    /// TLS files are read again every `tls_reload_interval` from now on.
+    pub fn transport(&self) -> Result<crate::CollectorTransport, SetupError> {
         Ok(crate::CollectorTransport {
             protocol: self.protocol,
             headers: http::HeaderMap::new(),
-            tls: crate::OtlpTls::from_files(self.ca_file, self.cert_file, self.key_file)?,
+            tls: reloading_tls(
+                [self.ca_file, self.cert_file, self.key_file],
+                self.tls_reload_interval,
+            )?,
         })
     }
+}
+
+/// TLS settings read from `files`, the CA, certificate, and key, and read
+/// again every `interval`.
+fn reloading_tls(
+    [ca_file, cert_file, key_file]: [Option<&std::path::Path>; 3],
+    interval: Option<std::time::Duration>,
+) -> Result<crate::ReloadableTls, SetupError> {
+    let tls = crate::ReloadableTls::from_files(crate::TlsFiles {
+        ca_file: ca_file.map(std::path::Path::to_path_buf),
+        cert_file: cert_file.map(std::path::Path::to_path_buf),
+        key_file: key_file.map(std::path::Path::to_path_buf),
+    })?;
+    if let Some(interval) = interval {
+        tls.reload_every(interval, report_tls_reload)?;
+    }
+    Ok(tls)
 }
 
 /// Install standalone compute-driver logging and OTLP tracing.
@@ -248,7 +250,7 @@ pub fn install_driver_tracing(
             config.gateway_name,
             Some(descriptor.compute_driver()),
         ),
-        Err(error) => (None, config.endpoint.map(|_| error.into())),
+        Err(error) => (None, config.endpoint.map(|_| error)),
     };
     tracing_subscriber::registry()
         .with(
@@ -267,9 +269,299 @@ pub fn install_driver_tracing(
     DriverTracingHandle { provider }
 }
 
+type ExportLayer = tracing_opentelemetry::OpenTelemetryLayer<
+    tracing_subscriber::Registry,
+    opentelemetry_sdk::trace::Tracer,
+>;
+
+/// Collector settings supplied after a launched driver is already logging.
+#[derive(Debug, Clone, Copy)]
+pub struct DeferredExportConfig<'a> {
+    pub endpoint: &'a str,
+    pub protocol: crate::Protocol,
+    /// PEM files for an `https://` collector; see [`crate::OtlpTls::from_files`].
+    pub ca_file: Option<&'a std::path::Path>,
+    pub cert_file: Option<&'a std::path::Path>,
+    pub key_file: Option<&'a std::path::Path>,
+    /// How often the PEM files are read again, if ever.
+    pub tls_reload_interval: Option<std::time::Duration>,
+    pub gateway_name: Option<&'a str>,
+    pub service_version: &'static str,
+    /// Collector request headers in `OTEL_EXPORTER_OTLP_HEADERS` format.
+    pub headers: &'a str,
+}
+
+impl DeferredExportConfig<'_> {
+    /// The collector transport. Its TLS files are read again every
+    /// `tls_reload_interval` from now on.
+    pub fn transport(&self) -> Result<crate::CollectorTransport, SetupError> {
+        Ok(crate::CollectorTransport {
+            protocol: self.protocol,
+            headers: crate::parse_otlp_headers(self.headers),
+            tls: reloading_tls(
+                [self.ca_file, self.cert_file, self.key_file],
+                self.tls_reload_interval,
+            )?,
+        })
+    }
+}
+
+fn report_tls_reload(reload: crate::TlsReload) {
+    match reload {
+        crate::TlsReload::Applied => tracing::info!("OTLP collector TLS files reloaded"),
+        crate::TlsReload::Failed(error) => tracing::warn!(
+            %error,
+            "OTLP collector TLS files could not be reloaded; keeping the last valid settings"
+        ),
+        crate::TlsReload::Recovered => {
+            tracing::info!("OTLP collector TLS files can be reloaded again");
+        }
+    }
+}
+
+/// A tracing layer whose OpenTelemetry export is installed once, later.
+///
+/// Unlike `reload::Layer`, it forwards `downcast_raw` to the installed layer.
+/// `OpenTelemetrySpanExt::set_parent` finds the OpenTelemetry layer through
+/// that downcast, so a reloadable slot would silently drop the gateway's
+/// parent trace context.
+struct DeferredLayer {
+    slot: Arc<OnceLock<ExportLayer>>,
+}
+
+impl tracing_subscriber::Layer<tracing_subscriber::Registry> for DeferredLayer {
+    fn on_new_span(
+        &self,
+        attrs: &tracing::span::Attributes<'_>,
+        id: &tracing::span::Id,
+        ctx: tracing_subscriber::layer::Context<'_, tracing_subscriber::Registry>,
+    ) {
+        if let Some(layer) = self.slot.get() {
+            layer.on_new_span(attrs, id, ctx);
+        }
+    }
+
+    fn on_record(
+        &self,
+        id: &tracing::span::Id,
+        values: &tracing::span::Record<'_>,
+        ctx: tracing_subscriber::layer::Context<'_, tracing_subscriber::Registry>,
+    ) {
+        if let Some(layer) = self.slot.get() {
+            layer.on_record(id, values, ctx);
+        }
+    }
+
+    fn on_follows_from(
+        &self,
+        id: &tracing::span::Id,
+        follows: &tracing::span::Id,
+        ctx: tracing_subscriber::layer::Context<'_, tracing_subscriber::Registry>,
+    ) {
+        if let Some(layer) = self.slot.get() {
+            layer.on_follows_from(id, follows, ctx);
+        }
+    }
+
+    fn on_event(
+        &self,
+        event: &tracing::Event<'_>,
+        ctx: tracing_subscriber::layer::Context<'_, tracing_subscriber::Registry>,
+    ) {
+        if let Some(layer) = self.slot.get() {
+            layer.on_event(event, ctx);
+        }
+    }
+
+    fn on_enter(
+        &self,
+        id: &tracing::span::Id,
+        ctx: tracing_subscriber::layer::Context<'_, tracing_subscriber::Registry>,
+    ) {
+        if let Some(layer) = self.slot.get() {
+            layer.on_enter(id, ctx);
+        }
+    }
+
+    fn on_exit(
+        &self,
+        id: &tracing::span::Id,
+        ctx: tracing_subscriber::layer::Context<'_, tracing_subscriber::Registry>,
+    ) {
+        if let Some(layer) = self.slot.get() {
+            layer.on_exit(id, ctx);
+        }
+    }
+
+    fn on_close(
+        &self,
+        id: tracing::span::Id,
+        ctx: tracing_subscriber::layer::Context<'_, tracing_subscriber::Registry>,
+    ) {
+        if let Some(layer) = self.slot.get() {
+            layer.on_close(id, ctx);
+        }
+    }
+
+    // `downcast_raw` is an unsafe trait method; this implementation only
+    // returns pointers the installed layer itself returns, or to `self`.
+    #[allow(unsafe_code)]
+    unsafe fn downcast_raw(&self, id: std::any::TypeId) -> Option<*const ()> {
+        if id == std::any::TypeId::of::<Self>() {
+            return Some(std::ptr::from_ref(self).cast());
+        }
+        // SAFETY: the slot is set at most once, and the layer stays at the
+        // same address in the `Arc` for as long as this layer exists.
+        self.slot
+            .get()
+            .and_then(|layer| unsafe { layer.downcast_raw(id) })
+    }
+}
+
+/// Handle to a launched driver's tracing, whose OTLP export starts later.
+///
+/// Cloning shares the same exporter slot. The provider shuts down when the
+/// last clone drops.
+#[derive(Clone)]
+pub struct DeferredDriverTracing {
+    inner: Arc<DeferredInner>,
+}
+
+struct DeferredInner {
+    descriptor: ComputeDriverTracing,
+    slot: Arc<OnceLock<ExportLayer>>,
+    provider: Mutex<Option<SdkTracerProvider>>,
+}
+
+impl Drop for DeferredInner {
+    fn drop(&mut self) {
+        let provider = self
+            .provider
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(provider) = provider
+            && let Err(error) = provider.shutdown()
+        {
+            tracing::warn!(%error, "OTLP tracer provider shutdown failed");
+        }
+    }
+}
+
+impl DeferredDriverTracing {
+    /// Start exporting spans created from now on. Spans created earlier are
+    /// not exported. Later calls are no-ops that return `Ok`, so a retried
+    /// configuration never installs a second exporter.
+    pub fn enable_export(&self, config: DeferredExportConfig<'_>) -> Result<(), SetupError> {
+        use opentelemetry::trace::TracerProvider as _;
+
+        let mut provider_slot = self
+            .inner
+            .provider
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if provider_slot.is_some() {
+            return Ok(());
+        }
+        let transport = config.transport()?;
+        let descriptor = self.inner.descriptor;
+        let (provider, error) = descriptor.provider_for(
+            Some(config.endpoint),
+            &transport,
+            config.service_version,
+            config.gateway_name,
+            Some(descriptor.compute_driver()),
+        );
+        if let Some(error) = error {
+            return Err(error);
+        }
+        let Some(provider) = provider else {
+            return Ok(());
+        };
+        let layer =
+            tracing_opentelemetry::layer().with_tracer(provider.tracer(descriptor.service_name()));
+        if self.inner.slot.set(layer).is_err() {
+            let _ = provider.shutdown();
+            return Ok(());
+        }
+        tracing::info!(endpoint = config.endpoint, "OTLP exporting enabled");
+        *provider_slot = Some(provider);
+        Ok(())
+    }
+}
+
+/// Install logging for a launched driver with an empty OTLP slot to fill
+/// later with [`DeferredDriverTracing::enable_export`].
+///
+/// Logs go to stderr: a launched driver's stdout carries its start-up result.
+#[must_use]
+pub fn install_deferred_driver_tracing(
+    descriptor: ComputeDriverTracing,
+    log_level: &str,
+    ansi: bool,
+) -> DeferredDriverTracing {
+    let slot = Arc::new(OnceLock::new());
+    // The span filter stays on the deferred layer's wrapper, so it is
+    // registered before the OpenTelemetry layer exists.
+    tracing_subscriber::registry()
+        .with(
+            DeferredLayer {
+                slot: Arc::clone(&slot),
+            }
+            .with_filter(tracing_subscriber::filter::filter_fn(|metadata| {
+                metadata.is_span() && !metadata.target().starts_with("opentelemetry")
+            })),
+        )
+        .with(EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(log_level)))
+        .with(
+            tracing_subscriber::fmt::layer()
+                .with_ansi(ansi)
+                .with_writer(std::io::stderr),
+        )
+        .init();
+    DeferredDriverTracing {
+        inner: Arc::new(DeferredInner {
+            descriptor,
+            slot,
+            provider: Mutex::new(None),
+        }),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn a_deferred_export_reads_its_tls_files_again_every_interval() {
+        let (old, new) = (
+            openshell_otel_test_support::TestPki::generate(),
+            openshell_otel_test_support::TestPki::generate(),
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let ca = dir.path().join("ca.pem");
+        std::fs::write(&ca, &old.ca_pem).unwrap();
+        let interval = std::time::Duration::from_mins(1);
+        let transport = DeferredExportConfig {
+            endpoint: "https://traces:4317",
+            protocol: crate::Protocol::Grpc,
+            ca_file: Some(&ca),
+            cert_file: None,
+            key_file: None,
+            tls_reload_interval: Some(interval),
+            gateway_name: None,
+            service_version: "1.0",
+            headers: "",
+        }
+        .transport()
+        .unwrap();
+
+        std::fs::write(&ca, &new.ca_pem).unwrap();
+        tokio::time::sleep(interval + interval / 2).await;
+        assert!(
+            transport.tls.current().ca_pem() == Some(new.ca_pem.as_bytes()),
+            "the CA file was not read again"
+        );
+    }
 
     #[test]
     fn tracing_macro_derives_identity_from_the_calling_crate() {
@@ -295,7 +587,7 @@ mod tests {
                     &crate::CollectorTransport {
                         protocol: crate::Protocol::HttpProtobuf,
                         headers: crate::parse_otlp_headers("authorization=driver"),
-                        tls: crate::OtlpTls::default(),
+                        tls: crate::ReloadableTls::default(),
                     },
                     "1.2.3",
                     Some("test-gateway"),
@@ -326,6 +618,7 @@ mod tests {
             ca_file,
             cert_file: None,
             key_file,
+            tls_reload_interval: None,
             gateway_name: None,
             service_version: "1.2.3",
             log_level: "info",
@@ -333,11 +626,47 @@ mod tests {
         };
 
         let transport = config(Some(&ca), None).transport().unwrap();
-        assert_eq!(transport.tls.ca_pem(), Some(pki.ca_pem.as_bytes()));
+        assert_eq!(
+            transport.tls.current().ca_pem(),
+            Some(pki.ca_pem.as_bytes())
+        );
         assert!(matches!(
             config(None, Some(&ca)).transport(),
-            Err(crate::TlsFileError::KeyWithoutCert)
+            Err(SetupError::TlsFiles(crate::TlsFileError::KeyWithoutCert))
         ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_standalone_driver_reads_its_tls_files_again_every_interval() {
+        let (old, new) = (
+            openshell_otel_test_support::TestPki::generate(),
+            openshell_otel_test_support::TestPki::generate(),
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let ca = dir.path().join("ca.pem");
+        std::fs::write(&ca, &old.ca_pem).unwrap();
+        let interval = std::time::Duration::from_mins(1);
+        let transport = DriverTracingConfig {
+            endpoint: Some("https://collector:4317"),
+            protocol: crate::Protocol::Grpc,
+            ca_file: Some(&ca),
+            cert_file: None,
+            key_file: None,
+            tls_reload_interval: Some(interval),
+            gateway_name: None,
+            service_version: "1.2.3",
+            log_level: "info",
+            ansi: false,
+        }
+        .transport()
+        .unwrap();
+
+        std::fs::write(&ca, &new.ca_pem).unwrap();
+        tokio::time::sleep(interval + interval / 2).await;
+        assert!(
+            transport.tls.current().ca_pem() == Some(new.ca_pem.as_bytes()),
+            "the CA file was not read again"
+        );
     }
 
     #[tokio::test]

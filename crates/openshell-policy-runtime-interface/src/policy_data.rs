@@ -172,6 +172,12 @@ pub fn endpoint_policy_value(
     if e.websocket_credential_rewrite {
         ep["websocket_credential_rewrite"] = true.into();
     }
+    if e.forward_request_id {
+        ep["forward_request_id"] = true.into();
+    }
+    if e.forward_trace_context {
+        ep["forward_trace_context"] = true.into();
+    }
     if e.request_body_credential_rewrite {
         ep["request_body_credential_rewrite"] = true.into();
     }

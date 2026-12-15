@@ -127,20 +127,3 @@ jobs:
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
     steps: *build_steps
-
-  vm-init:
-    name: openshell-vm-init (${{ matrix.triple }})
-    env:
-      PACKAGE: openshell-driver-vm
-      BINARY: openshell-vm-init
-      EXTRA_CARGO_FLAGS: --no-default-features
-    strategy:
-      matrix:
-        include:
-          - triple: x86_64-unknown-linux-musl
-            runner: ubuntu-24.04
-          - triple: aarch64-unknown-linux-musl
-            runner: ubuntu-24.04-arm
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 60
-    steps: *build_steps

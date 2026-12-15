@@ -132,7 +132,7 @@ pkiInitJob:
 
 The default Kubernetes driver puts all workspaces in one sandbox namespace. To
 have the gateway create a namespace for each workspace, follow
-[Workspace on Kubernetes](/kubernetes/workspaces).
+[Workspaces on Kubernetes](/kubernetes/workspaces).
 
 ### Split gateway and workspace releases
 
@@ -246,7 +246,7 @@ openshell status
 
 ## Upgrade OpenShell
 
-To upgrade, rerun `helm upgrade --install` with the new `--version` and the values you installed with. Running sandboxes keep their supervisor and sandbox runtime images until they stop. When a stopped sandbox starts, it takes both images from the upgraded gateway and keeps its workload image and workspace.
+To upgrade, rerun `helm upgrade --install` with the new `--version` and the values you installed with. Running sandboxes keep their supervisor and sandbox runtime images until they stop. When a stopped sandbox starts, it takes both images from the upgraded gateway and keeps its workload image and workspace PVC.
 
 If you override images, set `supervisor.image` and `sandboxRuntime.image` to the same release, or set only `global.image.tag`. An incompatible pair fails when a sandbox starts, and the supervisor log shows the cause while the start is in progress:
 
@@ -560,6 +560,12 @@ carrying the same rules as the chart's `openshell-sandbox` Role.
 ## Pod Security
 
 The gateway workload and the PKI bootstrap hooks satisfy the [Restricted Pod Security Standard](https://kubernetes.io/docs/concepts/security/pod-security-standards/), so the release installs into a namespace labeled `pod-security.kubernetes.io/enforce=restricted`.
+
+The gateway container uses a read-only root filesystem by default. The chart
+provides writable volumes for `/tmp`, gateway state, and the StatefulSet's database.
+For custom file output paths, add writable mounts with `server.extraVolumes` and
+`server.extraVolumeMounts`. An extra mount at `/tmp` replaces the chart's temporary
+volume. Set `securityContext.readOnlyRootFilesystem=false` to opt out.
 
 ## Probes
 

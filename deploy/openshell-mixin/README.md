@@ -6,7 +6,7 @@ Reusable Grafana dashboards for OpenShell, packaged as a [monitoring mixin](http
 
 | Dashboard | Datasources | Purpose |
 | --- | --- | --- |
-| OpenShell operational health | Prometheus; optional Tempo | Gateway readiness, RPC/HTTP traffic and latency, supervisor sessions, routing, relay pressure, and mutation locks |
+| OpenShell operational health | Prometheus and optional Tempo | Gateway readiness, traffic, routing, relay pressure, and mutation locks. Supervisor service inventory, changes, and discovery reports. |
 | OpenShell operational logs | Loki | Gateway, supervisor, and workload diagnostics |
 | OpenShell OCSF logs | Loki | Structured security and audit events from gateways and supervisors |
 
@@ -22,7 +22,7 @@ mise run monitoring:generate
 
 The tasks declare Go **1.26.7**, Go Jsonnet and jsonnetfmt **v0.22.0**, plus jsonnet-bundler **v0.6.0**, as task-specific tools. Mise installs them when needed. Generation and tests first run `jb install` using the committed dependency lockfile. Grafonnet is pinned to revision `8de2f3c83a38f68085c239df979f57d8dfdb7588` (the `grafonnet-latest` entry point at that revision uses the Grafana 13.0.0 API).
 
-Import the JSON files from `deploy/openshell-mixin/build/dashboards/` through Grafana's dashboard import screen, or use your existing Grafana file provisioning, API, or Kubernetes sidecar workflow. Select the appropriate metrics, logs, and optional traces datasource in each dashboard, then choose the cluster and gateway instance.
+Import the JSON files from `deploy/openshell-mixin/build/dashboards/` through Grafana's dashboard import screen, or use your existing Grafana file provisioning, API, or Kubernetes sidecar workflow. Select the appropriate metrics, logs, and optional traces datasource in each dashboard, then choose the cluster and the gateway or supervisor targets.
 
 Files under `dashboards/` construct dashboards with Grafonnet in `.libsonnet` modules. Import the rendered JSON from `build/dashboards/`. Queries are built directly from configuration; there is no token substitution.
 
@@ -39,6 +39,7 @@ MIXIN=examples/custom.jsonnet OUT=build/custom mise run monitoring:generate
 `MIXIN` and `OUT` are relative to `deploy/openshell-mixin`; `OUT` also accepts an absolute path.
 
 - `metricsMatchers` is a nonempty array of `{ name, operator, value }` objects. Supported operators are `=`, `!=`, `=~`, and `!~`. Names and operators are checked during rendering; string values are quoted and escaped. For example, `{ name: 'job', operator: '=~', value: 'gateway|openshell-gateway' }` selects either scrape job. Regex values must use valid Prometheus RE2 syntax.
+- `supervisorMetricsMatchers` uses the same matcher format and selects the supervisor metrics job independently.
 - Metric and log label settings let you match your collection pipeline. Invalid label and TraceQL attribute identifiers fail during rendering.
 - Regex values are escaped before insertion into queries. Datasource regexes match Grafana datasource names, not UIDs.
 - Set `tracesEnabled: false` when Tempo is unavailable. This removes the trace panel and its datasource variable.
@@ -78,7 +79,8 @@ MIXIN=examples/composed.jsonnet OUT=build/composed mise run monitoring:generate
 
 | Signal | Required collection contract |
 | --- | --- |
-| Metrics | OpenShell gateway metrics, with default scrape job `openshell-gateway` and `cluster` / `instance` labels. Cluster discovery uses `openshell_server_readiness_database_healthy`. See the [gateway metrics reference](../../docs/observability/gateway-metrics.mdx) for emitted families. |
+| Gateway metrics | Default job `openshell-gateway` with `cluster` and `instance` labels. Cluster discovery uses `openshell_server_readiness_database_healthy`. [Gateway metrics reference](../../docs/observability/gateway-metrics.mdx) |
+| Shared supervisor metrics | Default job `openshell-supervisor` with matching `cluster` values and a distinct `instance` for each shared supervisor process. The Supervisor target selector uses the registered-service gauge. [Supervisor metrics reference](../../docs/observability/supervisor-metrics.mdx) |
 | Logs | Loki labels `k8s_cluster_name`, `k8s_namespace_name`, and `service_name`. Preserve `k8s_pod_name`, `log_iostream`, and `log_kind` as queryable metadata. Operational service names are `openshell-gateway`, `supervisor`, and `agent`. |
 | OCSF | Preserve the event JSON body and supply `log_kind="ocsf"`, `sandbox_name`, `sandbox_id`, `ocsf_class_uid`, and `ocsf_severity_id` as queryable metadata when available. Collect events from both the gateway and supervisors. |
 | Traces | Tempo spans with `resource.service.name="openshell-gateway"` and `resource.k8s.cluster.name`. Cluster values must match the metric cluster labels. Service and cluster attribute settings can be overridden. |
@@ -100,7 +102,7 @@ Branch Checks runs `mise run monitoring:check` when files in `deploy/openshell-m
 Users validate queries and visual behavior against their own collection pipeline and Grafana version:
 
 1. Confirm cluster and instance selectors populate from the intended deployment.
-2. Generate representative gateway and sandbox activity, then check readiness, request rates, latency, and supervisor sessions.
+2. Generate representative gateway and sandbox activity, then check readiness, request rates, and latency. Use egress traffic to populate the supervisor policy evaluation, inspection, and upstream connect panels. Expose a sandbox service and confirm its registration and acknowledgement in the supervisor inventory and discovery panels.
 3. Confirm operational logs and gateway/supervisor OCSF events appear with the expected metadata filters.
 4. If traces are enabled, open a gateway trace from the trace table and confirm the cluster matches.
 5. Investigate query errors and missing data before treating a panel as evidence of health. Exercise failure paths separately; an empty error series does not prove those paths work.

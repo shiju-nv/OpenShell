@@ -33,6 +33,7 @@ pub mod pool_limits;
 pub mod pool_timing;
 pub mod registration;
 pub mod status;
+pub mod warm_pool;
 
 /// The private gateway-to-shared-supervisor protocol
 /// (`openshell.supervisor.host.v1`).
@@ -41,13 +42,17 @@ pub mod proto {
 }
 
 pub use controller::{
-    AssignmentError, ConnectedMember, HostIdentity, InstanceOwner, MemberReport, MemberView,
-    ObservedInstance, POOL_HEARTBEAT_INTERVAL, POOL_RECOVERY_TIMEOUT_RANGE,
-    POOL_RECOVERY_TIMEOUT_SECS, PoolView, SupervisorCredential, SupervisorHostController,
+    AppListenerEndpoint, AssignmentError, ConnectedMember, HOST_IDENTITY_TOKEN_HEADER, HostAccount,
+    HostIdentity, InstanceOwner, MemberReport, MemberView, ObservedInstance,
+    POOL_HEARTBEAT_INTERVAL, POOL_RECOVERY_TIMEOUT_RANGE, POOL_RECOVERY_TIMEOUT_SECS, PoolView,
+    SUPERVISOR_IDENTITY_TOKEN_AUDIENCE, SupervisorCredential, SupervisorHostController,
 };
 pub use coordinator::{
-    InstancePlacement, InstanceSupervision, LaunchError, PlacementFuture, PlacementRequest,
-    RecoverableInstance, RecoveryBaseline, RecoveryOutcome, SharedSupervision,
+    ActivationRequest, InstancePlacement, InstanceSupervision, LaunchError, PendingWarmClaim,
+    PlacementFuture, PlacementRequest, PreparationRelease, PreparationRequest,
+    PreparationRetirement, PreparationRevision, PreparedRuntime, PreparedRuntimeOwner,
+    RecoverableInstance, RecoveryBaseline, RecoveryOutcome, SharedSupervision, WarmClaimIntent,
+    WarmClaimInventories, WarmClaimInventory, WarmClaimLookup, WarmClaimReservation,
 };
 pub use credential::deliver_credentials;
 /// Recovery deadlines, in seconds, a supervisor may offer a sandbox runtime.
@@ -57,7 +62,8 @@ pub use pool_limits::{
     MAX_POOL_INSTANCES_CEILING, PoolLimits, PoolLimitsError,
 };
 pub use registration::{
-    INSTANCE_REMOVAL_GRACE, MAX_LAUNCH_MATERIAL_BYTES, ProxyCaMaterial, RegistrationError,
-    RegistrationTraceContext, SandboxInstanceRegistration, SecretPem,
+    INSTANCE_REMOVAL_GRACE, MAX_LAUNCH_MATERIAL_BYTES, PreparedRuntimeRegistration,
+    ProxyCaMaterial, RegistrationError, RegistrationTraceContext, SandboxInstanceRegistration,
+    SecretPem,
 };
 pub use status::{SandboxInstancePhaseReport, SandboxInstanceStatusReport};

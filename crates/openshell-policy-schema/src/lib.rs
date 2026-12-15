@@ -300,6 +300,10 @@ pub struct NetworkEndpoint {
     /// placeholders before forwarding upstream. Defaults to false.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub request_body_credential_rewrite: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub forward_request_id: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub forward_trace_context: bool,
     /// Explicitly permits credentials on traffic paths that `OpenShell` cannot
     /// inspect or rewrite. Defaults to false.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -842,6 +846,8 @@ fn inspect_endpoint(value: &serde_yml::Value, path: &str) -> InspectionResult {
             "deny_rules",
             "allow_encoded_slash",
             "websocket_credential_rewrite",
+            "forward_request_id",
+            "forward_trace_context",
             "request_body_credential_rewrite",
             "allow_uninspected_credentials",
             "persisted_queries",
@@ -1619,5 +1625,14 @@ network_policies:
             Some(&["GET", "WEBSOCKET_TEXT"][..])
         );
         assert_eq!(expand_access_preset("rest", "unknown"), None);
+    }
+
+    #[test]
+    fn endpoint_correlation_flags_round_trip() {
+        for field in ["forward_request_id", "forward_trace_context"] {
+            let authored = serde_json::json!({"host":"api.example.com","port":443,"protocol":"rest", field:true});
+            let endpoint: NetworkEndpoint = serde_json::from_value(authored.clone()).unwrap();
+            assert_eq!(serde_json::to_value(endpoint).unwrap(), authored);
+        }
     }
 }

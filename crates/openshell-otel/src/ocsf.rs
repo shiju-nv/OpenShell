@@ -461,6 +461,7 @@ mod tests {
             sandbox_name: "sandbox-name".to_string(),
             container_image: String::new(),
             container_image_uid: None,
+            workload_user: Arc::default(),
             hostname: "host".to_string(),
             product_version: "0.0.0".to_string(),
             proxy_ip: std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
@@ -468,6 +469,7 @@ mod tests {
             origin: EventOrigin::Gateway {
                 name: "test-gateway".to_string(),
             },
+            container_tags: openshell_ocsf::SandboxTags::default(),
         }
     }
 
@@ -712,7 +714,7 @@ mod tests {
             self.attempts.fetch_add(1, Ordering::SeqCst);
             if self
                 .failures
-                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
                     left.checked_sub(1)
                 })
                 .is_ok()

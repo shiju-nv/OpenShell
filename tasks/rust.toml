@@ -30,7 +30,8 @@ hide = true
 description = "Lint Rust code with Clippy (deny warnings)"
 depends = ["rust:lockfiles:check"]
 run = [
-  "cargo clippy --workspace --all-targets --features experimental -- -D warnings",
+  # Rust 1.95 can ICE in Clippy's future_not_send check when reusing this crate's incremental state.
+  "cargo clippy --workspace --all-targets --features experimental --config 'profile.dev.package.openshell-supervisor-network.incremental=false' -- -D warnings",
   "cargo clippy -p openshell-sandbox --all-targets --features perf-harness -- -D warnings",
   "cargo clippy --manifest-path e2e/rust/Cargo.toml --all-targets -- -D warnings",
   "cargo clippy --manifest-path examples/governance-interceptor/Cargo.toml --all-targets -- -D warnings",
@@ -41,7 +42,8 @@ run = [
   "cargo clippy --manifest-path tests/runner/Cargo.toml --all-targets -- -D warnings",
   "cargo clippy --manifest-path tests/suites/conformance/Cargo.toml --workspace --all-targets -- -D warnings",
   "cargo clippy --manifest-path tests/suites/continuity/Cargo.toml --workspace --all-targets -- -D warnings",
-  "cargo clippy --manifest-path tests/suites/drivers/podman/Cargo.toml --workspace --all-targets -- -D warnings",
+  "cargo clippy --manifest-path tests/suites/destructive/Cargo.toml --workspace --all-targets -- -D warnings",
+  "cargo clippy --manifest-path tests/suites/drivers/kubernetes/Cargo.toml --workspace --all-targets -- -D warnings",
   "cargo clippy --manifest-path tests/suites/features/Cargo.toml --workspace --all-targets -- -D warnings",
   "cargo clippy --manifest-path tests/support/Cargo.toml --all-targets -- -D warnings",
 ]
@@ -61,7 +63,8 @@ run = [
   "cargo fmt --manifest-path tests/runner/Cargo.toml --all",
   "cargo fmt --manifest-path tests/suites/conformance/Cargo.toml --all",
   "cargo fmt --manifest-path tests/suites/continuity/Cargo.toml --all",
-  "cargo fmt --manifest-path tests/suites/drivers/podman/Cargo.toml --all",
+  "cargo fmt --manifest-path tests/suites/destructive/Cargo.toml --all",
+  "cargo fmt --manifest-path tests/suites/drivers/kubernetes/Cargo.toml --all",
   "cargo fmt --manifest-path tests/suites/features/Cargo.toml --all",
   "cargo fmt --manifest-path tests/support/Cargo.toml --all",
 ]
@@ -80,7 +83,8 @@ run = [
   "cargo fmt --manifest-path tests/runner/Cargo.toml --all -- --check",
   "cargo fmt --manifest-path tests/suites/conformance/Cargo.toml --all -- --check",
   "cargo fmt --manifest-path tests/suites/continuity/Cargo.toml --all -- --check",
-  "cargo fmt --manifest-path tests/suites/drivers/podman/Cargo.toml --all -- --check",
+  "cargo fmt --manifest-path tests/suites/destructive/Cargo.toml --all -- --check",
+  "cargo fmt --manifest-path tests/suites/drivers/kubernetes/Cargo.toml --all -- --check",
   "cargo fmt --manifest-path tests/suites/features/Cargo.toml --all -- --check",
   "cargo fmt --manifest-path tests/support/Cargo.toml --all -- --check",
 ]
@@ -121,6 +125,10 @@ run = [
 description = "Verify the defaults-without-telemetry feature alias matches default minus telemetry and cannot be used additively"
 run = "tasks/scripts/verify-defaults-without-telemetry.sh"
 
+["rust:verify:no-compute-drivers"]
+description = "Verify the gateway builds without compiled compute drivers and core/server hold no driver-specific code"
+run = "tasks/scripts/verify-no-compute-drivers.sh"
+
 ["rust:verify:system-ca-roots"]
 description = "Verify system CA roots build mode compiles and excludes bundled Mozilla root crates"
 run = [
@@ -132,3 +140,7 @@ run = [
   # Guard: webpki-root-certs must not appear either (webpki-roots re-exports it).
   "bash -c 'if cargo tree -p openshell-supervisor -i webpki-root-certs --no-default-features --features system-ca-roots 2>/dev/null | grep -q webpki-root-certs; then echo \"ERROR: webpki-root-certs found in system CA roots build\" >&2; exit 1; fi'",
 ]
+
+["test:gateway-service-auth:browser"]
+description = "Run the real-Chrome gateway service login regression (set OPENSHELL_BROWSER_E2E_CHROME)"
+run = "cargo test -p openshell-server --lib gateway_service_auth_real_browser_cross_site_login -- --ignored"

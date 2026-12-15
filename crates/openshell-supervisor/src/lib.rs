@@ -24,8 +24,10 @@ mod config_runtime;
 mod denial_aggregator;
 mod endpoint_status;
 mod mechanistic_mapper;
+pub mod metrics;
 mod otlp_relay;
 mod policy_runtime;
+mod process_activity;
 mod provider_readiness;
 pub mod sandbox_instance_host;
 pub mod shared_host;
@@ -707,11 +709,13 @@ pub async fn run_network_proxy(
         sandbox_name: "network-proxy".to_string(),
         container_image: String::new(),
         container_image_uid: None,
+        workload_user: Arc::default(),
         hostname,
         product_version: openshell_core::VERSION.to_string(),
         proxy_ip: listen.ip(),
         proxy_port: listen.port(),
         origin: openshell_ocsf::EventOrigin::Supervisor,
+        container_tags: openshell_ocsf::SandboxTags::default(),
     }) {
         debug!("OCSF context already initialized, keeping existing");
     }
@@ -890,11 +894,13 @@ pub fn sandbox_instance_event_context(
         sandbox_name: sandbox.unwrap_or_default().to_string(),
         container_image,
         container_image_uid: None,
+        workload_user: Arc::default(),
         hostname,
         product_version: openshell_core::VERSION.to_string(),
         proxy_ip: std::net::IpAddr::from([127, 0, 0, 1]),
         proxy_port: 3128,
         origin: openshell_ocsf::EventOrigin::Supervisor,
+        container_tags: openshell_ocsf::SandboxTags::default(),
     }
 }
 
@@ -1032,8 +1038,8 @@ pub struct SandboxInstanceControls {
     /// Completes when the owner asks the instance to stop its workload. It is
     /// first polled once the workload has started.
     pub shutdown: Pin<Box<dyn Future<Output = ()> + Send>>,
-    /// True when `shutdown` also ends this process, so its boundary may be
-    /// stopping too and a lost connection is not worth recovering.
+    /// True when `shutdown` also ends this process, so the whole stop must
+    /// finish within the process shutdown deadline.
     pub shutdown_ends_process: bool,
     /// Requests to suspend only this instance. A failed suspension can be
     /// retried by sending another request. Closing the stream disables it.
@@ -1140,9 +1146,10 @@ pub async fn run_sandbox_instance(
         otlp_agent_protocol,
     } = config;
     // The owner binds the event context and log sink to the instance's
-    // threads; the instance itself uses the rest.
+    // threads.
     let SandboxInstanceBindings {
         gateway_credentials,
+        event_context,
         ocsf_json,
         denial_log,
         ..
@@ -1181,6 +1188,16 @@ pub async fn run_sandbox_instance(
         sandbox_id.as_deref(),
         &auth_bundle,
     )?;
+    let identity = selected_backend.workload_identity();
+    let recorded = event_context.set_workload_user(openshell_ocsf::User::workload(
+        identity.uid,
+        identity.gid,
+        identity.supplementary_gids.iter().copied(),
+    ));
+    debug_assert!(
+        recorded,
+        "a sandbox instance records its workload user once"
+    );
     let sandbox_bearer = gateway_credentials.sandbox_bearer().ok_or_else(|| {
         miette::miette!("supervisor gateway credentials carry no Sandbox Protocol credential")
     })?;
@@ -1729,6 +1746,7 @@ pub async fn run_sandbox_instance(
                 return;
             }
             if let Err(e) = Box::pin(run_policy_poll_loop(poll_ctx)).await {
+                tracing::error!(error = %e, "Configuration task stopped");
                 ocsf_emit!(
                     AppLifecycleBuilder::new(ocsf_ctx())
                         .activity(ActivityId::Fail)
@@ -1783,6 +1801,7 @@ pub async fn run_sandbox_instance(
         }
         let _app_listener =
             app_instance.map(|instance| instance.start(running.loopback_connector()));
+        let mut process_activity = running.process_events().map(process_activity::start);
         let agent = running.agent();
         let boundary_access = openshell_supervisor_process::delegated::start_boundary_access(
             sandbox_id.as_deref(),
@@ -1846,20 +1865,28 @@ pub async fn run_sandbox_instance(
                     ));
                 }
                 () = &mut shutdown_requested => {
+                    // A workload that is already gone must not hold the stop
+                    // until a reconnect to it times out.
+                    running.begin_stop();
                     if shutdown_ends_process {
                         shutdown_deadline = Some(tokio::time::Instant::now() + SHUTDOWN_TIMEOUT);
-                        running.begin_stop();
                     }
                     let wait = async {
                         let _ = agent
                             .signal(openshell_isolation_interface::contract::BoundarySignal::Term)
                             .await;
-                        if let Ok(result) = timeout(WORKLOAD_TERM_GRACE, agent.wait()).await {
-                            result
-                        } else {
-                            let _ = agent.terminate().await;
-                            agent.wait().await
+                        let result =
+                            if let Ok(result) = timeout(WORKLOAD_TERM_GRACE, agent.wait()).await {
+                                result
+                            } else {
+                                let _ = agent.terminate().await;
+                                agent.wait().await
+                            };
+                        // Report the workload's exit before the boundary goes.
+                        if let Some(relay) = process_activity.take() {
+                            relay.finish(process_activity::FINISH_TIMEOUT).await;
                         }
+                        result
                     };
                     let exit_code =
                         Box::pin(stop_workload(wait, || running.terminate(), shutdown_deadline))
@@ -1886,6 +1913,7 @@ pub async fn run_sandbox_instance(
             // TerminateBoundary or publish a main-process exit. Dropping the
             // access plane closes this supervisor's gateway session.
             instance_readiness.release();
+            drop(process_activity);
             drop(running);
             drop(boundary_access);
             // The workload is frozen, so no new spans arrive. Export what the
@@ -1971,6 +1999,9 @@ pub async fn run_sandbox_instance(
         // flush those too before the relay goes away.
         if let Some(relay) = otlp_relay.take() {
             relay.shutdown(otlp_relay::FLUSH_TIMEOUT).await;
+        }
+        if let Some(relay) = process_activity {
+            relay.finish(process_activity::FINISH_TIMEOUT).await;
         }
         drop(instance_readiness);
         drop(running);
@@ -2472,6 +2503,19 @@ mod baseline_tests {
         assert!(rw.contains(&"/tmp".to_string()));
         assert!(rw.contains(&"/dev/null".to_string()));
         assert!(!rw.contains(&"/sandbox".to_string()));
+    }
+
+    #[test]
+    fn baseline_read_only_omits_cgroup() {
+        let (ro, rw) = proxy_baseline_paths();
+        assert!(
+            !ro.contains(&"/sys/fs/cgroup".to_string()),
+            "baseline read_only must not implicitly add /sys/fs/cgroup"
+        );
+        assert!(
+            !rw.contains(&"/sys/fs/cgroup".to_string()),
+            "baseline read_write must not include /sys/fs/cgroup"
+        );
     }
 
     #[test]
@@ -3042,6 +3086,16 @@ async fn load_policy_with_gateway(
         // rebase this fence and displace a newer supervisor instance.
         let registration_snapshot =
             grpc_retry("Startup configuration fetch", || gateway.snapshot(sandbox)).await?;
+        // Labels change only while the sandbox is stopped, so the first
+        // snapshot's hold for this instance's life.
+        ocsf_ctx()
+            .container_tags
+            .set(openshell_ocsf::KeyValue::tags(
+                registration_snapshot
+                    .captured_labels
+                    .iter()
+                    .map(|(key, value)| (key.as_str(), value.as_str())),
+            ));
         grpc_retry("Supervisor registration", || {
             gateway.report(
                 id,
@@ -3896,18 +3950,27 @@ struct PolicyStatusUpdate {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum PolicyStatusSuccessEvent {
-    InitialAcknowledgement { policy_hash: String },
-    UnchangedAcknowledgement { policy_hash: String },
+    /// `active_generation` is the policy engine generation pinned when startup
+    /// installed the acknowledged policy. Decision events carry the same value
+    /// in `firewall_rule.version`.
+    InitialAcknowledgement {
+        policy_hash: String,
+        active_generation: u64,
+    },
+    UnchangedAcknowledgement {
+        policy_hash: String,
+    },
 }
 
 impl PolicyStatusUpdate {
-    fn initial_loaded(ack: &InitialPolicyAck) -> Self {
+    fn initial_loaded(ack: &InitialPolicyAck, active_generation: u64) -> Self {
         Self {
             version: ack.version,
             loaded: true,
             error: String::new(),
             success_event: Some(PolicyStatusSuccessEvent::InitialAcknowledgement {
                 policy_hash: ack.policy_hash.clone(),
+                active_generation,
             }),
         }
     }
@@ -4298,34 +4361,41 @@ async fn run_policy_status_reporter<C: PolicyGatewayClient>(
         }
 
         if let Some(event) = update.success_event {
-            let (policy_hash, message) = match event {
-                PolicyStatusSuccessEvent::InitialAcknowledgement { policy_hash } => (
-                    policy_hash,
-                    format!(
-                        "Acknowledged initial policy revision as loaded [version:{}]",
-                        update.version
-                    ),
-                ),
-                PolicyStatusSuccessEvent::UnchangedAcknowledgement { policy_hash } => (
-                    policy_hash,
-                    format!(
-                        "Acknowledged unchanged policy revision as loaded [version:{}]",
-                        update.version
-                    ),
-                ),
-            };
-            ocsf_emit!(
-                ConfigStateChangeBuilder::new(ocsf_ctx())
-                    .severity(SeverityId::Informational)
-                    .status(StatusId::Success)
-                    .state(StateId::Enabled, "loaded")
-                    .unmapped("version", serde_json::json!(update.version))
-                    .unmapped("policy_hash", serde_json::json!(policy_hash))
-                    .message(message)
-                    .build()
-            );
+            ocsf_emit!(policy_status_success_event(update.version, event));
         }
     }
+}
+
+/// Build the CONFIG event recorded when the gateway acknowledges a policy
+/// revision as loaded. The initial acknowledgement also records the policy
+/// engine generation that startup installed, so decision events can be joined
+/// to this policy hash by `firewall_rule.version`.
+fn policy_status_success_event(version: u32, event: PolicyStatusSuccessEvent) -> OcsfEvent {
+    let (policy_hash, active_generation, message) = match event {
+        PolicyStatusSuccessEvent::InitialAcknowledgement {
+            policy_hash,
+            active_generation,
+        } => (
+            policy_hash,
+            Some(active_generation),
+            format!("Acknowledged initial policy revision as loaded [version:{version}]"),
+        ),
+        PolicyStatusSuccessEvent::UnchangedAcknowledgement { policy_hash } => (
+            policy_hash,
+            None,
+            format!("Acknowledged unchanged policy revision as loaded [version:{version}]"),
+        ),
+    };
+    let mut builder = ConfigStateChangeBuilder::new(ocsf_ctx())
+        .severity(SeverityId::Informational)
+        .status(StatusId::Success)
+        .state(StateId::Enabled, "loaded")
+        .unmapped("version", serde_json::json!(version))
+        .unmapped("policy_hash", serde_json::json!(policy_hash));
+    if let Some(active_generation) = active_generation {
+        builder = builder.unmapped("active_generation", serde_json::json!(active_generation));
+    }
+    builder.message(message).build()
 }
 
 fn enqueue_policy_status(sender: &UnboundedSender<PolicyStatusUpdate>, update: PolicyStatusUpdate) {
@@ -4484,7 +4554,7 @@ async fn install_builtin_middleware_registry(engine: &PolicyEngine) -> Result<()
         Vec::new(),
     )
     .await?;
-    engine.replace_middleware_registry(registry)
+    engine.replace_middleware_registry(registry).map(|_| ())
 }
 
 /// Wait the configured poll interval, but never past the point at which an
@@ -4530,6 +4600,26 @@ struct MiddlewareRegistryReconciliation<'a> {
     status: &'a mut MiddlewareRegistryStatus,
 }
 
+/// Build the CONFIG event recorded when a new middleware registry is
+/// installed. It records the policy generation in force afterwards; engines
+/// that advance the generation on a registry swap (OPA) record the generation
+/// the swap activated, and Cedar records its unchanged generation.
+fn middleware_registry_reloaded_event(service_count: usize, active_generation: u64) -> OcsfEvent {
+    ConfigStateChangeBuilder::new(ocsf_ctx())
+        .severity(SeverityId::Informational)
+        .status(StatusId::Success)
+        .state(StateId::Enabled, "loaded")
+        .unmapped(
+            "supervisor_middleware_service_count",
+            serde_json::json!(service_count),
+        )
+        .unmapped("active_generation", serde_json::json!(active_generation))
+        .message(format!(
+            "Supervisor middleware registry reloaded [service_count:{service_count}]"
+        ))
+        .build()
+}
+
 async fn reconcile_middleware_registry(
     engine: &PolicyEngine,
     middleware_connector: &MiddlewareConnector,
@@ -4546,7 +4636,7 @@ async fn reconcile_middleware_registry(
     .await
     .and_then(|registry| engine.replace_middleware_registry(registry))
     {
-        Ok(()) => {
+        Ok(active_generation) => {
             retain_extension_credentials(
                 reconciliation.extension_credentials,
                 reconciliation.desired_services,
@@ -4557,21 +4647,10 @@ async fn reconcile_middleware_registry(
                 .current_services
                 .extend_from_slice(reconciliation.desired_services);
             *reconciliation.status = MiddlewareRegistryStatus::Synchronized;
-            ocsf_emit!(
-                ConfigStateChangeBuilder::new(ocsf_ctx())
-                    .severity(SeverityId::Informational)
-                    .status(StatusId::Success)
-                    .state(StateId::Enabled, "loaded")
-                    .unmapped(
-                        "supervisor_middleware_service_count",
-                        serde_json::json!(reconciliation.current_services.len())
-                    )
-                    .message(format!(
-                        "Supervisor middleware registry reloaded [service_count:{}]",
-                        reconciliation.current_services.len()
-                    ))
-                    .build()
-            );
+            ocsf_emit!(middleware_registry_reloaded_event(
+                reconciliation.current_services.len(),
+                active_generation,
+            ));
         }
         Err(error) => {
             // Emit only on the transition into the failed state to avoid
@@ -4982,11 +5061,8 @@ mod tests {
 
     #[test]
     fn tcp_readiness_listener_accepts_ipv4_regardless_of_bindv6only() {
-        let port = std::net::TcpListener::bind("127.0.0.1:0")
-            .and_then(|reserved| reserved.local_addr())
-            .expect("reserve loopback port")
-            .port();
-        let listener = bind_readiness_tcp(port).expect("bind readiness listener");
+        let listener = bind_readiness_tcp(0).expect("bind readiness listener");
+        let port = listener.local_addr().expect("readiness address").port();
         if listener.local_addr().expect("local address").is_ipv6() {
             assert!(
                 !socket2::SockRef::from(&listener)
@@ -5402,6 +5478,7 @@ network_policies:
             configuration_error: String::new(),
             configuration_instance_id: String::new(),
             settings_revision: 0,
+            captured_labels: std::collections::HashMap::new(),
         }
     }
 
@@ -5579,6 +5656,65 @@ network_policies:
             .await
             .unwrap()
             .expect("matching repair should permit startup");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn startup_tags_the_sandbox_container_with_its_captured_labels() {
+        use openshell_core::proto::PolicySource;
+        let mut policy = proto_policy_fixture();
+        enrich_proto_baseline_paths(&mut policy);
+        policy.process = Some(openshell_core::proto::ProcessPolicy {
+            run_as_user: "sandbox".into(),
+            run_as_group: "1001".into(),
+        });
+        let mut desired = settings_poll_result(Some(policy), 1, PolicySource::Sandbox);
+        desired.captured_labels = std::collections::HashMap::from([
+            ("team".to_string(), "agents".to_string()),
+            ("run".to_string(), "r-42".to_string()),
+        ]);
+        let (reports, _reported) = tokio::sync::mpsc::unbounded_channel();
+        let gateway = TestStartupGateway {
+            desired: Arc::new(std::sync::Mutex::new(desired)),
+            reports,
+            reject_next_accept: Arc::new(AtomicBool::new(false)),
+            snapshot_error: None,
+            report_error: None,
+            pending_snapshot: false,
+            pending_acceptance: false,
+        };
+        let context = Arc::new(sandbox_instance_event_context(
+            Some("sandbox-id"),
+            Some("sandbox"),
+            String::new(),
+        ));
+        openshell_ocsf::ctx::bind_thread_ctx(Some(context.clone()));
+
+        let loaded = load_policy_with_gateway(
+            Some("sandbox-id".into()),
+            Some("sandbox".into()),
+            Some(test_gateway()),
+            None,
+            None,
+            &openshell_extension_core::ExtensionCredentialStore::new(),
+            LocalPolicyIdentity::Required,
+            Some(VmPolicyIdentity {
+                uid: 1000,
+                gid: 1001,
+            }),
+            Some(ImagePolicyDiscovery::Missing),
+            &gateway,
+        )
+        .await;
+        openshell_ocsf::ctx::bind_thread_ctx(None);
+
+        loaded.expect("startup configuration accepted");
+        assert_eq!(
+            context.container().unwrap().tags,
+            Some(openshell_ocsf::KeyValue::tags([
+                ("run", "r-42"),
+                ("team", "agents")
+            ]))
+        );
     }
 
     #[test]
@@ -7136,7 +7272,7 @@ network_policies:
             tunnel
                 .evaluate_request(&ctx, &request)
                 .expect("public scope")
-                .0
+                .allowed
         );
         request
             .query_params
@@ -7145,7 +7281,7 @@ network_policies:
             !tunnel
                 .evaluate_request(&ctx, &request)
                 .expect("private scope")
-                .0
+                .allowed
         );
         input.binary_path = "/usr/bin/unlisted".into();
         assert!(matches!(
@@ -8227,6 +8363,51 @@ permit (principal, action == Sandbox::Action::"NetworkConnect",
                 .as_str()
                 .unwrap()
                 .contains("previous policy IS active")
+        );
+    }
+
+    #[test]
+    fn initial_policy_acknowledgement_records_active_generation() {
+        let ack = InitialPolicyAck {
+            version: 4,
+            policy_hash: "sha256:initial".to_string(),
+            config_revision: 11,
+        };
+        let update = PolicyStatusUpdate::initial_loaded(&ack, 3);
+        let event = policy_status_success_event(
+            update.version,
+            update.success_event.expect("initial acknowledgement event"),
+        );
+        let json = event.to_json().unwrap();
+        assert_eq!(json["unmapped"]["policy_hash"], "sha256:initial");
+        assert_eq!(json["unmapped"]["version"], 4);
+        assert_eq!(json["unmapped"]["active_generation"], 3);
+    }
+
+    #[test]
+    fn unchanged_policy_acknowledgement_omits_active_generation() {
+        let update = PolicyStatusUpdate::unchanged_loaded(5, "sha256:same".to_string());
+        let event = policy_status_success_event(
+            update.version,
+            update
+                .success_event
+                .expect("unchanged acknowledgement event"),
+        );
+        let json = event.to_json().unwrap();
+        assert_eq!(json["unmapped"]["policy_hash"], "sha256:same");
+        assert!(json["unmapped"].get("active_generation").is_none());
+    }
+
+    #[test]
+    fn middleware_registry_reload_records_active_generation() {
+        let json = middleware_registry_reloaded_event(2, 7).to_json().unwrap();
+        assert_eq!(json["unmapped"]["supervisor_middleware_service_count"], 2);
+        assert_eq!(json["unmapped"]["active_generation"], 7);
+        assert!(
+            json["message"]
+                .as_str()
+                .unwrap()
+                .contains("Supervisor middleware registry reloaded [service_count:2]")
         );
     }
 }

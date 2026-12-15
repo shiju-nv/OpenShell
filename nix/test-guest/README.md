@@ -52,8 +52,7 @@ nix/test-guest/
 └── provisioners/
     └── roles/
         ├── gateway-podman/
-        ├── openshell-development/
-        └── openshell-rpm/
+        └── openshell-development/
 ```
 
 - `default.nix` assembles the guest and cache flake apps. It selects host architecture and acceleration, supplies the runtime tools, and exposes distro profiles and configuration playbooks as Nix-store catalogs.
@@ -66,7 +65,7 @@ nix/test-guest/
 - `provisioners/roles/*` are per-run Ansible roles that assemble a system from copied or installed artifacts. They run after artifact transfer and are never part of the prepared VM cache.
 - `README.md` documents the supported combinations and developer interface.
 
-The root [`flake.nix`](../../flake.nix) exposes this directory as the `test-guest` and `test-guest-cache` apps. Debian artifact creation remains outside the guest harness in [`tasks/scripts/package-deb.sh`](../../tasks/scripts/package-deb.sh); the runner only installs or copies artifacts that already exist.
+The root [`flake.nix`](../../flake.nix) exposes this directory as the `test-guest` and `test-guest-cache` apps. The runner only installs or copies artifacts that already exist.
 
 ## Supported configurations
 
@@ -77,11 +76,6 @@ The root [`flake.nix`](../../flake.nix) exposes this directory as the `test-gues
 | CentOS Stream 10 | No | Yes | No | Yes | `.rpm` |
 | Fedora 44 | No | Yes | Yes | Yes | `.rpm` |
 | Rocky Linux 9 | Yes | Yes | No | Yes | `.rpm` |
-
-The `snapd` configuration is available for Ubuntu and prepares snapd for snap
-Store installation experiments. Combine it with `docker` to reproduce the
-system-Docker canary, or use it alone to verify that `install.sh` fails safely
-when Docker is absent.
 
 `podman-rootless` configures the explicit rootless Podman guest setup used by
 OpenShell tests. It supports Fedora and Ubuntu 26.04 or later. Ubuntu adds the
@@ -174,8 +168,7 @@ prepared guest image to a particular build or driver configuration.
 
 Compose it with `gateway-podman` after either Podman configuration. The role
 uses the recorded mode to select the corresponding service account. It
-generates configuration only for development artifacts; RPM installations
-retain their packaged service and first-start configuration. For example,
+generates configuration only for development artifacts. For example,
 check the development gateway after the rootless provisioners complete:
 
 ```shell
@@ -188,12 +181,6 @@ nix run .#test-guest -- \
   --provision gateway-podman \
   -- /usr/local/bin/openshell status
 ```
-
-`openshell-rpm` expects OpenShell to have been installed with `--install`. It
-uses the RPM-owned `/usr/bin` binaries and `openshell-gateway` user service,
-without copied development artifacts or a supervisor archive. Compose it with
-`gateway-podman` to start the installed version before running smoke
-conformance.
 
 ## Prepared VM cache
 
@@ -248,39 +235,26 @@ Cache command options:
 
 ```text
 --distro NAME       Base distro: ubuntu-24-04, ubuntu-26-04, centos, fedora, or rocky
---with NAME         Apply docker, podman-rootful, podman-rootless, selinux, or snapd; repeatable
+--with NAME         Apply docker, podman-rootful, podman-rootless, selinux; repeatable
 --repository REF    OCI repository without a tag
 --digest DIGEST     Trusted OCI manifest digest required for pulls
 --cache-dir PATH    Override the local prepared-disk cache directory
 --push              Publish the ensured entry to the repository
 ```
 
-## Install an OpenShell package
+## Install a package
 
-Package existing ARM64 Linux binaries with the repository's `package:deb:arm64` mise task:
-
-```shell
-OPENSHELL_CLI_BINARY="$PWD/target/aarch64-unknown-linux-musl/release/openshell" \
-OPENSHELL_GATEWAY_BINARY="$PWD/target/aarch64-unknown-linux-gnu/release/openshell-gateway" \
-OPENSHELL_DRIVER_VM_BINARY="$PWD/target/aarch64-unknown-linux-gnu/release/openshell-driver-vm" \
-OPENSHELL_DEB_VERSION=0.0.0-local \
-OPENSHELL_OUTPUT_DIR="$PWD/artifacts" \
-nix develop --command mise run package:deb:arm64
-```
-
-Install the package in an Ubuntu VM and run a command:
+Install an existing package in a VM and run a command:
 
 ```shell
 nix run .#test-guest -- \
   --distro ubuntu-24-04 \
   --with docker \
-  --install artifacts/openshell_0.0.0-local_arm64.deb \
+  --install ./openshell_0.0.0-local_arm64.deb \
   -- openshell --version
 ```
 
-For an x86_64 Linux guest, supply x86_64 binaries and use `package:deb:amd64`. The package architecture must match the host and guest architecture.
-
-`--install` is repeatable. Debian packages are accepted by Ubuntu; RPM packages are accepted by CentOS, Fedora, and Rocky Linux. This prototype can install an existing RPM but does not build one.
+`--install` is repeatable. Debian packages are accepted by Ubuntu; RPM packages are accepted by CentOS, Fedora, and Rocky Linux. The package architecture must match the host and guest architecture. The harness installs existing packages but does not build them.
 
 ## Copy files directly
 
@@ -302,7 +276,7 @@ from `000` through `777` for explicit modes.
 
 ```text
 --distro NAME       Base distro: ubuntu-24-04, ubuntu-26-04, centos, fedora, or rocky
---with NAME         Apply docker, podman-rootful, podman-rootless, selinux, or snapd; repeatable
+--with NAME         Apply docker, podman-rootful, podman-rootless, selinux; repeatable
 --install PATH      Install a .deb or .rpm package; repeatable
 --copy SRC:DEST[:MODE]
                     Copy a regular file into the guest; use MODE when provided,

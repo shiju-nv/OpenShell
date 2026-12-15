@@ -127,6 +127,18 @@ impl Profile {
         self
     }
 
+    /// Add a file to `files`: `content`, a template that may use
+    /// `{{config.KEY}}`, served at `path` under the provider's directory,
+    /// with `env_var` naming its absolute path.
+    pub fn file(mut self, path: &str, env_var: &str, content: &str) -> Self {
+        self.profile.files.push(proto::ProviderProfileFile {
+            path: path.to_string(),
+            content: content.to_string(),
+            env_var: env_var.to_string(),
+        });
+        self
+    }
+
     /// The profile as YAML, as `profile export` writes it.
     /// Returns an error if an endpoint specifies `credential_binding`.
     pub fn to_yaml(&self) -> Result<String> {
@@ -187,9 +199,21 @@ impl Credential {
         self
     }
 
+    /// `query_param`, for a credential with `auth_style: query`.
+    pub fn query_param(mut self, name: &str) -> Self {
+        self.credential.query_param = name.to_string();
+        self
+    }
+
     /// `refresh`, for a credential the gateway refreshes.
     pub fn refresh(mut self, refresh: proto::ProviderCredentialRefresh) -> Self {
         self.credential.refresh = Some(refresh);
+        self
+    }
+
+    /// `token_grant`, for a credential obtained through an OAuth2 grant.
+    pub fn token_grant(mut self, grant: proto::ProviderCredentialTokenGrant) -> Self {
+        self.credential.token_grant = Some(grant);
         self
     }
 }
@@ -220,6 +244,12 @@ mod tests {
                     .auth_style("header")
                     .header_name("x-api-key"),
             )
+            .credential(
+                Credential::new("token")
+                    .env_var("TOKEN")
+                    .auth_style("query")
+                    .query_param("api_key"),
+            )
             .discover(["api_key"])
             .endpoint("api.example.test", 443, |ep| {
                 ep.rest(Access::ReadWrite).enforce().path("/v1/**");
@@ -227,7 +257,12 @@ mod tests {
             .endpoint("ws.example.test", 8443, |ep| {
                 ep.websocket(Access::ReadOnly);
             })
-            .binaries(["/usr/bin/curl", "/usr/bin/python*"]);
+            .binaries(["/usr/bin/curl", "/usr/bin/python*"])
+            .file(
+                "client.toml",
+                "CLIENT_CONFIG",
+                "project = \"{{config.project}}\"\n",
+            );
 
         let expected = parsed(
             "id: example
@@ -239,6 +274,10 @@ credentials:
     required: true
     auth_style: header
     header_name: x-api-key
+  - name: token
+    env_vars: [TOKEN]
+    auth_style: query
+    query_param: api_key
 discovery:
   credentials: [api_key]
 endpoints:
@@ -253,6 +292,11 @@ endpoints:
     protocol: websocket
     access: read-only
 binaries: [/usr/bin/curl, /usr/bin/python*]
+files:
+  - path: client.toml
+    env_var: CLIENT_CONFIG
+    content: |
+      project = \"{{config.project}}\"
 ",
         );
         let yaml = profile.to_yaml().expect("renders");

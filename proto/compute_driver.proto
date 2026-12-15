@@ -74,17 +74,6 @@ service ComputeDriver {
   rpc DeleteWorkspace(DeleteWorkspaceRequest) returns (DeleteWorkspaceResponse);
 }
 
-// Optional application-endpoint resolution on the same driver endpoint.
-// Drivers without this service return UNIMPLEMENTED; the baseline trait is unchanged.
-service ComputeDriverAppEndpoints {
-  // Resolve the current supervisor application listener independently of sandbox
-  // observation. Unsupported drivers return UNIMPLEMENTED. An absent endpoint
-  // means no safe endpoint is currently available, not a sandbox lookup failure.
-  rpc ResolveSupervisorAppEndpoint(ResolveSupervisorAppEndpointRequest)
-      returns (ResolveSupervisorAppEndpointResponse);
-
-}
-
 // Optional stopped-sandbox configuration update extension on the same endpoint.
 // Baseline generated driver traits remain unchanged. Negotiate
 // openshell.compute.update-sandbox-configuration before calling this service.
@@ -162,6 +151,9 @@ message GetCapabilitiesResponse {
 message AuthenticateSandboxRequest {
   // Opaque credential whose format and verification are owned by the driver.
   string credential = 1 [(openshell.options.v1.secret) = true];
+  // Authenticate only a physical warm supervisor, never a logical sandbox.
+  // Used exclusively by the private deferred RegisterSupervisor exchange.
+  bool supervisor_registration = 2;
 }
 
 message AuthenticateSandboxResponse {
@@ -171,6 +163,16 @@ message AuthenticateSandboxResponse {
   // The gateway compares this with the identity recorded when the sandbox was
   // created to authorize the bootstrap exchange.
   string runtime_identity = 2;
+  // Present only for supervisor_registration requests. No sandbox authority
+  // is granted by this binding, even after the physical runtime is claimed.
+  SupervisorRegistrationIdentity supervisor_registration = 3;
+}
+
+message SupervisorRegistrationIdentity {
+  string route = 1;
+  string generation = 2;
+  string session_id = 3;
+  map<string, string> resource_claims = 4;
 }
 
 // Static portable resource request forms supported by a compute driver.
@@ -408,6 +410,39 @@ message DriverSandboxStatus {
   ResolvedWorkloadIdentity resolved_identity = 7;
   // Immutable backend and outer-fence evidence for this generation.
   DriverFenceEvidence fence_evidence = 8;
+  // Final state of the runtime hosting the canonical main process, set only
+  // once the platform has recorded that this generation's runtime terminated.
+  // Unset while the runtime runs, and when the driver cannot classify it.
+  DriverRuntimeTermination runtime_termination = 9;
+}
+
+// Platform-observed termination of a sandbox runtime. The gateway uses it
+// when the runtime ended without the supervisor reporting a main-process
+// result, for example when the platform killed the whole runtime.
+message DriverRuntimeTermination {
+  // Classification of the termination.
+  DriverRuntimeTerminationCause cause = 1;
+  // Exit status recorded by the platform. A signal termination reports 128
+  // plus the signal number.
+  int32 exit_code = 2;
+  // Platform reason, for example the Kubernetes container reason `OOMKilled`.
+  string reason = 3;
+  // When the platform recorded the runtime's termination, when known.
+  google.protobuf.Timestamp finished_at = 4;
+  // Gateway runtime generation the terminated runtime was launched for: the
+  // supervisor `runtime_generation` in its launch authentication. The gateway
+  // ignores a termination for any other generation.
+  string generation = 5;
+}
+
+enum DriverRuntimeTerminationCause {
+  DRIVER_RUNTIME_TERMINATION_CAUSE_UNSPECIFIED = 0;
+  // The runtime exited or was killed by a signal.
+  DRIVER_RUNTIME_TERMINATION_CAUSE_EXITED = 1;
+  // The platform killed the runtime for exceeding its memory limit.
+  DRIVER_RUNTIME_TERMINATION_CAUSE_OUT_OF_MEMORY = 2;
+  // The platform evicted the runtime, for example under node pressure.
+  DRIVER_RUNTIME_TERMINATION_CAUSE_EVICTED = 3;
 }
 
 // Raw compute-platform condition.
@@ -463,30 +498,6 @@ message GetSandboxResponse {
   DriverSandbox sandbox = 1;
   reserved 2;
   reserved "supervisor_app_endpoint";
-}
-
-message ResolveSupervisorAppEndpointRequest {
-  string sandbox_id = 1;
-  string name = 2;
-}
-
-message ResolveSupervisorAppEndpointResponse {
-  // Immutable identity echoed for gateway response-binding validation.
-  string sandbox_id = 1;
-  // Trusted, generation-bound endpoint; absent when not safely resolvable.
-  SupervisorAppEndpoint supervisor_app_endpoint = 2;
-}
-
-// Driver-owned app endpoint; absent when unsupported or not safely resolvable.
-message SupervisorAppEndpoint {
-  string host = 1;
-  uint32 port = 2;
-  string runtime_identity = 3;
-  // Shared supervisors only: the pool route and acknowledged ownership term
-  // used to resolve this member-specific endpoint. Empty/zero for dedicated
-  // supervisors. The gateway revalidates these against durable pool authority.
-  string pool_route = 4;
-  uint64 ownership_epoch = 5;
 }
 
 message ListSandboxesRequest {}

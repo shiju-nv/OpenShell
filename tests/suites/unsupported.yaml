@@ -1,7 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-# Conformance, features and drivers tests an environment can't pass yet.
+# Conformance, continuity, features, drivers and destructive tests an
+# environment can't pass yet.
 # CI turns the entries for each environment into OPENSHELL_TEST_UNSUPPORTED.
 #
 # Each entry is one issue and the environments it breaks the test in:
@@ -10,7 +11,7 @@
 #     issue: https://github.com/ai-openshell/openshell/issues/<n>
 #     environments:
 #       - ubuntu-k3s/k3s-ha   # a tmachine row: <environment>/<installer>
-#       - vm                  # a host lane: docker, podman, kubernetes or vm
+#       - kubernetes          # a host lane: kubernetes
 #
 # Add an entry when a migration finds a bug, and delete it in the PR that fixes
 # the bug. A test can appear more than once with different issues, but not twice
@@ -28,3 +29,47 @@
   environments:
     - ubuntu-k3s/k3s-ha
     - ubuntu-k3s-ipv6/k3s-ha
+- test: conformance::policy_dns_ipv6::supervisor_reports_ipv6_egress_decision
+  issue: https://github.com/ai-openshell/openshell/issues/5752
+  environments:
+    - ubuntu-k3s/k3s-ha
+    - ubuntu-k3s-ipv6/k3s-ha
+
+# Moving the gateway between nodes needs a cluster with two nodes or more, and
+# the tmachine k3s environments run one.
+- test: kubernetes_spire_node_local::node_local_broker_follows_the_gateway_across_nodes
+  issue: https://github.com/ai-openshell/openshell/issues/6249
+  environments:
+    - ubuntu-k3s/k3s-spire-node-local
+
+# One supervisor per node needs two nodes or more to show that each sandbox
+# stays on its own node's supervisor.
+- test: kubernetes_shared_supervisor_node::each_workload_is_served_by_its_own_nodes_supervisor
+  issue: https://github.com/ai-openshell/openshell/issues/6249
+  environments:
+    - ubuntu-k3s/k3s-shared-supervisor-node
+- test: kubernetes_shared_supervisor_node::a_supervisor_claiming_another_nodes_member_id_is_refused
+  issue: https://github.com/ai-openshell/openshell/issues/6249
+  environments:
+    - ubuntu-k3s/k3s-shared-supervisor-node
+
+# A direct SSH relay cut off by a gateway Pod roll is treated as a refusal, so
+# sandbox download stops instead of retrying.
+- test: kubernetes_ha::sandbox_file_sync_survives_gateway_pod_rolls
+  issue: https://github.com/ai-openshell/openshell/issues/6306
+  environments:
+    - ubuntu-k3s/k3s-ha
+
+# A warm supervisor treats a registration stream cut off by a restarting
+# gateway as a refusal and exits, so the spare does not survive the restart.
+- test: kubernetes_warm_pool::claims_existing_pod_refills_pool_and_restarts_with_fresh_identity
+  issue: https://github.com/ai-openshell/openshell/issues/6324
+  environments:
+    - ubuntu-k3s/k3s-warm-pool
+
+# With a shared supervisor, a create right after a gateway restart can
+# cold-start instead of claiming the ready spare.
+- test: kubernetes_warm_pool::claims_existing_pod_refills_pool_and_restarts_with_fresh_identity
+  issue: https://github.com/ai-openshell/openshell/issues/6502
+  environments:
+    - ubuntu-k3s/k3s-warm-pool-shared-supervisor

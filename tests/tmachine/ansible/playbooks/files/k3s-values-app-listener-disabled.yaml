@@ -1,0 +1,11 @@
+# SPDX-License-Identifier: Apache-2.0
+
+# Applied last: keeps the listener's port, base URL and TLS Secret from
+# k3s-values-app-listener.yaml but disables the listener, and routes
+# exposed services through the gateway instead, for the app-listener-disabled
+# suite (tests/suites/drivers/kubernetes/app-listener-disabled).
+gatewayConfig:
+  openshell.gateway:
+    enable_gateway_service_routing: true
+  openshell.supervisor.app_listener:
+    enabled: false

@@ -4,10 +4,11 @@
 //! Building a family's test bundle for the guest, on the host.
 //!
 //! A bundle is a directory holding a nextest archive built for the guest target,
-//! the family workspace's `Cargo.toml` files (for `--workspace-remap`), a
-//! `nextest` config with the runner's `JUnit` profile, and `testkit-ready`,
-//! which waits for the gateway before the tests run. The guest needs only the
-//! `cargo-nextest` binary to run it.
+//! the family workspace's `Cargo.toml` files (for `--workspace-remap`), and
+//! `testkit-ready`, which waits for the gateway before the tests run. The
+//! guest needs only the `cargo-nextest` binary to run it. The runner writes
+//! the nextest config for each run ([`Bundle::nextest_config`]), so a bundle
+//! is never changed after it is built.
 //!
 //! `build` writes a bundle to a directory, so CI can build it once and every
 //! row can run it (`run --bundle`). A `bundle.json` in it names the family
@@ -17,6 +18,7 @@
 //! can run it instead: the bundle then holds that program alone, built once
 //! elsewhere for the guest target, and the runner builds nothing.
 
+use std::num::NonZeroU64;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -39,13 +41,19 @@ const SLOW_TERMINATE_AFTER: u64 = 4;
 /// How long a terminated test has between SIGTERM and SIGKILL.
 const GRACE_PERIOD_SECS: u64 = 10;
 
-/// The nextest configuration written into a nextest bundle.
-fn nextest_config() -> String {
+/// The nextest configuration for a nextest bundle. Each test is terminated
+/// after `timeout_secs`, as in a program bundle, or after two minutes without
+/// one.
+fn archive_config(timeout_secs: Option<NonZeroU64>) -> String {
+    let (period, terminate_after) = timeout_secs
+        .map_or((SLOW_PERIOD_SECS, SLOW_TERMINATE_AFTER), |secs| {
+            (secs.get(), 1)
+        });
     format!(
         r#"# Written by the OpenShell test runner.
 [profile.openshell]
 fail-fast = false
-slow-timeout = {{ period = "{SLOW_PERIOD_SECS}s", terminate-after = {SLOW_TERMINATE_AFTER}, grace-period = "{GRACE_PERIOD_SECS}s" }}
+slow-timeout = {{ period = "{period}s", terminate-after = {terminate_after}, grace-period = "{GRACE_PERIOD_SECS}s" }}
 
 [profile.openshell.junit]
 path = "junit.xml"
@@ -58,8 +66,6 @@ pub const PROGRAM_BINARY: &str = "test-program";
 
 /// The nextest archive in a nextest bundle.
 const ARCHIVE: &str = "tests.tar.zst";
-/// The nextest config in a nextest bundle.
-const CONFIG: &str = "nextest.toml";
 /// What a nextest bundle was built from.
 const MANIFEST: &str = "bundle.json";
 
@@ -91,6 +97,22 @@ impl Bundle {
     pub const fn kind(&self) -> Kind {
         self.1
     }
+
+    /// The nextest config to run this bundle with, with the runner's
+    /// profile. A nextest bundle's tests are terminated after `timeout_secs`
+    /// instead of two minutes.
+    pub fn nextest_config(&self, timeout_secs: Option<NonZeroU64>) -> Result<String> {
+        match self.1 {
+            Kind::Nextest => Ok(archive_config(timeout_secs)),
+            Kind::Program => {
+                ensure!(
+                    timeout_secs.is_none(),
+                    "a per-test timeout applies to nextest bundles, not to a prebuilt program"
+                );
+                Ok(PROGRAM_CONFIG.to_string())
+            }
+        }
+    }
 }
 
 /// A bundle holding `program`, a testkit program already built for the
@@ -105,11 +127,10 @@ pub fn program(program: &Path) -> Result<Bundle> {
     let dir = tempfile::tempdir().context("create bundle directory")?;
     std::fs::copy(program, dir.path().join(PROGRAM_BINARY))
         .with_context(|| format!("copy {}", program.display()))?;
-    std::fs::write(dir.path().join(CONFIG), PROGRAM_CONFIG)?;
     Ok(Bundle(dir, Kind::Program))
 }
 
-/// The nextest configuration written into a program bundle, shared with the
+/// The nextest configuration for a program bundle, shared with the
 /// host-lane wrapper (`e2e/support/conformance.sh`).
 const PROGRAM_CONFIG: &str = include_str!("program-nextest.toml");
 
@@ -219,7 +240,6 @@ pub fn build(root: &Path, family: &str, packages: &[String], out: &Path) -> Resu
     run(&mut command).with_context(|| format!("build the {} test archive", workspace.display()))?;
 
     copy_manifests(&workspace, out)?;
-    std::fs::write(out.join(CONFIG), nextest_config())?;
     std::fs::copy(&ready, out.join(READY_BINARY))
         .with_context(|| format!("copy {}", ready.display()))?;
     let manifest = Manifest {
@@ -240,7 +260,7 @@ pub fn prebuilt(dir: &Path, family: &str, packages: &[String]) -> Result<Bundle>
         .with_context(|| format!("parse {}", dir.join(MANIFEST).display()))?;
     check_selection(&manifest, family, packages)
         .with_context(|| format!("--bundle {}", dir.display()))?;
-    for name in [ARCHIVE, CONFIG, READY_BINARY] {
+    for name in [ARCHIVE, READY_BINARY] {
         ensure!(
             dir.join(name).is_file(),
             "{} is not a test bundle: it has no {name}",
@@ -360,25 +380,44 @@ mod tests {
 
     #[test]
     fn nextest_profile_stops_a_hung_test_after_two_minutes() {
-        let config = nextest_config();
+        let config = archive_config(None);
         assert!(config.contains(
             r#"slow-timeout = { period = "30s", terminate-after = 4, grace-period = "10s" }"#
         ));
     }
 
     #[test]
-    fn program_bundle_holds_the_program_and_nextest_config() {
+    fn test_timeout_sets_the_nextest_bundle_slow_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        write_bundle(dir.path(), "features", &[]);
+        let bundle = prebuilt(dir.path(), "features", &[]).unwrap();
+        let config = bundle.nextest_config(NonZeroU64::new(1200)).unwrap();
+        assert!(config.contains(
+            r#"slow-timeout = { period = "1200s", terminate-after = 1, grace-period = "10s" }"#
+        ));
+        assert!(config.contains(&format!("[profile.{PROFILE}.junit]\n")));
+        assert_eq!(bundle.nextest_config(None).unwrap(), archive_config(None));
+
+        let program_dir = tempfile::tempdir().unwrap();
+        let path = program_dir.path().join("openshell-conformance");
+        std::fs::write(&path, b"binary").unwrap();
+        let program = program(&path).unwrap();
+        assert_eq!(program.nextest_config(None).unwrap(), PROGRAM_CONFIG);
+        assert!(program.nextest_config(Some(NonZeroU64::MIN)).is_err());
+    }
+
+    #[test]
+    fn program_bundle_holds_the_program_alone() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("openshell-conformance");
         std::fs::write(&path, b"binary").unwrap();
         let bundle = program(&path).unwrap();
         assert_eq!(bundle.kind(), Kind::Program);
-        let mut names: Vec<_> = std::fs::read_dir(bundle.path())
+        let names: Vec<_> = std::fs::read_dir(bundle.path())
             .unwrap()
             .map(|entry| entry.unwrap().file_name())
             .collect();
-        names.sort();
-        assert_eq!(names, [CONFIG, PROGRAM_BINARY]);
+        assert_eq!(names, [PROGRAM_BINARY]);
         assert!(program(&dir.path().join("missing")).is_err());
     }
 
@@ -390,7 +429,7 @@ mod tests {
 
     fn write_bundle(dir: &Path, family: &str, packages: &[&str]) {
         std::fs::create_dir_all(dir.join("host-gateway")).unwrap();
-        for name in [ARCHIVE, CONFIG, READY_BINARY, "Cargo.toml"] {
+        for name in [ARCHIVE, READY_BINARY, "Cargo.toml"] {
             std::fs::write(dir.join(name), name).unwrap();
         }
         std::fs::write(dir.join("host-gateway/Cargo.toml"), "member").unwrap();

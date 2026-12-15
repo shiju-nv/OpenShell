@@ -49,13 +49,14 @@ runs:
         name: ${{ inputs.binary }}-aarch64-${{ inputs.target-suffix }}
         path: artifact/arm64
 
-    - name: Stage ${{ inputs.binary }}
+    - name: Stage binaries
       shell: bash
-      env:
-        BINARY: ${{ inputs.binary }}
       run: |
-        install -Dm0755 artifact/amd64/${BINARY} deploy/docker/.build/prebuilt-binaries/amd64/${BINARY}
-        install -Dm0755 artifact/arm64/${BINARY} deploy/docker/.build/prebuilt-binaries/arm64/${BINARY}
+        for arch in amd64 arm64; do
+          for file in artifact/${arch}/*; do
+            install -Dm0755 "${file}" "deploy/docker/.build/prebuilt-binaries/${arch}/$(basename "${file}")"
+          done
+        done
 
     - name: Build ${{ inputs.component }} image
       shell: bash

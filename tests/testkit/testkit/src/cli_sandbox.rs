@@ -16,7 +16,7 @@ use crate::yaml_file::YamlFile;
 /// The sandbox is tracked for cleanup before the CLI runs, so a create the
 /// gateway accepted but the CLI reported as failed is still cleaned up. The
 /// CLI runs with `--no-tty`: tests never have a terminal.
-#[must_use = "a CliSandboxBuilder does nothing until create(), create_ready() or run()"]
+#[must_use = "a CliSandboxBuilder does nothing until create(), create_ready(), run() or run_sandbox()"]
 pub struct CliSandboxBuilder {
     handles: Handles,
     name: String,
@@ -96,6 +96,21 @@ impl CliSandboxBuilder {
     /// result, or of a create that must fail.
     pub async fn run(self) -> Result<CliOutput> {
         self.invoke().await
+    }
+
+    /// Like [`run`](Self::run), but also return the sandbox, for a test that
+    /// checks its logs or status after the main command. Fails if the CLI
+    /// created no sandbox.
+    pub async fn run_sandbox(self) -> Result<(CliOutput, Sandbox)> {
+        let output = self.invoke().await?;
+        let sandbox = self.handles.adopt(&self.name).await.context(format!(
+            "find sandbox {} after `{}` exited with {}:\n{}",
+            self.name,
+            output.command,
+            output.exit_code,
+            output.output()
+        ))?;
+        Ok((output, sandbox))
     }
 
     async fn invoke(&self) -> Result<CliOutput> {

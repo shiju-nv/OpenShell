@@ -19,7 +19,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "${ROOT}"
 
-# Same pinned image as the Kubernetes e2e fixture (e2e/kubernetes/postgres-fixture.yaml).
+# Same pinned image as the Kubernetes e2e fixture (tests/support/kube/fixtures/postgres.yaml).
 POSTGRES_IMAGE="${OPENSHELL_TEST_POSTGRES_IMAGE:-mirror.gcr.io/library/postgres:17.10-alpine3.23@sha256:979c4379dd698aba0b890599a6104e082035f98ef31d9b9291ec22f2b13059ca}"
 CONTAINER_NAME=""
 

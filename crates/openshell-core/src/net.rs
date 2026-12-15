@@ -58,12 +58,13 @@ pub fn is_host_gateway_alias(host: &str) -> bool {
     .any(|alias| alias.eq_ignore_ascii_case(host))
 }
 
-/// Parse a CIDR or treat a bare IP address as a single-address network.
-pub fn parse_ip_network(value: &str) -> Option<IpNet> {
-    value
-        .parse()
-        .ok()
-        .or_else(|| value.parse::<IpAddr>().ok().map(IpNet::from))
+/// Parse a policy IP literal or CIDR with consistent whitespace handling.
+/// Bare addresses become /32 or /128 networks.
+pub fn parse_ip_net(entry: &str) -> Result<IpNet, ipnet::AddrParseError> {
+    let entry = entry.trim();
+    entry
+        .parse::<IpNet>()
+        .or_else(|error| entry.parse::<IpAddr>().map(IpNet::from).map_err(|_| error))
 }
 
 /// Check if a hostname is a known cloud metadata hostname that resolves to an
@@ -429,6 +430,21 @@ mod tests {
     use super::*;
 
     // -- is_known_metadata_hostname --
+
+    #[test]
+    fn policy_ip_network_parser_handles_literals_cidrs_and_whitespace() {
+        for (entry, canonical) in [
+            (" 8.8.8.8 ", "8.8.8.8/32"),
+            (" 8.0.0.0/8 ", "8.0.0.0/8"),
+            (" 2001:4860::8888 ", "2001:4860::8888/128"),
+            (" 2001:4860::/32 ", "2001:4860::/32"),
+        ] {
+            assert_eq!(parse_ip_net(entry).unwrap().to_string(), canonical);
+        }
+        for invalid in ["", " ", "example.com", "8.8.8.8/99", "8.8.8.8 garbage"] {
+            assert!(parse_ip_net(invalid).is_err(), "{invalid}");
+        }
+    }
 
     #[test]
     fn test_known_metadata_hostname_accepts_gcp_variants() {

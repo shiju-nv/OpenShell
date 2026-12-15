@@ -3,8 +3,10 @@
 SPIFFE Broker API adapter for gateway-owned sandbox identities. Only the
 gateway obtains sandbox JWT-SVIDs; supervisors receive final provider tokens.
 
-`SpireSandboxIdentity` implements `SandboxIdentityProvider` using
-`openshell_core::token_grant_failure::TokenGrantFailure` as its error type.
+`SpireSandboxIdentity` implements
+`openshell_core::sandbox_identity::SandboxIdentityProvider`. The
+`SandboxIdentityAssertion` it returns is a JWT-SVID, and its `identity` is the
+sandbox's stable SPIFFE ID.
 Startup selects it from `[openshell.gateway.spiffe_broker]`. The provider-token
 broker owns session authorization, provider configuration, exchange, and caching.
 
@@ -52,16 +54,23 @@ eligible agent, even when the sandbox and supervisor remain on other nodes.
 ## Verification
 
 ```shell
-mise run e2e:kubernetes:shared-supervisor-spiffe
-mise run e2e:kubernetes:shared-supervisor-spiffe-node-local
+nix run .#openshell-test-runner -- run --matrix tests/suites/ci-matrix.yaml \
+  --suite drivers/kubernetes/spire \
+  --environment ubuntu-k3s --installer k3s-spire
+nix run .#openshell-test-runner -- run --matrix tests/suites/ci-matrix.yaml \
+  --suite destructive/kubernetes-spire \
+  --environment ubuntu-k3s --installer k3s-spire
 ```
 
-The test installs pinned SPIRE charts, exercises the full provider exchange,
-forces acquisition through each agent on a three-node cluster and a replacement
-agent without re-registering sandboxes, checks supervisor
-takeover and stale-session fencing, and forces acquisition
-after the fixture's 30-second workload X.509-SVID expires. It also checks that
+The installers stage pinned SPIRE charts. The suites exercise the full provider
+exchange, force acquisition through each agent and a replacement
+agent without re-registering sandboxes, check supervisor
+takeover and stale-session fencing, and force acquisition
+after the fixture's 30-second workload X.509-SVID expires. They also check that
 the gateway Pod passes Restricted Pod Security admission.
 The node-local variant uses external PostgreSQL to move the gateway across
 nodes, restricts Broker egress to its current node, and verifies fresh acquisition
-without a Broker Service, including after its local agent is replaced.
+without a Broker Service, including after its local agent is replaced. It needs
+two nodes or more, and the tmachine k3s environments run one, so it can't run
+until #6249 adds a multi-node environment. The `k3s-spire-node-local` installer
+still comes up, and CI skips the test there.

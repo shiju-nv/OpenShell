@@ -25,6 +25,7 @@ mod shared;
 #[cfg(test)]
 #[path = "../../../tests/support/environment.rs"]
 mod test_environment;
+mod warm;
 
 const DEBUG_RPC_SUBCOMMAND: &str = "debug-rpc";
 const HEALTH_SUBCOMMAND: &str = "health";
@@ -93,6 +94,14 @@ struct Args {
     #[arg(long, value_enum, default_value_t)]
     mode: SupervisorMode,
 
+    /// Startup probe port opened after the warm runtime authenticates.
+    #[arg(long, requires = "warm_prepared_file")]
+    warm_health_port: Option<u16>,
+
+    /// Public coordinates for a dedicated warm runtime.
+    #[arg(long)]
+    warm_prepared_file: Option<PathBuf>,
+
     /// Gateway endpoint for the shared supervisor's outbound connection.
     #[arg(long, required_if_eq("mode", "shared"))]
     gateway_endpoint: Option<String>,
@@ -107,6 +116,22 @@ struct Args {
     /// so a renewed token takes effect without a restart.
     #[arg(long, required_if_eq("mode", "shared"))]
     token_file: Option<PathBuf>,
+
+    /// File holding this Pod's projected `ServiceAccount` token, audience
+    /// `openshell-supervisor`, sent beside the supervisor token. Re-read on
+    /// every connection attempt.
+    #[arg(long, env = "OPENSHELL_SUPERVISOR_IDENTITY_TOKEN_FILE")]
+    identity_token_file: Option<PathBuf>,
+
+    /// Serve only this node's sandboxes, as one supervisor per node: the
+    /// pool member ID must be the node name, and the supervisor doesn't leave
+    /// the pool on shutdown, since no other member may take its instances.
+    #[arg(
+        long,
+        env = "OPENSHELL_SUPERVISOR_NODE",
+        requires = "identity_token_file"
+    )]
+    node_supervisor: bool,
 
     /// Listener for routed runtime-initiated Sandbox Protocol connections.
     #[arg(long, required_if_eq("mode", "shared"))]
@@ -196,6 +221,59 @@ struct Args {
     /// `http/protobuf`.
     #[arg(long, env = openshell_core::sandbox_env::OTLP_OCSF_PROTOCOL, default_value_t)]
     otlp_ocsf_protocol: OtlpProtocol,
+
+    /// Shared supervisor Prometheus port on the --runtime-listen address. Set to 0 to disable.
+    #[arg(long, default_value_t = 0, env = "OPENSHELL_METRICS_PORT")]
+    metrics_port: u16,
+
+    /// Explicit address for the shared supervisor's Prometheus /metrics listener.
+    #[arg(long, env = "OPENSHELL_METRICS_BIND_ADDRESS")]
+    metrics_bind_address: Option<std::net::SocketAddr>,
+
+    /// OTLP collector endpoint for shared supervisor metrics.
+    #[arg(long, env = "OPENSHELL_OTLP_METRICS_ENDPOINT")]
+    otlp_metrics_endpoint: Option<String>,
+
+    /// OTLP transport for shared supervisor metrics: `grpc` or `http/protobuf`.
+    #[arg(long, env = "OPENSHELL_OTLP_METRICS_PROTOCOL", default_value_t)]
+    otlp_metrics_protocol: OtlpProtocol,
+
+    /// Collector headers in OTLP key=value format.
+    #[arg(
+        long,
+        env = "OPENSHELL_OTLP_METRICS_HEADERS",
+        hide_env_values = true,
+        value_parser = |value: &str| Ok::<_, std::convert::Infallible>(SecretOtlpHeaders::new(value.to_owned()))
+    )]
+    otlp_metrics_headers: Option<SecretOtlpHeaders>,
+
+    /// PEM CA certificates to trust for the OTLP metrics collector.
+    #[arg(long, env = "OPENSHELL_OTLP_METRICS_CA_FILE")]
+    otlp_metrics_ca_file: Option<PathBuf>,
+
+    /// PEM client certificate for the OTLP metrics collector.
+    #[arg(
+        long,
+        env = "OPENSHELL_OTLP_METRICS_CERT_FILE",
+        requires = "otlp_metrics_key_file"
+    )]
+    otlp_metrics_cert_file: Option<PathBuf>,
+
+    /// PEM client key for the OTLP metrics certificate.
+    #[arg(
+        long,
+        env = "OPENSHELL_OTLP_METRICS_KEY_FILE",
+        requires = "otlp_metrics_cert_file"
+    )]
+    otlp_metrics_key_file: Option<PathBuf>,
+
+    /// Stable service.instance.id for shared supervisor OTLP metrics.
+    #[arg(
+        long,
+        env = "OPENSHELL_OTLP_METRICS_INSTANCE_ID",
+        value_parser = clap::builder::NonEmptyStringValueParser::new()
+    )]
+    otlp_metrics_instance_id: Option<String>,
 
     /// OTLP collector endpoint that workload traces are relayed to. Absent
     /// keeps the relay inactive.
@@ -298,6 +376,21 @@ struct Args {
         value_parser = clap::value_parser!(u64).range(1..=86_400)
     )]
     attach_request_timeout_seconds: u64,
+}
+
+#[cfg(any(unix, test))]
+impl Args {
+    fn shared_metrics_bind_address(
+        &self,
+        mut runtime_listen: std::net::SocketAddr,
+    ) -> Option<std::net::SocketAddr> {
+        self.metrics_bind_address.or_else(|| {
+            (self.metrics_port != 0).then(|| {
+                runtime_listen.set_port(self.metrics_port);
+                runtime_listen
+            })
+        })
+    }
 }
 
 #[cfg(unix)]
@@ -426,14 +519,21 @@ fn auth_bundle(args: &Args) -> Result<SupervisorAuthBundle> {
 }
 
 fn validate_role_arguments(args: &Args) -> Result<()> {
+    if args.warm_prepared_file.is_some()
+        && (args.mode != SupervisorMode::Dedicated || args.role != SupervisorRole::IsolationBackend)
+    {
+        return Err(miette::miette!(
+            "warm preparation requires a dedicated isolation supervisor"
+        ));
+    }
     match args.role {
         SupervisorRole::IsolationBackend => {
-            if args.backend_descriptor_file.is_none() {
+            if args.backend_descriptor_file.is_none() && args.warm_prepared_file.is_none() {
                 return Err(miette::miette!(
                     "--backend-descriptor-file is required for --role=isolation-backend"
                 ));
             }
-            if args.auth_bundle_file.is_none() {
+            if args.auth_bundle_file.is_none() && args.warm_prepared_file.is_none() {
                 return Err(miette::miette!(
                     "--auth-bundle-file is required for --role=isolation-backend"
                 ));
@@ -526,14 +626,21 @@ fn main() -> Result<()> {
         openshell_otel::current_ocsf_trace_correlation,
     );
 
-    let args = Args::parse();
+    let mut args = Args::parse();
     if args.mode == SupervisorMode::Shared {
+        if args.warm_prepared_file.is_some() {
+            return Err(miette::miette!(
+                "warm preparation files require a dedicated supervisor"
+            ));
+        }
         return shared::run(args);
     }
     if args.gateway_endpoint.is_some()
         || args.address.is_some()
         || args.token_file.is_some()
-        || args.runtime_listen.is_some()
+        || args.identity_token_file.is_some()
+        || args.node_supervisor
+        || (args.runtime_listen.is_some() && args.warm_prepared_file.is_none())
         || args.session_root.is_some()
     {
         return Err(miette::miette!(
@@ -541,15 +648,76 @@ fn main() -> Result<()> {
         ));
     }
     validate_role_arguments(&args)?;
+    openshell_crypto::tls::ensure_default_provider();
     arm_parent_liveness(args.parent_liveness_stdin)?;
     validate_main_exit_marker(args.main_exit_marker.as_deref())?;
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .into_diagnostic()?;
+    let (warm_claim, _warm_log_guards) = if args.warm_prepared_file.is_some() {
+        // Claim credentials are needed to build the final export layers. Use a
+        // scoped subscriber for the wait, then install the normal subscriber
+        // once the sandbox identity and credentials are available.
+        let console_filter =
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(&args.log_level));
+        let (layers, guards, file_available) = logging::layers(
+            std::io::stderr(),
+            Path::new("/var/log"),
+            console_filter,
+            Arc::new(AtomicBool::new(false)),
+        );
+        let claim =
+            tracing::subscriber::with_default(tracing_subscriber::registry().with(layers), || {
+                if !file_available {
+                    warn!("Could not open /var/log for log rotation; using stderr-only logging");
+                }
+                runtime.block_on(warm::wait_for_claim(&mut args))
+            })?;
+        (Some(claim), Some(guards))
+    } else {
+        (None, None)
+    };
+    // Claim-specific CA material arrives on the authenticated stream. Keep it
+    // in a private process-owned directory for the existing proxy TLS reader.
+    let warm_tls_dir = warm_claim
+        .as_ref()
+        .map(|_| tempfile::tempdir_in("/run/openshell"))
+        .transpose()
+        .into_diagnostic()?;
+    let warm_proxy_tls = warm_claim
+        .as_ref()
+        .zip(warm_tls_dir.as_ref())
+        .map(|((_, registration), dir)| warm::proxy_tls(&registration.proxy_ca, dir.path()))
+        .transpose()?;
+    let warm_image = warm_claim
+        .as_ref()
+        .map(|(_, registration)| registration.container_image.clone());
+    let warm_trace_context = warm_claim
+        .as_ref()
+        .and_then(|(_, registration)| registration.trace_context.clone());
+    let warm_process = warm_claim
+        .as_ref()
+        .map(|(_, registration)| registration.main_process_spec.clone());
     let isolation_inputs = if args.role == SupervisorRole::IsolationBackend {
         let admitted_backend =
             std::env::var(openshell_core::sandbox_env::ADMITTED_ISOLATION_BACKEND)
                 .map_err(|_| miette::miette!("driver must supply an admitted isolation backend"))?;
-        let setup = backend_setup(&args, &admitted_backend)?;
-        let descriptor = backend_descriptor(&args, &admitted_backend)?;
-        let auth = auth_bundle(&args)?;
+        let (setup, descriptor, auth) = match warm_claim {
+            Some((setup, registration)) => (
+                setup,
+                registration
+                    .runtime_descriptor
+                    .backend_descriptor()
+                    .map_err(|e| miette::miette!(e.to_string()))?,
+                registration.auth,
+            ),
+            None => (
+                backend_setup(&args, &admitted_backend)?,
+                backend_descriptor(&args, &admitted_backend)?,
+                auth_bundle(&args)?,
+            ),
+        };
         // Log push and supervision share these credentials, so either one's
         // renewal keeps the other's gateway token current.
         let credentials = openshell_core::grpc_client::GatewayCredentials::from_auth_bundle(&auth)?;
@@ -560,10 +728,6 @@ fn main() -> Result<()> {
 
     let console_filter =
         EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(&args.log_level));
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .into_diagnostic()?;
     let export_config = |endpoint| openshell_otel::OtlpExportConfig {
         endpoint,
         service_name: openshell_otel::ServiceName::Fixed(SERVICE_NAME),
@@ -654,7 +818,9 @@ fn main() -> Result<()> {
         let workdir = args.workdir.clone();
         let (command, interactive, await_main_process_attachment) = if !args.command.is_empty() {
             (args.command, args.interactive, false)
-        } else if let Ok(json) = std::env::var(openshell_core::sandbox_env::MAIN_PROCESS_SPEC) {
+        } else if let Some(json) = warm_process
+            .or_else(|| std::env::var(openshell_core::sandbox_env::MAIN_PROCESS_SPEC).ok())
+        {
             let config = openshell_core::sandbox_env::MainProcessConfig::decode(&json)
                 .map_err(|error| miette::miette!("{error}"))?;
             (
@@ -709,8 +875,10 @@ fn main() -> Result<()> {
                     await_main_process_attachment,
                     sandbox_id: args.sandbox_id,
                     sandbox: args.sandbox,
-                    container_image: std::env::var(openshell_core::sandbox_env::CONTAINER_IMAGE)
-                        .unwrap_or_default(),
+                    container_image: warm_image.unwrap_or_else(|| {
+                        std::env::var(openshell_core::sandbox_env::CONTAINER_IMAGE)
+                            .unwrap_or_default()
+                    }),
                     container_image_uid: std::env::var(
                         openshell_core::sandbox_env::CONTAINER_IMAGE_UID,
                     )
@@ -733,7 +901,8 @@ fn main() -> Result<()> {
                     attach_request_timeout: std::time::Duration::from_secs(
                         args.attach_request_timeout_seconds,
                     ),
-                    trace_context: openshell_supervisor::trace_context_from_environment(),
+                    trace_context: warm_trace_context
+                        .or_else(openshell_supervisor::trace_context_from_environment),
                     provider_identity:
                         openshell_supervisor_network::run::ProviderIdentitySource::WorkloadApi(
                             std::env::var_os(
@@ -742,7 +911,9 @@ fn main() -> Result<()> {
                             .filter(|path| !path.is_empty())
                             .map(PathBuf::from),
                         ),
-                    proxy_tls: openshell_supervisor_network::run::ProxyTlsFiles::from_environment(),
+                    proxy_tls: warm_proxy_tls.unwrap_or_else(
+                        openshell_supervisor_network::run::ProxyTlsFiles::from_environment,
+                    ),
                     takeover: None,
                     supervisor_recovery_timeout_secs: None,
                     otlp_agent_endpoint: args.otlp_agent_endpoint.clone(),
@@ -904,7 +1075,8 @@ fn target(
             .tls
             .map(OtlpTlsMaterial::otlp_tls)
             .transpose()?
-            .unwrap_or_default(),
+            .unwrap_or_default()
+            .into(),
     };
     Ok(openshell_otel::OtlpTarget::new(config)?.with_transport(&transport))
 }
@@ -1103,6 +1275,20 @@ mod tests {
     }
 
     #[test]
+    fn node_supervisors_require_an_identity_token_file() {
+        assert!(Args::try_parse_from(["openshell-supervisor", "--node-supervisor"]).is_err());
+        assert!(
+            Args::try_parse_from([
+                "openshell-supervisor",
+                "--node-supervisor",
+                "--identity-token-file",
+                "/var/run/identity/token",
+            ])
+            .is_ok()
+        );
+    }
+
+    #[test]
     fn telemetry_names_the_sandbox_and_its_gateway() {
         let args = Args::try_parse_from([
             "openshell-supervisor",
@@ -1183,6 +1369,93 @@ mod tests {
         assert!(
             Args::try_parse_from(["openshell-supervisor", "--otlp-protocol", "http/json"]).is_err()
         );
+    }
+
+    #[test]
+    fn shared_metrics_port_uses_runtime_listen_address() {
+        test_environment::Environment::new()
+            .set("OPENSHELL_METRICS_PORT", "9191")
+            .remove("OPENSHELL_METRICS_BIND_ADDRESS")
+            .run(|| {
+                let args = Args::try_parse_from(["openshell-supervisor"]).unwrap();
+                let runtime_listen = "[::]:5500".parse().unwrap();
+                assert_eq!(
+                    args.shared_metrics_bind_address(runtime_listen),
+                    Some("[::]:9191".parse().unwrap())
+                );
+
+                let args =
+                    Args::try_parse_from(["openshell-supervisor", "--metrics-port", "0"]).unwrap();
+                assert_eq!(args.shared_metrics_bind_address(runtime_listen), None);
+            });
+    }
+
+    #[test]
+    fn shared_metrics_bind_address_can_use_a_separate_interface() {
+        test_environment::Environment::new()
+            .remove("OPENSHELL_METRICS_PORT")
+            .remove("OPENSHELL_METRICS_BIND_ADDRESS")
+            .run(|| {
+                let runtime_listen = "0.0.0.0:5500".parse().unwrap();
+                let args = Args::try_parse_from(["openshell-supervisor"]).unwrap();
+                assert_eq!(args.shared_metrics_bind_address(runtime_listen), None);
+
+                let args = Args::try_parse_from([
+                    "openshell-supervisor",
+                    "--metrics-bind-address",
+                    "127.0.0.1:9091",
+                ])
+                .unwrap();
+                assert_eq!(
+                    args.shared_metrics_bind_address(runtime_listen),
+                    Some("127.0.0.1:9091".parse().unwrap())
+                );
+
+                let args = Args::try_parse_from([
+                    "openshell-supervisor",
+                    "--metrics-bind-address",
+                    "127.0.0.1:9091",
+                    "--metrics-port",
+                    "9191",
+                ])
+                .unwrap();
+                assert_eq!(
+                    args.shared_metrics_bind_address(runtime_listen),
+                    Some("127.0.0.1:9091".parse().unwrap())
+                );
+            });
+    }
+
+    #[test]
+    fn shared_metrics_bind_environment_overrides_the_helm_port() {
+        test_environment::Environment::new()
+            .set("OPENSHELL_METRICS_PORT", "9090")
+            .set("OPENSHELL_METRICS_BIND_ADDRESS", "127.0.0.1:9090")
+            .run(|| {
+                let runtime_listen = "0.0.0.0:5500".parse().unwrap();
+                let args = Args::try_parse_from(["openshell-supervisor"]).unwrap();
+                assert_eq!(
+                    args.shared_metrics_bind_address(runtime_listen),
+                    Some("127.0.0.1:9090".parse().unwrap())
+                );
+            });
+    }
+
+    #[test]
+    fn shared_metrics_headers_are_redacted_in_debug_output() {
+        test_environment::Environment::new()
+            .set(
+                "OPENSHELL_OTLP_METRICS_HEADERS",
+                "authorization=Bearer%20test-value",
+            )
+            .run(|| {
+                let args = Args::try_parse_from(["openshell-supervisor"]).unwrap();
+                assert_eq!(
+                    args.otlp_metrics_headers.as_ref().unwrap().expose_secret(),
+                    "authorization=Bearer%20test-value"
+                );
+                assert!(!format!("{args:?}").contains("test-value"));
+            });
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1378,6 +1651,22 @@ mod tests {
                 .payload,
             vec![0]
         );
+    }
+
+    #[test]
+    fn warm_arguments_supply_material_without_cold_files() {
+        let args = Args::try_parse_from([
+            "openshell-supervisor",
+            "--warm-prepared-file",
+            "/prepared.json",
+            "--runtime-listen",
+            "0.0.0.0:5500",
+        ])
+        .unwrap();
+        assert!(validate_role_arguments(&args).is_ok());
+        let mut invalid = args;
+        invalid.role = SupervisorRole::NetworkProxy;
+        assert!(validate_role_arguments(&invalid).is_err());
     }
 
     #[test]

@@ -30,7 +30,6 @@ let
     podman-rootful = ./configuration/podman-rootful.yml;
     podman-rootless = ./configuration/podman-rootless.yml;
     selinux = ./configuration/selinux.yml;
-    snapd = ./configuration/snapd.yml;
   };
 
   configurationTasks = [
@@ -42,7 +41,6 @@ let
 
   provisionerRoles = [
     "openshell-development"
-    "openshell-rpm"
     "gateway-podman"
   ];
 

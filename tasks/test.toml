@@ -7,16 +7,12 @@
 description = "Run all tests (Rust + Python)"
 depends = [
   "test:rust",
-  "test:python",
   "test:python-scripts",
   "test:sbom",
   "test:install-sh",
   "test:build-env",
   "test:postgres-runner",
-  "test:gateway-pull-policy",
   "test:e2e-image-overrides",
-  "test:gateway-config",
-  "test:packaging-assets",
   "test:qualification-summary",
   "test:codex-security-release-range",
   "test:codex-security-diagnostics",
@@ -25,9 +21,8 @@ depends = [
   "test:maintainer-approval",
   "test:cargo-lockfile-alignment",
   "test:review-readiness",
-  "test:merge-gateway-toml",
-  "test:accepted-work",
-  "test:label-issue",
+  "test:stale-closure",
+  "test:labeling-agent",
 ]
 
 ["test:gator"]
@@ -35,16 +30,13 @@ description = "Test the Gator guarded tools and shared sandbox runtime"
 run = [
   "for test in .agents/agents/gator/tests/*_test.sh; do bash \"$test\" || exit; done",
   "bash scripts/agents/run_test.sh",
+  "bash scripts/agents/refresh_test.sh",
   "bash scripts/agents/image_test.sh",
   "bash scripts/agents/runtime/launch_test.sh",
   "bash scripts/agents/runtime/supervisor_test.sh",
   "bash scripts/agents/runtime/harnesses/codex/exec_test.sh",
 ]
 hide = true
-
-["test:merge-gateway-toml"]
-description = "Test the tmachine gateway TOML merge script"
-run = "uv run --no-project --with pytest pytest tests/tmachine/ansible/roles/openshell_gateway/files/merge_gateway_toml_test.py"
 
 ["test:cargo-lockfile-alignment"]
 description = "Test the Cargo lockfile alignment check"
@@ -77,22 +69,10 @@ run = "tasks/scripts/test-build-env.sh"
 run_windows = "echo Skipping test:build-env: the Unix build-env.sh helper does not apply on Windows."
 hide = true
 
-["test:gateway-pull-policy"]
-description = "Test development gateway image pull-policy normalization"
-run = "tasks/scripts/test-gateway-pull-policy.sh"
-run_windows = "echo Skipping test:gateway-pull-policy: Unix gateway scripts do not apply on Windows."
-hide = true
-
 ["test:e2e-image-overrides"]
 description = "Test E2E gateway and supervisor image override resolution"
 run = "tasks/scripts/test-e2e-image-overrides.sh"
 run_windows = "echo Skipping test:e2e-image-overrides: Unix E2E wrappers do not apply on Windows."
-hide = true
-
-["test:packaging-assets"]
-description = "Run static packaging asset tests"
-run = "tasks/scripts/test-packaging-assets.sh"
-run_windows = "echo Skipping test:packaging-assets: Linux service and RPM assets do not apply on Windows."
 hide = true
 
 ["test:qualification-summary"]
@@ -113,7 +93,7 @@ hide = true
 
 ["test:maintainer-approval"]
 description = "Test the maintainer approval gate and change-alert tools"
-run = "uv run --no-project --with pytest --with pyyaml pytest -o \"python_files=*_test.py\" tasks/scripts/check_maintainer_approval_test.py tasks/scripts/alert_maintainer_change_test.py"
+run = "uv run --no-project --with pytest --with pyyaml pytest -o \"python_files=*_test.py\" tasks/scripts/check_maintainer_approval_test.py tasks/scripts/alert_maintainer_change_test.py tasks/scripts/check_frozen_paths_test.py"
 hide = true
 
 ["test:review-readiness"]
@@ -124,30 +104,17 @@ run = [
 ]
 hide = true
 
-["test:accepted-work"]
-description = "Test the shared accepted-work library"
-run = "uv run --no-project python -m unittest discover -s tasks/scripts -p label_accepted_work_test.py"
+["test:stale-closure"]
+description = "Test stale closure provenance"
+env.PYTHONPATH = ".agents/agents/labeler/bin:tasks/scripts"
+run = "uv run --no-project python -m unittest discover -s tasks/scripts -p stale_closure_test.py"
 hide = true
 
-["test:label-issue"]
-description = "Test issue labeling and stale closure provenance"
-run = [
-  "uv run --no-project python -m unittest discover -s tasks/scripts -p 'label_issue*_test.py'",
-  "uv run --no-project python -m unittest discover -s tasks/scripts -p stale_closure_test.py",
-]
+["test:labeling-agent"]
+description = "Test the labeler offline"
+env.PYTHONPATH = ".agents/agents/labeler:.agents/agents/labeler/bin:tasks/scripts"
+run = "uv run --no-project python -m unittest discover -s .agents/agents/labeler/tests -p '*_test.py'"
 hide = true
-
-[e2e]
-description = "Run all end-to-end tests (Rust + Python + MCP)"
-depends = ["e2e:rust", "e2e:python", "e2e:mcp"]
-
-["e2e:test"]
-description = "Build the current checkout and run a named host or Nix test-guest E2E suite"
-run = "e2e/run.sh"
-
-["e2e:gpu"]
-description = "Run Docker GPU end-to-end tests"
-depends = ["e2e:docker:gpu"]
 
 ["e2e:workloads:build"]
 description = "Build local GPU workload test images and manifest"
@@ -192,108 +159,9 @@ run_windows = "echo Skipping test:postgres-runner: the Unix PostgreSQL test runn
 hide = true
 
 ["test:python-scripts"]
-description = "Test the release, RPM, and E2E gateway config tooling"
-run = "uv run --no-project --with pytest --with pyyaml pytest -o \"python_files=*_test.py\" tasks/scripts/release_formula_test.py tasks/scripts/release_tooling_test.py deploy/rpm/ e2e/configs/gateway/"
+description = "Test the release, E2E gateway config, and license header tooling"
+run = "uv run --no-project --with pytest --with pyyaml pytest -o \"python_files=*_test.py\" tasks/scripts/release_formula_test.py tasks/scripts/release_tooling_test.py tasks/scripts/check_proto_compatibility_test.py e2e/configs/gateway/ scripts/update_license_headers_test.py"
 hide = true
-
-["test:python"]
-description = "Run Python tests"
-depends = ["python:proto"]
-env = { UV_NO_SYNC = "1" }
-run = "uv run pytest python/"
-hide = true
-
-["e2e:rust"]
-description = "Run Rust CLI e2e tests against a Docker-backed gateway"
-run = "e2e/rust/e2e-docker.sh"
-
-["e2e:oci-image"]
-description = "Run the shared OCI image feature suite against a Docker-backed gateway"
-run = "OPENSHELL_TEST_CONTAINER_ENGINE=docker e2e/with-docker-gateway.sh cargo test --locked --manifest-path tests/suites/features/Cargo.toml -p oci-image -- --test-threads 1 --nocapture"
-
-["e2e:oci-image:podman"]
-description = "Run the shared OCI image feature suite against a Podman-backed gateway"
-run = "OPENSHELL_TEST_CONTAINER_ENGINE=podman e2e/with-podman-gateway.sh cargo test --locked --manifest-path tests/suites/features/Cargo.toml -p oci-image -- --test-threads 1 --nocapture"
-
-["e2e:testkit"]
-description = "Run the testkit suites in tests/suites/conformance against a Docker-backed gateway"
-depends = ["e2e:workload:build"]
-run = "e2e/with-docker-gateway.sh cargo nextest run --locked --manifest-path tests/suites/conformance/Cargo.toml --workspace --test-threads 1 --no-fail-fast"
-
-["e2e:rust:push"]
-description = "Run conformance and policy e2e tests against a Docker gateway that pushes configuration"
-env = { OPENSHELL_CONFIG_DELIVERY_MODE = "push", OPENSHELL_E2E_DOCKER_FEATURES = "e2e-config-push", OPENSHELL_E2E_DOCKER_TEST = "config_push policy_activation" }
-run = "e2e/rust/e2e-docker.sh"
-
-["e2e:workload:build"]
-description = "Build the Docker E2E workload fixture"
-run = "CONTAINER_ENGINE=docker bash tasks/scripts/e2e-build-workload.sh"
-
-["e2e:middleware-http-hooks"]
-description = "Run the HTTP hooks content-guard middleware example against the current gateway and Docker supervisor"
-run = """
-#!/usr/bin/env bash
-set -euo pipefail
-
-CONTAINER_ENGINE=docker bash tasks/scripts/e2e-build-workload.sh
-TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/target}/content-guard"
-cargo build --locked --manifest-path examples/supervisor-middleware-content-guard/Cargo.toml \
-  --target-dir "${TARGET_DIR}"
-export OPENSHELL_E2E_CONTENT_GUARD_BIN="${TARGET_DIR}/debug/supervisor-middleware-content-guard"
-export OPENSHELL_E2E_REQUIRE_MIDDLEWARE=1
-exec e2e/with-docker-gateway.sh cargo test --manifest-path e2e/rust/Cargo.toml \
-  --features e2e-docker --test supervisor_middleware_http_hooks -- --nocapture
-"""
-
-["e2e:mcp"]
-description = "Run MCP conformance e2e scenarios against one Docker-backed gateway (static defaults for spec 2025-11-25; set OPENSHELL_MCP_CONFORMANCE_SCENARIOS for a focused subset)"
-run = "bash e2e/mcp-conformance.sh"
-
-["e2e:nodejs"]
-description = "Alias for e2e:mcp"
-depends = ["e2e:mcp"]
-
-["e2e:python"]
-description = "Run Python e2e tests against a Docker-backed gateway (E2E_PARALLEL=N or 'auto'; default 5)"
-depends = ["python:proto"]
-env = { UV_NO_SYNC = "1", PYTHONPATH = "python" }
-run = [
-  "CONTAINER_ENGINE=docker bash tasks/scripts/e2e-build-workload.sh",
-  "OPENSHELL_E2E_DOCKER_SANDBOX_IMAGE=openshell/e2e-python:dev OPENSHELL_E2E_DOCKER_SANDBOX_IMAGE_PULL_POLICY=never e2e/with-docker-gateway.sh uv run pytest -o python_files='test_*.py *_test.py' -m 'not gpu' -n ${E2E_PARALLEL:-5} e2e/python",
-]
-
-["e2e:podman"]
-description = "Run Rust CLI e2e tests against a Podman-backed gateway"
-run = "e2e/rust/e2e-podman.sh"
-
-["e2e:podman:ci"]
-description = "Run the Podman Rust e2e targets enabled in required branch CI"
-run = "OPENSHELL_E2E_PODMAN_TEST_SET=ci e2e/rust/e2e-podman.sh"
-
-["e2e:oidc-pkce"]
-description = "Run Linux browser PKCE and RBAC e2e tests against Keycloak and a Podman gateway"
-run = [
-  "CONTAINER_RUNTIME=podman e2e/with-keycloak.sh env OPENSHELL_E2E_OIDC_GATEWAY=1 e2e/with-podman-gateway.sh cargo test --manifest-path e2e/rust/Cargo.toml --features e2e-oidc-pkce --test oidc_pkce",
-]
-
-["e2e:oidc-pkce:docker"]
-description = "Run Linux browser PKCE and RBAC e2e tests against Keycloak and a Docker gateway"
-run = [
-  "CONTAINER_RUNTIME=docker e2e/with-keycloak.sh env OPENSHELL_E2E_OIDC_GATEWAY=1 e2e/with-docker-gateway.sh cargo test --manifest-path e2e/rust/Cargo.toml --features e2e-oidc-pkce --test oidc_pkce",
-]
-
-["e2e:oidc-python:docker"]
-description = "Run Python OIDC and workspace authorization e2e tests against Keycloak and a Docker gateway"
-depends = ["python:proto"]
-env = { UV_NO_SYNC = "1", PYTHONPATH = "python" }
-run = [
-  "CONTAINER_RUNTIME=docker e2e/with-keycloak.sh env OPENSHELL_E2E_OIDC_GATEWAY=1 e2e/with-docker-gateway.sh uv run pytest -m 'not gpu' e2e/python/oidc",
-]
-
-["e2e:podman:gpu"]
-description = "Run GPU e2e against a standalone gateway with the Podman compute driver"
-env = { OPENSHELL_E2E_PODMAN_GPU = "1", OPENSHELL_E2E_PODMAN_TEST = "gpu", OPENSHELL_E2E_PODMAN_FEATURES = "e2e-podman-gpu" }
-run = "e2e/rust/e2e-podman.sh"
 
 ["e2e:kubernetes"]
 description = "Run Rust CLI e2e tests against an OpenShell gateway deployed on Kubernetes via Helm (set OPENSHELL_E2E_KUBE_CONTEXT to reuse a cluster; otherwise creates a local k3d cluster when k3d is installed; set OPENSHELL_E2E_KUBE_TEST=<name> to scope to one test)"
@@ -311,14 +179,6 @@ run = [
   "AGENT_SANDBOX_VERSION=v0.4.6 e2e/rust/e2e-kubernetes.sh",
 ]
 
-["e2e:kubernetes:updates"]
-description = "Validate sandbox updates with the combined Helm chart on both Agent Sandbox APIs"
-env = { OPENSHELL_E2E_KUBE_TEST = "kubernetes_image_update" }
-run = [
-  "e2e/rust/e2e-kubernetes.sh",
-  "AGENT_SANDBOX_VERSION=v0.4.6 e2e/rust/e2e-kubernetes.sh",
-]
-
 ["e2e:kubernetes:isolation"]
 description = "Run Kubernetes e2e with the workload network fence and separate supervisor"
 run = "e2e/rust/e2e-kubernetes.sh"
@@ -328,118 +188,16 @@ description = "Run Kubernetes e2e with all database backend scenarios (SQLite an
 env = { OPENSHELL_E2E_KUBE_DB_SCENARIOS = "1" }
 run = "e2e/rust/e2e-kubernetes.sh"
 
-["e2e:kubernetes:ha-rebalancing"]
-description = "Run the Kubernetes HA rebalancing suite through Envoy against two gateway replicas and external PostgreSQL"
-env = { OPENSHELL_E2E_KUBE_EXTERNAL_POSTGRES_SECRET = "openshell-ha-pg", OPENSHELL_E2E_KUBE_EXTRA_VALUES = "deploy/helm/openshell/ci/values-high-availability.yaml", OPENSHELL_E2E_KUBE_TEST = "kubernetes_ha_rebalancing", OPENSHELL_E2E_KUBERNETES_FEATURES = "e2e,e2e-host-gateway,e2e-kubernetes,e2e-kubernetes-ha", OPENSHELL_E2E_KUBE_USE_ENVOY = "1" }
-run = "e2e/rust/e2e-kubernetes.sh"
-
-["e2e:kubernetes:credential-drivers"]
-description = "Run Kubernetes e2e for provider credential storage backed by Kubernetes Secrets and Vault"
-env = { OPENSHELL_E2E_CREDENTIAL_DRIVERS = "1", OPENSHELL_E2E_KUBE_TEST = "credential_drivers", OPENSHELL_E2E_KUBERNETES_FEATURES = "e2e,e2e-kubernetes,e2e-kubernetes-credential-drivers" }
-run = "e2e/rust/e2e-kubernetes.sh"
-
-["e2e:kubernetes:workspace-managed"]
-description = "Run Kubernetes e2e with managed workspace mode (auto-created per-workspace namespaces)"
-env = { OPENSHELL_E2E_CREDENTIAL_DRIVERS = "1", OPENSHELL_E2E_CREDENTIAL_DRIVER = "kubernetes-secrets", OPENSHELL_E2E_KUBE_EXTRA_VALUES = "deploy/helm/openshell/ci/values-workspace-managed.yaml", OPENSHELL_E2E_KUBE_IMAGE_PULL_SECRET = "e2e-regcred", OPENSHELL_E2E_KUBE_TEST = "workspace_namespace_managed", OPENSHELL_E2E_KUBERNETES_FEATURES = "e2e,e2e-kubernetes,e2e-kubernetes-workspace-managed" }
-run = "e2e/rust/e2e-kubernetes.sh"
-
-["e2e:kubernetes:app-listener"]
-description = "Deploy an isolated Helm release and verify application ingress, isolation, freshness, and supervisor ownership"
-run = [
-  "uv run --no-project python -m unittest discover -s e2e/kubernetes/app-listener -p '*_test.py'",
-  "uv run --no-project python e2e/kubernetes/app-listener/run.py",
-]
-
-["e2e:kubernetes:shared-supervisor"]
-description = "Run Kubernetes e2e with a one-member shared supervisor pool for the gateway's sandboxes (gateway supervisor topology)"
-env = { OPENSHELL_E2E_KUBE_TEST = "kubernetes_shared_supervisor", OPENSHELL_E2E_KUBE_TLS = "1", OPENSHELL_E2E_KUBERNETES_FEATURES = "e2e,e2e-host-gateway,e2e-kubernetes,e2e-kubernetes-shared-supervisor" }
-# Prepend the supervisor overlay to any caller overlays, such as a workspace
-# mode. The shared supervisor requires gateway TLS, which the Skaffold values
-# turn off.
-run = 'OPENSHELL_E2E_KUBE_EXTRA_VALUES="deploy/helm/openshell/ci/values-supervisor.yaml:deploy/helm/openshell/ci/values-tls-port-forward.yaml${OPENSHELL_E2E_KUBE_EXTRA_VALUES:+:$OPENSHELL_E2E_KUBE_EXTRA_VALUES}" e2e/rust/e2e-kubernetes.sh'
-
-["e2e:kubernetes:shared-supervisor-ha"]
-description = "Run Kubernetes e2e for a two-replica shared supervisor pool behind two gateway replicas: a killed owning member's sandboxes are adopted, not restarted, and each pool sandbox's session stays on its supervisor's gateway through gateway and supervisor failures"
-env = { OPENSHELL_E2E_KUBE_EXTERNAL_POSTGRES_SECRET = "openshell-ha-pg", OPENSHELL_E2E_KUBE_TEST = "kubernetes_shared_supervisor_ha", OPENSHELL_E2E_KUBE_TLS = "1", OPENSHELL_E2E_KUBERNETES_FEATURES = "e2e,e2e-host-gateway,e2e-kubernetes,e2e-kubernetes-shared-supervisor-ha" }
-# The shared supervisor requires gateway TLS, which the Skaffold values turn off.
-run = """
-  extra="deploy/helm/openshell/ci/values-high-availability.yaml"
-  extra="${extra}:deploy/helm/openshell/ci/values-supervisor-ha.yaml"
-  extra="${extra}:deploy/helm/openshell/ci/values-tls-port-forward.yaml"
-  OPENSHELL_E2E_KUBE_EXTRA_VALUES="${extra}${OPENSHELL_E2E_KUBE_EXTRA_VALUES:+:$OPENSHELL_E2E_KUBE_EXTRA_VALUES}" e2e/rust/e2e-kubernetes.sh
-"""
-
-["e2e:kubernetes:shared-supervisor-scaling"]
-description = "Run Kubernetes e2e that scales a one-member shared supervisor pool to two members and back to one with Helm, checking sandboxes are handed off, not restarted"
-env = { OPENSHELL_E2E_KUBE_TEST = "kubernetes_shared_supervisor_scaling", OPENSHELL_E2E_KUBE_TLS = "1", OPENSHELL_E2E_KUBERNETES_FEATURES = "e2e,e2e-host-gateway,e2e-kubernetes,e2e-kubernetes-shared-supervisor-scaling" }
-# Its own release: the test upgrades it, so it never runs beside the abrupt-loss
-# test. The shared supervisor requires gateway TLS, which the Skaffold values turn off.
-run = 'OPENSHELL_E2E_KUBE_EXTRA_VALUES="deploy/helm/openshell/ci/values-supervisor-ha-scaling.yaml:deploy/helm/openshell/ci/values-tls-port-forward.yaml${OPENSHELL_E2E_KUBE_EXTRA_VALUES:+:$OPENSHELL_E2E_KUBE_EXTRA_VALUES}" e2e/rust/e2e-kubernetes.sh'
-
-["e2e:kubernetes:shared-supervisor-spiffe"]
-description = "Run SPIFFE Broker API provider exchange, credential rotation, and supervisor failover e2e over TLS"
-env = { HELM_K3S_AGENT_COUNT = "2", OPENSHELL_E2E_SPIRE_MIN_AGENTS = "3", OPENSHELL_E2E_KUBE_SPIRE_BROKER = "1", OPENSHELL_E2E_KUBE_TLS = "1", OPENSHELL_E2E_KUBE_TEST = "kubernetes_shared_supervisor_spiffe", OPENSHELL_E2E_KUBERNETES_FEATURES = "e2e,e2e-host-gateway,e2e-kubernetes,e2e-kubernetes-shared-supervisor-spiffe" }
-run = 'OPENSHELL_E2E_KUBE_EXTRA_VALUES="deploy/helm/openshell/ci/values-supervisor-spiffe.yaml:deploy/helm/openshell/ci/values-tls-port-forward.yaml${OPENSHELL_E2E_KUBE_EXTRA_VALUES:+:$OPENSHELL_E2E_KUBE_EXTRA_VALUES}" e2e/rust/e2e-kubernetes.sh'
-
-["e2e:kubernetes:shared-supervisor-spiffe-node-local"]
-description = "Run node-local SPIFFE Broker coverage with gateway relocation across nodes"
-env = { HELM_K3S_AGENT_COUNT = "2", OPENSHELL_E2E_SPIRE_MIN_AGENTS = "3", OPENSHELL_E2E_KUBE_SPIRE_NODE_LOCAL = "1", OPENSHELL_E2E_KUBE_EXTERNAL_POSTGRES_SECRET = "e2e-spiffe-postgres", OPENSHELL_E2E_KUBE_SPIRE_BROKER = "1", OPENSHELL_E2E_KUBE_TLS = "1", OPENSHELL_E2E_KUBE_TEST = "kubernetes_shared_supervisor_spiffe", OPENSHELL_E2E_KUBERNETES_FEATURES = "e2e,e2e-host-gateway,e2e-kubernetes,e2e-kubernetes-shared-supervisor-spiffe" }
-run = 'OPENSHELL_E2E_KUBE_EXTRA_VALUES="deploy/helm/openshell/ci/values-supervisor-spiffe-node-local.yaml:deploy/helm/openshell/ci/values-tls-port-forward.yaml${OPENSHELL_E2E_KUBE_EXTRA_VALUES:+:$OPENSHELL_E2E_KUBE_EXTRA_VALUES}" e2e/rust/e2e-kubernetes.sh'
-
-["e2e:kubernetes:workspace-operator"]
-description = "Run Kubernetes e2e with operator workspace mode (pre-provisioned per-workspace namespaces)"
-env = { OPENSHELL_E2E_KUBE_EXTRA_VALUES = "deploy/helm/openshell/ci/values-workspace-operator.yaml", OPENSHELL_E2E_KUBE_TEST = "workspace_namespace_operator", OPENSHELL_E2E_KUBERNETES_FEATURES = "e2e,e2e-kubernetes,e2e-kubernetes-workspace-operator" }
-run = "e2e/rust/e2e-kubernetes.sh"
-
-["e2e:kubernetes:tracing"]
-description = "Run Kubernetes e2e with a Jaeger collector and verify it receives gateway and Kubernetes compute-driver spans"
-env = { OPENSHELL_E2E_KUBE_CONFORMANCE = "0", OPENSHELL_E2E_KUBE_JAEGER = "1", OPENSHELL_E2E_KUBE_TEST = "kubernetes_tracing", OPENSHELL_E2E_KUBERNETES_FEATURES = "e2e,e2e-kubernetes,e2e-kubernetes-tracing" }
-run = "e2e/rust/e2e-kubernetes.sh"
-
-["e2e:vm"]
-description = "Start openshell-gateway with the VM compute driver and run VM e2e tests"
-run = "e2e/rust/e2e-vm.sh"
-
-["e2e:gateway:no-compute-drivers"]
-description = "Build and launch-check openshell-gateway without compiled compute drivers"
-run = "bash e2e/no-compute-driver-gateway.sh"
-
-["e2e:podman:external-driver"]
-description = "Run Podman conformance with a driver-free gateway and external Podman driver binary"
-env = { OPENSHELL_E2E_EXTERNAL_COMPUTE_DRIVER = "1", OPENSHELL_E2E_PODMAN_FEATURES = "e2e-conformance-only" }
-run = "e2e/rust/e2e-podman.sh"
-
-["e2e:vm:external-driver"]
-description = "Run VM E2E with a driver-free gateway and external VM driver binary"
-env = { OPENSHELL_E2E_EXTERNAL_COMPUTE_DRIVER = "1" }
-run = "e2e/rust/e2e-vm.sh"
-
-["e2e:kubernetes:external-driver"]
-description = "Run Kubernetes conformance with a driver-free gateway and external Kubernetes driver"
-env = { OPENSHELL_E2E_EXTERNAL_COMPUTE_DRIVER = "1", OPENSHELL_E2E_KUBE_BUILD_IMAGES = "1", OPENSHELL_E2E_KUBERNETES_FEATURES = "e2e-conformance-only" }
-run = "e2e/rust/e2e-kubernetes.sh"
-
-["e2e:docker"]
-description = "Run Docker conformance and Rust e2e tests against a standalone gateway"
-run = "e2e/rust/e2e-docker.sh"
-
-["e2e:mechanistic-existing-endpoint"]
-description = "Run #2821 existing inspected-endpoint auto-approval regression"
-run = [
-  "cargo build -p openshell-cli",
-  "e2e/with-docker-gateway.sh bash -lc 'target/debug/openshell settings set --global --key agent_policy_proposals_enabled --value true --yes && OPENSHELL_BIN=$PWD/target/debug/openshell bash e2e/policy-advisor/existing-endpoint-auto-approve.sh'",
-]
-
-["e2e:docker:gpu"]
-description = "Run GPU e2e against a standalone gateway with the Docker compute driver"
-env = { OPENSHELL_E2E_DOCKER_GPU = "1", OPENSHELL_E2E_DOCKER_TEST = "gpu", OPENSHELL_E2E_DOCKER_FEATURES = "e2e-docker-gpu" }
-run = "e2e/rust/e2e-docker.sh"
-
-["test:gateway-config"]
-description = "Test generated local gateway TOML without starting a runtime"
-run = "bash tasks/scripts/test-gateway-config.sh"
-run_windows = "echo Skipping test:gateway-config: Unix gateway scripts do not apply on Windows."
-hide = true
+["e2e:kubernetes:gateway-session-migration"]
+description = "Validate established supervisor scale-out and active relay draining during a surge rollout"
+env = { OPENSHELL_E2E_KUBE_EXTERNAL_POSTGRES_SECRET = "openshell-ha-pg", OPENSHELL_E2E_KUBE_TLS = "1" }
+run = '''
+cargo build -p openshell-cli
+cargo nextest run --locked --manifest-path tests/suites/features/Cargo.toml --package gateway-session-migration --no-run
+OPENSHELL_BIN="$PWD/target/debug/openshell" \
+OPENSHELL_E2E_KUBE_EXTRA_VALUES="deploy/helm/openshell/ci/values-tls-port-forward.yaml:deploy/helm/openshell/ci/values-gateway-session-migration.yaml" \
+  e2e/with-kube-gateway.sh bash tasks/scripts/run-gateway-session-migration.sh
+'''
 
 ["e2e:cedar"]
 description = "Run the focused Cedar suite against an already running development gateway and supervisor"

@@ -2,6 +2,14 @@
 
 Kubernetes-backed compute driver for OpenShell cluster deployments.
 
+Application endpoint resolution uses a metadata-only Sandbox watch to map each
+sandbox ID to its Kubernetes resource. Every resolution still fetches that
+resource by name and checks its UID, gateway labels, and deletion state before
+validating supervisor placement. The watch must finish its initial list;
+ambiguous IDs and watch errors make resolution unavailable until a fresh list
+completes. Renewals use point reads to avoid repeated label-selected Sandbox
+LISTs exhausting Kubernetes API flow-control capacity.
+
 Caller driver config is disabled by default. External resource references need
 administrator-controlled approval labels in every workspace mode, including
 before restart and scheduling-gate release. GPU devices are temporarily exempt.
@@ -186,14 +194,206 @@ must not create permissive policies, create Pods, read bootstrap Secrets, or
 spoof the OpenShell role labels. Exact supervisor-to-sandbox authorization is
 still enforced by TLS, JWT claims, session generation, and recorded Pod UIDs.
 
+### Prepared runtime bootstrap
+
+The `prepared_runtime` module supplies bootstrap persistence for OpenShell-owned
+warm runtimes. `KubernetesSandboxRuntimeBoundarySpec::provision_prepared`
+builds an unassigned runtime with a shared-supervisor route and physical resource
+claims. `PreparedRuntimeBootstrap::prepare` creates a Pod-owned immutable Secret
+containing its boundary configuration, TLS certificate, and private key. The gateway
+stores the public preparation descriptor when it reserves capacity through `SharedSupervision`.
+It supplies no logical Sandbox ID, gateway session token, or workload credentials.
+
+The controller must persist the physical session, generation and route first,
+admit the Sandbox and gated Pod, and verify the namespace and network fences.
+The provisioning callback builds the boundary configuration and descriptor from
+those observations using the generated TLS pin. All bootstrap Secret creates,
+including managed image-pull copies and dedicated supervisor material, finish
+before the gateway records the preparation. Recovery reads that public record
+and compares its descriptor with current resource observations. Incomplete
+attempts remain gated and expire into retirement; a conflicting or ambiguous
+Secret create never authorizes adopting its contents.
+
+`driver::warm_pool` now owns the physical provisioning sequence through
+`prepare_warm_runtime`, `resume_warm_runtime`, and `warm_runtime_inventory`. It
+uses the Agent Sandbox core `Sandbox` API, without extension templates or an
+admission webhook. Each resource records its physical session, public gateway
+trust, requested Pod shape and admission identities before its Pod is created.
+The Pod template references that runtime's own bootstrap Secret from creation.
+The physical CR has no logical Sandbox ID and does not appear as an assigned
+Sandbox in the gateway's watch stream.
+
+Preparation records the first Pod UID, persists bootstrap material, and reserves
+shared-supervisor capacity before releasing the scheduling gate. Immediately
+before release it rechecks the CR, Pod, resource admission, namespace UID and
+network fences. Pod and CR mutations carry resource-version preconditions;
+gate removal preserves gates owned by other controllers. Lost responses recover
+through the CR journal and gateway preparation record. Replacements, changed
+requests and premature gate removal fail closed. A replacement needs a fresh
+session, generation, route and Secret. Pool controllers must retain request
+identities across uncertain writes and never reuse retired names or sessions.
+
+`retire_warm_runtime` asks the gateway to fence the physical route permanently,
+including when capacity admission never completed. Only a confirmed fence permits
+marking the CR retiring and deleting it in the foreground with UID and
+resource-version preconditions. Kubernetes collects its Pod, the Pod-owned
+bootstrap Secret and the CR-owned control policy; namespace-wide network fences
+remain. Ambiguous failures leave the journal for retry. Concurrent claims,
+replaced resources and changed reservations do not authorize deletion. If the
+CR is already absent, the controller must reconcile any remaining gateway
+preparation independently from its durable inventory.
+
+These operations support dedicated and shared supervisors in shared, operator
+and managed workspaces. Warm pooling requires no additional workspace Secret-read
+permissions. Secrets deliver bootstrap material to Pods; gateway persistence owns
+preparation and claim recovery. Inventory includes preparing, retiring and deleting
+resources; a released gate does not prove that a runtime is claimable.
+
+Template-driven pooling is disabled by default; operators opt in with
+`warm_pool.enabled`. A disabled reconciler drains recorded pools. It also checks Kubernetes
+for late-created spares whose pool journal has already been removed. Creates always arbitrate durable launch ownership, including when a
+replica has observed no pools, because another replica may have reserved a claim.
+The gateway supplies stored template targets through the existing in-process
+supervision coordinator. Only templates with `startup.ready_within` and positive
+`startup.max_burst` request spares; the target is capped by `warm_pool.max_size`.
+No new runtime or gateway RPC is used for template discovery. Each pool is keyed
+by the immutable template ID, and creates can claim only their original template.
+The complete admitted workload spec supplies image, environment, resources, and
+driver configuration. Normal Pod admission and shape checks still apply.
+
+The reconciler records a bounded plan in `warm_pool_journal` before creating
+resources. CAS writes coordinate replicas; `warm_pool.revision` fences older
+operator configurations. A separate persisted inventory policy controls capacity
+and expiry. The compatibility fingerprint uses the shared workload and dedicated
+supervisor renderers with fixed physical coordinates, bootstrap trust, and shared
+supervisor routing where applicable. It excludes inventory policy, revision,
+request trace context, and unused configuration defaults. Higher revisions retain
+compatible entries; incompatible entries retire. Same-revision mismatches suspend
+preparation and claim selection. Cleanup follows the recorded policy. Entries retain their
+original credential epoch so retirement can finish after trust changes and
+physical deletion. Deleted templates leave journal
+tombstones that drain old inventory, even after restart. Recreating a name gets a
+new pool. Enabling and disabling pooling both require a higher revision, including
+first enablement from the disabled default. Disabling persists a zero target
+without affecting claimed sandboxes.
+
+Each pool attempts at most `warm_pool.refill_per_pass` (default four)
+operations concurrently per pass, retries unfinished operations no sooner than
+30 seconds later, and bounds an operation to 25 seconds. The setting is local
+pacing, not journal policy, so changing it needs no revision increase. Each pass
+reports spare counts and suspension through `openshell_warm_pool_*` metrics. Pending intents, retiring resources and untracked physical CRs
+all consume the pool maximum. Retirement resumes after restart, and late CR
+writes for completed intents are collected as untracked resources. A missing
+or replaced observed CR is retired rather than recreated. Failed inventory or
+journal reads stop the pass. Template deletion and the disable switch both drain unused capacity.
+
+Shared readiness comes from the current supervisor owner's `PREPARED` report with an
+authenticated parked connection. Dedicated spares have a separate supervisor Pod:
+its startup probe succeeds only after TLS authenticates the runtime. Before claim, Pod
+readiness requires both the parked runtime and an accepted gateway registration.
+A disconnected registration closes the readiness listener until it reconnects.
+The driver checks Pod readiness, the original supervisor UID, successful startup,
+and absence of restarts. Dedicated bootstrap completes after the gateway observes
+the claimed generation’s authenticated supervisor session.
+If the parked runtime disconnects before a claim, its dedicated supervisor exits.
+Terminated or restarted supervisors cannot make that spare eligible again; the
+pool retires and replaces it. The startup verdict therefore lasts only as long as
+the process holding the authenticated connection.
+The loop counts reserved or released runtimes as pending until then. A missing
+owner, preparation timeout, maximum age or
+60 seconds without a ready observation retires the spare. Template workloads pass through the normal driver conversion and admission.
+
+A dedicated supervisor starts with public runtime coordinates and gateway TLS trust
+mounted before the scheduling gate opens. It holds the authenticated runtime
+connection and opens the private `RegisterSupervisor` server stream using its
+Pod-bound ServiceAccount token. The gateway keeps the stream pending until the
+durable claim commits, revalidates the physical binding and current credential
+epoch, and returns the canonical `SandboxInstanceRegistration`. The response
+contains the logical identity, credentials, process configuration, and proxy CA.
+No claim-time volume update is needed. The supervisor validates the response
+against its preparation and adopts the existing route. Transport loss or bootstrap
+credential expiry reconnects registration; an unclaimed runtime does not. Gateway
+TLS is required. Shared supervisors keep their existing assignment stream.
+There is no registration RPC, runtime-to-gateway exchange, or claim retry on the
+runtime connection. Both Pods and the TLS pin survive the claim. Stop removes the
+original physical supervisor; restart provisions a fresh generation.
+
+Sandbox creation from a template selects a ready spare from that template's
+current pool revision in the same workspace. Its rendered Pod shape and child environment must match exactly;
+non-matching requests and empty pools use cold creation. Failures reading pool
+targets, inventory, or journals also allow fenced cold selection; permission,
+request validation, and launch ownership errors remain fatal. A create that loses a
+spare to another sandbox or to retirement tries the next candidate only after
+gateway persistence confirms the outcome. Cold selection commits a launch decision
+that fences delayed warm reservations. An ambiguous failure cannot fall back. The driver writes a
+durable claim intent through `SharedSupervision`, then CAS-labels the physical CR
+with the logical Sandbox ID before gateway activation. Reservation and retirement
+compete on the gateway assignment version. Retirement must win before it marks or
+deletes the CR; a committed reservation excludes that runtime from pool maintenance.
+After reservation an error never falls back to a second runtime.
+Activation atomically replaces the proposed cold identity with the physical
+binding and canonical credentials. Intent and committed material live in the
+existing gateway credential store, with references in gateway assignment records.
+The CR stores only the intent's route. A link on the logical launch selects one
+intent before CR binding; retries resolve it before considering cold creation,
+even when pooling has been disabled. Reconciliation discovers pending claims from
+gateway records even before CR binding. It cancels unactivated claims whose launch
+ends, times out, or loses its physical runtime. Cancellation fences activation and
+leaves a terminal launch decision; a delayed CR binding is collected using the
+retirement tombstone. Recovery never falls back to workspace Secret reads. Retirement
+fences delayed writers before collecting their credential material. Restart uses
+a new generation and updates the Pod's pair label; the original physical CR name remains unchanged.
+
+Gateways that predate sealed warm launch material cannot read new claims.
+Upgrade all gateway replicas before enabling new warm claims in development deployments.
+
+Development deployments using Secret-backed claims or the earlier
+`openshell.ai/warm-claim-intent` annotation must finish in-flight launches
+before upgrading. New gateways store launch decisions under
+`internal.openshell.ai/warm-claim-intent` and treat the earlier annotation as
+caller metadata. Legacy Secret-backed claims require the gateway that wrote them.
+
+The destructive `kubernetes-warm-pool` suite checks physical Pod reuse, gateway
+restart recovery before and after claiming, refill, exec, stop/start with a new
+identity, and draining without workspace Secret reads. The
+`k3s-warm-pool-shared-supervisor` installer runs it with shared supervisors and
+`k3s-warm-pool` with dedicated ones:
+
+```shell
+nix run .#openshell-test-runner -- run --matrix tests/suites/ci-matrix.yaml \
+  --suite destructive/kubernetes-warm-pool \
+  --environment ubuntu-k3s --installer k3s-warm-pool-shared-supervisor
+```
+
+The Kubernetes API integration test exercises real Sandbox CRD defaulting, Pod
+creation, Secret ownership, gate release, journal recovery and conditional
+retirement. It uses an
+in-memory capacity authority; it does not test runtime activation. From the
+repository root, run it in an ephemeral cluster with:
+
+```shell
+OPENSHELL_E2E_KUBE_TLS=1 \
+OPENSHELL_E2E_KUBE_EXTRA_VALUES=deploy/helm/openshell/ci/values-supervisor.yaml:deploy/helm/openshell/ci/values-tls-port-forward.yaml \
+e2e/with-kube-gateway.sh cargo test -p openshell-driver-kubernetes --lib \
+  warm_runtime_resources_on_kubernetes -- --ignored --nocapture
+```
+
 ### Shared supervisor topology
+
+The gateway registers supervisor application endpoints through the authenticated
+host session in the shared topology. It combines the host's advertised runtime
+IP with its configured application-listener port and binds it to the host process.
+The Kubernetes compute driver does not resolve application endpoints or perform
+Pod/Service lookups for registration. Assignment ownership and attachment reports
+continue to control which services each supervisor can advertise.
 
 With `supervisor_topology = "gateway"`, each new runtime
 generation becomes a sandbox instance on one supervisor process that Helm
 deploys in the gateway namespace, instead of a supervisor Pod and boundary
 Service of its own. A sandbox instance is one running generation of a stable
 Sandbox resource. The generation's placement is recorded on the Sandbox
-resource (`openshell.ai/sandbox-runtime-supervisor-topology: gateway` and the
+resource (`openshell.ai/sandbox-runtime-supervisor-topology: gateway`, or
+`node` in the node topology, and the
 instance route in `openshell.ai/sandbox-runtime-supervisor-session`, whose key
 keeps its established name) when the generation starts. Every later lifecycle decision reads the record, so changing the setting
 never reinterprets a running generation, and an unknown or incomplete record
@@ -221,6 +421,15 @@ fails closed.
   `shared_supervisor.token_secret_name` Secret in `service_namespace`, which
   the supervisor Pod mounts, and names a missing Secret or a denied patch in
   the retried error.
+- **Pod identity.** The driver registers
+  `shared_supervisor.service_account_name`, the ServiceAccount the supervisor
+  Pods run as, with the controller (`require_host_identity`). A projected
+  ServiceAccount token sent with a supervisor token must resolve to a live Pod
+  of that account. With `shared_supervisor.require_identity_token`, a
+  supervisor token without one is refused, so a copy of the token Secret alone
+  admits no caller. The gateway topology may omit the account, which validation
+  refuses with the node topology or `require_identity_token`; the gateway then
+  accepts the supervisor token alone and refuses a projected token.
 - **Create and start.** The driver creates a per-sandbox egress allowance
   `os-shared-control-<id>` from the workload Pod to the Pods the shared
   supervisor's Service selects, on the runtime port, binds its UID and
@@ -258,9 +467,9 @@ fails closed.
 - **Isolation.** The supervisor token is a profile of its own, separate from
   every instance's credentials; the gateway refuses it on every other RPC and
   refuses every other identity on the assignment stream, and ends a stream
-  when the token that opened it expires. Sandboxes cannot reach the stream,
-  and the routing preface only selects which generation-pinned TLS identity
-  the supervisor demands.
+  when the token or the Pod identity token that opened it expires. Sandboxes
+  cannot reach the stream, and the routing preface only selects which
+  generation-pinned TLS identity the supervisor demands.
 - **Workload identity.** The gateway owns SPIFFE Broker API identity acquisition and provider-token
   exchange when `openshell.gateway.spiffe_broker` is configured.
   Shared supervisors receive final access tokens through their authenticated
@@ -279,6 +488,41 @@ any of them.
 When the setting is removed, reconciliation suspends shared generations, and a
 restart creates the dedicated generation's boundary Service the shared one never
 had.
+
+#### Node topology
+
+`supervisor_topology = "node"` runs the same shared pool with one supervisor
+per node, and pins each generation to the supervisor on its workload's node.
+The driver binds pool members to nodes (`bind_members_to_nodes`): the gateway
+accepts a supervisor only when the Pod its identity token resolves to is
+scheduled on the node it claims as its pool member ID.
+
+- **Placement.** Each generation's workload Pod requires Pod affinity, on
+  `kubernetes.io/hostname`, to a Pod the supervisor Service selects in
+  `service_namespace`, so the scheduler only picks nodes running a supervisor;
+  a restart outside this topology clears it. The driver removes the
+  scheduling gate and returns from create or restart before it assigns the
+  instance. The bootstrap task watches
+  the workload Pod, waits for the supervisor of the node in its `spec.nodeName`
+  to join the pool, and launches there. A Pod that is deleted or replaced, or a
+  node supervisor that refuses the instance, rolls the bootstrap back. So does
+  a Pod that isn't scheduled, or a node supervisor that doesn't join, within
+  `runtime_bootstrap_grace_seconds`. A failed create first records its cause
+  in `openshell.ai/sandbox-runtime-launch-failure`, reported as a terminal
+  `Ready=False` (`SandboxRuntimeLaunchFailed`), and the reaper of any replica
+  deletes it once `openshell.ai/sandbox-runtime-launch-failed-at-ms` is 30
+  seconds old. Each launch write re-checks that the
+  Sandbox still awaits this launch and has no recorded failure, so a stop,
+  delete, failure, or newer attempt served by another gateway replica wins.
+  The Sandbox's `openshell.ai/sandbox-runtime-node` annotation records the
+  pinned node. The bootstrap Secret exists before the gate is removed; until the
+  launch places the route, the supervisor refuses the runtime's dials and the
+  workload does not start.
+- **Recovery and takeover.** Recovery reads the node annotation and skips a
+  node-topology generation that lacks one. Placement, takeover, and recovery
+  of a pinned instance only consider its own member, so a lost node
+  supervisor's instances wait for it to return. A restart clears the
+  annotation, and the new generation records its own node.
 
 ## Sandbox Resource
 
@@ -299,9 +543,9 @@ errors, avoiding a gateway-side watch restart and its associated watch gap.
 
 ## Workspace Persistence
 
-Sandbox pods use a PVC-backed `/sandbox` workspace. An init container seeds the
-PVC from the image's original `/sandbox` contents on first start and writes a
-sentinel so subsequent starts skip the copy.
+Sandbox pods use a PVC-backed `/sandbox` workspace by default. An init
+container seeds the PVC from the image's original `/sandbox` contents on first
+start and writes a sentinel so subsequent starts skip the copy.
 
 This is a stopgap persistence model. It preserves user files across pod
 rescheduling but duplicates the base workspace and does not automatically apply
@@ -356,6 +600,33 @@ runtime via `OPENSHELL_K8S_WORKSPACE_DEFAULT_STORAGE_SIZE` and
 that OpenShell provisions automatically; they have no effect when a `driver_config`
 mount attaches an existing PVC under `/sandbox`, which skips the default PVC.
 
+Set `workspace_volume = "empty_dir"` (standalone driver:
+`OPENSHELL_K8S_WORKSPACE_VOLUME`) to back `/sandbox` with an `emptyDir` capped
+at `workspace_default_storage_size` instead of a PVC, for clusters without
+dynamic provisioning. The Sandbox CR then carries no `volumeClaimTemplates`,
+kubelet reclaims the workspace with the pod, and the init container re-seeds
+`/sandbox` on every start, so stop and start or any other pod replacement
+resets it. `workspace_storage_class` does not apply in this mode.
+
+`workspace_max_storage_size` (standalone driver:
+`OPENSHELL_K8S_WORKSPACE_MAX_STORAGE_SIZE`) bounds a per-sandbox workspace size
+so one sandbox cannot claim an unbounded `emptyDir` and starve the node. Unset,
+it is `10Gi`, raised to `workspace_default_storage_size` when that is larger, so
+existing gateways with a larger default keep starting. When set explicitly,
+startup validation rejects a default above it.
+
+`workspace_request_ephemeral_storage = true` (standalone driver:
+`OPENSHELL_K8S_WORKSPACE_REQUEST_EPHEMERAL_STORAGE=true`) also sets the agent
+container's `ephemeral-storage` request to the `empty_dir` size, so the
+scheduler reserves that local disk. An explicit per-sandbox request wins. It is
+off by default because an `ephemeral-storage` `ResourceQuota` or `LimitRange`
+may then reject the pod.
+
+On gateways with
+`allow_driver_config = true`, a sandbox overrides the gateway default through
+`driver_config.kubernetes.workspace_volume` and `workspace_storage_size`; a
+requested size above the maximum is rejected.
+
 ## Credentials, TLS, and Relay
 
 Both Pods set `automountServiceAccountToken: false`. The supervisor receives an
@@ -397,6 +668,20 @@ the Sandbox CR under that gate before cleanup, so a stopped or stopping LIST
 snapshot cannot delete a supervisor created by a concurrent restart in the same
 driver instance. The gate preserves concurrency across sandboxes; it does not
 provide distributed exclusion between separate gateway or driver processes.
+
+In a high-availability gateway, only the lease holder reconciles, while any
+replica can serve a lifecycle RPC. A restart marks the CR `Preparing` before it
+creates the supervisor Pod, and reconciliation respects that claim until the
+bootstrap grace period expires, then reaps it: a stale restart is suspended and
+a stale create is deleted. While the claim holds, reconciliation still re-checks
+resource admission and the namespace workload fence, but defers the generation
+fence and control-path drift checks. The workload
+Pod stays behind its scheduling gate until the request releases the bootstrap.
+Before it deletes the supervisor Pod of a stopped
+sandbox, reconciliation reads the CR again and skips the deletion if the CR
+changed after its refresh. Lifecycle writes to the CR retry on resourceVersion
+conflicts without checking whether another replica started a transition, so a
+request on one replica can still overwrite a suspension started by another.
 
 ## GPU Support
 

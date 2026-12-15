@@ -61,6 +61,7 @@ network_policies:
             r#"Warning: network policy "node" endpoint[0] ("node.cluster.example") lists blocked control-plane port 10250 for TCP egress"#,
             r#"Warning: network policy "node" endpoint[1] ("2001:db8::1") lists blocked control-plane port 6443 for TCP egress"#,
             r#"Warning: network policy "restricted" endpoint[0] ("*.restricted.example") lists blocked control-plane port 2380 for TCP egress"#,
+            r#"Warning: network policy "special" endpoint[0] ("HOST.DOCKER.INTERNAL") lists blocked control-plane port 6443 for TCP egress"#,
         ]
     );
 }
