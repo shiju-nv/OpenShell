@@ -7,9 +7,10 @@
 //! (the TLS reload watcher, the service router), so the identity is resolved
 //! once at startup rather than threaded through all of them.
 
+use std::collections::HashMap;
 use std::sync::OnceLock;
 
-use openshell_ocsf::{EventContext, EventOrigin};
+use openshell_ocsf::{EventContext, EventOrigin, KeyValue};
 
 /// Identity shared by every gateway-origin OCSF event.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -51,6 +52,7 @@ pub fn context(sandbox_id: &str, sandbox_name: &str) -> EventContext {
         sandbox_name: sandbox_name.to_string(),
         container_image: String::new(),
         container_image_uid: None,
+        workload_user: std::sync::Arc::default(),
         hostname: identity.hostname,
         product_version: openshell_core::VERSION.to_string(),
         proxy_ip: std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
@@ -58,12 +60,53 @@ pub fn context(sandbox_id: &str, sandbox_name: &str) -> EventContext {
         origin: EventOrigin::Gateway {
             name: identity.name,
         },
+        container_tags: openshell_ocsf::SandboxTags::default(),
     }
+}
+
+/// The sandbox `labels` whose keys `captured` names. Labels that fail
+/// validation are skipped.
+pub fn captured_labels<'a>(
+    captured: &'a [String],
+    labels: &'a HashMap<String, String>,
+) -> impl Iterator<Item = (&'a str, &'a str)> {
+    captured
+        .iter()
+        .filter_map(|key| labels.get_key_value(key))
+        .filter(|(_, value)| crate::grpc::validation::validate_label_value(value).is_ok())
+        .map(|(key, value)| (key.as_str(), value.as_str()))
+}
+
+/// Tags for the [`captured_labels`] of a sandbox, or `None` when there are
+/// none.
+#[must_use]
+pub fn sandbox_tags(
+    captured: &[String],
+    labels: &HashMap<String, String>,
+) -> Option<Vec<KeyValue>> {
+    let tags = KeyValue::tags(captured_labels(captured, labels));
+    (!tags.is_empty()).then_some(tags)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sandbox_tags_keep_only_captured_valid_labels() {
+        let labels = HashMap::from([
+            ("team".to_string(), "agents".to_string()),
+            ("owner".to_string(), "alice".to_string()),
+            ("run".to_string(), "not valid".to_string()),
+        ]);
+        let captured = ["team", "run", "absent"].map(String::from);
+
+        assert_eq!(
+            sandbox_tags(&captured, &labels),
+            Some(KeyValue::tags([("team", "agents")]))
+        );
+        assert_eq!(sandbox_tags(&[], &labels), None);
+    }
 
     #[test]
     fn context_marks_events_as_gateway_origin() {

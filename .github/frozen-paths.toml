@@ -9,7 +9,10 @@
 # The desktop compute drivers move to ai-openshell/desktop with their history.
 # Keep this list equal to what that repository imports. These paths are
 # identical at v0.1.11 and on main, which is the import reference.
-# Add tests/suites/drivers/podman once it is imported (#6041).
+# The Docker and Podman driver suites (#6041) are frozen by source and manifest
+# only. Their Cargo.lock files stay editable: core keeps them aligned with the
+# root lockfile (tasks/scripts/check_cargo_lockfile_alignment.py), so dependency
+# updates here still need to regenerate them until the suites are removed.
 [[freeze]]
 name = "desktop-drivers"
 message = "Driver changes now go to https://github.com/ai-openshell/desktop. See https://github.com/ai-openshell/openshell/issues/5200. Maintainers can skip this check with the tmp:migrate label."
@@ -23,15 +26,8 @@ paths = [
   "tasks/vm.toml",
   "tasks/scripts/vm",
   ".github/workflows/release-vm-kernel.yml",
-]
-
-# The Python SDK moved to ai-openshell/sdk-python, which imported it at v0.1.7.
-# Its files stay only until core removes them. The shared root pyproject.toml
-# and uv.lock stay editable.
-[[freeze]]
-name = "python-sdk"
-message = "The Python SDK moved to https://github.com/ai-openshell/sdk-python. Drop the Python SDK changes from this PR and open SDK changes there. Regenerated bindings are not needed here; sdk-python regenerates them from core releases."
-paths = [
-  "python",
-  "tasks/scripts/generate_python_proto.py",
+  "tests/suites/drivers/docker/Cargo.toml",
+  "tests/suites/drivers/docker/tests",
+  "tests/suites/drivers/podman/Cargo.toml",
+  "tests/suites/drivers/podman/tests",
 ]

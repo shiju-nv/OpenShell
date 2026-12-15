@@ -1,0 +1,18 @@
+# SPDX-License-Identifier: Apache-2.0
+
+[package]
+name = "shared-supervisor-support"
+description = "The shared supervisor pool for Kubernetes suites: its members, which one supervises a sandbox, and a workload that counts in memory"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.95"
+license = "Apache-2.0"
+repository = "https://github.com/ai-openshell/openshell"
+publish = false
+
+[dependencies]
+host-server-support = { path = "../host-server" }
+kube-support = { path = "../kube" }
+openshell-testkit = { path = "../../testkit/testkit" }
+sandbox-clients-support = { path = "../sandbox-clients" }
+tokio = { version = "1.43", features = ["io-util", "net", "process", "time"] }

@@ -260,6 +260,7 @@ pub(super) fn validate_url(url: &str) -> Result<PgConnectOptions, sqlx::Error> {
 pub(super) struct CredentialPool {
     inner: PgPool,
     identity: Option<Arc<AzureWorkloadIdentity>>,
+    role: &'static str,
 }
 
 impl fmt::Debug for CredentialPool {
@@ -276,6 +277,7 @@ impl From<PgPool> for CredentialPool {
         Self {
             inner,
             identity: None,
+            role: "data",
         }
     }
 }
@@ -293,10 +295,29 @@ impl CredentialPool {
                 .max_lifetime(None)
                 .connect_lazy_with(connect),
             identity: Some(identity),
+            role: "data",
         }
     }
 
+    pub(super) fn with_role(mut self, role: &'static str) -> Self {
+        self.role = role;
+        self
+    }
+
     pub(super) fn acquire(&self) -> BoxFuture<'_, Result<PoolConnection<Postgres>, sqlx::Error>> {
+        Box::pin(async move {
+            let mut observation = super::metrics::PoolAcquire::new(self.role);
+            let mut deadline_elapsed = false;
+            let result = self.acquire_inner(&mut deadline_elapsed).await;
+            observation.finish(&result, deadline_elapsed);
+            result
+        })
+    }
+
+    fn acquire_inner<'a>(
+        &'a self,
+        deadline_elapsed: &'a mut bool,
+    ) -> BoxFuture<'a, Result<PoolConnection<Postgres>, sqlx::Error>> {
         Box::pin(async move {
             let Some(identity) = &self.identity else {
                 return self.inner.acquire().await;
@@ -350,9 +371,16 @@ impl CredentialPool {
                 }
             })
             .await;
-            acquired.unwrap_or_else(|_| Err(refresh_error.unwrap_or_else(|| unavailable(
-                "Azure database connection acquisition timed out; check workload identity and PostgreSQL connectivity",
-            ))))
+            acquired.unwrap_or_else(|_| {
+                // Keep credential failures as errors. The outer acquisition
+                // deadline otherwise has the same metric outcome as SQLx's.
+                Err(refresh_error.unwrap_or_else(|| {
+                    *deadline_elapsed = true;
+                    unavailable(
+                        "Azure database connection acquisition timed out; check workload identity and PostgreSQL connectivity",
+                    )
+                }))
+            })
         })
     }
 

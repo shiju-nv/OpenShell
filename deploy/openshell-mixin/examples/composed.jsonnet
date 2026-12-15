@@ -18,29 +18,31 @@ local g = import 'github.com/grafana/grafonnet/gen/grafonnet-latest/main.libsonn
   },
   grafanaDashboards+: {
     'openshell-operational-health.json'+: {
-      panels: [
-        if p.id == 2 then p {
-          fieldConfig+: {
-            defaults+: {
-              thresholds: {
-                mode: 'absolute',
-                steps: [
-                  { color: 'green', value: null },
-                  { color: 'yellow', value: 0.1 },
-                  { color: 'red', value: 0.5 },
-                ],
+      panels:
+        local appendY = std.maxArray([p.gridPos.y + p.gridPos.h for p in super.panels]);
+        [
+          if p.id == 2 then p {
+            fieldConfig+: {
+              defaults+: {
+                thresholds: {
+                  mode: 'absolute',
+                  steps: [
+                    { color: 'green', value: null },
+                    { color: 'yellow', value: 0.1 },
+                    { color: 'red', value: 0.5 },
+                  ],
+                },
               },
             },
+          } else p
+          for p in super.panels
+        ] + [
+          g.panel.text.new('Runbook') +
+          g.panel.text.panelOptions.withGridPos(h=3, w=24, x=0, y=appendY) + {
+            id: 100,
+            options: { mode: 'markdown', content: 'Investigate database readiness and RPC failures before restarting gateways.' },
           },
-        } else p
-        for p in super.panels
-      ] + [
-        g.panel.text.new('Runbook') +
-        g.panel.text.panelOptions.withGridPos(h=3, w=24, x=0, y=62) + {
-          id: 100,
-          options: { mode: 'markdown', content: 'Investigate database readiness and RPC failures before restarting gateways.' },
-        },
-      ],
+        ],
     },
   },
 }

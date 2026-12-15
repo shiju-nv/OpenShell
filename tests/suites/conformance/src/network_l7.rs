@@ -400,7 +400,7 @@ type Outcome = (u16, Option<&'static str>);
 const ALLOWED: Outcome = (200, None);
 
 /// The sandbox denied the request by policy, as documented under "Proxy
-/// Error Responses" in `docs/observability/logging.mdx`.
+/// Error Responses" in `docs/how-it-works/policies/network-rules.mdx`.
 const POLICY_DENIED: Outcome = (403, Some("policy_denied"));
 
 /// Send each named request to `port` on the test host, and fail, listing

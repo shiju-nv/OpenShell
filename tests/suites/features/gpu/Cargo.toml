@@ -1,0 +1,21 @@
+# SPDX-License-Identifier: Apache-2.0
+
+[package]
+name = "gpu"
+description = "Features suite: GPU workloads run in sandboxes created with --gpu"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.95"
+license = "Apache-2.0"
+repository = "https://github.com/ai-openshell/openshell"
+publish = false
+
+[[test]]
+name = "gpu"
+path = "tests/workloads.rs"
+harness = false
+
+[dependencies]
+openshell-testkit = { path = "../../../testkit/testkit" }
+serde = { version = "1", features = ["derive"] }
+serde_yml = { package = "noyalib", version = "0.0.53", default-features = false, features = ["std", "compat-serde-yaml"] }

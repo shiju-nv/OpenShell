@@ -8,6 +8,7 @@ set -euo pipefail
 GATOR_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 SCRIPT_DIR="$GATOR_DIR/bin"
 WRAPPER="$SCRIPT_DIR/gh"
+export OPENSHELL_AGENT_OPTION_REPO=ai-openshell/openshell
 
 assert_status() {
     local expected="$1"
@@ -364,17 +365,18 @@ review_fixture() {
         --arg next "${APPROVAL_NEXT_STATE:-gator:watch-pipeline}" \
         --arg findings "${APPROVAL_FINDINGS:-}" \
         --arg decision "${APPROVAL_MAINTAINER_DECISION:-no}" \
+        --arg blocked "${APPROVAL_BLOCKED_REASON:-}" \
         --argjson author "${APPROVAL_REVIEW_AUTHOR:-363243726}" '
         [{
             id: 1, user:{id:$author}, state:$state, commit_id:$head,
-            body:"> **gator-agent**\n\n## PR Review Status\n\n\($findings)\n\n<details>\n<summary>Gator metadata</summary>\n\n- Head SHA: `\($head)`\n- Maintainer decision required: \($decision)\n- Next state: `\($next)`\n\n</details>"
+            body:"> **gator-agent**\n\n## PR Review Status\n\n\($findings)\n\n<details>\n<summary>Gator metadata</summary>\n\n- Head SHA: `\($head)`\n- Maintainer decision required: \($decision)\n- Next state: `\($next)`\n- Blocked reason: \($blocked)\n\n</details>"
         }]'
 }
 case "$*" in
     'api repos/ai-openshell/openshell/pulls/77')
         jq -n --arg author "$APPROVAL_AUTHOR" --argjson draft "${APPROVAL_DRAFT:-false}" \
             --arg head "$head" --arg base "${APPROVAL_BASE_REF:-main}" \
-            '{state:"open",draft:$draft,user:{login:$author},head:{sha:$head},base:{ref:$base,repo:{default_branch:"main"}}}' ;;
+            '{state:"open",draft:$draft,user:{login:$author},labels:[{name:"test:e2e-kubernetes"}],head:{sha:$head},base:{ref:$base,repo:{default_branch:"main"}}}' ;;
     *'contents/MAINTAINERS.md --raw-field ref=main')
         printf '| Name | GitHub |\n| --- | --- |\n| Mae | [@Maint-One](https://github.com/Maint-One) |\nThanks to [@helper] for help.\n' ;;
     'api repos/ai-openshell/openshell/rules/branches/main')
@@ -384,9 +386,9 @@ case "$*" in
                 {context:$name,integration_id:$integration}, {context:"CI",integration_id:15368}
             ]}}]' ;;
     'api repos/ai-openshell/openshell/rules/branches/release%2Fnext') printf '[]\n' ;;
-    'pr checks 77 --repo ai-openshell/openshell --required --json name,bucket')
-        jq -n --arg bucket "${APPROVAL_CI_BUCKET:-pass}" '
-            if $bucket == "missing" then [] else [{name:"CI",bucket:$bucket}] end' ;;
+    'pr checks '*|*'/actions/'*|*'/check-runs'*)
+        echo 'Code approval must not query CI execution state' >&2
+        exit 90 ;;
     'api graphql --paginate '*)
         jq -n --arg head "$head" --arg decision "${APPROVAL_REVIEW_DECISION:-REVIEW_REQUIRED}" \
             --argjson open "${APPROVAL_OPEN_THREAD:-false}" \
@@ -424,8 +426,31 @@ approve() {
 head77=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 approve app maint-one "$head77" || { cat "$approval_dir/err" >&2; exit 1; }
 [[ "$(grep -c -- '--method POST' "$approval_dir/log")" == 1 ]]
+if grep -Eq '^pr checks |/actions/|/check-runs' "$approval_dir/log"; then
+    echo 'FAIL: code approval depended on CI execution state' >&2
+    exit 1
+fi
 APPROVAL_REVIEW_SOURCE=issue approve app maint-one "$head77"
 [[ "$(grep -c -- '--method POST' "$approval_dir/log")" == 1 ]]
+(
+    export APPROVAL_NEXT_STATE=gator:blocked
+    export APPROVAL_BLOCKED_REASON='`test_dispatch_required`'
+    export APPROVAL_FINDINGS=$'Blocking findings:\n- None.\n\nCarried findings:\n- None.'
+    approve app maint-one "$head77"
+    for condition in \
+        APPROVAL_BLOCKED_REASON=merge_conflicts \
+        APPROVAL_BLOCKED_REASON= \
+        APPROVAL_MAINTAINER_DECISION=yes \
+        'APPROVAL_FINDINGS=Blocking findings:
+- GATOR-aaaaaaaa-01: Still needs a fix'; do
+        # Assign only the named fixture variable for this invocation.
+        if (export "$condition"; approve app maint-one "$head77"); then
+            echo "FAIL: test-dispatch recovery approved with $condition" >&2
+            exit 1
+        fi
+        if grep -q -- '--method POST' "$approval_dir/log"; then exit 1; fi
+    done
+)
 for case in "user maint-one $head77" "app contributor $head77" "app helper $head77" "app maint-one bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"; do
     # shellcheck disable=SC2086
     if approve $case; then echo "FAIL: approval allowed for: $case" >&2; exit 1; fi
@@ -444,10 +469,7 @@ for condition in \
     APPROVAL_REVIEW_AUTHOR=43 \
     APPROVAL_NEXT_STATE=gator:in-review \
     APPROVAL_OPEN_THREAD=true \
-    APPROVAL_REVIEW_DECISION=CHANGES_REQUESTED \
-    APPROVAL_CI_BUCKET=pending \
-    APPROVAL_CI_BUCKET=fail \
-    APPROVAL_CI_BUCKET=missing; do
+    APPROVAL_REVIEW_DECISION=CHANGES_REQUESTED; do
     export "$condition"
     if approve app maint-one "$head77"; then
         echo "FAIL: approval allowed for $condition" >&2
@@ -467,8 +489,7 @@ for condition in \
     APPROVAL_RESOLVER=gator-review-bot[bot] \
     APPROVAL_CARRIED_RESOLVER= \
     APPROVAL_THREAD_AUTHOR=43 \
-    APPROVAL_MAINTAINER_DECISION='yes — scope decision' \
-    APPROVAL_CI_BUCKET=pending; do
+    APPROVAL_MAINTAINER_DECISION='yes — scope decision'; do
     if (export "$condition"; approve app maint-one "$head77"); then
         echo "FAIL: same-head approval allowed for $condition" >&2
         exit 1

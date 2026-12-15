@@ -14,7 +14,7 @@ use openshell_core::proto::{
     ProviderCredentialRefreshMaterial, ProviderCredentialRefreshStatus,
     ProviderCredentialRefreshStrategy, ProviderProfile, ProviderProfileCategory,
     ProviderProfileCredential, ProviderProfileImportItem, RotateProviderCredentialRequest,
-    SecretRefreshUse, UpdateSecretRequest, workspace_selector,
+    SecretRefreshUse, SetSecretRefreshUseRequest, UpdateSecretRequest, workspace_selector,
 };
 use openshell_core::{ObjectId, ObjectWorkspace};
 use openshell_credential_issuer::refresh::{CredentialRefresh, secret_refs};
@@ -28,9 +28,10 @@ use super::provider::{
     handle_rotate_provider_credential,
 };
 use super::secret::{
-    handle_create_secret, handle_delete_secret, handle_get_secret, handle_update_secret,
+    handle_create_secret, handle_delete_secret, handle_get_secret, handle_set_secret_refresh_use,
+    handle_update_secret,
 };
-use super::test_support::{authed_request, test_server_state};
+use super::test_support::{authed_request, operator_request, test_server_state};
 use crate::ServerState;
 
 const PROFILE: &str = "shared-oauth";
@@ -74,6 +75,26 @@ async fn import_profile_with_material(
     token_url: &str,
     extra_material: Vec<ProviderCredentialRefreshMaterial>,
 ) {
+    import_provider(
+        state,
+        PROFILE,
+        PROVIDER,
+        strategy,
+        token_url,
+        extra_material,
+    )
+    .await;
+}
+
+/// Import a profile whose refresh calls `token_url`, and a provider using it.
+async fn import_provider(
+    state: &Arc<ServerState>,
+    profile_id: &str,
+    provider: &str,
+    strategy: ProviderCredentialRefreshStrategy,
+    token_url: &str,
+    extra_material: Vec<ProviderCredentialRefreshMaterial>,
+) {
     let credential = ProviderProfileCredential {
         token_grant_owners: Vec::new(),
         name: "access_token".to_string(),
@@ -109,7 +130,7 @@ async fn import_profile_with_material(
         token_grant: None,
     };
     let profile = ProviderProfile {
-        id: PROFILE.to_string(),
+        id: profile_id.to_string(),
         display_name: "Shared OAuth".to_string(),
         category: ProviderProfileCategory::Other as i32,
         credentials: vec![credential],
@@ -121,7 +142,7 @@ async fn import_profile_with_material(
             request_id: String::new(),
             profiles: vec![ProviderProfileImportItem {
                 profile: Some(profile),
-                source: format!("{PROFILE}.yaml"),
+                source: format!("{profile_id}.yaml"),
             }],
             workspace_scope: Some(default_workspace()),
         }),
@@ -133,11 +154,11 @@ async fn import_profile_with_material(
         "default",
         Provider {
             metadata: Some(ObjectMeta {
-                name: PROVIDER.to_string(),
+                name: provider.to_string(),
                 workspace: "default".to_string(),
                 ..Default::default()
             }),
-            r#type: PROFILE.to_string(),
+            r#type: profile_id.to_string(),
             credentials: HashMap::from([(KEY.to_string(), "initial-token".to_string())]),
             profile_workspace: "default".to_string(),
             ..Default::default()
@@ -169,9 +190,16 @@ async fn create_secret(state: &Arc<ServerState>, value: &str, allowed_endpoint: 
 fn configure_request(
     strategy: ProviderCredentialRefreshStrategy,
 ) -> ConfigureProviderRefreshRequest {
+    configure_request_for(PROVIDER, strategy)
+}
+
+fn configure_request_for(
+    provider: &str,
+    strategy: ProviderCredentialRefreshStrategy,
+) -> ConfigureProviderRefreshRequest {
     ConfigureProviderRefreshRequest {
         workspace_scope: Some(default_workspace()),
-        provider: PROVIDER.to_string(),
+        provider: provider.to_string(),
         credential_key: KEY.to_string(),
         strategy: strategy as i32,
         material: HashMap::from([("client_id".to_string(), "client-id".to_string())]),
@@ -191,11 +219,15 @@ async fn configure(
 }
 
 async fn rotate(state: &Arc<ServerState>) -> Result<(), tonic::Status> {
+    rotate_provider(state, PROVIDER).await
+}
+
+async fn rotate_provider(state: &Arc<ServerState>, provider: &str) -> Result<(), tonic::Status> {
     handle_rotate_provider_credential(
         state,
         authed_request(RotateProviderCredentialRequest {
             workspace_scope: Some(default_workspace()),
-            provider: PROVIDER.to_string(),
+            provider: provider.to_string(),
             credential_key: KEY.to_string(),
             request_id: String::new(),
         }),
@@ -784,5 +816,278 @@ async fn basic_client_auth_accepts_a_client_secret_from_a_workspace_secret() {
     assert!(
         !body.contains("client_secret"),
         "Basic keeps the secret out of the form: {body}"
+    );
+}
+
+/// Replace the endpoints `acme` allows, as an operator who just read it.
+async fn set_allowed_endpoints(state: &Arc<ServerState>, endpoints: &[&str]) {
+    let current = handle_get_secret(
+        state,
+        authed_request(GetSecretRequest {
+            workspace_scope: Some(default_workspace()),
+            name: "acme".to_string(),
+        }),
+    )
+    .await
+    .unwrap()
+    .into_inner()
+    .secret
+    .unwrap()
+    .metadata
+    .unwrap();
+    handle_set_secret_refresh_use(
+        state,
+        operator_request(SetSecretRefreshUseRequest {
+            workspace_scope: Some(default_workspace()),
+            name: "acme".to_string(),
+            expected_id: current.id,
+            expected_resource_version: current.resource_version,
+            refresh_use: Some(SecretRefreshUse {
+                allowed_endpoints: endpoints.iter().map(ToString::to_string).collect(),
+            }),
+            request_id: String::new(),
+        }),
+    )
+    .await
+    .expect("set allowed endpoints");
+}
+
+/// Bodies of the token requests the mock server received at `token_path`.
+async fn token_requests(server: &MockServer, token_path: &str) -> Vec<String> {
+    server
+        .received_requests()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|request| request.url.path() == token_path)
+        .map(|request| String::from_utf8(request.body).unwrap())
+        .collect()
+}
+
+/// Inline `provider`'s secret references, then report the secrets its refresh
+/// still references.
+async fn inline_then_references(
+    state: &Arc<ServerState>,
+    provider: &str,
+) -> (Result<(), tonic::Status>, HashMap<String, String>) {
+    let inlined = handle_inline_provider_refresh_secrets(
+        state,
+        authed_request(InlineProviderRefreshSecretsRequest {
+            workspace_scope: Some(default_workspace()),
+            provider: provider.to_string(),
+            credential_key: KEY.to_string(),
+            request_id: String::new(),
+        }),
+    )
+    .await
+    .map(|_| ());
+    let status = handle_get_provider_refresh_status(
+        state,
+        authed_request(GetProviderRefreshStatusRequest {
+            workspace_scope: Some(default_workspace()),
+            provider: provider.to_string(),
+            credential_key: KEY.to_string(),
+        }),
+    )
+    .await
+    .unwrap()
+    .into_inner();
+    (inlined, status.credentials[0].material_secrets.clone())
+}
+
+#[tokio::test]
+async fn edited_endpoints_gate_new_bindings_and_every_mint() {
+    // Two token endpoints on one host, distinguished only by path.
+    let server = MockServer::start().await;
+    for token_path in ["/a/token", "/b/token"] {
+        Mock::given(method("POST"))
+            .and(path(token_path))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "access_token": "token",
+                "expires_in": 3600
+            })))
+            .mount(&server)
+            .await;
+    }
+    let url_a = format!("{}/a/token", server.uri());
+    let url_b = format!("{}/b/token", server.uri());
+    let strategy = ProviderCredentialRefreshStrategy::Oauth2ClientCredentials;
+
+    let mut state = enabled_state().await;
+    Arc::get_mut(&mut state)
+        .expect("test state is not shared yet")
+        .config
+        .workspace_secrets
+        .endpoint_updates_enabled = true;
+    import_provider(
+        &state,
+        "profile-a",
+        "provider-a",
+        strategy,
+        &url_a,
+        Vec::new(),
+    )
+    .await;
+    import_provider(
+        &state,
+        "profile-b",
+        "provider-b",
+        strategy,
+        &url_b,
+        Vec::new(),
+    )
+    .await;
+
+    // Start with no destination approved.
+    handle_create_secret(
+        &state,
+        authed_request(CreateSecretRequest {
+            workspace_scope: Some(default_workspace()),
+            name: "acme".to_string(),
+            value: "first-secret".to_string(),
+            ..Default::default()
+        }),
+    )
+    .await
+    .expect("create a secret with no endpoints");
+    let err = configure(&state, configure_request_for("provider-a", strategy))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Code::FailedPrecondition);
+
+    // Approve both, bind both providers, and rotate the value once.
+    set_allowed_endpoints(&state, &[&url_a, &url_b]).await;
+    for provider in ["provider-a", "provider-b"] {
+        configure(&state, configure_request_for(provider, strategy))
+            .await
+            .expect("configure with an approved endpoint");
+    }
+    handle_update_secret(
+        &state,
+        authed_request(UpdateSecretRequest {
+            workspace_scope: Some(default_workspace()),
+            name: "acme".to_string(),
+            value: Some("second-secret".to_string()),
+            ..Default::default()
+        }),
+    )
+    .await
+    .expect("rotate the shared secret");
+    let allowed = handle_get_secret(
+        &state,
+        authed_request(GetSecretRequest {
+            workspace_scope: Some(default_workspace()),
+            name: "acme".to_string(),
+        }),
+    )
+    .await
+    .unwrap()
+    .into_inner()
+    .secret
+    .unwrap()
+    .refresh_use
+    .unwrap()
+    .allowed_endpoints;
+    assert_eq!(allowed.len(), 2, "rotating the value keeps the list");
+    for (provider, token_path) in [("provider-a", "/a/token"), ("provider-b", "/b/token")] {
+        rotate_provider(&state, provider)
+            .await
+            .expect("mint through an approved endpoint");
+        let bodies = token_requests(&server, token_path).await;
+        assert_eq!(bodies.len(), 1);
+        assert!(bodies[0].contains("client_secret=second-secret"));
+    }
+
+    // Removing A stops new bindings to A and A's next mint before it sends
+    // anything. B keeps minting.
+    set_allowed_endpoints(&state, &[&url_b]).await;
+    let err = configure(&state, configure_request_for("provider-a", strategy))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Code::FailedPrecondition);
+    assert!(
+        err.message().contains("does not allow"),
+        "{}",
+        err.message()
+    );
+    let err = rotate_provider(&state, "provider-a")
+        .await
+        .expect_err("a removed endpoint cannot mint");
+    assert!(err.message().contains("not allowed"), "{}", err.message());
+    assert_eq!(token_requests(&server, "/a/token").await.len(), 1);
+    rotate_provider(&state, "provider-b")
+        .await
+        .expect("a kept endpoint still mints");
+    assert_eq!(token_requests(&server, "/b/token").await.len(), 2);
+
+    // Inlining cannot carry A's revoked endpoint into a provider-owned copy,
+    // which a gateway without workspace secrets would mint with unchecked.
+    // The reference stays, so rollback still finds the grant.
+    let reference = HashMap::from([("client_secret".to_string(), "acme".to_string())]);
+    let (inlined, references) = inline_then_references(&state, "provider-a").await;
+    let err = inlined.unwrap_err();
+    assert_eq!(err.code(), Code::FailedPrecondition);
+    assert!(
+        err.message().contains("no longer allows"),
+        "{}",
+        err.message()
+    );
+    assert_eq!(references, reference);
+
+    // Clearing the list stops B as well.
+    set_allowed_endpoints(&state, &[]).await;
+    let err = rotate_provider(&state, "provider-b")
+        .await
+        .expect_err("a cleared list allows no endpoint");
+    assert!(err.message().contains("not allowed"), "{}", err.message());
+    assert_eq!(token_requests(&server, "/b/token").await.len(), 2);
+    let (inlined, references) = inline_then_references(&state, "provider-b").await;
+    assert_eq!(inlined.unwrap_err().code(), Code::FailedPrecondition);
+    assert_eq!(references, reference);
+}
+
+#[tokio::test]
+async fn inlining_checks_the_tenant_endpoint_a_mint_would_call() {
+    // `tenant_id` is secret material, so configuration stores it apart from the
+    // other material. A mint calls the tenant URL, not the profile fallback.
+    let fallback = "https://login.example.com/token";
+    let tenant = "https://login.microsoftonline.com/tenant-1/oauth2/v2.0/token";
+    let strategy = ProviderCredentialRefreshStrategy::Oauth2ClientCredentials;
+    let mut state = enabled_state().await;
+    Arc::get_mut(&mut state)
+        .expect("test state is not shared yet")
+        .config
+        .workspace_secrets
+        .endpoint_updates_enabled = true;
+    import_profile_with_material(
+        &state,
+        strategy,
+        fallback,
+        vec![material("tenant_id", true)],
+    )
+    .await;
+    create_secret(&state, "client-secret", tenant).await;
+    set_allowed_endpoints(&state, &[tenant, fallback]).await;
+    let mut request = configure_request(strategy);
+    request
+        .material
+        .insert("tenant_id".to_string(), "tenant-1".to_string());
+    configure(&state, request).await.expect("configure");
+    let stored = refresh_state(&state).await;
+    assert!(!stored.material.contains_key("tenant_id"));
+    assert!(stored.secret_material_handles.contains_key("tenant_id"));
+
+    // Revoke the tenant endpoint while the fallback stays approved.
+    set_allowed_endpoints(&state, &[fallback]).await;
+    let (inlined, references) = inline_then_references(&state, PROVIDER).await;
+    let err = inlined.unwrap_err();
+    // The fallback stays approved, so the refusal shows the tenant endpoint
+    // was checked. The message never echoes it: it embeds secret material.
+    assert_eq!(err.code(), Code::FailedPrecondition);
+    assert!(!err.message().contains("tenant-1"), "{}", err.message());
+    assert!(err.message().contains("'acme'"), "{}", err.message());
+    assert_eq!(
+        references,
+        HashMap::from([("client_secret".to_string(), "acme".to_string())])
     );
 }

@@ -178,7 +178,14 @@ impl KubernetesComputeDriver {
                 service_account_name: &self.config.service_account_name,
                 sandbox_id: physical_id,
                 enable_user_namespaces: self.config.enable_user_namespaces,
-                workspace_default_storage_size: &self.config.workspace_default_storage_size,
+                workspace_default_storage_size: self
+                    .config
+                    .effective_workspace_default_storage_size(),
+                workspace_volume: self.config.workspace_volume,
+                workspace_max_storage_size: self.config.effective_workspace_max_storage_size(),
+                workspace_request_ephemeral_storage: self
+                    .config
+                    .workspace_request_ephemeral_storage,
                 workspace_storage_class: &self.config.workspace_storage_class,
                 default_runtime_class_name: &self.config.default_runtime_class_name,
                 sandbox_uid: uid,
@@ -243,7 +250,7 @@ impl KubernetesComputeDriver {
         let (uid, gid) = self.warm_namespace_identity(&namespace).await?;
         let physical_id = request.session_id.to_string();
         let names = SandboxRuntimeNames::for_generation(&physical_id, &physical_id);
-        let (data, child_env) =
+        let (mut data, child_env) =
             self.warm_runtime_shape(Some(&request.spec), &physical_id, &names, uid, gid)?;
         let record = Record {
             session_id: request.session_id,
@@ -255,6 +262,10 @@ impl KubernetesComputeDriver {
             shape: data.clone(),
             child_env,
         };
+        // The recorded shape, which claims match, follows the pool template only.
+        if let Some(affinity) = self.node_supervisor_affinity().await? {
+            data["spec"]["podTemplate"]["spec"]["affinity"] = affinity;
+        }
         let api = self
             .supported_agent_sandbox_api(self.client.clone(), &namespace)
             .await
@@ -639,6 +650,7 @@ impl KubernetesComputeDriver {
             pod_uid: pod_uid.into(),
             secret_name: names.sandbox_secret.clone(),
             session_id: record.session_id,
+            member: None,
         };
         let verification_keys = gateway_verification_keys(&record.trust.verification_keys)?;
         let workload_identity = ResolvedWorkloadIdentity::new(

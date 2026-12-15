@@ -265,10 +265,12 @@ before relying on IDs; older protobuf servers can silently ignore unknown fields
 ### Sandbox image update recovery
 
 `SandboxUpdates.UpdateSandbox` conditionally updates image, command, environment overrides, labels, and annotations for stopped
-Kubernetes sandboxes. It defaults to disabled and returns `FAILED_PRECONDITION`
-until the operator [activates a compatible deployment](/kubernetes/high-availability#activate-sandbox-updates).
-After activation, unsupported workload changes return `UNIMPLEMENTED`; metadata-only
-updates do not require driver support. For a new update, supply a named
+Kubernetes sandboxes. For new compute updates on PostgreSQL, the
+[gateway membership check](/kubernetes/high-availability#sandbox-update-upgrades-and-rollbacks)
+returns `FAILED_PRECONDITION` for incompatible or invalid membership records
+or a truncated listing, and `UNAVAILABLE` if it cannot read membership.
+Unsupported workload changes return `UNIMPLEMENTED`; metadata-only updates do
+not require driver support. For a new update, supply a named
 `workspace_scope`, sandbox `name`, at least one selected update field, and a required nonzero
 `expected_resource_version` read from `sandbox.metadata.resource_version`.
 A stale version returns `ABORTED`; read fresh state before constructing another

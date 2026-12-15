@@ -112,7 +112,15 @@ pub fn ensure_sandbox_principal_scope(
 pub fn require_operator<T>(
     request: &tonic::Request<T>,
 ) -> Result<&super::principal::OperatorPrincipal, Status> {
-    match request.extensions().get::<Principal>() {
+    require_operator_principal(request.extensions().get::<Principal>())
+}
+
+/// [`require_operator`] for a principal already read from the request.
+#[allow(clippy::result_large_err)]
+pub fn require_operator_principal(
+    principal: Option<&Principal>,
+) -> Result<&super::principal::OperatorPrincipal, Status> {
+    match principal {
         Some(Principal::Operator(operator))
             if operator.identity.provider == super::identity::IdentityProvider::Mtls
                 && operator

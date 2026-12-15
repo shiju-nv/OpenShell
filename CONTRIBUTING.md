@@ -106,7 +106,6 @@ Contributor and maintainer skills live in `.agents/skills/`. They are marked int
 | Reviewing       | `fix-security-issue`      | Implement an approved security remediation plan                                                     |
 | Reviewing       | `watch-github-actions`    | Monitor CI pipeline status and logs                                                                 |
 | Reviewing       | `launch-openshell-gator`  | Launch and supervise OpenShell gator agents for issue and PR monitoring                             |
-| Reviewing       | `test-release-canary`     | Dispatch and iterate on the Release Canary workflow that smoke-tests published artifacts            |
 | Maintenance     | `release-openshell`       | Pick the latest qualified prerelease and tag its commit as stable                                   |
 | Triage          | `triage-issue`            | Assess and route community-filed issues                                                  |
 | Triage          | `label-issue`             | Classify accepted issues and PRs, correct labels, and migrate legacy associations                   |
@@ -343,15 +342,12 @@ For native Windows, use the [Windows build and runtime instructions](WINDOWS.md)
 ```bash
 # One-time trust
 mise trust
-
-# Run a standalone gateway for local development
-mise run gateway
 ```
 
 The workspace build, check, lint, and test tasks (`build:rust:workspace`,
 `rust:check`, `rust:lint`, `test:rust`) and CI Branch Checks enable the
-`experimental` feature flag. Standalone launchers such as `mise run gateway`
-and direct Cargo builds leave it off unless you pass `--features experimental`;
+`experimental` feature flag. Direct Cargo builds leave it off unless you pass
+`--features experimental`;
 prerelease and stable builds leave it off as well.
 
 Workspace builds select the Cedar runtime member and unify its shared policy
@@ -396,6 +392,24 @@ each worktree. Cache reuse therefore depends on the compiler inputs: outputs
 that embed absolute paths, including Rust dependencies in some builds, can
 still miss across worktrees.
 
+### Updating the Rust toolchain
+
+`rust-toolchain.toml` is the only place to set the Rust version by hand. Mise
+reads it, so `mise.toml` carries no separate pin. To update the toolchain:
+
+1. Change `channel` in `rust-toolchain.toml`.
+2. Run `mise lock` to refresh `mise.lock`.
+3. Run `nix flake update rust-overlay` to move `flake.lock` to a revision that
+   provides the release. A new release can take a day or more to appear there.
+4. Run `mise run rust:lint` and fix new diagnostics in the same change. Use the
+   mise toolchain, which CI uses; the Nix shell's clippy can differ.
+5. Keep `rust-version` in `Cargo.toml` at or below the new toolchain, and raise
+   it only when the code needs a newer standard library.
+
+Downstream repositories that pin an OpenShell revision, such as
+[ai-openshell/desktop](https://github.com/ai-openshell/desktop), take the new
+toolchain when they update that pin.
+
 ## Container Image Base Overrides
 
 The gateway and supervisor Dockerfiles accept `GATEWAY_BASE_IMAGE` and
@@ -418,10 +432,9 @@ These are the primary `mise` tasks for day-to-day development:
 
 | Task                 | Purpose                                                 |
 | -------------------- | ------------------------------------------------------- |
-| `mise run gateway`   | Run a standalone gateway for local development          |
 | `mise run sandbox`   | Create or reconnect to the dev sandbox                  |
 | `mise run test`      | Default test suite                                      |
-| `mise run e2e`       | Default end-to-end test lane                            |
+| `mise run e2e:kubernetes` | End-to-end tests against a Helm-deployed gateway   |
 | `mise run ci`        | Full local CI checks (lint, compile/type checks, tests) |
 | `mise run docs`      | Validate Fern docs locally                              |
 | `mise run helm:docs` | Regenerate the Helm chart README                        |
@@ -441,7 +454,6 @@ These are the primary `mise` tasks for day-to-day development:
 | `crates/openshell-policy-cedar-runtime/` | Cedar implementation of the shared runtime contracts, selected by supervisor composition |
 | `crates/openshell-policy-runtime-interface/` | Shared policy decisions, request metadata, snapshots, and staged reload contracts; no engine implementations |
 | `crates/openshell-prover-cli/` | Standalone local policy boundary checker |
-| `python/`       | Python SDK (frozen, moved to ai-openshell/sdk-python) |
 | `proto/`        | Protocol buffer definitions and [public API conventions](proto/README.md) |
 | `tasks/`        | `mise` task definitions and build scripts     |
 | `tests/testkit/` | Support library for SDK-driven end-to-end suites |
@@ -631,4 +643,4 @@ Only mark a checklist item as complete after you have run and verified it, not a
 
 ## CI
 
-How PR CI runs, the `test:e2e`, `test:e2e-kubernetes`, and `test:e2e:continuity` labels, and commit-signing setup are documented in [CI.md](CI.md).
+How PR CI runs, the `test:e2e` label, and commit-signing setup are documented in [CI.md](CI.md).

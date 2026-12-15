@@ -867,6 +867,8 @@ fn endpoint_attributes_cover(loaded: &NetworkEndpoint, proposed: &NetworkEndpoin
         && contains_all(&loaded.deny_rules, &proposed.deny_rules)
         && contains_all(&loaded.allowed_ips, &proposed.allowed_ips)
         && flag_covers(loaded.allow_encoded_slash, proposed.allow_encoded_slash)
+        && flag_covers(loaded.forward_request_id, proposed.forward_request_id)
+        && flag_covers(loaded.forward_trace_context, proposed.forward_trace_context)
         && flag_covers(
             loaded.websocket_credential_rewrite,
             proposed.websocket_credential_rewrite,
@@ -1668,6 +1670,8 @@ fn merge_endpoint(
     append_unique_deny_rules(&mut existing.deny_rules, &incoming.deny_rules);
     append_unique_strings(&mut existing.allowed_ips, &incoming.allowed_ips);
     existing.allow_encoded_slash |= incoming.allow_encoded_slash;
+    existing.forward_request_id |= incoming.forward_request_id;
+    existing.forward_trace_context |= incoming.forward_trace_context;
     existing.websocket_credential_rewrite |= incoming.websocket_credential_rewrite;
     existing.request_body_credential_rewrite |= incoming.request_body_credential_rewrite;
     existing.allow_uninspected_credentials |= incoming.allow_uninspected_credentials;
@@ -5089,13 +5093,22 @@ mod tests {
     fn enabling_an_endpoint_flag_requires_the_whole_binary_scope() {
         let base = endpoint("api.example.com", 443);
         for flag in [
+            "forward_request_id",
+            "forward_trace_context",
             "allow_encoded_slash",
             "websocket_credential_rewrite",
             "request_body_credential_rewrite",
             "allow_uninspected_credentials",
         ] {
+            let mut base = base.clone();
+            if flag.starts_with("forward_") {
+                base.protocol = "rest".into();
+                base.rules.push(rest_rule("GET", "/"));
+            }
             let mut widened = base.clone();
             match flag {
+                "forward_request_id" => widened.forward_request_id = true,
+                "forward_trace_context" => widened.forward_trace_context = true,
                 "allow_encoded_slash" => widened.allow_encoded_slash = true,
                 "websocket_credential_rewrite" => widened.websocket_credential_rewrite = true,
                 "request_body_credential_rewrite" => widened.request_body_credential_rewrite = true,
@@ -5105,6 +5118,12 @@ mod tests {
                 "realtime",
                 vec![base.clone()],
                 &["/usr/bin/tool-a", "/usr/bin/tool-b"],
+            );
+            let proposed =
+                rule_with_authorizations("realtime", vec![widened.clone()], &["/usr/bin/tool-a"]);
+            assert!(
+                !policy_covers_rule(&policy_with_rule("realtime", existing.clone()), &proposed),
+                "{flag}"
             );
             let merge = |binaries: &[&str]| {
                 merge_policy(

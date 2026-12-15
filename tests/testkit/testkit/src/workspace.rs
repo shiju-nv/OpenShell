@@ -7,11 +7,11 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use openshell_sdk::raw::proto;
-use openshell_sdk::{DeleteOptions, OpenShellClient};
+use openshell_sdk::{DeleteOptions, ListOptions, OpenShellClient, SandboxRef};
 
-use crate::cleanup::Cleanup;
-use crate::cli::Cli;
-use crate::context::{Context, track_sandbox};
+use crate::cli::CliOutput;
+use crate::cli_sandbox::CliSandboxBuilder;
+use crate::context::{Context, Handles, SandboxBuilder};
 use crate::error::{Error, Result, ResultExt as _};
 use crate::provider::profile_id;
 use crate::yaml_file::YamlFile;
@@ -37,7 +37,7 @@ impl Context {
             name.len() <= MAX_WORKSPACE_NAME_LEN,
             "workspace name {name} exceeds {MAX_WORKSPACE_NAME_LEN} characters; use a shorter suffix than {suffix:?}"
         );
-        let client = self.gateway_client().clone();
+        let client = self.handles().gateway_client().clone();
         // Deleting a missing workspace succeeds, so register the delete
         // before the create.
         let cleanup_client = client.clone();
@@ -50,21 +50,20 @@ impl Context {
             .await
             .context(format!("create workspace {name}"))?;
         Ok(Workspace {
-            cli: self.cli_handle().in_workspace(&name),
+            handles: self.handles().in_workspace(&name),
+            run_id: self.run_id().to_string(),
             name,
-            client,
-            cleanup: self.cleanup_list().clone(),
         })
     }
 }
 
-/// A workspace from [`Context::workspace`].
+/// A workspace from [`Context::workspace`]: a scope to create sandboxes and
+/// run the CLI in, as the context is for the test's default workspace.
 #[derive(Clone)]
 pub struct Workspace {
     name: String,
-    client: OpenShellClient,
-    cli: Cli,
-    cleanup: Cleanup,
+    run_id: String,
+    handles: Handles,
 }
 
 impl Workspace {
@@ -72,20 +71,80 @@ impl Workspace {
         &self.name
     }
 
+    /// Start describing a sandbox in the workspace, named as
+    /// [`Context::sandbox`] names one. Sandboxes in different workspaces may
+    /// share a suffix.
+    ///
+    /// # Panics
+    ///
+    /// As [`Context::sandbox`].
+    #[track_caller]
+    pub fn sandbox(&self, suffix: &str) -> SandboxBuilder {
+        SandboxBuilder::new(self.handles.clone(), self.sandbox_name(suffix))
+    }
+
+    /// Start describing a sandbox in the workspace that the CLI creates, as
+    /// [`Context::cli_sandbox`] does.
+    ///
+    /// # Panics
+    ///
+    /// As [`Context::sandbox`].
+    #[track_caller]
+    pub fn cli_sandbox(&self, suffix: &str) -> CliSandboxBuilder {
+        CliSandboxBuilder::new(self.handles.clone(), self.sandbox_name(suffix))
+    }
+
+    #[track_caller]
+    fn sandbox_name(&self, suffix: &str) -> String {
+        let name = format!("test-{}-{suffix}", self.run_id);
+        crate::context::check_sandbox_name(&name);
+        name
+    }
+
+    /// Run the CLI against the workspace, as [`Context::cli`] does.
+    pub async fn cli<I, S>(&self, args: I) -> Result<CliOutput>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<std::ffi::OsStr>,
+    {
+        self.handles.cli().run(args).await
+    }
+
+    /// The sandboxes the gateway lists in the workspace.
+    pub async fn sandboxes(&self) -> Result<Vec<SandboxRef>> {
+        self.handles
+            .gateway_client()
+            .workspace(&self.name)
+            .list_all_sandboxes(ListOptions::default())
+            .await
+            .context(format!("list sandboxes in workspace {}", self.name))
+    }
+
+    /// Delete the workspace now. The gateway refuses while it holds
+    /// resources, so delete its sandboxes first.
+    pub async fn delete(&self) -> Result {
+        self.handles
+            .gateway_client()
+            .delete_workspace(&self.name, DeleteOptions::default())
+            .await
+            .context(format!("delete workspace {}", self.name))?;
+        Ok(())
+    }
+
     /// Delete sandbox `name` in the workspace when the test ends, before the
     /// workspace. Call it before the sandbox is created, by whoever creates
     /// it, so cleanup deletes it even if the test fails first.
     pub fn track_sandbox(&self, name: &str) {
-        track_sandbox(&self.cleanup, &self.client.workspace(&self.name), name);
+        self.handles.track(name);
     }
 
     /// Delete provider `name` in the workspace when the test ends, before the
     /// workspace. Call it before the provider is created.
     pub fn track_provider(&self, name: &str) {
-        let client = self.client.clone();
+        let client = self.handles.gateway_client().clone();
         let workspace = self.name.clone();
         let owned = name.to_string();
-        self.cleanup.push(
+        self.handles.cleanup().push(
             format!("delete provider {name} in workspace {workspace}"),
             async move || {
                 client
@@ -109,9 +168,9 @@ impl Workspace {
         let id = profile_id(profile)?;
         // Deleting a missing profile succeeds, so register the delete before
         // the import.
-        let cli = self.cli.clone();
+        let cli = self.handles.cli().clone();
         let owned = id.clone();
-        self.cleanup.push(
+        self.handles.cleanup().push(
             format!("delete profile {id} in workspace {}", self.name),
             async move || {
                 cli.run(["profile", "delete", &owned]).await?.success()?;
@@ -119,8 +178,7 @@ impl Workspace {
             },
         );
         let file = YamlFile::new(profile)?;
-        self.cli
-            .run(["profile", "import", "--file", file.path()?])
+        self.cli(["profile", "import", "--file", file.path()?])
             .await?
             .success()
             .context(format!("import profile {id} into workspace {}", self.name))?;
@@ -129,7 +187,8 @@ impl Workspace {
 
     /// Make `subject`, an OIDC subject claim, a member with `role`.
     pub async fn add_member(&self, subject: &str, role: proto::WorkspaceRole) -> Result {
-        self.client
+        self.handles
+            .gateway_client()
             .raw_grpc_fresh()
             .await?
             .add_workspace_member(proto::AddWorkspaceMemberRequest {
@@ -149,7 +208,8 @@ impl Workspace {
 
     /// Remove `subject` from the workspace's members.
     pub async fn remove_member(&self, subject: &str) -> Result {
-        self.client
+        self.handles
+            .gateway_client()
             .raw_grpc_fresh()
             .await?
             .remove_workspace_member(proto::RemoveWorkspaceMemberRequest {

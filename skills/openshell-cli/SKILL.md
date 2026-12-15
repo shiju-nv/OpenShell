@@ -257,7 +257,7 @@ openshell provider refresh rotate my-provider --credential-key ACCESS_TOKEN
 
 Prefer `--secret-material-env KEY[=ENVVAR]` for secret refresh material. `--material KEY=VALUE` is for non-secret material; `--secret-material-key` marks supplied material keys as secret.
 
-When many providers share one OAuth client secret, store it once as a workspace secret and reference it with `--material-secret client_secret=NAME`. Rotating it with `openshell secret update` reaches every referencing provider at its next refresh. A secret only reaches the token endpoints it was created with (`--allowed-endpoint`); one created without them is reveal-only and cannot be referenced. and `openshell secret delete` fails while a refresh references it; run `openshell provider refresh inline-secrets` to copy the value into the provider first. The gateway operator must set `enable_workspace_secrets`. See `openshell secret --help`.
+When many providers share one OAuth client secret, store it once as a workspace secret and reference it with `--material-secret client_secret=NAME`. Rotating it with `openshell secret update` reaches every referencing provider at its next refresh. A secret only reaches its allowed token endpoints (`--allowed-endpoint` at creation); one without them is reveal-only and cannot be referenced. On a gateway with `enable_secret_endpoint_updates`, an mTLS operator can change them with `openshell secret update-endpoints NAME --add URL|--remove URL|--clear`. and `openshell secret delete` fails while a refresh references it; run `openshell provider refresh inline-secrets` to copy the value into the provider first. The gateway operator must set `enable_workspace_secrets`. See `openshell secret --help`.
 
 For GitHub App installations, check installed refresh help for
 `github-app-installation` and read the
@@ -630,14 +630,11 @@ retained memory state.
 Do not invent a `sandbox update` command or use delete/create to change an
 existing sandbox's configuration. The separate
 `openshell.v1.SandboxUpdates/UpdateSandbox` RPC uses the same gateway listener
-and authentication as `OpenShell`. It defaults to disabled; the operator must
-complete the published
-[activation checklist](https://docs.nvidia.com/openshell/latest/kubernetes/high-availability#activate-sandbox-updates)
-before enabling `enable_sandbox_updates`. Keep it false during a rolling
-upgrade and never enable it merely to bypass a failed compatibility check.
-After activation, stopped Kubernetes sandboxes support image, command, and
-environment updates. Docker supports image-only updates for workspaces created
-with the driver's opt-in `persist_workspace` setting: both images must be cached,
+and authentication as `OpenShell`. Follow the
+[upgrade and rollback guidance](https://docs.nvidia.com/openshell/latest/kubernetes/high-availability#sandbox-update-upgrades-and-rollbacks)
+for mixed-version gateways. Stopped Kubernetes sandboxes support image,
+command, and environment updates. Docker supports image-only updates for workspaces
+created with the driver's `persist_workspace` setting: both images must be cached,
 the target must declare a numeric `USER UID:GID` matching the recorded non-root
 identity, and neither image may declare volumes. Existing Docker writable-layer
 workspaces are not migrated; command and environment updates remain unsupported.

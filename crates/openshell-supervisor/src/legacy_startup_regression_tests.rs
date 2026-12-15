@@ -217,7 +217,7 @@ impl BackendSetup for HeldBackendSetup {
                 workload_identity: ResolvedWorkloadIdentity::new(
                     1000,
                     1000,
-                    Vec::new(),
+                    vec![44],
                     "test".into(),
                     "test-image".into(),
                 )?,
@@ -328,6 +328,7 @@ async fn config_push_regression_legacy_gateway_never_observes_ready_before_workl
             .unwrap(),
         openshell_ocsf::OcsfJsonSettings::default(),
     );
+    let event_context = bindings.event_context.clone();
     let startup = run_sandbox_with_backend(&setup, config, bindings, None, None);
     tokio::pin!(startup);
     let result = tokio::select! {
@@ -349,4 +350,9 @@ async fn config_push_regression_legacy_gateway_never_observes_ready_before_workl
         .expect("startup reaches the deliberately held backend")
         .unwrap_err();
     assert!(error.to_string().contains("test boundary remains held"));
+    assert_eq!(
+        event_context.workload_user.get(),
+        Some(&openshell_ocsf::User::workload(1000, 1000, [44])),
+        "events record the decoded workload identity"
+    );
 }

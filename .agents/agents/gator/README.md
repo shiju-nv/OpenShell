@@ -140,6 +140,10 @@ GitHub requires **Contents: Read and write** and **Pull requests: Read and write
 
 To replace the PEM, launch with the new key and a new `--github-provider NAME`. The previous provider keeps serving while the replacement mints its first token. Use the new provider name on subsequent launches after it succeeds. `--reset-refresh` does not replace App keys.
 
+Each sandbox works in one repository, set with `--option repo=OWNER/NAME`.
+The default and currently only accepted value is `ai-openshell/openshell`,
+because the provider profiles reach no other repository.
+
 Use `--once` for a single reconciliation cycle and `--poll-interval <seconds>`
 to change the default 15-minute watch cadence. Use `--option reviewer=team`
 to let the generalist request scoped specialist consults. Set
@@ -156,6 +160,10 @@ Workspace secrets are optional. Existing provider-owned refresh material remains
 
 ## GitHub workflow approval
 
+Gator reviews and approves code while test dispatch or CI is blocked. Code
+approval does not mean CI passed or the PR can merge. GitHub enforces required
+checks and CODEOWNER reviews; Gator reports CI status separately.
+
 Test labels select CI suites. Gator can approve current-head workflow runs only
 with explicit launch authorization. PRs changing `.github/` require manual
 approval. Merging, reruns, and dispatch require separate authorization.
@@ -165,7 +173,7 @@ approval. Merging, reruns, and dispatch require separate authorization.
 Selecting `--option github=app` enables guarded PR approval without extra
 instructions in the launch prompt. Gator approves the reviewed head of a
 maintainer-authored PR. Its `gh` wrapper checks for a clean exact-head App
-review, resolved feedback, and passing required CI before submitting. The
+review and resolved feedback before submitting, independently of CI. The
 `OpenShell / Maintainer Approval` check independently verifies the App review,
 author, head, and provenance of every PR commit. Required CI and CODEOWNER
 reviews still apply. The PR author merges in GitHub.

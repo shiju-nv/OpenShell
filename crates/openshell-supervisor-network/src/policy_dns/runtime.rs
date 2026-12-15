@@ -97,7 +97,7 @@ impl PolicyDnsRuntimeConfig {
         self
     }
 
-    /// Use `server` instead of the first `/etc/resolv.conf` nameserver.
+    /// Use `server` instead of the resolver chosen by [`trusted_resolver`].
     #[cfg(test)]
     pub(crate) fn with_trusted_resolver(mut self, server: SocketAddr) -> Self {
         self.trusted_resolver = Some(server);
@@ -105,8 +105,7 @@ impl PolicyDnsRuntimeConfig {
     }
 
     fn upstream(&self) -> Result<SocketAddr> {
-        self.trusted_resolver
-            .map_or_else(trusted_resolver_from_resolv_conf, Ok)
+        self.trusted_resolver.map_or_else(trusted_resolver, Ok)
     }
 }
 
@@ -341,6 +340,64 @@ impl Drop for PolicyDnsRuntime {
     }
 }
 
+/// The resolver policy DNS queries upstream. An explicit launcher setting wins;
+/// otherwise the first literal `/etc/resolv.conf` nameserver is used.
+pub(crate) fn trusted_resolver() -> Result<SocketAddr> {
+    resolve_trusted_resolver(
+        std::env::var_os(openshell_core::sandbox_env::TRUSTED_DNS_SERVER),
+        trusted_resolver_from_resolv_conf,
+    )
+}
+
+/// An explicit setting never falls back: a malformed value is an error. That
+/// includes a variable that is set but empty, so a launcher that exports an empty
+/// `OPENSHELL_TRUSTED_DNS_SERVER` stops the supervisor instead of silently using a
+/// different resolver; unset the variable to get the `/etc/resolv.conf` behaviour.
+fn resolve_trusted_resolver(
+    explicit: Option<std::ffi::OsString>,
+    fallback: impl FnOnce() -> Result<SocketAddr>,
+) -> Result<SocketAddr> {
+    let Some(value) = explicit else {
+        return fallback();
+    };
+    let value = value.into_string().map_err(|_| {
+        miette::miette!(
+            "{} is not valid UTF-8",
+            openshell_core::sandbox_env::TRUSTED_DNS_SERVER
+        )
+    })?;
+    parse_trusted_resolver(&value)
+}
+
+fn parse_trusted_resolver(value: &str) -> Result<SocketAddr> {
+    let value = value.trim();
+    let address = value
+        .parse::<SocketAddr>()
+        .or_else(|_| value.parse::<IpAddr>().map(|ip| SocketAddr::new(ip, 53)))
+        .map_err(|_| {
+            miette::miette!(
+                "{} must be an IP address or IP:port, got {value:?}",
+                openshell_core::sandbox_env::TRUSTED_DNS_SERVER
+            )
+        })?;
+    // An IPv4 address written in IPv6 form (`::ffff:10.0.0.1`) is the IPv4 address it
+    // stands for. Judge it, and return it, in that form: the resolver socket is made for
+    // the returned address's family, and a mapped address would need a dual-stack socket.
+    let address = match address.ip().to_canonical() {
+        ip @ IpAddr::V4(_) => SocketAddr::new(ip, address.port()),
+        IpAddr::V6(_) => address,
+    };
+    let ip = address.ip();
+    let broadcast = matches!(ip, IpAddr::V4(v4) if v4.is_broadcast());
+    if ip.is_unspecified() || ip.is_multicast() || broadcast || address.port() == 0 {
+        return Err(miette::miette!(
+            "{} must name a usable resolver address (not unspecified, multicast or broadcast, and a non-zero port), got {value:?}",
+            openshell_core::sandbox_env::TRUSTED_DNS_SERVER
+        ));
+    }
+    Ok(address)
+}
+
 pub(crate) fn trusted_resolver_from_resolv_conf() -> Result<SocketAddr> {
     let contents = std::fs::read_to_string("/etc/resolv.conf")
         .into_diagnostic()
@@ -366,6 +423,139 @@ pub(crate) fn trusted_resolver_from_resolv_conf() -> Result<SocketAddr> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn explicit_resolver_accepts_an_ip_or_an_ip_and_port() {
+        for (value, expected) in [
+            ("10.0.0.1", "10.0.0.1:53"),
+            (" 10.0.0.1 ", "10.0.0.1:53"),
+            ("10.0.0.1:5353", "10.0.0.1:5353"),
+            ("::1", "[::1]:53"),
+            ("[::1]:5353", "[::1]:5353"),
+            ("127.0.0.1", "127.0.0.1:53"),
+        ] {
+            assert_eq!(
+                parse_trusted_resolver(value).unwrap().to_string(),
+                expected,
+                "input {value:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn explicit_resolver_rejects_names_unspecified_addresses_and_port_zero() {
+        for value in [
+            "",
+            "example.com",
+            "example.com:53",
+            "0.0.0.0",
+            "::",
+            "[::]:53",
+            "::ffff:0.0.0.0",
+            "10.0.0.1:0",
+            "10.0.0.1:99999",
+            "10.0.0.1 10.0.0.2",
+            // Addresses that can never be a DNS server.
+            "224.0.0.1",
+            "ff02::1",
+            "[ff02::1]:53",
+            "255.255.255.255",
+            // A bracketed address needs its port, and a bare scoped address is not an IP.
+            "[::1]",
+            "fe80::1%5",
+        ] {
+            assert!(
+                parse_trusted_resolver(value).is_err(),
+                "input {value:?} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn an_ipv4_address_in_ipv6_form_is_used_as_the_ipv4_address() {
+        // The resolver socket is bound for the address family of the returned address,
+        // and a mapped address would need a dual-stack socket (Windows sockets are
+        // IPv6-only by default), so the IPv4 form is what is returned.
+        for (value, expected) in [
+            ("::ffff:10.0.0.1", "10.0.0.1:53"),
+            ("[::ffff:10.0.0.1]:5353", "10.0.0.1:5353"),
+            // Not mapped, so unchanged.
+            ("::1", "[::1]:53"),
+            ("[2001:db8::1]:53", "[2001:db8::1]:53"),
+        ] {
+            assert_eq!(
+                parse_trusted_resolver(value).unwrap().to_string(),
+                expected,
+                "input {value:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_link_local_resolver_is_accepted_only_with_its_scope_and_port() {
+        // The standard library accepts a scope id inside the bracketed form only.
+        let scoped = parse_trusted_resolver("[fe80::1%5]:53").unwrap();
+        assert_eq!(scoped.port(), 53);
+        assert!(scoped.ip().is_ipv6());
+        assert!(parse_trusted_resolver("fe80::1%5").is_err());
+    }
+
+    #[test]
+    fn explicit_resolver_trims_tabs_and_newlines() {
+        assert_eq!(
+            parse_trusted_resolver("\t10.0.0.1\n").unwrap().to_string(),
+            "10.0.0.1:53"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_resolver_that_is_not_utf8_fails_closed_without_falling_back() {
+        use std::os::unix::ffi::OsStringExt;
+        let error =
+            resolve_trusted_resolver(Some(std::ffi::OsString::from_vec(vec![0xff, 0xfe])), || {
+                panic!("a malformed explicit resolver must not fall back to resolv.conf")
+            })
+            .unwrap_err();
+        assert!(error.to_string().contains("UTF-8"), "{error}");
+    }
+
+    #[test]
+    fn an_empty_explicit_resolver_fails_closed_without_falling_back() {
+        resolve_trusted_resolver(Some("".into()), || {
+            panic!("an empty explicit resolver must not fall back to resolv.conf")
+        })
+        .unwrap_err();
+    }
+
+    #[test]
+    fn an_explicit_resolver_overrides_resolv_conf() {
+        let resolved = resolve_trusted_resolver(Some("10.1.2.3".into()), || {
+            panic!("resolv.conf must not be read when a resolver is set")
+        })
+        .unwrap();
+        assert_eq!(resolved.to_string(), "10.1.2.3:53");
+    }
+
+    #[test]
+    fn without_an_explicit_resolver_resolv_conf_is_used() {
+        let resolved =
+            resolve_trusted_resolver(None, || Ok("192.0.2.9:53".parse().unwrap())).unwrap();
+        assert_eq!(resolved.to_string(), "192.0.2.9:53");
+    }
+
+    #[test]
+    fn an_invalid_explicit_resolver_fails_closed_without_falling_back() {
+        let error = resolve_trusted_resolver(Some("not-an-address".into()), || {
+            panic!("an invalid explicit resolver must not fall back to resolv.conf")
+        })
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains(openshell_core::sandbox_env::TRUSTED_DNS_SERVER)
+        );
+    }
 
     #[tokio::test]
     async fn mediated_dns_accept_retries_errors_with_backoff() {

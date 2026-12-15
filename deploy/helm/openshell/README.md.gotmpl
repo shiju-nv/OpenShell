@@ -523,6 +523,10 @@ explicitly. Existing sandboxes stay on their owners when scaling up, and
 memory-based scaling does not guarantee spare capacity for handoff. See the
 [shared supervisor autoscaling guide](https://docs.nvidia.com/openshell/latest/kubernetes/high-availability#autoscale-shared-supervisors-by-memory).
 
+Set `supervisor_topology: node` in `gatewayConfig.openshell.drivers.kubernetes`
+to run one shared supervisor per node as a DaemonSet. See the
+[per-node supervisor guide](https://docs.nvidia.com/openshell/latest/kubernetes/high-availability#run-one-supervisor-per-node).
+
 ## Secure metrics scraping
 
 Metrics are enabled by default on `service.metricsPort: 9090`. Set
