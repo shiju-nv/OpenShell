@@ -1,0 +1,24 @@
+# SPDX-License-Identifier: Apache-2.0
+
+[package]
+name = "kubernetes-shared-supervisor"
+description = "Destructive suite: a high-availability shared supervisor pool behind several gateway replicas survives supervisor and gateway failures"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.95"
+license = "Apache-2.0"
+repository = "https://github.com/ai-openshell/openshell"
+publish = false
+
+[[test]]
+name = "kubernetes-shared-supervisor"
+path = "tests/kubernetes_shared_supervisor.rs"
+harness = false
+
+[dependencies]
+futures = "0.3"
+kube-support = { path = "../../../support/kube" }
+shared-supervisor-support = { path = "../../../support/shared-supervisor" }
+openshell-testkit = { path = "../../../testkit/testkit" }
+sqlx = { version = "0.9", default-features = false, features = ["postgres", "runtime-tokio"] }
+tokio = { version = "1.43", features = ["macros", "rt", "sync", "time"] }

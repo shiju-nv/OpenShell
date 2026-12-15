@@ -1,0 +1,11 @@
+# SPDX-License-Identifier: Apache-2.0
+
+# Destructive tests change the gateway for every sandbox on it: global
+# settings, scale, restarts, or the infrastructure it runs on. Each test calls
+# `testkit::require_disposable_gateway()` first. A package here holds one group
+# of such tests, and each package gets a CI row of its own that runs one test
+# at a time.
+[workspace]
+resolver = "2"
+members = ["*"]
+exclude = ["target"]

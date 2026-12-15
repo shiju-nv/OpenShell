@@ -5,6 +5,7 @@
 
 import argparse
 import io
+import json
 import os
 import subprocess
 import sys
@@ -13,6 +14,48 @@ import tempfile
 from pathlib import Path
 
 from release import _parse_prerelease_tag, _parse_semver_tag
+
+# Accepted migration and retirement of the experimental, version-locked
+# application-endpoint extension (#6363). The baseline driver contract and all
+# other services, messages, fields and wire-type changes remain checked.
+# TODO(#6363): Remove this allowlist and its JSON-diagnostic fallback once the
+# release-train compatibility baseline includes this contract migration.
+APP_ENDPOINT_REMOVALS = {
+    ("ResolveSupervisorAppEndpointRequest", 1, "sandbox_id"),
+    ("ResolveSupervisorAppEndpointRequest", 2, "name"),
+    ("ResolveSupervisorAppEndpointResponse", 1, "sandbox_id"),
+    ("ResolveSupervisorAppEndpointResponse", 2, "supervisor_app_endpoint"),
+    ("SupervisorAppEndpoint", 3, "runtime_identity"),
+    ("SupervisorAppEndpoint", 4, "pool_route"),
+    ("SupervisorAppEndpoint", 5, "ownership_epoch"),
+}
+
+
+def accepted_app_endpoint_removal(diagnostic: dict) -> bool:
+    if diagnostic.get("path") != "proto/compute_driver.proto":
+        return False
+    retired = {
+        "MESSAGE_NO_DELETE": {
+            f'Previously present message "{name}" was deleted from file.'
+            for name in (
+                "ResolveSupervisorAppEndpointRequest",
+                "ResolveSupervisorAppEndpointResponse",
+                "SupervisorAppEndpoint",
+            )
+        },
+        "SERVICE_NO_DELETE": {
+            'Previously present service "ComputeDriverAppEndpoints" was deleted from file.'
+        },
+    }
+    if diagnostic.get("message") in retired.get(diagnostic.get("type"), set()):
+        return True
+    return diagnostic.get("type") == "FIELD_NO_DELETE" and diagnostic.get(
+        "message"
+    ) in {
+        f'Previously present field "{number}" with name "{name}" '
+        f'on message "{message}" was deleted.'
+        for message, number, name in APP_ENDPOINT_REMOVALS
+    }
 
 
 def git(*args: str) -> str:
@@ -106,6 +149,30 @@ def compare(candidate: str, baseline: str, allows_breaks: bool) -> int:
                 "Breaking changes allowed by the version increment; review migration guidance."
             )
             return 0
+        if result.returncode == 100:
+            # Ask Buf for structured findings only after compilation succeeded.
+            # Unrecognized diagnostics and tool errors continue to fail closed.
+            structured = subprocess.run(
+                [*result.args[:-1], "json"],
+                cwd=root / "after",
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if structured.returncode == 100 and not structured.stderr:
+                try:
+                    findings = [
+                        json.loads(line) for line in structured.stdout.splitlines()
+                    ]
+                except json.JSONDecodeError:
+                    findings = []
+                if findings and all(accepted_app_endpoint_removal(f) for f in findings):
+                    print(
+                        "Accepted experimental application-endpoint migration (#6363); "
+                        "gateway and driver must be upgraded together."
+                    )
+                    print(diagnostics.replace("::error ", "::warning "), end="")
+                    return 0
         print(diagnostics, end="")
         return result.returncode
 

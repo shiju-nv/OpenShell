@@ -17,3 +17,12 @@
       ansible.builtin.package:
         name: git
         state: present
+
+    # Every tmachine guest is thrown away after its run, so destructive tests
+    # may change its gateway; see testkit::require_disposable_gateway.
+    - name: Mark the gateway disposable
+      ansible.builtin.include_tasks: test-env.yaml
+      vars:
+        test_env_name: disposable
+        test_env_vars:
+          OPENSHELL_TEST_DISPOSABLE_GATEWAY: "1"

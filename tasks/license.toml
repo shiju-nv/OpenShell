@@ -4,11 +4,11 @@
 # License header check and update tasks
 
 ["license:check"]
-description = "Check that all source files have SPDX license headers"
+description = "Check that all source files have SPDX license identifiers"
 run = "uv run python scripts/update_license_headers.py --check"
 hide = true
 
 ["license:update"]
-description = "Add or update SPDX license headers on all source files"
+description = "Add SPDX license identifiers to source files that lack one"
 run = "uv run python scripts/update_license_headers.py"
 hide = true

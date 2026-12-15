@@ -149,10 +149,10 @@ impl KubernetesSandboxRuntimeNetworkFenceSpec {
                 ..Default::default()
             },
             spec: Some(NetworkPolicySpec {
-                pod_selector: LabelSelector {
+                pod_selector: Some(LabelSelector {
                     match_labels: Some(workload_labels.clone()),
                     ..Default::default()
-                },
+                }),
                 policy_types: Some(vec!["Ingress".to_string(), "Egress".to_string()]),
                 // Any trusted OpenShell supervisor in this namespace may
                 // reach a sandbox listener. The Sandbox Protocol enforces the
@@ -189,10 +189,10 @@ impl KubernetesSandboxRuntimeNetworkFenceSpec {
                 ..Default::default()
             },
             spec: Some(NetworkPolicySpec {
-                pod_selector: LabelSelector {
+                pod_selector: Some(LabelSelector {
                     match_labels: Some(control_labels.clone()),
                     ..Default::default()
-                },
+                }),
                 policy_types: Some(vec!["Egress".to_string()]),
                 egress: Some(vec![NetworkPolicyEgressRule::default()]),
                 ..Default::default()
@@ -265,13 +265,13 @@ pub fn runtime_control_policy(namespace: &str, name: &str, pair: &str, port: u16
             ..Default::default()
         },
         spec: Some(NetworkPolicySpec {
-            pod_selector: LabelSelector {
+            pod_selector: Some(LabelSelector {
                 match_labels: Some(BTreeMap::from([(
                     BOUNDARY_PAIR_LABEL.to_string(),
                     pair.to_string(),
                 )])),
                 ..Default::default()
-            },
+            }),
             policy_types: Some(vec!["Ingress".to_string(), "Egress".to_string()]),
             ingress: Some(vec![NetworkPolicyIngressRule {
                 from: pair_role(WORKLOAD_ROLE),
@@ -308,10 +308,10 @@ pub fn shared_runtime_control_policy(
             ..Default::default()
         },
         spec: Some(NetworkPolicySpec {
-            pod_selector: LabelSelector {
+            pod_selector: Some(LabelSelector {
                 match_labels: Some(pair_role_labels(pair, WORKLOAD_ROLE)),
                 ..Default::default()
-            },
+            }),
             policy_types: Some(vec!["Egress".to_string()]),
             egress: Some(vec![NetworkPolicyEgressRule {
                 to: Some(vec![NetworkPolicyPeer {
@@ -340,6 +340,7 @@ pub fn shared_runtime_control_policy(
 }
 
 /// The supervisor bound into a generation's resource claims.
+#[derive(Clone)]
 pub enum KubernetesSupervisorClaim {
     /// UID of the generation's dedicated supervisor Pod.
     Pod(String),
@@ -417,6 +418,34 @@ pub struct KubernetesSandboxRuntimeBoundaryProvisioning {
 }
 
 impl KubernetesSandboxRuntimeBoundarySpec {
+    /// Provision an unassigned runtime for a reserved supervisor route.
+    /// The logical Sandbox identity and its credentials arrive only at claim time.
+    pub fn provision_prepared(
+        self,
+    ) -> Result<KubernetesSandboxRuntimeBoundaryProvisioning, BackendError> {
+        if !self.boundary_id.is_empty()
+            || !matches!(
+                (&self.supervisor, &self.control_path),
+                (
+                    KubernetesSupervisorClaim::SandboxInstance(claim),
+                    KubernetesControlPath::RuntimeInitiatedShared { route, .. }
+                ) if claim == route
+            ) && !matches!(
+                (&self.supervisor, &self.control_path),
+                (KubernetesSupervisorClaim::Pod(uid), KubernetesControlPath::RuntimeInitiatedShared { .. }) if !uid.is_empty()
+            )
+        {
+            return Err(BackendError::Descriptor(
+                "prepared Kubernetes runtime requires an unassigned supervisor route".into(),
+            ));
+        }
+        let provisioned = self.provision()?;
+        openshell_sandbox_backend::validate_prepared_runtime_coordinates(
+            &provisioned.runtime_descriptor,
+        )?;
+        Ok(provisioned)
+    }
+
     /// Produce both sides of the common protocol from one observed Kubernetes
     /// resource set so a stale or recreated object cannot be attached.
     pub fn provision(self) -> Result<KubernetesSandboxRuntimeBoundaryProvisioning, BackendError> {
@@ -755,7 +784,7 @@ mod tests {
         );
         assert_eq!(policy_spec.egress, Some(Vec::new()));
         assert_eq!(
-            policy_spec.pod_selector.match_labels,
+            policy_spec.pod_selector.unwrap().match_labels,
             Some(fence.workload_labels)
         );
     }
@@ -814,7 +843,7 @@ mod tests {
             .expect("supervisor policy has a spec");
         assert_eq!(policy_spec.policy_types, Some(vec!["Egress".to_string()]));
         assert_eq!(
-            policy_spec.pod_selector.match_labels,
+            policy_spec.pod_selector.unwrap().match_labels,
             Some(fence.control_labels)
         );
         assert_eq!(

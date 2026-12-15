@@ -30,48 +30,13 @@ export DO_NOT_TRACK=1
 export HOME="${OPENSHELL_AGENT_HOME:-/sandbox/home}"
 
 echo "openshell-agent: preparing Codex harness auth and workspace" >&2
-mkdir -p "$HOME/.codex"
-node - <<'NODE'
-const fs = require("fs");
-const path = `${process.env.HOME}/.codex/auth.json`;
-const b64u = (obj) => Buffer.from(JSON.stringify(obj)).toString("base64url");
-// Preserve gateway-issued revision and stable-handle placeholders verbatim.
-// Endpoint-bound credentials reject identityless aliases by design.
-const providerValue = (envName) => process.env[envName];
-const now = Math.floor(Date.now() / 1000);
-const fallbackIdToken = [
-  b64u({ alg: "none", typ: "JWT" }),
-  b64u({
-    iss: "https://auth.openai.com",
-    aud: "codex",
-    sub: "openshell-agent",
-    email: "agent@openshell.local",
-    iat: now,
-    exp: now + 3600,
-  }),
-  "placeholder",
-].join(".");
-
-fs.writeFileSync(path, JSON.stringify({
-  auth_mode: "chatgpt",
-  OPENAI_API_KEY: null,
-  tokens: {
-    id_token: providerValue("CODEX_AUTH_ID_TOKEN") || fallbackIdToken,
-    access_token: providerValue("CODEX_AUTH_ACCESS_TOKEN"),
-    refresh_token: providerValue("CODEX_AUTH_REFRESH_TOKEN") || "gateway-managed-refresh-token",
-    // Workspace discovery compares this non-secret identifier locally.
-    account_id: process.env.CODEX_ACCOUNT_ID,
-  },
-  last_refresh: new Date().toISOString(),
-}, null, 2));
-NODE
-chmod 600 "$HOME/.codex/auth.json"
+ADAPTER_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+source "$ADAPTER_DIR/prepare-auth.sh"
 
 WORK="$(mktemp -d)"
 cd "$WORK"
 
 CODEX_BIN="${CODEX_BIN:-codex}"
-ADAPTER_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PAYLOAD_DIR="$(cd "$ADAPTER_DIR/../../.." && pwd)"
 if [[ -x "$PAYLOAD_DIR/runtime/harnesses/codex/codex" ]]; then
     CODEX_BIN="$PAYLOAD_DIR/runtime/harnesses/codex/codex"

@@ -27,14 +27,8 @@ on:
         description: Release version without the v prefix
         required: true
         type: string
-      npm-version:
-        description: TypeScript package version
-        required: true
-        type: string
     secrets:
       BUF_TOKEN:
-        required: false
-      SNAPCRAFT_STORE_CREDENTIALS:
         required: false
 
 permissions:
@@ -51,7 +45,7 @@ defaults:
 jobs:
   assemble:
     name: Assemble Release Assets
-    runs-on: linux-amd64-cpu8
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
       contents: write
@@ -92,13 +86,6 @@ jobs:
           path: release/
           merge-multiple: true
 
-      - name: Download VM driver artifacts
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
-        with:
-          pattern: driver-vm-*
-          path: release/
-          merge-multiple: true
-
       - name: Download prover binary artifacts
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
@@ -112,27 +99,6 @@ jobs:
           name: prover-checksums
           path: release/
 
-      - name: Download Debian package artifacts
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
-        with:
-          pattern: deb-linux-*
-          path: release/
-          merge-multiple: true
-
-      - name: Download RPM package artifacts
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
-        with:
-          pattern: rpm-linux-*
-          path: release/
-          merge-multiple: true
-
-      - name: Download snap artifacts
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
-        with:
-          pattern: snap-linux-*
-          path: release/
-          merge-multiple: true
-
       - name: Generate checksums
         run: |
           set -euo pipefail
@@ -140,12 +106,7 @@ jobs:
           sha256sum -- \
             openshell-x86_64-unknown-linux-musl.tar.gz \
             openshell-aarch64-unknown-linux-musl.tar.gz \
-            openshell-aarch64-apple-darwin.tar.gz \
-            openshell-driver-vm-x86_64-unknown-linux-gnu.tar.gz \
-            openshell-driver-vm-aarch64-unknown-linux-gnu.tar.gz \
-            openshell-driver-vm-aarch64-apple-darwin.tar.gz \
-            openshell_*.deb \
-            openshell-*.rpm > openshell-checksums-sha256.txt
+            openshell-aarch64-apple-darwin.tar.gz > openshell-checksums-sha256.txt
           cat openshell-checksums-sha256.txt
           sha256sum -- \
             openshell-gateway-x86_64-unknown-linux-gnu.tar.gz \
@@ -176,8 +137,6 @@ jobs:
         with:
           subject-path: |
             release/*.tar.gz
-            release/*.deb
-            release/*.rpm
 
       - name: Upload assembled release assets
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
@@ -188,17 +147,23 @@ jobs:
           if-no-files-found: error
 
   tag-ghcr-release:
-    name: Publish GHCR Images
+    name: Publish Quay Images
     needs: assemble
-    runs-on: linux-amd64-cpu8
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
+    # Only jobs in this environment can trade their OIDC token for the Quay robot.
+    environment: release
+    # GitHub-hosted runners also ship podman, which the engine helper
+    # prefers; verify-image-sbom.sh needs Docker's buildx imagetools.
+    env:
+      CONTAINER_ENGINE: docker
     permissions:
       actions: read
       contents: read
-      packages: write
+      id-token: write
+      packages: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        if: ${{ !inputs.is-prerelease }}
         with:
           persist-credentials: false
           ref: ${{ inputs.source-sha }}
@@ -206,16 +171,22 @@ jobs:
       - uses: ./.github/actions/setup-nix
         if: ${{ !inputs.is-prerelease }}
 
-      - name: Download stable image archives
-        if: ${{ !inputs.is-prerelease }}
+      - name: Download image archives
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
           pattern: image-*
           path: artifacts/
           merge-multiple: true
 
-      - name: Log in to GHCR
+      - name: Log in to the CI registry
+        if: ${{ inputs.is-prerelease }}
         run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${GITHUB_ACTOR}" --password-stdin
+
+      - name: Log in to Quay
+        uses: ai-openshell/workflows/quay-login@96e33d5551ba4e706203648eb90710c48466e543 # main
+        with:
+          robot: ai-openshell+openshell_release
+          clients: docker
 
       - name: Publish stable image archives
         if: ${{ !inputs.is-prerelease }}
@@ -224,7 +195,7 @@ jobs:
         run: |
           set -euo pipefail
           for component in gateway sandbox supervisor; do
-            image="ghcr.io/nvidia/openshell/${component}:${VERSION}"
+            image="quay.io/ai-openshell/${component}:${VERSION}"
             # Never replace a published stable image; a rerun keeps the original.
             # Only a missing manifest means unpublished; any other lookup error
             # fails rather than risk overwriting.
@@ -268,21 +239,30 @@ jobs:
           VERSION: ${{ inputs.semver }}
         run: |
           set -euo pipefail
-          REGISTRY="ghcr.io/nvidia/openshell"
+          REGISTRY="quay.io/ai-openshell"
+          # Prereleases promote the SHA-tagged build from the CI registry;
+          # stable images were already published to Quay above.
+          SOURCE_REGISTRY="${REGISTRY}"
+          if [[ "${IS_PRERELEASE}" == "true" ]]; then
+            SOURCE_REGISTRY="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/openshell"
+          fi
           for component in gateway sandbox supervisor; do
             if [[ "${IS_PRERELEASE}" == "true" ]]; then
-              echo "Tagging ${REGISTRY}/${component}:${SOURCE_TAG} as ${VERSION}..."
+              # The SHA tag in the CI registry can be another run's build.
+              digest="$(tar -xOf "artifacts/images/${component}.tar" index.json | jq -er '.manifests[0].digest')"
+              echo "Promoting ${SOURCE_REGISTRY}/${component}@${digest} as ${REGISTRY}/${component}:${VERSION}..."
               docker buildx imagetools create \
                 --prefer-index=false \
                 -t "${REGISTRY}/${component}:${VERSION}" \
-                "${REGISTRY}/${component}:${SOURCE_TAG}"
+                "${SOURCE_REGISTRY}/${component}@${digest}"
+              tasks/scripts/verify-image-sbom.sh "${REGISTRY}/${component}:${VERSION}" --require-cargo
             fi
             if [[ "${MAKE_LATEST}" == "true" ]]; then
-              echo "Tagging ${REGISTRY}/${component}:${SOURCE_TAG} as latest..."
+              echo "Tagging ${SOURCE_REGISTRY}/${component}:${SOURCE_TAG} as latest..."
               docker buildx imagetools create \
                 --prefer-index=false \
                 -t "${REGISTRY}/${component}:latest" \
-                "${REGISTRY}/${component}:${SOURCE_TAG}"
+                "${SOURCE_REGISTRY}/${component}:${SOURCE_TAG}"
             fi
           done
 
@@ -291,8 +271,13 @@ jobs:
     needs: tag-ghcr-release
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    # Only jobs in this environment can trade their OIDC token for the Quay robot.
+    environment: release
     permissions:
-      packages: write
+      contents: read
+      id-token: write
+    outputs:
+      pushed: ${{ steps.charts.outputs.pushed }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -309,15 +294,54 @@ jobs:
           sparse-checkout: .github/actions/release-helm-oci
 
       - uses: ./release-workflow/.github/actions/release-helm-oci
+        id: charts
         with:
           chart-version: ${{ inputs.semver }}
           app-version: ${{ inputs.semver }}
           release-kind: public
 
+  sign-oci-artifacts:
+    name: Sign OCI Artifacts
+    needs: [tag-ghcr-release, release-helm]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    # Only jobs in this environment can trade their OIDC token for the Quay robot.
+    environment: release
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download image archives
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          pattern: image-*
+          path: artifacts/
+          merge-multiple: true
+
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+
+      - name: Log in to Quay
+        uses: ai-openshell/workflows/quay-login@96e33d5551ba4e706203648eb90710c48466e543 # main
+        with:
+          robot: ai-openshell+openshell_release
+          clients: docker
+
+      - name: Sign and verify published artifacts
+        env:
+          RELEASE_CHANNEL: ${{ inputs.is-prerelease && 'prerelease' || 'stable' }}
+          IMAGE_TAG: ${{ inputs.semver }}
+          CHART_VERSIONS: ${{ inputs.semver }}
+          PUSHED_CHARTS: ${{ needs.release-helm.outputs.pushed }}
+        run: tasks/scripts/sign-oci-artifacts.sh
+
   release:
     name: Publish Release Assets
-    needs: [assemble, release-helm]
-    runs-on: linux-amd64-cpu8
+    needs: [assemble, release-helm, sign-oci-artifacts]
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
       contents: write
@@ -390,9 +414,6 @@ jobs:
             release/openshell-x86_64-unknown-linux-musl.tar.gz
             release/openshell-aarch64-unknown-linux-musl.tar.gz
             release/openshell-aarch64-apple-darwin.tar.gz
-            release/openshell_*.deb
-            release/openshell-*.rpm
-            release/*.snap
             release/openshell-gateway-x86_64-unknown-linux-gnu.tar.gz
             release/openshell-gateway-aarch64-unknown-linux-gnu.tar.gz
             release/openshell-gateway-aarch64-apple-darwin.tar.gz
@@ -400,9 +421,6 @@ jobs:
             release/openshell-sandbox-aarch64-unknown-linux-musl.tar.gz
             release/openshell-supervisor-x86_64-unknown-linux-gnu.tar.gz
             release/openshell-supervisor-aarch64-unknown-linux-gnu.tar.gz
-            release/openshell-driver-vm-x86_64-unknown-linux-gnu.tar.gz
-            release/openshell-driver-vm-aarch64-unknown-linux-gnu.tar.gz
-            release/openshell-driver-vm-aarch64-apple-darwin.tar.gz
             release/openshell-prover-x86_64-unknown-linux-musl.tar.gz
             release/openshell-prover-aarch64-unknown-linux-musl.tar.gz
             release/openshell-prover-aarch64-apple-darwin.tar.gz
@@ -413,50 +431,6 @@ jobs:
             release/openshell-supervisor-checksums-sha256.txt
             release/openshell-prover-checksums-sha256.txt
 
-      - name: Upload amd64 Debian prerelease package
-        if: inputs.is-prerelease
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
-        with:
-          name: openshell-${{ env.RELEASE_TAG }}-linux-amd64-deb
-          path: |
-            release/openshell_*_amd64.deb
-            release/openshell-checksums-sha256.txt
-          retention-days: 90
-          if-no-files-found: error
-
-      - name: Upload arm64 Debian prerelease package
-        if: inputs.is-prerelease
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
-        with:
-          name: openshell-${{ env.RELEASE_TAG }}-linux-arm64-deb
-          path: |
-            release/openshell_*_arm64.deb
-            release/openshell-checksums-sha256.txt
-          retention-days: 90
-          if-no-files-found: error
-
-      - name: Upload x86_64 RPM prerelease packages
-        if: inputs.is-prerelease
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
-        with:
-          name: openshell-${{ env.RELEASE_TAG }}-linux-x86_64-rpm
-          path: |
-            release/openshell-*.x86_64.rpm
-            release/openshell-checksums-sha256.txt
-          retention-days: 90
-          if-no-files-found: error
-
-      - name: Upload aarch64 RPM prerelease packages
-        if: inputs.is-prerelease
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
-        with:
-          name: openshell-${{ env.RELEASE_TAG }}-linux-aarch64-rpm
-          path: |
-            release/openshell-*.aarch64.rpm
-            release/openshell-checksums-sha256.txt
-          retention-days: 90
-          if-no-files-found: error
-
       - name: Upload macOS prerelease packages
         if: inputs.is-prerelease
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
@@ -465,7 +439,6 @@ jobs:
           path: |
             release/openshell-aarch64-apple-darwin.tar.gz
             release/openshell-gateway-aarch64-apple-darwin.tar.gz
-            release/openshell-driver-vm-aarch64-apple-darwin.tar.gz
             release/openshell-prover-aarch64-apple-darwin.tar.gz
             release/openshell.rb
             release/openshell-checksums-sha256.txt
@@ -499,61 +472,6 @@ jobs:
             buf push proto --label "${RELEASE_TAG}" \
             --source-control-url "${SOURCE_CONTROL_URL}"
 
-  publish-snap:
-    name: Publish Snap
-    needs: release
-    if: ${{ !inputs.is-prerelease && inputs.make-latest }}
-    permissions:
-      actions: read
-      contents: read
-    uses: ./.github/workflows/snap-publish.yml
-    with:
-      upload-channel: latest/stable
-      github-environment: latest/stable
-      release-tag: ${{ inputs.release-tag }}
-    secrets:
-      SNAPCRAFT_STORE_CREDENTIALS: ${{ secrets.SNAPCRAFT_STORE_CREDENTIALS }}
-
-  publish-prerelease-snap:
-    name: Publish Prerelease Snap
-    needs: release
-    if: inputs.is-prerelease
-    permissions:
-      actions: read
-      contents: read
-    uses: ./.github/workflows/snap-publish.yml
-    with:
-      upload-channel: latest/beta
-      release-tag: ${{ inputs.release-tag }}
-      github-environment: latest/beta
-    secrets:
-      SNAPCRAFT_STORE_CREDENTIALS: ${{ secrets.SNAPCRAFT_STORE_CREDENTIALS }}
-
-  publish-sdk-typescript:
-    name: Publish TypeScript SDK
-    needs: release
-    if: ${{ !inputs.is-prerelease }}
-    permissions:
-      contents: read
-      packages: write
-    uses: ./.github/workflows/sdk-typescript-publish.yml
-    with:
-      release-tag: ${{ inputs.release-tag }}
-      source-ref: ${{ inputs.source-sha }}
-      npm-version: ${{ inputs.npm-version }}
-      make-latest: ${{ inputs.make-latest }}
-
-  tag-sdk-go:
-    name: Tag Go SDK
-    needs: release
-    if: ${{ !inputs.is-prerelease }}
-    permissions:
-      contents: write
-    uses: ./.github/workflows/sdk-go-tag.yml
-    with:
-      version: ${{ inputs.semver }}
-      source-sha: ${{ inputs.source-sha }}
-
   # GitHub treats skipped jobs as passing, so a publisher that never ran would
   # leave the run green. Fail when any publisher expected for this release kind
   # did not succeed, so callers' failure notifications fire.
@@ -564,10 +482,6 @@ jobs:
       - tag-ghcr-release
       - release-helm
       - release
-      - publish-snap
-      - publish-prerelease-snap
-      - publish-sdk-typescript
-      - tag-sdk-go
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 2
@@ -575,19 +489,9 @@ jobs:
       - name: Require every expected publisher to succeed
         env:
           NEEDS: ${{ toJSON(needs) }}
-          IS_PRERELEASE: ${{ inputs.is-prerelease }}
-          MAKE_LATEST: ${{ inputs.make-latest }}
         run: |
           set -euo pipefail
           expected=(assemble tag-ghcr-release release-helm release)
-          if [[ "${IS_PRERELEASE}" == "true" ]]; then
-            expected+=(publish-prerelease-snap)
-          else
-            expected+=(publish-sdk-typescript tag-sdk-go)
-            if [[ "${MAKE_LATEST}" == "true" ]]; then
-              expected+=(publish-snap)
-            fi
-          fi
           failed=0
           for job in "${expected[@]}"; do
             result=$(jq -r --arg job "${job}" '.[$job].result' <<<"${NEEDS}")

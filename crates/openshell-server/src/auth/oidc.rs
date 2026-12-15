@@ -17,6 +17,7 @@ use super::principal::{Principal, UserPrincipal};
 use async_trait::async_trait;
 use jsonwebtoken::{Algorithm, DecodingKey, Validation, decode_header};
 use openshell_core::OidcConfig;
+use openshell_core::driver_utils::{BoundedReadError, read_regular_file_bounded};
 use openshell_crypto::jwt::decode;
 use reqwest::Client;
 use serde::Deserialize;
@@ -60,6 +61,10 @@ const KID_MISS_REFRESH_COOLDOWN: Duration = Duration::from_secs(1);
 /// deserialization while leaving ample room for large enterprise key sets.
 const OIDC_DISCOVERY_MAX_BYTES: usize = 64 * 1024;
 const JWKS_MAX_BYTES: usize = 1024 * 1024;
+
+/// Hard upper bound for an operator-supplied OIDC CA bundle. This matches the
+/// Kubernetes `ConfigMap` size limit used to supply the bundle in Helm installs.
+const OIDC_CA_BUNDLE_MAX_BYTES: u64 = 1024 * 1024;
 
 /// Cached JWKS key set fetched from the OIDC issuer.
 ///
@@ -119,8 +124,8 @@ fn validate_oidc_url(
     description: &str,
     dangerously_allow_insecure_http: bool,
 ) -> Result<url::Url, String> {
-    let parsed = url::Url::parse(value)
-        .map_err(|error| format!("{description} must be an absolute URL: {error}"))?;
+    let parsed = openshell_core::token_endpoint::parse_auth_url(value)
+        .map_err(|reason| format!("{description} {reason}"))?;
 
     if parsed.host_str().is_none() || !parsed.username().is_empty() || parsed.password().is_some() {
         return Err(format!(
@@ -579,9 +584,31 @@ impl JwksCache {
     /// initial key set.
     pub async fn new(config: &OidcConfig) -> Result<Self, String> {
         openshell_crypto::tls::ensure_default_provider();
-        let http = Client::builder()
+        let mut http_builder = Client::builder()
+            // A configured issuer CA augments these roots; it must not replace
+            // trust for unrelated public HTTPS endpoints used by the gateway.
+            .tls_built_in_root_certs(true)
             .timeout(Duration::from_secs(10))
-            .redirect(reqwest::redirect::Policy::none())
+            .redirect(reqwest::redirect::Policy::none());
+        if let Some(ca_bundle) = config.ca_bundle.as_deref() {
+            let pem = read_oidc_ca_bundle(ca_bundle).await?;
+            let certificates = reqwest::Certificate::from_pem_bundle(&pem).map_err(|error| {
+                format!(
+                    "failed to parse OIDC CA bundle '{}': {error}",
+                    ca_bundle.display()
+                )
+            })?;
+            if certificates.is_empty() {
+                return Err(format!(
+                    "OIDC CA bundle '{}' contains no certificates",
+                    ca_bundle.display()
+                ));
+            }
+            for certificate in certificates {
+                http_builder = http_builder.add_root_certificate(certificate);
+            }
+        }
+        let http = http_builder
             .build()
             .map_err(|e| format!("failed to create HTTP client: {e}"))?;
 
@@ -612,11 +639,14 @@ impl JwksCache {
         }
 
         // Discover JWKS URI from the OIDC discovery endpoint.
-        let discovery_url = url::Url::parse(&format!(
-            "{}/.well-known/openid-configuration",
-            config.issuer.trim_end_matches('/')
-        ))
-        .map_err(|error| format!("failed to construct OIDC discovery URL: {error}"))?;
+        let discovery_url = validate_oidc_url(
+            &format!(
+                "{}/.well-known/openid-configuration",
+                config.issuer.trim_end_matches('/')
+            ),
+            "OIDC discovery URL",
+            config.dangerously_allow_insecure_http,
+        )?;
         info!(url = %discovery_url, "Discovering OIDC configuration");
 
         let discovery: OidcDiscovery = fetch_bounded_json(
@@ -913,6 +943,30 @@ fn decode_failure_reason(kind: &jsonwebtoken::errors::ErrorKind) -> AuthFailureR
     }
 }
 
+async fn read_oidc_ca_bundle(path: &std::path::Path) -> Result<Vec<u8>, String> {
+    let path = path.to_path_buf();
+    let display_path = path.display().to_string();
+    let task_display_path = display_path.clone();
+    tokio::task::spawn_blocking(move || {
+        read_regular_file_bounded(&path, OIDC_CA_BUNDLE_MAX_BYTES).map_err(|error| match error {
+            BoundedReadError::Open(error)
+            | BoundedReadError::Stat(error)
+            | BoundedReadError::Read(error) => {
+                format!("failed to read OIDC CA bundle '{task_display_path}': {error}")
+            }
+            BoundedReadError::NotRegular => {
+                format!("OIDC CA bundle '{task_display_path}' is not a regular file")
+            }
+            BoundedReadError::TooLarge => format!(
+                "OIDC CA bundle '{task_display_path}' exceeds the \
+                 {OIDC_CA_BUNDLE_MAX_BYTES}-byte limit"
+            ),
+        })
+    })
+    .await
+    .map_err(|error| format!("failed to read OIDC CA bundle '{display_path}': {error}"))?
+}
+
 /// Authenticator that validates `Authorization: Bearer <jwt>` headers against
 /// the configured OIDC issuer.
 ///
@@ -948,12 +1002,13 @@ impl Authenticator for OidcAuthenticator {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
 
     fn transport_test_config(issuer: impl Into<String>) -> OidcConfig {
         OidcConfig {
             issuer: issuer.into(),
+            ca_bundle: None,
             dangerously_allow_insecure_http: false,
             jwks_allowed_origins: Vec::new(),
             audience: "test-audience".to_string(),
@@ -978,6 +1033,99 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn oidc_rejects_an_empty_ca_bundle() {
+        let ca_bundle = tempfile::NamedTempFile::new().unwrap();
+        let mut config = transport_test_config("https://issuer.example.com");
+        config.ca_bundle = Some(ca_bundle.path().to_path_buf());
+
+        let error = JwksCache::new(&config)
+            .await
+            .expect_err("an empty CA bundle must fail before discovery");
+
+        assert!(
+            error.contains("contains no certificates"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn oidc_rejects_an_oversized_ca_bundle() {
+        let ca_bundle = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(
+            ca_bundle.path(),
+            vec![b'x'; usize::try_from(OIDC_CA_BUNDLE_MAX_BYTES + 1).unwrap()],
+        )
+        .unwrap();
+        let mut config = transport_test_config("https://issuer.example.com");
+        config.ca_bundle = Some(ca_bundle.path().to_path_buf());
+
+        let error = JwksCache::new(&config)
+            .await
+            .expect_err("an oversized CA bundle must fail before discovery");
+
+        assert!(
+            error.contains("OIDC CA bundle"),
+            "unexpected error: {error}"
+        );
+        assert!(error.contains("exceeds"), "unexpected error: {error}");
+        assert!(
+            error.contains(&OIDC_CA_BUNDLE_MAX_BYTES.to_string()),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn oidc_rejects_a_fifo_ca_bundle_without_blocking() {
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("oidc-ca-fifo");
+        nix::unistd::mkfifo(&fifo, nix::sys::stat::Mode::S_IRUSR).unwrap();
+        let mut config = transport_test_config("https://issuer.example.com");
+        config.ca_bundle = Some(fifo);
+
+        let start = Instant::now();
+        let error = JwksCache::new(&config)
+            .await
+            .expect_err("a FIFO CA bundle must fail before discovery");
+
+        assert!(
+            error.contains("OIDC CA bundle"),
+            "unexpected error: {error}"
+        );
+        assert!(
+            error.contains("not a regular file"),
+            "unexpected error: {error}"
+        );
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "reading a FIFO must not block"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn oidc_rejects_a_device_ca_bundle() {
+        if !std::path::Path::new("/dev/zero").exists() {
+            return;
+        }
+        let mut config = transport_test_config("https://issuer.example.com");
+        config.ca_bundle = Some("/dev/zero".into());
+
+        let error = JwksCache::new(&config)
+            .await
+            .expect_err("a device CA bundle must fail before discovery");
+
+        assert!(
+            error.contains("OIDC CA bundle"),
+            "unexpected error: {error}"
+        );
+        assert!(
+            error.contains("not a regular file"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[tokio::test]
     async fn oidc_rejects_non_loopback_http_even_when_acknowledged() {
         let mut config = transport_test_config("http://192.0.2.1/issuer");
         config.dangerously_allow_insecure_http = true;
@@ -990,6 +1138,25 @@ mod tests {
             error.contains("only with a numeric loopback"),
             "unexpected error: {error}"
         );
+    }
+
+    #[tokio::test]
+    async fn oidc_refuses_ambiguous_discovery_and_signing_key_paths() {
+        for issuer in [
+            "https://issuer.example/a^b",
+            "https://issuer.example/a^b/.. ",
+        ] {
+            let config = transport_test_config(issuer);
+            let error = JwksCache::new(&config).await.unwrap_err();
+            assert!(error.contains("literal caret"), "{error}");
+        }
+
+        let issuer = url::Url::parse("https://issuer.example/a%5Eb").unwrap();
+        let config = transport_test_config(issuer.as_str());
+        assert!(validate_jwks_url("https://issuer.example/keys^old", &issuer, &config).is_err());
+        let jwks =
+            validate_jwks_url("https://issuer.example/keys%5Eold", &issuer, &config).unwrap();
+        assert_eq!(jwks.path(), "/keys%5Eold");
     }
 
     #[test]
@@ -1142,13 +1309,11 @@ mod tests {
 
         // Initialization succeeds after the client receives the rotated trust
         // anchor, and both discovery and JWKS stay on the authenticated channel.
-        let client = Client::builder()
-            .add_root_certificate(reqwest::Certificate::from_pem(ca_cert.pem().as_bytes()).unwrap())
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .unwrap();
-        let config = transport_test_config(issuer.clone());
-        let cache = JwksCache::new_with_client(&config, client)
+        let mut ca_bundle = tempfile::NamedTempFile::new().unwrap();
+        std::io::Write::write_all(&mut ca_bundle, ca_cert.pem().as_bytes()).unwrap();
+        let mut config = transport_test_config(issuer.clone());
+        config.ca_bundle = Some(ca_bundle.path().to_path_buf());
+        let cache = JwksCache::new(&config)
             .await
             .expect("TLS discovery and JWKS should accept the rotated CA");
 
@@ -1393,16 +1558,16 @@ mod tests {
             use rsa::pkcs1::EncodeRsaPrivateKey as _;
             use rsa::traits::PublicKeyParts as _;
 
-            let private = rsa::RsaPrivateKey::new(&mut rsa::rand_core::OsRng, 2048)
-                .expect("generate RSA test key");
+            let private =
+                rsa::PrivateKey::new(&mut rand_ssh::rng(), 2048).expect("generate RSA test key");
             let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
             Self {
                 private_pem: private
                     .to_pkcs1_pem(rsa::pkcs1::LineEnding::LF)
                     .expect("encode RSA private key as PEM")
                     .to_string(),
-                modulus_b64: b64.encode(private.n().to_bytes_be()),
-                exponent_b64: b64.encode(private.e().to_bytes_be()),
+                modulus_b64: b64.encode(private.n().to_be_bytes_trimmed_vartime()),
+                exponent_b64: b64.encode(private.e().to_be_bytes_trimmed_vartime()),
             }
         }
     }
@@ -1418,7 +1583,7 @@ mod tests {
     }
 
     /// Sign `claims` with the test key, tagging the header with `kid`.
-    fn mint_rs256(claims: &serde_json::Value, kid: &str) -> String {
+    pub fn mint_rs256(claims: &serde_json::Value, kid: &str) -> String {
         crate::install_jsonwebtoken_crypto_provider();
 
         let mut header = jsonwebtoken::Header::new(Algorithm::RS256);
@@ -1428,7 +1593,7 @@ mod tests {
         openshell_crypto::jwt::encode(&header, claims, &key).expect("sign RS256 token")
     }
 
-    fn claims_for(issuer: &str, audience: &str, exp: i64) -> serde_json::Value {
+    pub fn claims_for(issuer: &str, audience: &str, exp: i64) -> serde_json::Value {
         serde_json::json!({
             "sub": "user-42",
             "preferred_username": "ada",
@@ -1442,7 +1607,7 @@ mod tests {
 
     /// Serve an OIDC discovery document and a JWKS carrying the test key, then
     /// build a cache against them the same way production does.
-    async fn cache_with_mock_issuer(server: &wiremock::MockServer) -> JwksCache {
+    pub async fn cache_with_mock_issuer(server: &wiremock::MockServer) -> JwksCache {
         use wiremock::matchers::{method, path};
         use wiremock::{Mock, ResponseTemplate};
 
@@ -1470,6 +1635,7 @@ mod tests {
 
         JwksCache::new(&OidcConfig {
             issuer,
+            ca_bundle: None,
             dangerously_allow_insecure_http: true,
             jwks_allowed_origins: Vec::new(),
             audience: TEST_AUDIENCE.to_owned(),
@@ -1754,11 +1920,11 @@ mod tests {
                 RsaFixture::Secondary => RSA_TEST_KEY_PEM_SECONDARY,
             };
             let private_key =
-                rsa::RsaPrivateKey::from_pkcs8_pem(pem).expect("valid static test RSA key");
+                rsa::PrivateKey::from_pkcs8_pem(pem).expect("valid static test RSA key");
             let encoding_key = EncodingKey::from_rsa_pem(pem.as_bytes()).unwrap();
             let public_key = private_key.to_public_key();
-            let n = URL_SAFE_NO_PAD.encode(public_key.n().to_bytes_be());
-            let e = URL_SAFE_NO_PAD.encode(public_key.e().to_bytes_be());
+            let n = URL_SAFE_NO_PAD.encode(public_key.n().to_be_bytes_trimmed_vartime());
+            let e = URL_SAFE_NO_PAD.encode(public_key.e().to_be_bytes_trimmed_vartime());
             let mut jwk = serde_json::json!({
                 "kty": "RSA",
                 "kid": kid,
@@ -1870,6 +2036,7 @@ mod tests {
         fn test_oidc_config(issuer: &str) -> OidcConfig {
             OidcConfig {
                 issuer: issuer.to_string(),
+                ca_bundle: None,
                 dangerously_allow_insecure_http: true,
                 jwks_allowed_origins: Vec::new(),
                 audience: "test-audience".to_string(),
@@ -1933,6 +2100,106 @@ mod tests {
                 let result = cache.validate_token(&token).await;
                 assert!(result.is_ok(), "validation failed for {name}: {result:?}");
                 assert_eq!(result.unwrap().subject, "user-1");
+            }
+        }
+
+        #[tokio::test]
+        async fn application_revocation_covers_equivalent_ecdsa_signatures() {
+            use crate::auth::{service_access, service_session};
+            use axum::body::Body;
+            use http::{HeaderMap, Method, Request, StatusCode, header};
+            use tower::ServiceExt;
+
+            for (curve, order) in [
+                (
+                    "P-256",
+                    "ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551",
+                ),
+                (
+                    "P-384",
+                    "ffffffffffffffffffffffffffffffffffffffffffffffffc7634d81f4372ddf581a0db248b0a77aecec196accc52973",
+                ),
+            ] {
+                let key = ec_test_key("application-key", curve);
+                let (cache, issuer, mut config, _issuer_server) =
+                    cache_from_jwks(serde_json::json!({"keys": [key.jwk]})).await;
+                config.scopes_claim.clear();
+                let (_server, mut state, _) = service_session::tests::fixture().await;
+                let inner = Arc::get_mut(&mut state).unwrap();
+                inner.admin_role.clone_from(&config.admin_role);
+                let role = config.user_role.clone();
+                inner.config.oidc = Some(config.clone());
+                inner.oidc_cache = Some(Arc::new(cache));
+                let mut header = Header::new(key.algorithm);
+                header.kid = Some(key.kid);
+                let mut claims = serde_json::json!({
+                    "sub": "user-42", "iss": issuer, "aud": config.audience,
+                    "exp": now_secs() + 3600, "roles": [role], "jti": "original"
+                });
+                let token = encode(&header, &claims, &key.encoding_key).unwrap();
+                let (signed, encoded_signature) = token.rsplit_once('.').unwrap();
+                let mut signature = URL_SAFE_NO_PAD.decode(encoded_signature).unwrap();
+                let width = signature.len() / 2;
+                // ECDSA (r, n-s) verifies the same authenticated signing input.
+                let mut borrow = 0i16;
+                for i in (0..width).rev() {
+                    let n = u8::from_str_radix(&order[2 * i..2 * i + 2], 16).unwrap();
+                    let result = i16::from(n) - i16::from(signature[width + i]) - borrow;
+                    borrow = i16::from(result < 0);
+                    signature[width + i] = u8::try_from(result.rem_euclid(256)).unwrap();
+                }
+                assert_eq!(borrow, 0);
+                let twin = format!("{signed}.{}", URL_SAFE_NO_PAD.encode(signature));
+                assert_ne!(token, twin);
+                let headers = |token: &str| {
+                    let mut headers = HeaderMap::new();
+                    headers.insert(
+                        header::AUTHORIZATION,
+                        format!("Bearer {token}").parse().unwrap(),
+                    );
+                    headers
+                };
+                let peer = service_access::ServicePeer {
+                    secure: true,
+                    ..Default::default()
+                };
+                for variant in [&token, &twin] {
+                    service_access::authorize(&state, &headers(variant), &peer, "default")
+                        .await
+                        .unwrap();
+                }
+                let app = "https://default--demo--web.services.example.com";
+                let mut revoke = Request::builder()
+                    .method(Method::DELETE)
+                    .uri(format!("{app}/.openshell/service-auth/credential"))
+                    .header(header::HOST, "default--demo--web.services.example.com")
+                    .header(header::ORIGIN, app)
+                    .header(header::AUTHORIZATION, format!("Bearer {twin}"))
+                    .body(Body::empty())
+                    .unwrap();
+                revoke.extensions_mut().insert(peer.clone());
+                assert_eq!(
+                    crate::http::http_router(state.clone())
+                        .oneshot(revoke)
+                        .await
+                        .unwrap()
+                        .status(),
+                    StatusCode::NO_CONTENT
+                );
+                for variant in [&token, &twin] {
+                    assert_eq!(
+                        service_access::authorize(&state, &headers(variant), &peer, "default")
+                            .await
+                            .unwrap_err()
+                            .code(),
+                        tonic::Code::Unauthenticated
+                    );
+                }
+                claims["jti"] = "fresh".into();
+                let fresh = encode(&header, &claims, &key.encoding_key).unwrap();
+                service_access::authorize(&state, &headers(&fresh), &peer, "default")
+                    .await
+                    .unwrap();
             }
         }
 

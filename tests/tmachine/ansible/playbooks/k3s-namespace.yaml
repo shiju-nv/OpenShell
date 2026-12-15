@@ -1,0 +1,19 @@
+# SPDX-License-Identifier: Apache-2.0
+
+# Create namespace `k3s_namespace` for a fixture an installer stages before
+# OpenShell. Include it before the fixture's first kubectl call: the install
+# layer boots fresh, so the K3s API may still be starting.
+---
+- name: Apply namespace {{ k3s_namespace }}
+  become: true
+  ansible.builtin.command:
+    argv: [/usr/local/bin/k3s, kubectl, apply, --filename, "-"]
+    stdin: |
+      apiVersion: v1
+      kind: Namespace
+      metadata:
+        name: {{ k3s_namespace }}
+  register: k3s_namespace_apply
+  until: k3s_namespace_apply.rc == 0
+  retries: 30
+  delay: 2

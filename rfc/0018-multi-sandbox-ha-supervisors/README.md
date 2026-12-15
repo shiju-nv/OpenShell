@@ -3,9 +3,10 @@ authors:
   - "@FrostGod"
 state: draft
 links:
-  - https://github.com/NVIDIA/OpenShell/issues/4311
-  - https://github.com/NVIDIA/OpenShell/issues/2385
-  - https://github.com/NVIDIA/OpenShell/pull/3661
+  - https://github.com/ai-openshell/openshell/issues/4311
+  - https://github.com/ai-openshell/openshell/issues/2385
+  - https://github.com/ai-openshell/openshell/pull/3661
+  - https://github.com/ai-openshell/openshell/issues/6026
 ---
 
 # RFC 0018 - Multi-sandbox and HA Supervisors
@@ -59,7 +60,7 @@ The sandbox runtime, not the supervisor process, owns the actual workload proces
 - Saving or live-moving agent memory from a failed node.
 - Moving existing TCP, SSH, forwarding, or upstream HTTP connections to another supervisor.
 - Running arbitrary external side effects exactly once.
-- Backend-initiated suspend and wake ([#4352](https://github.com/NVIDIA/OpenShell/issues/4352)). This is a separate task, but the design leaves room for it: suspend can act as a planned release and wake as a new assignment.
+- Backend-initiated suspend and wake ([#4352](https://github.com/ai-openshell/openshell/issues/4352)). This is a separate task, but the design leaves room for it: suspend can act as a planned release and wake as a new assignment.
 - Removing the trusted sandbox runtime, the outer network fence, or per-sandbox authorization.
 
 ## Proposal
@@ -71,7 +72,7 @@ Each deployment answers two questions: **where the supervisor runs** (per worksp
 | Model | One supervisor serves | Good | Hard |
 | --- | --- | --- | --- |
 | Per workspace | A pool for one workspace | Trust and quotas stay inside the workspace. Fewer Pods. | One failure hits the whole pool. Small workspaces pay for spare capacity. |
-| Per node | The sandboxes on one node (DaemonSet) | Traffic stays on the node. Pod count follows node count. | One failure hits the node, possibly across workspaces. No ready standby on the node. Fits poorly with backends that move sandboxes between nodes. |
+| Per node | The sandboxes on one node (DaemonSet) | Traffic stays on the node. Pod count follows node count. The kubelet's Pod limit, not a supervisor cap, bounds its sandboxes. | One failure hits the node, possibly across workspaces. No ready standby on the node. Fits poorly with backends that move sandboxes between nodes. Its resources must fit the node's Pod limit. |
 | Per sandbox (today) | One sandbox, with an optional warm standby | Smallest failure. Simplest isolation. | Most Pods. Slow cold start. |
 | Per gateway | A group tied to one gateway replica | Easy to run as a group. | Gateway rollouts and scale-in also move the group. Needs its own identity and spare capacity. |
 
@@ -104,7 +105,7 @@ A shared supervisor keeps a separate gateway connection for each sandbox, so san
 
 A new per-sandbox record, `SupervisorAssignment`, names the enforcement owner. Gateways store it in PostgreSQL; supervisors and runtimes never talk to the database. It has a **lease**, a time limit on the owner's right to enforce that the owner renews through its gateway, and an **epoch**, a counter that goes up by one at every owner change. Gateways update it with compare-and-swap (CAS), a write that fails if someone changed the record first. The gateway's owner record carries the same epoch, and anything from an older epoch is rejected: relays, policy acknowledgements, readiness reports, and late cleanup. The same CAS also issues a new `gateway_token_id`, so the old supervisor's token stops working even though resume keeps the run.
 
-This must work in both config modes. In **poll** mode (today's default), the supervisor fetches policy and credentials with its token, so the new token ID cuts the old owner off. In **push** mode ([#4320](https://github.com/NVIDIA/OpenShell/pull/4320)), the gateway sends them down the already-open session, so the CAS must also close every session from an older epoch. In both modes, the new supervisor first receives its config on a session at the reserved epoch, with no relays, and acknowledges it before activation.
+This must work in both config modes. In **poll** mode (today's default), the supervisor fetches policy and credentials with its token, so the new token ID cuts the old owner off. In **push** mode ([#4320](https://github.com/ai-openshell/openshell/pull/4320)), the gateway sends them down the already-open session, so the CAS must also close every session from an older epoch. In both modes, the new supervisor first receives its config on a session at the reserved epoch, with no relays, and acknowledges it before activation.
 
 **Ready** has one meaning: policy loaded, network mediation running, ownership current, gateway connected, and enforcement confirmed by the runtime. As today, a sandbox stays Ready through a graceful gateway handoff.
 
@@ -138,6 +139,7 @@ sequenceDiagram
 How it stays safe:
 
 - **Identity is checked.** The gateway's compute driver (for Kubernetes, `openshell-driver-kubernetes`) verifies the candidate's service account token with the Kubernetes TokenReview API and checks that the candidate may serve this sandbox; labels, namespace, and reachability prove nothing. The gateway then issues a short-lived `RecoveryGrant` bound to the candidate's key, sandbox, run, and new epoch. Launch credentials never authorize a takeover, and each candidate gets new TLS keys.
+- **Each shared supervisor proves its Pod.** It presents a pod-bound token for the supervisor service account, which the gateway checks with TokenReview and a live-Pod lookup. In the per-node model the member ID must be that Pod's node.
 - **A missing heartbeat is not proof.** A new owner is reserved only after the old one released, its lease expired, or the runtime proved it cut the old one off.
 - **The runtime enforces it.** It accepts only the newer epoch, closes old channels, and stays frozen until activation. A database row alone cannot stop a live socket.
 - **If in doubt, stop.** If the runtime cannot freeze or verify enforcement, it stops the agent.
@@ -172,6 +174,7 @@ During resume:
 - **The network fence needs work.** Today a Kubernetes NetworkPolicy lets only supervisors in the sandbox's own namespace reach it. A per-node or per-gateway supervisor usually lives in another namespace, so it would be blocked. Changing that policy in place stops every sandbox in the namespace, so each model needs its own reviewed policy instead.
 - **One IP for many sandboxes.** All traffic from a shared supervisor leaves from one Pod IP. Outside firewalls and logs can no longer tell sandboxes apart by IP.
 - **Sharing a process.** Each sandbox still gets its own policy, credentials, connections, logs, and limits inside the shared supervisor. A bug or compromise in that process can still reach every sandbox it serves, which a separate Pod would prevent.
+- **Per node.** An attacker who controls one node can affect only that node's sandboxes. Its supervisor can claim only its own node's member ID (section 3), capacity is per member, and runtime traffic stays on the node.
 
 ### 5. Workload identity
 
@@ -216,12 +219,13 @@ New settings choose the model, recovery mode, allowed fallbacks, spare capacity,
 | Workload node or runtime lost | Restart if policy allows. Process memory is lost. |
 | Workload node drain | Draining evicts the workload Pods too, so this is the node lost case in every model. |
 | Supervisor upgrade, scale-in, or drain of a supervisor-only node | Stop new assignments, hand each session over with fencing within the grace period, then stop. |
+| Per-node supervisor rollout or crash | No handover. The node's sandboxes freeze and resume when the new Pod on that node attaches within the runtime's recovery timeout. |
 | Sandbox stop or delete, or authority revoked | Cancel grants. Cleanup wins over a pending recovery and does not touch other sessions. |
 
 Operations notes:
 
 - Draining a gateway does not drain supervisors, and the reverse.
-- A per-node supervisor uses a supervisor on another node only if the operator allows it.
+- A per-node sandbox never uses a supervisor on another node.
 - Spread supervisors across nodes and reserve resources for them. Extra Pods during an upgrade do not replace a standby for crashes. Pod disruption budgets do not prevent crashes ([Kubernetes disruptions](https://kubernetes.io/docs/concepts/workloads/pods/disruptions/)).
 - Show operators who owns each sandbox, how recoveries went, and spare capacity. Keep sandbox IDs out of metric labels.
 - Measure how long agents stay frozen, and publish recovery times for each backend.
@@ -244,7 +248,7 @@ This work targets the Kubernetes driver only, and all of it sits behind a Kubern
 4. Measure recovery time and noisy neighbors, then **decide which models to implement** and which is the default. Record the decision in this RFC.
 5. Release the chosen models behind opt-in settings, with docs and a rollback path.
 
-Some details are left to implementation and are out of scope for this RFC: how a per-node supervisor is bound to a sandbox, whether the lease is per replica or per sandbox, how launch material reaches a shared or replacement supervisor, and how the lease is renewed.
+Some details are left to implementation and are out of scope for this RFC: whether the lease is per replica or per sandbox, how launch material reaches a shared or replacement supervisor, and how the lease is renewed.
 
 ## Risks
 
@@ -262,11 +266,11 @@ Some details are left to implementation and are out of scope for this RFC: how a
 
 ## Related work
 
-- [Issue #4311: Multi-sandbox and HA Supervisors](https://github.com/NVIDIA/OpenShell/issues/4311): the original work item for supervising many sandboxes and for high availability.
-- [RFC 0012: Isolation Backend](https://github.com/NVIDIA/OpenShell/blob/e1f3c82caa3ed3b65de22889ae7ef32a774878ef/rfc/0012-isolation-backend/README.md): roles that do not depend on placement, strict isolation for each boundary, and today's same-process recovery limit. This draft extends recovery. It does not change the enforcement rules.
-- [Kubernetes driver](https://github.com/NVIDIA/OpenShell/blob/e1f3c82caa3ed3b65de22889ae7ef32a774878ef/crates/openshell-driver-kubernetes/README.md) and [runtime authentication](https://github.com/NVIDIA/OpenShell/blob/e1f3c82caa3ed3b65de22889ae7ef32a774878ef/crates/openshell-sandbox-backend/src/sandbox_auth.rs): today's Pod identity and the limits on replacement processes.
-- [Gateway HA documentation](https://github.com/NVIDIA/OpenShell/blob/e1f3c82caa3ed3b65de22889ae7ef32a774878ef/docs/kubernetes/high-availability.mdx) and [PR #3661](https://github.com/NVIDIA/OpenShell/pull/3661): placement of gateways by hashing, and durable routing ownership. Do not confuse these with enforcement ownership.
-- [Issue #2385](https://github.com/NVIDIA/OpenShell/issues/2385): an earlier proposal for shared supervision, with Pod-density requirements.
+- [Issue #4311: Multi-sandbox and HA Supervisors](https://github.com/ai-openshell/openshell/issues/4311): the original work item for supervising many sandboxes and for high availability.
+- [RFC 0012: Isolation Backend](https://github.com/ai-openshell/openshell/blob/e1f3c82caa3ed3b65de22889ae7ef32a774878ef/rfc/0012-isolation-backend/README.md): roles that do not depend on placement, strict isolation for each boundary, and today's same-process recovery limit. This draft extends recovery. It does not change the enforcement rules.
+- [Kubernetes driver](https://github.com/ai-openshell/openshell/blob/e1f3c82caa3ed3b65de22889ae7ef32a774878ef/crates/openshell-driver-kubernetes/README.md) and [runtime authentication](https://github.com/ai-openshell/openshell/blob/e1f3c82caa3ed3b65de22889ae7ef32a774878ef/crates/openshell-sandbox-backend/src/sandbox_auth.rs): today's Pod identity and the limits on replacement processes.
+- [Gateway HA documentation](https://github.com/ai-openshell/openshell/blob/e1f3c82caa3ed3b65de22889ae7ef32a774878ef/docs/kubernetes/high-availability.mdx) and [PR #3661](https://github.com/ai-openshell/openshell/pull/3661): placement of gateways by hashing, and durable routing ownership. Do not confuse these with enforcement ownership.
+- [Issue #2385](https://github.com/ai-openshell/openshell/issues/2385): an earlier proposal for shared supervision, with Pod-density requirements.
 
 ## Open questions
 
@@ -281,4 +285,4 @@ Some details are left to implementation and are out of scope for this RFC: how a
 
 We are not picking one model over the others. Teams have different requirements for failure scope, isolation, and security, so one choice cannot fit every deployment. All four models share the safety rules in this RFC, so adding a model later does not change those rules.
 
-Implementation starts with the per-gateway model, which is already in progress. We will add the per-node, per-workspace, or warm-standby per-sandbox models when a deployment needs them, each behind its own opt-in setting and only after it passes the failure tests.
+Implementation starts with the per-gateway model, which is already in progress. The per-node model follows, for deployments that need node isolation. We will add the per-workspace or warm-standby per-sandbox models when a deployment needs them, each behind its own opt-in setting and only after it passes the failure tests.
