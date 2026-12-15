@@ -1,0 +1,22 @@
+# SPDX-License-Identifier: Apache-2.0
+
+[package]
+name = "workspace-managed"
+description = "Kubernetes driver suite: managed workspace mode, where the driver creates a namespace per workspace"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.95"
+license = "Apache-2.0"
+repository = "https://github.com/ai-openshell/openshell"
+publish = false
+
+[[test]]
+name = "kubernetes-workspace-managed"
+path = "tests/workspace_managed.rs"
+harness = false
+
+[dependencies]
+kube-support = { path = "../../../../support/kube" }
+openshell-testkit = { path = "../../../../testkit/testkit" }
+serde_json = "1"
+tokio = { version = "1", features = ["macros"] }

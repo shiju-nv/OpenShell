@@ -1,0 +1,23 @@
+# SPDX-License-Identifier: Apache-2.0
+
+[package]
+name = "kubernetes-shared-supervisor-node"
+description = "Destructive suite: one shared supervisor per node serves only its own node's sandboxes and re-adopts them when replaced"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.95"
+license = "Apache-2.0"
+repository = "https://github.com/ai-openshell/openshell"
+publish = false
+
+[[test]]
+name = "kubernetes-shared-supervisor-node"
+path = "tests/kubernetes_shared_supervisor_node.rs"
+harness = false
+
+[dependencies]
+kube-support = { path = "../../../support/kube" }
+shared-supervisor-support = { path = "../../../support/shared-supervisor" }
+openshell-testkit = { path = "../../../testkit/testkit" }
+serde_json = "1"
+tokio = { version = "1.43", features = ["macros", "rt", "time"] }

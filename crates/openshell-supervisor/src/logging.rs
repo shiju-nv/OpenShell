@@ -111,11 +111,13 @@ mod tests {
             sandbox_name: "console-test".to_string(),
             container_image: "test-image".to_string(),
             container_image_uid: None,
+            workload_user: Arc::default(),
             hostname: "test-host".to_string(),
             product_version: "test".to_string(),
             proxy_ip: std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
             proxy_port: 3128,
             origin: openshell_ocsf::EventOrigin::Supervisor,
+            container_tags: openshell_ocsf::SandboxTags::default(),
         }
     }
 

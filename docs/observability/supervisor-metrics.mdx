@@ -1,0 +1,159 @@
+---
+# SPDX-License-Identifier: Apache-2.0
+title: "Supervisor Metrics"
+sidebar-title: "Supervisor Metrics"
+description: "Collect OpenShell shared supervisor egress latency, app-listener, and discovery metrics with Prometheus or OTLP."
+position: 4
+---
+
+Each shared supervisor reports egress latency, app-listener inventory, registration changes, and discovery report outcomes across its assignments. Metric labels contain no service, hostname, sandbox, or workspace identifiers.
+
+## Configure Collection
+
+Prometheus scraping and OTLP export are independently opt-in. When launching a supervisor with `--mode=shared`, set `--metrics-port` or `OPENSHELL_METRICS_PORT` to serve `GET /metrics` on the `--runtime-listen` IP address. The default port is `0`, which disables scraping. Set `--metrics-bind-address` or `OPENSHELL_METRICS_BIND_ADDRESS` to override both the IP and port. For local collection, use `--metrics-bind-address 127.0.0.1:9090`.
+
+In Kubernetes, add these Helm values to a release using `supervisor_topology = "gateway"`. The gateway and shared supervisors each use port `9090` on their own Pod IPs by default. The chart declares a Pod port named `metrics`. Set `supervisor.metrics.port` to select a different port. The chart reserves `OPENSHELL_METRICS_PORT` and `OPENSHELL_METRICS_BIND_ADDRESS` in `supervisor.extraEnv`.
+
+```yaml
+supervisor:
+  metrics:
+    enabled: true
+```
+
+The metrics port serves plaintext HTTP without authentication. The chart's default supervisor NetworkPolicy permits workload traffic on the runtime port. Add a policy that allows the scraper to reach the `metrics` port. This example allows Pods in `monitoring` to scrape a release named `openshell` in the `openshell` namespace.
+
+```yaml
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: openshell-supervisor-metrics
+  namespace: openshell
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: openshell-supervisor
+      app.kubernetes.io/instance: openshell
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: monitoring
+      ports:
+        - port: metrics
+          protocol: TCP
+```
+
+Use Pod discovery in the release namespace to scrape each shared supervisor process directly.
+
+```yaml
+scrape_configs:
+  - job_name: openshell-supervisor
+    kubernetes_sd_configs:
+      - role: pod
+        namespaces:
+          names: [openshell]
+    relabel_configs:
+      - source_labels: [__meta_kubernetes_pod_container_name, __meta_kubernetes_pod_container_port_name]
+        action: keep
+        regex: supervisor;metrics
+```
+
+To push metrics, set `OPENSHELL_OTLP_METRICS_ENDPOINT` in the shared supervisor process environment. The default protocol is `grpc`. In Helm, use `supervisor.extraEnv` to configure the collector. This example uses OTLP/HTTP.
+
+```yaml
+supervisor:
+  extraEnv:
+    - name: OPENSHELL_OTLP_METRICS_ENDPOINT
+      value: http://otel-collector.monitoring.svc:4318
+    - name: OPENSHELL_OTLP_METRICS_PROTOCOL
+      value: http/protobuf
+```
+
+Entries can use Kubernetes `valueFrom` to read from a Secret. Direct launches can also use `--otlp-metrics-endpoint` and `--otlp-metrics-protocol`.
+
+For an authenticated collector, set `OPENSHELL_OTLP_METRICS_HEADERS` to a comma-separated list of OTLP `key=value` pairs. An `https://` endpoint uses platform trust by default. Set `OPENSHELL_OTLP_METRICS_CA_FILE` to trust a private CA. For mutual TLS, set `OPENSHELL_OTLP_METRICS_CERT_FILE` and `OPENSHELL_OTLP_METRICS_KEY_FILE` to the PEM files for the client identity. Make the configured files available to the supervisor process. The supervisor fails to start if it cannot configure TLS with those files.
+
+For custom collector TLS in a Helm release, store the PEM files in a Secret in the release namespace. Apply a strategic merge patch with your Helm post-renderer or Deployment overlay on every install and upgrade. This patch mounts a Secret named `supervisor-collector-tls` for a release named `openshell`.
+
+```yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: openshell-supervisor
+spec:
+  template:
+    spec:
+      volumes:
+        - name: collector-tls
+          secret:
+            secretName: supervisor-collector-tls
+      containers:
+        - name: supervisor
+          volumeMounts:
+            - name: collector-tls
+              mountPath: /etc/openshell/collector-tls
+              readOnly: true
+```
+
+Use `supervisor.extraEnv` to point the file settings at the mounted paths, such as `/etc/openshell/collector-tls/ca.crt`. For mutual TLS, set both client identity paths, such as `/etc/openshell/collector-tls/tls.crt` and `/etc/openshell/collector-tls/tls.key`.
+
+Shared supervisors export with `service.name=openshell-supervisor`. Helm uses the Pod UID for `service.instance.id`, which stays stable across container restarts. Direct launches derive the ID from the gateway host and port and the supervisor's pool member ID. Set `OPENSHELL_OTLP_METRICS_INSTANCE_ID` or `--otlp-metrics-instance-id` to assign a unique, stable ID when deployments reuse those values.
+
+## Metric Catalog
+
+Names have the `openshell_supervisor_` prefix. A logical service is identified by its name within a sandbox attachment. An empty name identifies the unnamed service. Alternate hostnames share the same service identity. Counters reset on restart, and the inventory reflects each configuration as it is reinstalled.
+
+| Suffix | Type | Meaning |
+| --- | --- | --- |
+| `app_listener_services_registered` | Gauge | Locally installed logical services. |
+| `app_listener_services_advertised` | Gauge | Locally installed services in the current configuration whose complete report the gateway acknowledged. |
+| `app_listener_service_additions_total` | Counter | Newly installed service names. Identical replays and report retries leave this count unchanged. |
+| `app_listener_service_updates_total` | Counter | Effective changes to an existing service, such as a different target port. A revision-only replay leaves this count unchanged. |
+| `app_listener_service_removals_total{reason}` | Counter | Services removed with `withdrawn`, `configuration_unavailable`, `installation_rejected`, or `teardown`. Teardown covers sandbox shutdown and shared assignment removal. |
+| `app_listener_service_registration_failures_total{reason}` | Counter | Distinct rejected configurations by reason. Replays of a rejection are counted once until a configuration installs successfully or the rejection changes. |
+| `service_discovery_reports_total{operation,outcome,reason}` | Counter | Report attempts for `install` or `withdraw`. Outcomes are `accepted`, `failed`, and `cancelled`. |
+| `service_discovery_report_duration_seconds{operation,outcome}` | Histogram | Accepted reports measure from the first send to acknowledgement, including retries. Failed and cancelled attempts measure from the current send to its outcome. |
+| `service_discovery_last_accepted_timestamp_seconds` | Gauge | Unix time of the latest acknowledgement, including a withdrawal, across all attachments in the process. Zero before the first acknowledgement. |
+
+A configuration change clears its acknowledged count until the gateway acknowledges a matching report. An unchanged reconnect retains the count. Acknowledgements record installation evidence without a periodic renewal deadline. The discovery API's freshness hint governs consumer refresh. Gateway-side eligibility can change asynchronously, and a recent acknowledgement can cover only one attachment in a shared supervisor.
+
+Suspending and reinstalling an identical configuration requires a fresh acknowledgement. A gateway with its supervisor app listener disabled acknowledges withdrawals and rejects non-empty reports. The supervisor retries unacknowledged reports with a delay that increases to 30 seconds.
+
+An attempt is `failed` with reason `ack_timeout` when the retry deadline passes without an acknowledgement. A closed outbound channel reports `send_failed`, and superseded or closed sessions report `superseded` or `session_closed`. Successful reports use `reason="none"`. The report duration histogram has explicit buckets through five minutes.
+
+Use `openshell_server_service_discovery_report_failures_total` to identify gateway rejections and processing timeouts. Adding it to the supervisor's `ack_timeout` count can count the same attempt twice. See [Gateway Metrics](/observability/gateway-metrics#service-discovery-metrics).
+
+### Egress Latency
+
+Egress latency metrics are available on shared supervisors when either exporter is enabled. The policy evaluation histogram's `_count` counts evaluations. Middleware can cause a request to be evaluated again after transforming its body.
+
+| Suffix | Type | Measures |
+| --- | --- | --- |
+| `policy_evaluation_duration_seconds{scope,result}` | Histogram | Time to evaluate connection, request, or message policy, including time waiting on the policy engine. |
+| `request_inspection_duration_seconds{scope,inspection_type,result}` | Histogram | Time to inspect HTTP requests and WebSocket text messages, including middleware and credential preparation. |
+| `upstream_connect_duration_seconds{route,result}` | Histogram | Time to establish a new direct or proxied upstream connection, including address fallback and proxy negotiation. |
+
+Egress latency histograms use explicit buckets from 0.1 milliseconds to 60 seconds. The `scope` label is `connection`, `request`, or `message`, and `route` is `direct` or `proxy`. The `result` label is `success`, `denied`, `error`, `timeout`, or `cancelled` where applicable. A timer that ends without a known inspection result records `incomplete`. For HTTP requests, `inspection_type` identifies the matched protocol and defaults to `http` for middleware-only inspection.
+
+Inspection excludes upstream DNS and connect waits. JSON-RPC and MCP decoding count toward inspection time after the supervisor collects the body. The timer ends before the first upstream write for non-streaming requests and WebSocket messages. For HTTP requests with streaming middleware, it runs through the terminal request-body outcome and can include time waiting for client or upstream I/O during the stream.
+
+The operational health dashboard shows the 95th percentile per stage. Use the supervisor selector to compare individual supervisors or aggregate the selected targets.
+
+## Example Alerts
+
+Alert when some locally installed services remain unacknowledged for five minutes. Evaluate this expression per scrape target with an alert rule `for: 5m`.
+
+```promql
+openshell_supervisor_app_listener_services_registered
+  > openshell_supervisor_app_listener_services_advertised
+```
+
+Track repeated missing acknowledgements by scrape target.
+
+```promql
+sum by (instance) (
+  increase(openshell_supervisor_service_discovery_reports_total{reason="ack_timeout"}[5m])
+) > 3
+```

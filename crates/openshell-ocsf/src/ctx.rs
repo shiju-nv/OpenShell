@@ -21,11 +21,13 @@ static OCSF_CTX_FALLBACK: LazyLock<EventContext> = LazyLock::new(|| EventContext
     sandbox_name: String::new(),
     container_image: String::new(),
     container_image_uid: None,
+    workload_user: Arc::default(),
     hostname: "test".to_string(),
     product_version: env!("CARGO_PKG_VERSION").to_string(),
     proxy_ip: std::net::IpAddr::from([127, 0, 0, 1]),
     proxy_port: 3128,
     origin: EventOrigin::Supervisor,
+    container_tags: crate::SandboxTags::default(),
 });
 
 std::thread_local! {

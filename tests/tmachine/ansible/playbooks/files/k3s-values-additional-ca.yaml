@@ -1,0 +1,8 @@
+# SPDX-License-Identifier: Apache-2.0
+
+# Trust the k3s-additional-ca.yaml fixture's CA for sandbox egress. It isn't
+# in deploy/helm/openshell/ci: gateway preflight there needs the CA file,
+# which only the gateway Pod has.
+supervisor:
+  network:
+    additionalCaConfigMapName: openshell-test-additional-ca

@@ -42,7 +42,7 @@ use crate::policy_store::{AtomicPolicyRevisionWrite, PolicyStoreExt};
 use crate::provider_profile_sources::EffectiveProviderProfileCatalog;
 #[cfg(test)]
 use crate::provider_profile_sources::ProviderProfileSources;
-use crate::storage_proto::StoredProviderCredentialRefreshStateV2 as StoredProviderCredentialRefreshState;
+use crate::storage_proto::StoredProviderCredentialRefreshState;
 #[cfg(test)]
 use crate::storage_proto::StoredProviderProfile;
 use metrics::counter;
@@ -113,8 +113,8 @@ use tonic::{Code, Request, Response, Status};
 use tracing::{debug, info, warn};
 
 use super::validation::{
-    level_matches, source_matches, validate_and_canonicalize_policy, validate_caller_annotations,
-    validate_no_reserved_provider_policy_keys, validate_policy_safety,
+    level_matches, require_gateway_cedar_support, source_matches, validate_and_canonicalize_policy,
+    validate_caller_annotations, validate_no_reserved_provider_policy_keys, validate_policy_safety,
     validate_static_fields_unchanged,
 };
 use super::{StoredSettingValue, StoredSettings};
@@ -131,7 +131,7 @@ const GLOBAL_SETTINGS_NAME: &str = "global";
 pub const SANDBOX_SETTINGS_OBJECT_TYPE: &str = "sandbox_settings";
 const PROVIDER_COMPOSITION_VALIDATION_PAGE_SIZE: u32 = 1000;
 /// Reserved settings key used to store global policy payload.
-const POLICY_SETTING_KEY: &str = "policy";
+pub(super) const POLICY_SETTING_KEY: &str = "policy";
 /// Sentinel `sandbox_id` used to store global policy revisions.
 const GLOBAL_POLICY_SANDBOX_ID: &str = "__global__";
 /// Stable labels used when stored policy state fails validation.
@@ -2153,43 +2153,19 @@ fn policy_static_credential_endpoint_bindings(
         return Ok(bindings);
     };
 
+    openshell_policy::validate_credential_bindings(policy)
+        .map_err(|violations| Status::invalid_argument(violations.join("; ")))?;
     for rule in policy.network_policies.values() {
         for endpoint in &rule.endpoints {
             let Some(binding) = endpoint.credential_binding.as_ref() else {
                 continue;
             };
-            let provider = binding.provider.trim();
-            if provider.is_empty() {
-                return Err(Status::invalid_argument(format!(
-                    "credential_binding.provider is required for endpoint '{}'",
-                    endpoint.host
-                )));
-            }
-            if provider != binding.provider {
-                return Err(Status::invalid_argument(format!(
-                    "credential_binding.provider '{}' must not contain leading or trailing whitespace",
-                    binding.provider
-                )));
-            }
-            if endpoint.host.trim().is_empty() {
-                return Err(Status::invalid_argument(format!(
-                    "credential-bound endpoint for provider '{provider}' must define a host"
-                )));
-            }
+            let provider = binding.provider.as_str();
             let ports = if endpoint.ports.is_empty() {
                 vec![endpoint.port]
             } else {
                 endpoint.ports.clone()
             };
-            if ports
-                .iter()
-                .any(|port| *port == 0 || *port > u32::from(u16::MAX))
-            {
-                return Err(Status::invalid_argument(format!(
-                    "credential-bound endpoint '{}' for provider '{provider}' must define ports in range 1..=65535",
-                    endpoint.host
-                )));
-            }
             let provider_bindings = bindings.entry(provider.to_string()).or_default();
             for port in ports {
                 let candidate = StaticCredentialEndpointBinding {
@@ -2507,6 +2483,28 @@ fn provider_policy_composition_enabled_in(settings: &StoredSettings) -> Result<b
     Ok(decode_policy_from_global_settings(settings)?.is_none())
 }
 
+/// Whether a scan over many sandboxes must skip `sandbox` because its policy is
+/// a Cedar policy and this gateway was built without Cedar support.
+///
+/// Such a sandbox already fails closed on every path that serves its policy,
+/// so it must not fail the scan for every other sandbox. A sandbox never
+/// switches policy formats, so its spec policy decides. Logs the skip.
+pub(super) fn skip_sandbox_with_unsupported_cedar_policy(sandbox: &Sandbox) -> bool {
+    let unsupported = sandbox
+        .spec
+        .as_ref()
+        .and_then(|spec| spec.policy.as_ref())
+        .is_some_and(|policy| require_gateway_cedar_support(policy).is_err());
+    if unsupported {
+        warn!(
+            workspace = %sandbox.object_workspace(),
+            sandbox = %sandbox.object_name(),
+            "skipping sandbox with a Cedar policy this gateway was built without support for"
+        );
+    }
+    unsupported
+}
+
 async fn validate_provider_composition_for_existing_sandboxes(
     state: &ServerState,
 ) -> Result<(), Status> {
@@ -2529,7 +2527,7 @@ async fn validate_provider_composition_for_existing_sandboxes(
                 .as_ref()
                 .map(|spec| spec.providers.as_slice())
                 .unwrap_or_default();
-            if provider_names.is_empty() {
+            if provider_names.is_empty() || skip_sandbox_with_unsupported_cedar_policy(&sandbox) {
                 continue;
             }
 
@@ -2794,7 +2792,10 @@ async fn resolve_sandbox_by_name_for_principal(
         Principal::User(_) | Principal::Operator(_) => {
             sandbox.ok_or_else(|| Status::not_found("sandbox not found"))
         }
-        Principal::Peer(_) | Principal::Supervisor(_) => Err(Status::permission_denied(
+        Principal::Discovery(_)
+        | Principal::Peer(_)
+        | Principal::Supervisor(_)
+        | Principal::SupervisorRegistration(_) => Err(Status::permission_denied(
             "gateway peer and supervisor principals may not resolve sandbox configuration",
         )),
         Principal::Anonymous => Err(Status::unauthenticated(
@@ -2871,8 +2872,25 @@ pub fn unadmitted_sandbox_config(
             .policy_validation_failure_mode
             .as_str()
             .to_string(),
+        captured_labels: captured_labels(state, sandbox),
         ..Default::default()
     }
+}
+
+/// The labels of `sandbox` the gateway captures in OCSF records.
+fn captured_labels(state: &ServerState, sandbox: &Sandbox) -> HashMap<String, String> {
+    sandbox
+        .metadata
+        .as_ref()
+        .map(|metadata| {
+            crate::gateway_ocsf::captured_labels(
+                &state.config.audit.capture_sandbox_labels,
+                &metadata.labels,
+            )
+            .map(|(key, value)| (key.to_string(), value.to_string()))
+            .collect()
+        })
+        .unwrap_or_default()
 }
 
 async fn handle_get_sandbox_config_inner(
@@ -2893,7 +2911,33 @@ async fn handle_get_sandbox_config_inner(
         MinWorkspaceRole::User,
     )
     .await?;
-    Ok(Response::new(load_sandbox_config(state, &sandbox).await?))
+    let config = load_sandbox_config(state, &sandbox).await?;
+    if matches!(principal, Principal::Sandbox(_)) {
+        require_policy_capabilities(req.supported_capabilities, config.policy.as_ref())?;
+    }
+    Ok(Response::new(config))
+}
+
+const CEDAR_SUPPORT_REQUIRED: &str = "Cedar policy requires a supervisor with Cedar support";
+
+/// Refuses a Cedar policy to a supervisor that did not report Cedar support.
+///
+/// Callers must not answer with an empty compatibility configuration
+/// instead: an older supervisor might treat it as a usable YAML
+/// configuration. Pushed configuration delivers the refusal as a
+/// configuration that is not admitted.
+pub fn require_policy_capabilities(
+    supported_capabilities: Vec<String>,
+    policy: Option<&ProtoSandboxPolicy>,
+) -> Result<(), Status> {
+    if !openshell_core::extension_protocol::has_capability(
+        &supported_capabilities,
+        openshell_core::extension_protocol::POLICY_CEDAR_V1,
+    ) && policy.is_some_and(ProtoSandboxPolicy::is_cedar)
+    {
+        return Err(Status::unimplemented(CEDAR_SUPPORT_REQUIRED));
+    }
+    Ok(())
 }
 
 /// Resolve the same effective configuration for authenticated RPCs and trusted
@@ -2924,19 +2968,35 @@ pub async fn build_sandbox_config_snapshot_from_inputs(
     state: &ServerState,
     inputs: &SandboxConfigInputs,
 ) -> Result<SandboxConfigSnapshot, Status> {
-    let sandbox = &inputs.sandbox;
+    build_sandbox_config_snapshot_with_sources(
+        state,
+        &inputs.sandbox,
+        &inputs.catalog,
+        &inputs.provider_records,
+        &inputs.global_settings,
+        inputs.latest_policy.as_ref(),
+        None,
+    )
+    .await
+}
+
+async fn build_sandbox_config_snapshot_with_sources(
+    state: &ServerState,
+    sandbox: &Sandbox,
+    provider_profile_catalog: &EffectiveProviderProfileCatalog,
+    provider_records: &[super::provider::ProviderEnvironmentRecord],
+    global_settings: &StoredSettings,
+    latest: Option<&PolicyRecord>,
+    service_routes: Option<Vec<openshell_core::proto::SandboxServiceRoute>>,
+) -> Result<SandboxConfigSnapshot, Status> {
     let sandbox_id = sandbox.object_id().to_string();
     let workspace = sandbox.object_workspace().to_string();
-    let provider_profile_catalog = &inputs.catalog;
-    let provider_records = &inputs.provider_records;
-    let global_settings = &inputs.global_settings;
 
     let global_policy = decode_policy_from_global_settings(global_settings)?;
     let mut global_policy_version: u32 = 0;
 
     // Under a global override, only the sandbox version metadata is observed;
     // the dormant payload is neither decoded nor validated.
-    let latest = inputs.latest_policy.as_ref();
 
     let (mut policy, version, mut policy_hash, policy_source) =
         if let Some(global_policy) = global_policy {
@@ -3084,7 +3144,10 @@ pub async fn build_sandbox_config_snapshot_from_inputs(
             .filter(|_| matches!(policy_source, PolicySource::Global)),
     )?;
 
-    let service_routes = super::service::configured_app_routes(state, sandbox).await?;
+    let service_routes = match service_routes {
+        Some(routes) => routes,
+        None => super::service::configured_app_routes(state, sandbox).await?,
+    };
     // Include the allowlist in delivery identity so a service edit is not
     // coalesced away as a duplicate policy/settings snapshot.
     if !service_routes.is_empty() {
@@ -3100,6 +3163,7 @@ pub async fn build_sandbox_config_snapshot_from_inputs(
     }
     Ok(SandboxConfigSnapshot {
         service_routes,
+        captured_labels: captured_labels(state, sandbox),
         configuration_instance_id: sandbox
             .status
             .as_ref()
@@ -3135,6 +3199,7 @@ pub async fn build_sandbox_config_snapshot_from_inputs(
 fn sandbox_config_response(snapshot: SandboxConfigSnapshot) -> GetSandboxConfigResponse {
     GetSandboxConfigResponse {
         service_routes: snapshot.service_routes,
+        captured_labels: snapshot.captured_labels,
         policy: snapshot.policy,
         version: snapshot.version,
         policy_hash: snapshot.policy_hash,
@@ -3681,7 +3746,11 @@ fn canonical_endpoint_path(path: &str) -> String {
 }
 
 pub(super) fn clear_provider_credentialed_markers(policy: &mut ProtoSandboxPolicy) {
-    for rule in policy.network_policies.values_mut() {
+    for rule in policy
+        .network_policies
+        .values_mut()
+        .chain(policy.provider_credential_rules.values_mut())
+    {
         for endpoint in &mut rule.endpoints {
             endpoint.provider_credentialed = false;
             endpoint.token_grant_owner.clear();
@@ -3693,7 +3762,11 @@ fn stamp_provider_credentialed_endpoints(
     policy: &mut ProtoSandboxPolicy,
     scopes: &[CredentialedEndpointScope],
 ) {
-    for rule in policy.network_policies.values_mut() {
+    for rule in policy
+        .network_policies
+        .values_mut()
+        .chain(policy.provider_credential_rules.values_mut())
+    {
         for endpoint in &mut rule.endpoints {
             endpoint.provider_credentialed = scopes
                 .iter()
@@ -4314,6 +4387,14 @@ async fn handle_update_config_inner(
             let mut new_policy = req.policy.ok_or_else(|| {
                 Status::invalid_argument("policy is required for global policy update")
             })?;
+            // A global policy replaces every sandbox's policy, and a sandbox
+            // cannot switch formats after it starts, so a Cedar global policy
+            // would be rejected by every YAML sandbox.
+            if new_policy.is_cedar() {
+                return Err(Status::invalid_argument(
+                    "global policies must be YAML; Cedar policies can only be set per sandbox",
+                ));
+            }
             clear_provider_credentialed_markers(&mut new_policy);
             validate_no_reserved_provider_policy_keys(&new_policy)?;
             new_policy = validate_and_canonicalize_policy(new_policy)?;
@@ -4613,6 +4694,12 @@ async fn handle_update_config_inner(
             .spec
             .as_ref()
             .ok_or_else(|| Status::internal("sandbox has no spec"))?;
+        // A sandbox cannot switch policy formats, so its baseline tells a
+        // Cedar sandbox apart before the operations are read. The merge
+        // checks the current revision again.
+        if let Some(baseline_policy) = &spec.policy {
+            require_mergeable_policy(baseline_policy)?;
+        }
         let merge_ops = parse_merge_operations(&req.merge_operations)?;
         validate_merge_operations_for_server(&merge_ops)?;
         let merge_validation =
@@ -4704,6 +4791,7 @@ async fn handle_update_config_inner(
         .policy
         .ok_or_else(|| Status::invalid_argument("policy is required"))?;
     clear_provider_credentialed_markers(&mut new_policy);
+    require_gateway_cedar_support(&new_policy)?;
     let global_settings = load_global_settings(state.store.as_ref()).await?;
     if global_settings.settings.contains_key(POLICY_SETTING_KEY) {
         return Err(Status::failed_precondition(
@@ -5047,7 +5135,9 @@ fn bounded_configuration_diagnostic(message: &str) -> String {
 
 fn configuration_failure_diagnostic(error: &Status) -> &'static str {
     let message = error.message();
-    if message.contains("middleware") {
+    if error.code() == Code::Unimplemented && message == CEDAR_SUPPORT_REQUIRED {
+        "Effective policy is a Cedar policy, which this supervisor cannot enforce; run the sandbox with a supervisor built with Cedar support or set a YAML policy"
+    } else if message.contains("middleware") {
         "Effective middleware configuration is invalid; repair the policy middleware bindings or registered services"
     } else if message.contains("credential") || message.contains("provider") {
         "Effective provider configuration is invalid; repair credential bindings, attached providers, or their policy layers"
@@ -5115,6 +5205,7 @@ pub(super) async fn handle_report_sandbox_configuration(
         &state.store,
         &mut sandbox,
         current_time_ms(),
+        state.config.provisioning_repair_window_seconds * 1000,
     )
     .await
     .map_err(Status::internal)?;
@@ -5145,6 +5236,9 @@ pub(super) async fn handle_report_sandbox_configuration(
     }
     if reported == ConfigurationAdmissionState::Accepted {
         let mut config_request = Request::new(GetSandboxConfigRequest {
+            supported_capabilities: vec![
+                openshell_core::extension_protocol::POLICY_CEDAR_V1.to_string(),
+            ],
             name: sandbox_name.clone(),
             workspace_scope: Some(openshell_core::proto::workspace_selector(workspace.clone())),
         });
@@ -5163,6 +5257,9 @@ pub(super) async fn handle_report_sandbox_configuration(
         // Runtime error strings may contain parser payloads. Only gateway-authored
         // diagnostics may be exposed verbatim through public sandbox status.
         let mut config_request = Request::new(GetSandboxConfigRequest {
+            supported_capabilities: vec![
+                openshell_core::extension_protocol::POLICY_CEDAR_V1.to_string(),
+            ],
             workspace_scope: Some(openshell_core::proto::workspace_selector(workspace)),
             name: sandbox_name,
         });
@@ -5208,11 +5305,19 @@ pub(super) async fn handle_report_sandbox_configuration(
                 .map_err(Status::internal)?;
             return Err(Status::failed_precondition("provisioning deadline expired"));
         }
-        crate::compute::provisioning_deadline::record_admission_start(record, now_ms)
-            .map_err(Status::internal)?;
+        crate::compute::provisioning_deadline::record_admission_start(
+            record,
+            now_ms,
+            state.config.provisioning_repair_window_seconds * 1000,
+        )
+        .map_err(Status::internal)?;
         if reported == ConfigurationAdmissionState::Rejected {
-            crate::compute::provisioning_deadline::record_rejection(record, now_ms)
-                .map_err(Status::internal)?;
+            crate::compute::provisioning_deadline::record_rejection(
+                record,
+                now_ms,
+                state.config.provisioning_repair_window_seconds * 1000,
+            )
+            .map_err(Status::internal)?;
         }
     }
     let updated = state
@@ -5455,6 +5560,35 @@ pub(super) async fn handle_get_sandbox_logs(
     Ok(Response::new(GetSandboxLogsResponse { logs, buffer_total }))
 }
 
+/// How often an open push stream re-reads its sandbox record to detect that
+/// the sandbox was deleted.
+///
+/// Batches flush every 500ms, so this costs roughly one primary-key read per
+/// stream per second, and only when a batch arrives.
+const LOG_STREAM_EXISTENCE_RECHECK_PERIOD: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Mutable state for one `PushSandboxLogs` stream.
+#[derive(Debug, Default)]
+struct LogStreamState {
+    /// Sandbox id the first batch validated as belonging to the caller.
+    validated_sandbox_id: Option<String>,
+    /// When the sandbox record was last confirmed to exist.
+    last_existence_check: Option<std::time::Instant>,
+}
+
+impl LogStreamState {
+    /// True when the cached existence proof is stale enough to re-read.
+    fn should_recheck(&self, now: std::time::Instant) -> bool {
+        self.last_existence_check.is_none_or(|checked_at| {
+            now.duration_since(checked_at) >= LOG_STREAM_EXISTENCE_RECHECK_PERIOD
+        })
+    }
+
+    fn mark_checked(&mut self, now: std::time::Instant) {
+        self.last_existence_check = Some(now);
+    }
+}
+
 pub(super) async fn handle_push_sandbox_logs(
     state: &Arc<ServerState>,
     request: Request<tonic::Streaming<PushSandboxLogsRequest>>,
@@ -5467,7 +5601,7 @@ pub(super) async fn handle_push_sandbox_logs(
         .cloned()
         .ok_or_else(|| Status::unauthenticated("missing principal"))?;
     let mut stream = request.into_inner();
-    let mut validated_sandbox_id = None;
+    let mut stream_state = LogStreamState::default();
 
     while let Some(batch) = stream
         .message()
@@ -5478,11 +5612,15 @@ pub(super) async fn handle_push_sandbox_logs(
             continue;
         }
 
-        ensure_log_stream_sandbox_scope(
+        // Auth first: a cross-sandbox push must keep the audited
+        // PermissionDenied rather than learn about existence.
+        ensure_log_stream_sandbox_scope(state, &principal, &batch.sandbox_id, &mut stream_state)
+            .await?;
+        ensure_log_stream_sandbox_exists(
             state,
-            &principal,
+            &mut stream_state,
             &batch.sandbox_id,
-            &mut validated_sandbox_id,
+            std::time::Instant::now(),
         )
         .await?;
 
@@ -5511,6 +5649,55 @@ pub(super) async fn handle_push_sandbox_logs(
     Ok(Response::new(PushSandboxLogsResponse {}))
 }
 
+/// End an open push stream once the sandbox behind it is gone.
+///
+/// A tombstone from [`crate::tracing_bus::TracingLogBus::close`] is checked on
+/// every batch and costs no store read. It ends the stream on the replica that
+/// ran delete cleanup. The store is re-read at most once per
+/// [`LOG_STREAM_EXISTENCE_RECHECK_PERIOD`], which ends a stream whose record
+/// disappears while the stream is still open, as a best effort on the other
+/// replicas. Freeing another replica's buffers is a separate concern (#5401);
+/// only the replica that removed the record arms a permanent tombstone.
+///
+/// Only a missing record ends the stream. A transient store failure is not
+/// proof of absence, so it keeps the stream open and the next cadence retries.
+///
+/// A missing sandbox row means the sandbox is gone. Several readers make that
+/// inference with their own error policy -- delete cleanup, this recheck, and
+/// the `WatchSandbox` producer in grpc/sandbox.rs -- so a change to deletion
+/// semantics (soft delete, migration windows, record recreation) must update
+/// every one of them.
+async fn ensure_log_stream_sandbox_exists(
+    state: &Arc<ServerState>,
+    stream_state: &mut LogStreamState,
+    sandbox_id: &str,
+    now: std::time::Instant,
+) -> Result<(), Status> {
+    if state.tracing_log_bus.is_closed(sandbox_id) {
+        return Err(Status::not_found("sandbox not found"));
+    }
+    if !stream_state.should_recheck(now) {
+        return Ok(());
+    }
+
+    match state.store.get(Sandbox::object_type(), sandbox_id).await {
+        Ok(Some(_)) => {
+            stream_state.mark_checked(now);
+            Ok(())
+        }
+        Ok(None) => Err(Status::not_found("sandbox not found")),
+        Err(error) => {
+            warn!(
+                sandbox_id,
+                %error,
+                "Sandbox existence recheck failed; keeping the log stream open"
+            );
+            stream_state.mark_checked(now);
+            Ok(())
+        }
+    }
+}
+
 fn validate_sandbox_log_timestamps(logs: &[SandboxLogLine]) -> Result<(), Status> {
     for (index, log) in logs.iter().enumerate() {
         if let Some(event_time) = log.event_time.as_ref() {
@@ -5522,16 +5709,21 @@ fn validate_sandbox_log_timestamps(logs: &[SandboxLogLine]) -> Result<(), Status
     Ok(())
 }
 
+/// Validate one batch's sandbox scope and, on the first batch, its existence.
+///
+/// On the first batch this reads the sandbox record and marks the
+/// existence-recheck clock, so the already-paid read also seeds the cadence
+/// instead of the caller issuing a second one on the next batch.
 async fn ensure_log_stream_sandbox_scope(
     state: &Arc<ServerState>,
     principal: &Principal,
     sandbox_id: &str,
-    validated_sandbox_id: &mut Option<String>,
+    stream_state: &mut LogStreamState,
 ) -> Result<(), Status> {
     // Guard every batch, so switching to another sandbox mid-stream is
     // recorded like any other cross-sandbox attempt.
     crate::auth::guard::ensure_sandbox_scope(principal, sandbox_id)?;
-    if let Some(validated) = validated_sandbox_id.as_deref() {
+    if let Some(validated) = stream_state.validated_sandbox_id.as_deref() {
         if sandbox_id != validated {
             return Err(Status::permission_denied(
                 "log stream sandbox_id changed after validation",
@@ -5546,7 +5738,8 @@ async fn ensure_log_stream_sandbox_scope(
         .await
         .map_err(|e| Status::internal(format!("fetch sandbox failed: {e}")))?
         .ok_or_else(|| Status::not_found("sandbox not found"))?;
-    *validated_sandbox_id = Some(sandbox_id.to_string());
+    stream_state.validated_sandbox_id = Some(sandbox_id.to_string());
+    stream_state.mark_checked(std::time::Instant::now());
     Ok(())
 }
 
@@ -7146,15 +7339,11 @@ fn policy_record_to_revision(
 }
 
 fn allowed_ip_is_internal(entry: &str) -> bool {
-    use openshell_core::net::{is_always_blocked_net, is_internal_net};
+    use openshell_core::net::{is_always_blocked_net, is_internal_net, parse_ip_net};
 
-    let parsed = entry.parse::<ipnet::IpNet>().or_else(|_| {
-        entry.parse::<IpAddr>().map(|ip| match ip {
-            IpAddr::V4(v4) => ipnet::IpNet::V4(ipnet::Ipv4Net::from(v4)),
-            IpAddr::V6(v6) => ipnet::IpNet::V6(ipnet::Ipv6Net::from(v6)),
-        })
-    });
-    let Ok(net) = parsed else {
+    // Must parse the same way the sandbox's `parse_allowed_ips` does (including
+    // whitespace trimming), or an entry the sandbox honors can skip this check.
+    let Ok(net) = parse_ip_net(entry) else {
         return false;
     };
 
@@ -7278,21 +7467,16 @@ fn validate_host_not_always_blocked(host: &str) -> Result<(), Status> {
 }
 
 fn validate_rule_not_always_blocked(rule: &NetworkPolicyRule) -> Result<(), Status> {
-    use openshell_core::net::is_always_blocked_net;
-    use std::net::IpAddr;
+    use openshell_core::net::{is_always_blocked_net, parse_ip_net};
 
     for ep in &rule.endpoints {
         validate_host_not_always_blocked(&ep.host)?;
 
-        // Check allowed_ips entries.
+        // Check allowed_ips entries. Must parse the same way the sandbox's
+        // `parse_allowed_ips` does (including whitespace trimming), or an
+        // entry the sandbox honors can skip this check.
         for entry in &ep.allowed_ips {
-            let parsed = entry.parse::<ipnet::IpNet>().or_else(|_| {
-                entry.parse::<IpAddr>().map(|ip| match ip {
-                    IpAddr::V4(v4) => ipnet::IpNet::V4(ipnet::Ipv4Net::from(v4)),
-                    IpAddr::V6(v6) => ipnet::IpNet::V6(ipnet::Ipv6Net::from(v6)),
-                })
-            });
-            if let Ok(net) = parsed
+            if let Ok(net) = parse_ip_net(entry)
                 && is_always_blocked_net(net)
             {
                 return Err(Status::invalid_argument(format!(
@@ -7470,6 +7654,18 @@ fn parse_proto_l7_target(
     };
     target.validate(index).map_err(map_policy_merge_error)?;
     Ok(target)
+}
+
+/// Rejects merge operations on a Cedar policy, which has no YAML rules to
+/// merge into.
+fn require_mergeable_policy(policy: &ProtoSandboxPolicy) -> Result<(), Status> {
+    if !policy.is_cedar() {
+        return Ok(());
+    }
+    Err(Status::failed_precondition(
+        "incremental policy updates are not available for Cedar policies; edit the Cedar \
+         policy and replace it with `openshell policy set`",
+    ))
 }
 
 fn validate_merge_operations_for_server(operations: &[PolicyMergeOp]) -> Result<(), Status> {
@@ -7698,6 +7894,8 @@ async fn apply_merge_operations_with_retry(
         } else {
             (baseline_policy.cloned().unwrap_or_default(), None)
         };
+        // Also covers a sandbox without a baseline policy.
+        require_mergeable_policy(&current_policy)?;
 
         clear_provider_credentialed_markers(&mut current_policy);
         if let Some(expected_hash) = expected_current_effective_hash {
@@ -8202,6 +8400,14 @@ fn validate_and_canonicalize_stored_policy(
     policy: ProtoSandboxPolicy,
     source: &'static str,
 ) -> Result<ProtoSandboxPolicy, Status> {
+    // A gateway built without Cedar serves no stored Cedar policy, including
+    // one a Cedar-enabled build of the gateway accepted.
+    require_gateway_cedar_support(&policy).map_err(|error| {
+        Status::failed_precondition(format!(
+            "stored policy source '{source}' is a Cedar policy: {}",
+            error.message()
+        ))
+    })?;
     openshell_policy::validate_and_canonicalize_sandbox_policy(policy).map_err(|error| {
         Status::failed_precondition(format!(
             "stored policy source '{source}' is invalid: {error}"
@@ -8469,6 +8675,322 @@ mod tests {
     }
 
     #[test]
+    fn log_stream_state_rechecks_only_after_the_period() {
+        let mut stream_state = LogStreamState::default();
+        let now = std::time::Instant::now();
+        assert!(
+            stream_state.should_recheck(now),
+            "a stream that never read the record must check"
+        );
+
+        stream_state.mark_checked(now);
+        assert!(!stream_state.should_recheck(now));
+        let just_inside = now
+            + LOG_STREAM_EXISTENCE_RECHECK_PERIOD
+                .checked_sub(std::time::Duration::from_millis(1))
+                .expect("the recheck period must be at least a millisecond");
+        assert!(!stream_state.should_recheck(just_inside));
+        assert!(stream_state.should_recheck(now + LOG_STREAM_EXISTENCE_RECHECK_PERIOD));
+    }
+
+    #[tokio::test]
+    async fn log_stream_tombstone_ends_stream_without_a_store_read() {
+        // The record is present, so only the tombstone can end the stream: a
+        // path that consulted the store first would report it alive.
+        let state = test_server_state().await;
+        let sandbox_id = "sb-recheck-tombstone";
+        state
+            .store
+            .put_message(&test_sandbox(
+                sandbox_id,
+                "recheck-tombstone",
+                ProtoSandboxPolicy::default(),
+                vec![],
+            ))
+            .await
+            .unwrap();
+        let mut stream_state = LogStreamState::default();
+        let now = std::time::Instant::now();
+        stream_state.mark_checked(now);
+        state.tracing_log_bus.close(sandbox_id);
+
+        let error = ensure_log_stream_sandbox_exists(&state, &mut stream_state, sandbox_id, now)
+            .await
+            .expect_err("a tombstoned sandbox must end the stream on the next batch");
+
+        assert_eq!(error.code(), Code::NotFound);
+    }
+
+    #[tokio::test]
+    async fn log_stream_recheck_ends_stream_when_the_record_is_gone() {
+        let state = test_server_state().await;
+        let sandbox_id = "sb-recheck-gone";
+        let mut stream_state = LogStreamState::default();
+        let checked_at = std::time::Instant::now();
+        stream_state.mark_checked(checked_at);
+
+        let error = ensure_log_stream_sandbox_exists(
+            &state,
+            &mut stream_state,
+            sandbox_id,
+            checked_at + LOG_STREAM_EXISTENCE_RECHECK_PERIOD,
+        )
+        .await
+        .expect_err("a missing record must end the stream");
+
+        assert_eq!(error.code(), Code::NotFound);
+        assert!(
+            !state.tracing_log_bus.is_closed(sandbox_id),
+            "one absent sample must not arm a permanent tombstone"
+        );
+    }
+
+    #[tokio::test]
+    async fn log_stream_recheck_keeps_stream_when_the_record_still_exists() {
+        let state = test_server_state().await;
+        let sandbox_id = "sb-recheck-alive";
+        state
+            .store
+            .put_message(&test_sandbox(
+                sandbox_id,
+                "recheck-alive",
+                ProtoSandboxPolicy::default(),
+                vec![],
+            ))
+            .await
+            .unwrap();
+        let mut stream_state = LogStreamState::default();
+        let checked_at = std::time::Instant::now();
+        stream_state.mark_checked(checked_at);
+        let now = checked_at + LOG_STREAM_EXISTENCE_RECHECK_PERIOD;
+
+        ensure_log_stream_sandbox_exists(&state, &mut stream_state, sandbox_id, now)
+            .await
+            .expect("a present record keeps the stream open");
+
+        assert!(!state.tracing_log_bus.is_closed(sandbox_id));
+        assert!(
+            !stream_state.should_recheck(now),
+            "the confirmed read restarts the cadence"
+        );
+    }
+
+    #[tokio::test]
+    async fn log_stream_recheck_survives_a_transient_store_failure() {
+        let state = test_server_state().await;
+        let sandbox_id = "sb-recheck-transient";
+        state
+            .store
+            .put_message(&test_sandbox(
+                sandbox_id,
+                "recheck-transient",
+                ProtoSandboxPolicy::default(),
+                vec![],
+            ))
+            .await
+            .unwrap();
+        let mut stream_state = LogStreamState::default();
+        let checked_at = std::time::Instant::now();
+        stream_state.mark_checked(checked_at);
+        let now = checked_at + LOG_STREAM_EXISTENCE_RECHECK_PERIOD;
+
+        // A failed read is not proof of absence: every later read fails too.
+        state.store.close().await;
+
+        ensure_log_stream_sandbox_exists(&state, &mut stream_state, sandbox_id, now)
+            .await
+            .expect("a store failure must not end the stream");
+        assert!(!state.tracing_log_bus.is_closed(sandbox_id));
+
+        ensure_log_stream_sandbox_exists(
+            &state,
+            &mut stream_state,
+            sandbox_id,
+            now + LOG_STREAM_EXISTENCE_RECHECK_PERIOD,
+        )
+        .await
+        .expect("the stream must survive to the next batch");
+    }
+
+    #[tokio::test]
+    async fn push_sandbox_logs_stream_ends_not_found_after_sandbox_delete() {
+        use openshell_core::proto::open_shell_client::OpenShellClient;
+        use openshell_core::proto::open_shell_server::OpenShellServer;
+        use tokio_stream::wrappers::{ReceiverStream, TcpListenerStream};
+
+        let state = test_server_state().await;
+        let sandbox_id = "sb-log-deleted";
+        state
+            .store
+            .put_message(&test_sandbox(
+                sandbox_id,
+                "log-deleted",
+                ProtoSandboxPolicy::default(),
+                vec![],
+            ))
+            .await
+            .unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let principal = crate::auth::principal::test_support::sandbox(sandbox_id);
+        let service = OpenShellServer::with_interceptor(
+            crate::grpc::OpenShellService::new(state.clone()),
+            move |mut request: Request<()>| {
+                request.extensions_mut().insert(principal.clone());
+                Ok(request)
+            },
+        );
+        let server = tokio::spawn(
+            tonic::transport::Server::builder()
+                .add_service(service)
+                .serve_with_incoming(TcpListenerStream::new(listener)),
+        );
+        let mut client = OpenShellClient::connect(format!("http://{address}"))
+            .await
+            .unwrap();
+
+        let (tx, rx) = tokio::sync::mpsc::channel(4);
+        let call =
+            tokio::spawn(async move { client.push_sandbox_logs(ReceiverStream::new(rx)).await });
+
+        let batch = |message: &str, millis: i64| PushSandboxLogsRequest {
+            sandbox_id: sandbox_id.to_string(),
+            logs: vec![SandboxLogLine {
+                sandbox_id: sandbox_id.to_string(),
+                event_time: openshell_core::time::timestamp_from_millis(millis).ok(),
+                level: "INFO".to_string(),
+                target: "delete-test".to_string(),
+                message: message.to_string(),
+                source: "sandbox".to_string(),
+                fields: HashMap::new(),
+            }],
+        };
+
+        tx.send(batch("before delete", 1)).await.unwrap();
+        // Wait for the first batch to be ingested, so the second batch is the
+        // one that meets the tombstone.
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while state.tracing_log_bus.tail(sandbox_id, 10).is_empty() {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the first batch must be ingested");
+
+        // What `cleanup_sandbox_state` does on the replica that serves the
+        // delete.
+        state.tracing_log_bus.close(sandbox_id);
+
+        tx.send(batch("after delete", 2)).await.unwrap();
+
+        let error = call
+            .await
+            .expect("client task must not panic")
+            .expect_err("a deleted sandbox must end its push stream");
+        assert_eq!(error.code(), Code::NotFound);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn push_sandbox_logs_probes_a_sandbox_record_once_per_validated_batch() {
+        use crate::otel_tracing::test_exporter;
+        use openshell_core::proto::open_shell_client::OpenShellClient;
+        use openshell_core::proto::open_shell_server::OpenShellServer;
+        use tokio_stream::wrappers::{ReceiverStream, TcpListenerStream};
+
+        let state = test_server_state().await;
+        let sandbox_id = "sb-log-seeded-recheck";
+        state
+            .store
+            .put_message(&test_sandbox(
+                sandbox_id,
+                "log-seeded-recheck",
+                ProtoSandboxPolicy::default(),
+                vec![],
+            ))
+            .await
+            .unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let principal = crate::auth::principal::test_support::sandbox(sandbox_id);
+        let service = OpenShellServer::with_interceptor(
+            crate::grpc::OpenShellService::new(state.clone()),
+            move |mut request: Request<()>| {
+                request.extensions_mut().insert(principal.clone());
+                Ok(request)
+            },
+        );
+        let server = tokio::spawn(
+            tonic::transport::Server::builder()
+                .add_service(service)
+                .serve_with_incoming(TcpListenerStream::new(listener)),
+        );
+        let mut client = OpenShellClient::connect(format!("http://{address}"))
+            .await
+            .unwrap();
+        let (tx, rx) = tokio::sync::mpsc::channel(4);
+        let call =
+            tokio::spawn(async move { client.push_sandbox_logs(ReceiverStream::new(rx)).await });
+
+        // Count the sandbox-record reads the handler makes. The first batch's
+        // scope check already fetched the record, so the recheck clock must be
+        // seeded from it: a second read in the same batch would double what
+        // every open stream pays at startup.
+        let traced = test_exporter::install_traced();
+
+        tx.send(PushSandboxLogsRequest {
+            sandbox_id: sandbox_id.to_string(),
+            logs: vec![SandboxLogLine {
+                sandbox_id: sandbox_id.to_string(),
+                event_time: openshell_core::time::timestamp_from_millis(1).ok(),
+                level: "INFO".to_string(),
+                target: "seeded-recheck".to_string(),
+                message: "first batch".to_string(),
+                source: "sandbox".to_string(),
+                fields: HashMap::new(),
+            }],
+        })
+        .await
+        .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while state.tracing_log_bus.tail(sandbox_id, 10).is_empty() {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the first batch must be ingested");
+
+        let record_reads: Vec<_> = traced
+            .wait_for_spans(|spans| {
+                spans.iter().any(|span| {
+                    span.name == "store.get"
+                        && test_exporter::attribute(span, "object.id").as_deref()
+                            == Some(sandbox_id)
+                })
+            })
+            .await
+            .into_iter()
+            .filter(|span| {
+                span.name == "store.get"
+                    && test_exporter::attribute(span, "object.id").as_deref() == Some(sandbox_id)
+            })
+            .collect();
+        assert_eq!(
+            record_reads.len(),
+            1,
+            "a validated batch must read the sandbox record once, not twice: the \
+             scope check proves existence, so only the recheck-cadence seed prevents \
+             a duplicate read per open stream"
+        );
+
+        drop(tx);
+        call.await
+            .expect("client task must not panic")
+            .expect("closing the client stream ends the push cleanly");
+        server.abort();
+    }
+
+    #[test]
     fn sandbox_log_timestamp_validation_rejects_malformed_batches_atomically() {
         let logs = vec![
             SandboxLogLine {
@@ -8676,7 +9198,7 @@ mod tests {
             Vec::new(),
         );
         sandbox.set_phase(SandboxPhase::Provisioning.into());
-        let preparation = new_preparation_record(current_time_ms() - 600_000, 1800);
+        let preparation = new_preparation_record(current_time_ms() - 600_000, 1800, 300_000);
         sandbox.status.as_mut().unwrap().provisioning = Some(preparation.clone());
         state.store.put_message(&sandbox).await.unwrap();
         let instance_id = uuid::Uuid::new_v4().to_string();
@@ -8765,7 +9287,8 @@ mod tests {
             Vec::new(),
         );
         sandbox.set_phase(SandboxPhase::Provisioning.into());
-        sandbox.status.as_mut().unwrap().provisioning = Some(new_preparation_record(0, 1800));
+        sandbox.status.as_mut().unwrap().provisioning =
+            Some(new_preparation_record(0, 1800, 300_000));
         state.store.put_message(&sandbox).await.unwrap();
         let error = handle_report_sandbox_configuration(
             &state,
@@ -8890,6 +9413,7 @@ mod tests {
                     workspace_scope: Some(openshell_core::proto::workspace_selector(
                         "default".to_string(),
                     )),
+                    ..Default::default()
                 }),
                 sandbox_id,
             ),
@@ -9077,6 +9601,7 @@ mod tests {
                     workspace_scope: Some(openshell_core::proto::workspace_selector(
                         "default".to_string(),
                     )),
+                    ..Default::default()
                 }),
                 sandbox_id,
             ),
@@ -9109,6 +9634,7 @@ mod tests {
                     workspace_scope: Some(openshell_core::proto::workspace_selector(
                         "default".to_string(),
                     )),
+                    ..Default::default()
                 }),
                 sandbox_id,
             ),
@@ -9374,6 +9900,7 @@ mod tests {
                     Request::new(GetSandboxConfigRequest {
                         name: sandbox_id.clone(),
                         workspace_scope: None,
+                        ..Default::default()
                     }),
                     &sandbox_id,
                 ),
@@ -9422,6 +9949,7 @@ mod tests {
                 Request::new(GetSandboxConfigRequest {
                     name: sandbox_id.to_string(),
                     workspace_scope: None,
+                    ..Default::default()
                 }),
                 sandbox_id,
             ),
@@ -9486,6 +10014,7 @@ mod tests {
                     Request::new(GetSandboxConfigRequest {
                         name: sandbox_id.clone(),
                         workspace_scope: None,
+                        ..Default::default()
                     }),
                     &sandbox_id,
                 ),
@@ -9642,6 +10171,7 @@ mod tests {
                 Request::new(GetSandboxConfigRequest {
                     name: sandbox_id.to_string(),
                     workspace_scope: None,
+                    ..Default::default()
                 }),
                 sandbox_id,
             ),
@@ -9753,6 +10283,7 @@ mod tests {
                 Request::new(GetSandboxConfigRequest {
                     name: sandbox_id.to_string(),
                     workspace_scope: None,
+                    ..Default::default()
                 }),
                 sandbox_id,
             ),
@@ -9822,6 +10353,7 @@ mod tests {
                 Request::new(GetSandboxConfigRequest {
                     name: sandbox_id.to_string(),
                     workspace_scope: None,
+                    ..Default::default()
                 }),
                 sandbox_id,
             ),
@@ -11689,6 +12221,7 @@ mod tests {
             Request::new(GetSandboxConfigRequest {
                 name: "sb-b".to_string(),
                 workspace_scope: None,
+                ..Default::default()
             }),
             "sb-a",
         );
@@ -11705,6 +12238,7 @@ mod tests {
             Request::new(GetSandboxConfigRequest {
                 name: "missing-sandbox".to_string(),
                 workspace_scope: None,
+                ..Default::default()
             }),
             "sb-a",
         );
@@ -11743,6 +12277,7 @@ mod tests {
             Request::new(GetSandboxConfigRequest {
                 name: "self".to_string(),
                 workspace_scope: None,
+                ..Default::default()
             }),
             "sb-self",
         );
@@ -11758,6 +12293,7 @@ mod tests {
             Request::new(GetSandboxConfigRequest {
                 name: "self".to_string(),
                 workspace_scope: Some(openshell_core::proto::all_workspaces_selector()),
+                ..Default::default()
             }),
             "sb-self",
         );
@@ -11975,6 +12511,7 @@ mod tests {
             workspace_scope: Some(openshell_core::proto::workspace_selector(
                 "default".to_string(),
             )),
+            ..Default::default()
         }));
         handle_get_sandbox_config(&state, req)
             .await
@@ -11990,15 +12527,15 @@ mod tests {
         }
         let req = with_sandbox(Request::new(()), "sb-a");
         let principal = req.extensions().get::<Principal>().unwrap().clone();
-        let mut validated = None;
+        let mut stream_state = LogStreamState::default();
         let capture = openshell_ocsf::test_support::OcsfCapture::default();
         let _guard = capture.install();
 
-        ensure_log_stream_sandbox_scope(&state, &principal, "sb-a", &mut validated)
+        ensure_log_stream_sandbox_scope(&state, &principal, "sb-a", &mut stream_state)
             .await
             .expect("first frame should validate");
         assert!(capture.events().is_empty(), "own sandbox is not a denial");
-        let err = ensure_log_stream_sandbox_scope(&state, &principal, "sb-b", &mut validated)
+        let err = ensure_log_stream_sandbox_scope(&state, &principal, "sb-b", &mut stream_state)
             .await
             .expect_err("later frame must not switch sandbox ids");
 
@@ -12014,9 +12551,9 @@ mod tests {
         let state = test_server_state().await;
         let req = with_sandbox(Request::new(()), "sb-a");
         let principal = req.extensions().get::<Principal>().unwrap().clone();
-        let mut validated = None;
+        let mut stream_state = LogStreamState::default();
 
-        let err = ensure_log_stream_sandbox_scope(&state, &principal, "sb-a", &mut validated)
+        let err = ensure_log_stream_sandbox_scope(&state, &principal, "sb-a", &mut stream_state)
             .await
             .expect_err("missing sandbox must not validate");
 
@@ -12211,6 +12748,7 @@ mod tests {
                 workspace_scope: Some(openshell_core::proto::workspace_selector(
                     (sandbox.object_workspace()).to_string(),
                 )),
+                ..Default::default()
             })),
         )
         .await
@@ -12328,6 +12866,7 @@ mod tests {
                 workspace_scope: Some(openshell_core::proto::workspace_selector(
                     "default".to_string(),
                 )),
+                ..Default::default()
             })),
         )
         .await
@@ -12353,6 +12892,7 @@ mod tests {
                 workspace_scope: Some(openshell_core::proto::workspace_selector(
                     "default".to_string(),
                 )),
+                ..Default::default()
             })),
         )
         .await
@@ -12910,6 +13450,135 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "experimental")]
+    #[tokio::test]
+    async fn cedar_config_requires_supervisor_support_on_every_fetch() {
+        let state = test_server_state().await;
+        let policy = ProtoSandboxPolicy {
+            version: 1,
+            cedar_policy: Some(openshell_core::proto::CedarPolicy { source: "permit(principal, action == Sandbox::Action::\"NetworkConnect\", resource == Sandbox::NetworkEndpoint::\"api.github.com:443\");".to_string() }),
+            ..Default::default()
+        };
+        state
+            .store
+            .put_message(&test_sandbox(
+                "sb-cedar-compat",
+                "cedar-compat",
+                policy,
+                vec![],
+            ))
+            .await
+            .unwrap();
+        for supported in [false, true, false] {
+            let result = handle_get_sandbox_config(
+                &state,
+                with_sandbox(
+                    Request::new(GetSandboxConfigRequest {
+                        name: "cedar-compat".to_string(),
+                        supported_capabilities: openshell_core::extension_protocol::capabilities_if(
+                            openshell_core::extension_protocol::POLICY_CEDAR_V1,
+                            supported,
+                        ),
+                        ..Default::default()
+                    }),
+                    "sb-cedar-compat",
+                ),
+            )
+            .await;
+            if supported {
+                assert!(
+                    !result
+                        .unwrap()
+                        .into_inner()
+                        .policy
+                        .unwrap()
+                        .cedar_source()
+                        .is_empty()
+                );
+            } else {
+                assert_eq!(result.unwrap_err().code(), Code::Unimplemented);
+            }
+        }
+        state
+            .store
+            .put_message(&test_sandbox(
+                "sb-yaml-compat",
+                "yaml-compat",
+                test_policy_with_rule("base", "api.example.com"),
+                vec![],
+            ))
+            .await
+            .unwrap();
+        let legacy_yaml = handle_get_sandbox_config(
+            &state,
+            with_sandbox(
+                Request::new(GetSandboxConfigRequest {
+                    name: "yaml-compat".to_string(),
+                    supported_capabilities: Vec::new(),
+                    ..Default::default()
+                }),
+                "sb-yaml-compat",
+            ),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+        assert!(legacy_yaml.policy.unwrap().cedar_source().is_empty());
+    }
+
+    #[cfg(feature = "experimental")]
+    #[tokio::test]
+    async fn sandbox_config_delivers_provider_rules_separately_for_a_cedar_policy() {
+        let state = test_server_state().await;
+        state
+            .store
+            .put_message(&test_provider("work-github", "github"))
+            .await
+            .unwrap();
+        let cedar_policy = ProtoSandboxPolicy {
+            version: 1,
+            cedar_policy: Some(openshell_core::proto::CedarPolicy {
+                source: "permit(principal, \
+                action == Sandbox::Action::\"NetworkConnect\", \
+                resource == Sandbox::NetworkEndpoint::\"api.github.com:443\");"
+                    .to_string(),
+            }),
+            ..Default::default()
+        };
+        state
+            .store
+            .put_message(&test_sandbox(
+                "sb-cedar-provider",
+                "cedar-provider",
+                cedar_policy,
+                vec!["work-github".to_string()],
+            ))
+            .await
+            .unwrap();
+
+        let effective_policy = get_sandbox_policy(&state, "sb-cedar-provider").await;
+
+        assert!(
+            effective_policy.network_policies.is_empty(),
+            "provider rules must not be composed into a Cedar policy"
+        );
+        let rule = effective_policy
+            .provider_credential_rules
+            .get("_provider_work_github")
+            .expect("provider rules travel in provider_credential_rules");
+        assert!(
+            rule.endpoints
+                .iter()
+                .any(|endpoint| endpoint.host == "api.github.com")
+        );
+        assert!(
+            rule.endpoints
+                .iter()
+                .any(|endpoint| endpoint.provider_credentialed),
+            "credentialed endpoints must be stamped"
+        );
+    }
+
     #[tokio::test]
     async fn sandbox_config_materializes_default_mcp_version_after_provider_composition() {
         use openshell_core::proto::{ProviderProfile, ProviderProfileCategory};
@@ -12973,6 +13642,7 @@ mod tests {
                 workspace_scope: Some(openshell_core::proto::workspace_selector(
                     "default".to_string(),
                 )),
+                ..Default::default()
             })),
         )
         .await
@@ -13018,6 +13688,86 @@ mod tests {
         assert_eq!(error.code(), Code::FailedPrecondition);
         assert!(error.message().contains("api.example.com"));
         assert!(error.message().contains("tls"));
+    }
+
+    #[test]
+    fn candidate_effective_policy_accepts_pinned_provider_beside_hostless_web_rule() {
+        let open_web = || NetworkPolicyRule {
+            name: "open_web".to_string(),
+            endpoints: vec![NetworkEndpoint {
+                port: 443,
+                allowed_ips: vec!["172.0.0.0/6".to_string(), "192.0.0.0/2".to_string()],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let pinned = || {
+            let mut rule = test_policy_with_credential_binding("pinned", "example.com", "example")
+                .network_policies
+                .remove("pinned")
+                .unwrap();
+            rule.endpoints[0].allowed_ips = vec!["172.66.147.243".to_string()];
+            rule
+        };
+
+        let mut hostless_base = ProtoSandboxPolicy::default();
+        hostless_base
+            .network_policies
+            .insert("open_web".to_string(), open_web());
+        validate_candidate_effective_policy(
+            &hostless_base,
+            &[ProviderPolicyLayer {
+                rule_name: "_provider_example".to_string(),
+                rule: pinned(),
+            }],
+        )
+        .expect("a pinned provider endpoint takes precedence over a hostless rule");
+
+        let mut pinned_base = ProtoSandboxPolicy::default();
+        pinned_base
+            .network_policies
+            .insert("pinned".to_string(), pinned());
+        validate_candidate_effective_policy(
+            &pinned_base,
+            &[ProviderPolicyLayer {
+                rule_name: "_provider_open_web".to_string(),
+                rule: open_web(),
+            }],
+        )
+        .expect("a hostless layer does not compete with a pinned endpoint");
+
+        let mut unpinned = pinned();
+        unpinned.endpoints[0].allowed_ips.clear();
+        validate_candidate_effective_policy(
+            &hostless_base,
+            &[ProviderPolicyLayer {
+                rule_name: "_provider_example".to_string(),
+                rule: unpinned,
+            }],
+        )
+        .expect("an unpinned provider owns its host alongside a hostless web rule");
+
+        let mut outside = pinned();
+        outside.endpoints[0].allowed_ips = vec!["10.0.0.5".to_string()];
+        validate_candidate_effective_policy(
+            &hostless_base,
+            &[ProviderPolicyLayer {
+                rule_name: "_provider_example".to_string(),
+                rule: outside,
+            }],
+        )
+        .expect("a hosted provider owns its allowed_ips alongside a hostless web rule");
+
+        let mut tls_skip = pinned();
+        tls_skip.endpoints[0].tls = openshell_core::proto::NetworkTlsMode::Skip as i32;
+        validate_candidate_effective_policy(
+            &hostless_base,
+            &[ProviderPolicyLayer {
+                rule_name: "_provider_example".to_string(),
+                rule: tls_skip,
+            }],
+        )
+        .expect_err("dropping TLS termination below a hostless rule is looser");
     }
 
     #[tokio::test]
@@ -13898,6 +14648,7 @@ mod tests {
                 workspace_scope: Some(openshell_core::proto::workspace_selector(
                     "default".to_string(),
                 )),
+                ..Default::default()
             })),
         )
         .await
@@ -14041,6 +14792,9 @@ mod tests {
             with_sandbox(
                 Request::new(GetSandboxConfigRequest {
                     name: "invalid-legacy".to_string(),
+                    supported_capabilities: vec![
+                        openshell_core::extension_protocol::POLICY_CEDAR_V1.to_string(),
+                    ],
                     workspace_scope: Some(openshell_core::proto::workspace_selector("default")),
                 }),
                 "sb-invalid-legacy",
@@ -14433,6 +15187,66 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "experimental")]
+    #[tokio::test]
+    async fn provider_environment_delivers_bound_credentials_to_a_cedar_sandbox() {
+        use openshell_core::proto::GetSandboxProviderEnvironmentRequest;
+
+        let state = test_server_state().await;
+        state
+            .store
+            .put_message(&test_provider("work-github", "github"))
+            .await
+            .unwrap();
+        let cedar_policy = ProtoSandboxPolicy {
+            version: 1,
+            cedar_policy: Some(openshell_core::proto::CedarPolicy {
+                source: "permit(principal, \
+                action == Sandbox::Action::\"NetworkConnect\", \
+                resource == Sandbox::NetworkEndpoint::\"api.github.com:443\");"
+                    .to_string(),
+            }),
+            ..Default::default()
+        };
+        state
+            .store
+            .put_message(&test_sandbox(
+                "sb-cedar-env",
+                "cedar-env",
+                cedar_policy,
+                vec!["work-github".to_string()],
+            ))
+            .await
+            .unwrap();
+
+        let response = handle_get_sandbox_provider_environment(
+            &state,
+            with_user(Request::new(GetSandboxProviderEnvironmentRequest {
+                sandbox_id: "sb-cedar-env".to_string(),
+                supports_static_credential_bindings: true,
+                supports_stable_placeholder_environment_keys: true,
+            })),
+        )
+        .await
+        .expect("provider environment must resolve for a Cedar sandbox")
+        .into_inner();
+
+        assert_eq!(
+            response.environment.get("GITHUB_TOKEN"),
+            Some(&"ghp-test".to_string())
+        );
+        let binding = response
+            .static_credential_bindings
+            .get("GITHUB_TOKEN")
+            .expect("credential must stay bound to the provider's endpoints");
+        assert!(
+            binding
+                .endpoints
+                .iter()
+                .any(|endpoint| endpoint.host == "api.github.com")
+        );
+    }
+
     #[tokio::test]
     async fn provider_readiness_snapshot_uses_baseline_static_binding_contract() {
         let state = test_server_state().await;
@@ -14664,6 +15478,7 @@ mod tests {
                 workspace_scope: Some(openshell_core::proto::workspace_selector(
                     "default".to_string(),
                 )),
+                ..Default::default()
             })),
         )
         .await
@@ -14789,6 +15604,7 @@ mod tests {
                 workspace_scope: Some(openshell_core::proto::workspace_selector(
                     "default".to_string(),
                 )),
+                ..Default::default()
             })),
         )
         .await
@@ -14855,6 +15671,7 @@ mod tests {
                 workspace_scope: Some(openshell_core::proto::workspace_selector(
                     "default".to_string(),
                 )),
+                ..Default::default()
             })),
         )
         .await
@@ -15559,6 +16376,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn provider_env_revision_ignores_unrelated_profile_import_and_delete() {
+        use crate::provider_profile_sources::stored_provider_profile;
+        use openshell_core::proto::ProviderProfile;
+
+        let store = test_store().await;
+        let mut provider = test_provider("work-github", "github");
+        provider.profile_workspace.clear();
+        store.put_message(&provider).await.unwrap();
+        let providers = ["work-github".to_string()];
+        let revision = || compute_provider_env_revision(&store, "default", &providers);
+        let before = revision().await.unwrap();
+
+        let mut unrelated = stored_provider_profile(ProviderProfile {
+            id: "unrelated".to_string(),
+            display_name: "Unrelated".to_string(),
+            ..Default::default()
+        });
+        unrelated.metadata.as_mut().unwrap().workspace = "default".to_string();
+        store.put_message(&unrelated).await.unwrap();
+        assert_eq!(
+            before,
+            revision().await.unwrap(),
+            "unrelated profile import"
+        );
+
+        assert!(
+            store
+                .delete(StoredProviderProfile::object_type(), unrelated.object_id())
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            before,
+            revision().await.unwrap(),
+            "unrelated profile delete"
+        );
+    }
+
+    #[tokio::test]
     async fn provider_env_revision_changes_when_custom_profile_token_grant_changes() {
         use crate::grpc::provider::handle_update_provider_profiles;
         use openshell_core::proto::{
@@ -16163,6 +17019,7 @@ mod tests {
                 workspace_scope: Some(openshell_core::proto::workspace_selector(
                     "default".to_string(),
                 )),
+                ..Default::default()
             })),
         )
         .await
@@ -16358,7 +17215,7 @@ mod tests {
             chunks.push(chunk);
         }
 
-        let approved = handle_approve_all_draft_chunks(
+        let approved = Box::pin(handle_approve_all_draft_chunks(
             &state,
             with_user(Request::new(ApproveAllDraftChunksRequest {
                 sandbox: sandbox_name.to_string(),
@@ -16374,7 +17231,7 @@ mod tests {
                     .collect(),
                 ..Default::default()
             })),
-        )
+        ))
         .await
         .unwrap()
         .into_inner();
@@ -16494,7 +17351,7 @@ mod tests {
         .map(Option::unwrap)
         .collect::<Vec<_>>();
 
-        let approved = handle_approve_all_draft_chunks(
+        let approved = Box::pin(handle_approve_all_draft_chunks(
             &state,
             with_user(Request::new(ApproveAllDraftChunksRequest {
                 sandbox: sandbox_name.to_string(),
@@ -16510,7 +17367,7 @@ mod tests {
                     .collect(),
                 ..Default::default()
             })),
-        )
+        ))
         .await
         .unwrap()
         .into_inner();
@@ -16695,7 +17552,7 @@ mod tests {
                 .contains("allowed_ips includes private/internal range '10.0.0.0/8'.")
         );
 
-        let skipped = handle_approve_all_draft_chunks(
+        let skipped = Box::pin(handle_approve_all_draft_chunks(
             &state,
             with_user(Request::new(ApproveAllDraftChunksRequest {
                 request_id: String::new(),
@@ -16709,7 +17566,7 @@ mod tests {
                     review_token: chunk.review_token.clone(),
                 }],
             })),
-        )
+        ))
         .await
         .unwrap()
         .into_inner();
@@ -16726,7 +17583,7 @@ mod tests {
             "pending"
         );
 
-        let approved = handle_approve_all_draft_chunks(
+        let approved = Box::pin(handle_approve_all_draft_chunks(
             &state,
             with_user(Request::new(ApproveAllDraftChunksRequest {
                 request_id: String::new(),
@@ -16740,7 +17597,7 @@ mod tests {
                     review_token: chunk.review_token.clone(),
                 }],
             })),
-        )
+        ))
         .await
         .unwrap()
         .into_inner();
@@ -16851,7 +17708,7 @@ mod tests {
                 .contains("allowed_ips includes private/internal range '10.0.0.0/8'.")
         );
 
-        let skipped = handle_approve_all_draft_chunks(
+        let skipped = Box::pin(handle_approve_all_draft_chunks(
             &state,
             with_user(Request::new(ApproveAllDraftChunksRequest {
                 sandbox: sandbox_name.to_string(),
@@ -16861,7 +17718,7 @@ mod tests {
                 include_security_flagged: false,
                 ..Default::default()
             })),
-        )
+        ))
         .await
         .unwrap()
         .into_inner();
@@ -16918,7 +17775,7 @@ mod tests {
             .await
             .unwrap();
 
-        let skipped = handle_approve_all_draft_chunks(
+        let skipped = Box::pin(handle_approve_all_draft_chunks(
             &state,
             with_user(Request::new(ApproveAllDraftChunksRequest {
                 sandbox: sandbox_name.to_string(),
@@ -16928,7 +17785,7 @@ mod tests {
                 include_security_flagged: false,
                 ..Default::default()
             })),
-        )
+        ))
         .await
         .unwrap()
         .into_inner();
@@ -20754,8 +21611,8 @@ mod tests {
     /// (`host|port|binary`) is wrong for agent intent: the redraft loop
     /// relies on the second submission landing as its own chunk so the
     /// reviewer can decide on it independently. Regression test for the bug
-    /// where Flow B of `e2e/policy-advisor/wait-smoke.sh` saw a fresh
-    /// `chunk_id` returned from submit but `RejectDraftChunk` could not
+    /// where a second submit returned a fresh `chunk_id` but
+    /// `RejectDraftChunk` could not
     /// find it because the SQL ON CONFLICT had silently kept the prior row.
     #[tokio::test]
     async fn agent_authored_submits_for_same_endpoint_do_not_dedup() {
@@ -22416,6 +23273,33 @@ mod tests {
     }
 
     #[test]
+    fn validate_rule_rejects_whitespace_padded_always_blocked_allowed_ips() {
+        use openshell_core::proto::{NetworkEndpoint, NetworkPolicyRule};
+
+        // The sandbox's `parse_allowed_ips` trims entries, so a padded entry
+        // is honored at runtime and must not slip past gateway validation.
+        let rule = NetworkPolicyRule {
+            name: "bad".to_string(),
+            endpoints: vec![NetworkEndpoint {
+                host: "example.com".to_string(),
+                port: 80,
+                allowed_ips: vec![" 169.254.169.254 ".to_string()],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let result = validate_rule_not_always_blocked(&rule);
+        assert!(result.is_err());
+        assert!(result.unwrap_err().message().contains("always-blocked"));
+    }
+
+    #[test]
+    fn allowed_ip_is_internal_trims_whitespace() {
+        assert!(allowed_ip_is_internal(" 10.0.0.0/8 "));
+        assert!(!allowed_ip_is_internal(" 8.8.8.8 "));
+    }
+
+    #[test]
     fn validate_rule_rejects_always_blocked_host() {
         use openshell_core::proto::{NetworkEndpoint, NetworkPolicyRule};
 
@@ -22811,6 +23695,122 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn update_config_global_policy_rejects_cedar_policy() {
+        let state = test_server_state().await;
+
+        let err = handle_update_config(
+            &state,
+            with_user(Request::new(UpdateConfigRequest {
+                global: true,
+                policy: Some(ProtoSandboxPolicy {
+                    version: 1,
+                    cedar_policy: Some(openshell_core::proto::CedarPolicy {
+                        source: "permit(principal, \
+                        action == Sandbox::Action::\"NetworkConnect\", \
+                        resource == Sandbox::NetworkEndpoint::\"pypi.org:443\");"
+                            .to_string(),
+                    }),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })),
+        )
+        .await
+        .expect_err("a Cedar global policy must be rejected");
+        assert_eq!(err.code(), Code::InvalidArgument);
+        assert!(err.message().contains("Cedar"), "{}", err.message());
+    }
+
+    #[tokio::test]
+    async fn update_config_rejects_merge_operations_on_a_cedar_policy() {
+        use crate::policy_store::PolicyStoreExt as _;
+
+        let cedar = ProtoSandboxPolicy {
+            version: 1,
+            cedar_policy: Some(openshell_core::proto::CedarPolicy {
+                source: "permit(principal, \
+                action == Sandbox::Action::\"NetworkConnect\", \
+                resource == Sandbox::NetworkEndpoint::\"pypi.org:443\");"
+                    .to_string(),
+            }),
+            ..Default::default()
+        };
+        let state = test_server_state().await;
+        // One sandbox whose baseline is Cedar, and one with no baseline whose
+        // current revision is Cedar.
+        state
+            .store
+            .put_message(&test_sandbox(
+                "sb-cedar-merge",
+                "cedar-merge",
+                cedar.clone(),
+                Vec::new(),
+            ))
+            .await
+            .unwrap();
+        let mut unbased =
+            test_sandbox("sb-cedar-revision", "cedar-revision", cedar.clone(), vec![]);
+        unbased.spec.as_mut().unwrap().policy = None;
+        state.store.put_message(&unbased).await.unwrap();
+        state
+            .store
+            .put_policy_revision(
+                "cedar-revision-1",
+                "sb-cedar-revision",
+                "default",
+                1,
+                &cedar.encode_to_vec(),
+                &deterministic_policy_hash(&cedar),
+            )
+            .await
+            .unwrap();
+
+        // Removing an absent rule would otherwise succeed without a change.
+        let remove_rule = PolicyMergeOperation {
+            operation: Some(policy_merge_operation::Operation::RemoveRule(
+                openshell_core::proto::RemoveNetworkRule {
+                    rule_name: "absent".to_string(),
+                },
+            )),
+        };
+        for (sandbox_id, sandbox) in [
+            ("sb-cedar-merge", "cedar-merge"),
+            ("sb-cedar-revision", "cedar-revision"),
+        ] {
+            let before = state.store.get_latest_policy(sandbox_id).await.unwrap();
+            let err = handle_update_config(
+                &state,
+                with_user(Request::new(UpdateConfigRequest {
+                    sandbox: sandbox.to_string(),
+                    workspace_scope: Some(openshell_core::proto::workspace_selector(
+                        "default".to_string(),
+                    )),
+                    merge_operations: vec![remove_rule.clone()],
+                    ..Default::default()
+                })),
+            )
+            .await
+            .expect_err("merging into a Cedar policy must be rejected");
+            assert_eq!(err.code(), Code::FailedPrecondition, "{sandbox}");
+            // A gateway without Cedar support refuses to read a stored Cedar
+            // revision before it reaches the merge.
+            assert!(
+                err.message().contains("openshell policy set")
+                    || (!cfg!(feature = "experimental")
+                        && sandbox == "cedar-revision"
+                        && err.message().contains("without Cedar policy support")),
+                "{sandbox}: {}",
+                err.message()
+            );
+            let after = state.store.get_latest_policy(sandbox_id).await.unwrap();
+            assert_eq!(
+                after.map(|record| record.version),
+                before.map(|record| record.version)
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn update_config_global_policy_rejects_reserved_provider_key() {
         let state = test_server_state().await;
 
@@ -23048,6 +24048,152 @@ mod tests {
 
         let settings = load_global_settings(state.store.as_ref()).await.unwrap();
         assert!(!settings.settings.contains_key(POLICY_SETTING_KEY));
+    }
+
+    /// A gateway built without Cedar serves no stored Cedar policy, and names
+    /// the stored policy it refused.
+    #[cfg(not(feature = "experimental"))]
+    #[test]
+    fn stored_cedar_policies_are_not_served_without_cedar_support() {
+        let status = validate_and_canonicalize_stored_policy(
+            crate::grpc::test_support::cedar_policy(),
+            STORED_POLICY_SOURCE_SPEC,
+        )
+        .expect_err("Cedar is unsupported");
+        assert_eq!(status.code(), Code::FailedPrecondition, "{status:?}");
+        assert!(
+            status.message().contains(STORED_POLICY_SOURCE_SPEC)
+                && status.message().contains("development build"),
+            "{status:?}"
+        );
+    }
+
+    /// A sandbox a Cedar-enabled gateway created fails closed on its own, so
+    /// it must not stop a gateway built without Cedar from starting or from
+    /// re-enabling provider composition, nor hide other sandboxes' errors.
+    #[cfg(not(feature = "experimental"))]
+    #[tokio::test]
+    async fn provider_composition_checks_skip_a_cedar_sandbox_without_cedar_support() {
+        let state = test_server_state().await;
+        state
+            .store
+            .put_message(&test_provider("work-github", "github"))
+            .await
+            .unwrap();
+        state
+            .store
+            .put_message(&test_sandbox(
+                "sb-cedar-provider",
+                "cedar-provider",
+                crate::grpc::test_support::cedar_policy(),
+                vec!["work-github".to_string()],
+            ))
+            .await
+            .unwrap();
+
+        validate_provider_composition_startup_preflight(&state)
+            .await
+            .expect("a stored Cedar sandbox must not block startup");
+        for request in [
+            UpdateConfigRequest {
+                global: true,
+                policy: Some(test_policy_with_rule("global", "global.example.com")),
+                ..Default::default()
+            },
+            UpdateConfigRequest {
+                global: true,
+                setting_key: POLICY_SETTING_KEY.to_string(),
+                delete_setting: true,
+                ..Default::default()
+            },
+        ] {
+            handle_update_config(&state, with_user(Request::new(request)))
+                .await
+                .expect("a stored Cedar sandbox must not block global policy changes");
+        }
+
+        // Sorts after `cedar-provider`, so the Cedar sandbox is skipped first.
+        install_ambiguous_provider_binding(&state, "z-beside-cedar").await;
+        let error = validate_provider_composition_startup_preflight(&state)
+            .await
+            .expect_err("other sandboxes are still validated");
+        assert!(
+            error.message().contains("sandbox-z-beside-cedar"),
+            "{error:?}"
+        );
+    }
+
+    #[cfg(not(feature = "experimental"))]
+    #[tokio::test]
+    async fn sandbox_policy_update_rejects_cedar_without_cedar_support() {
+        let state = test_server_state().await;
+        state
+            .store
+            .put_message(&test_sandbox(
+                "sb-yaml",
+                "yaml",
+                test_policy_with_rule("base", "api.example.com"),
+                vec![],
+            ))
+            .await
+            .unwrap();
+
+        let error = handle_update_config(
+            &state,
+            with_user(Request::new(UpdateConfigRequest {
+                sandbox: "yaml".to_string(),
+                workspace_scope: Some(openshell_core::proto::workspace_selector("default")),
+                policy: Some(crate::grpc::test_support::cedar_policy()),
+                ..Default::default()
+            })),
+        )
+        .await
+        .expect_err("Cedar is unsupported");
+        assert_eq!(error.code(), Code::FailedPrecondition, "{error:?}");
+        assert!(error.message().contains("without Cedar"), "{error:?}");
+    }
+
+    /// A user reading the config gets the reason; the sandbox's own supervisor
+    /// gets an unadmitted configuration with no policy, and fails closed.
+    #[cfg(not(feature = "experimental"))]
+    #[tokio::test]
+    async fn sandbox_config_is_not_served_for_a_stored_cedar_policy_without_cedar_support() {
+        let state = test_server_state().await;
+        state
+            .store
+            .put_message(&test_sandbox(
+                "sb-cedar",
+                "cedar",
+                crate::grpc::test_support::cedar_policy(),
+                vec![],
+            ))
+            .await
+            .unwrap();
+        let request = || {
+            Request::new(GetSandboxConfigRequest {
+                name: "cedar".to_string(),
+                supported_capabilities: vec![
+                    openshell_core::extension_protocol::POLICY_CEDAR_V1.to_string(),
+                ],
+                workspace_scope: Some(openshell_core::proto::workspace_selector("default")),
+            })
+        };
+
+        let error = handle_get_sandbox_config(&state, with_user(request()))
+            .await
+            .expect_err("Cedar is unsupported");
+        assert_eq!(error.code(), Code::FailedPrecondition, "{error:?}");
+        assert!(
+            error.message().contains(STORED_POLICY_SOURCE_SPEC)
+                && error.message().contains("without Cedar"),
+            "{error:?}"
+        );
+        let config = handle_get_sandbox_config(&state, with_sandbox(request(), "sb-cedar"))
+            .await
+            .expect("the supervisor receives an unadmitted configuration")
+            .into_inner();
+        assert!(!config.configuration_admitted, "{config:?}");
+        assert!(config.policy.is_none(), "{config:?}");
     }
 
     #[test]
@@ -24005,6 +25151,7 @@ mod tests {
             Request::new(GetSandboxConfigRequest {
                 name: "work".to_string(),
                 workspace_scope: None,
+                ..Default::default()
             }),
             "sb-alpha",
         );
@@ -24018,6 +25165,7 @@ mod tests {
             Request::new(GetSandboxConfigRequest {
                 name: "work".to_string(),
                 workspace_scope: None,
+                ..Default::default()
             }),
             "sb-beta",
         );
@@ -24026,6 +25174,53 @@ mod tests {
             .unwrap()
             .into_inner();
         assert_eq!(beta_resp.workspace, "beta");
+    }
+
+    #[tokio::test]
+    async fn sandbox_config_carries_the_captured_labels() {
+        use openshell_core::proto::{SandboxPhase, SandboxSpec};
+        let mut state = test_server_state().await;
+        Arc::get_mut(&mut state)
+            .expect("unshared test state")
+            .config
+            .audit
+            .capture_sandbox_labels = vec!["team".into(), "run".into()];
+        let mut sandbox = Sandbox {
+            metadata: Some(openshell_core::proto::datamodel::v1::ObjectMeta {
+                id: "sb-labels".to_string(),
+                name: "labelled".to_string(),
+                labels: HashMap::from([
+                    ("team".to_string(), "agents".to_string()),
+                    ("owner".to_string(), "alice".to_string()),
+                ]),
+                workspace: "default".to_string(),
+                ..Default::default()
+            }),
+            spec: Some(SandboxSpec::default()),
+            ..Default::default()
+        };
+        sandbox.set_phase(SandboxPhase::Provisioning as i32);
+        state.store.put_message(&sandbox).await.unwrap();
+        let captured = HashMap::from([("team".to_string(), "agents".to_string())]);
+
+        let config = handle_get_sandbox_config(
+            &state,
+            with_sandbox(
+                Request::new(GetSandboxConfigRequest {
+                    name: "labelled".to_string(),
+                    ..Default::default()
+                }),
+                "sb-labels",
+            ),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+        let unadmitted =
+            unadmitted_sandbox_config(&state, &sandbox, &Status::internal("not admitted"));
+
+        assert_eq!(config.captured_labels, captured);
+        assert_eq!(unadmitted.captured_labels, captured);
     }
 
     #[test]
@@ -25669,7 +26864,7 @@ mod tests {
             err.code()
         );
 
-        let err = handle_approve_all_draft_chunks(
+        let err = Box::pin(handle_approve_all_draft_chunks(
             &state,
             non_member_request(ApproveAllDraftChunksRequest {
                 sandbox: ("any").to_string(),
@@ -25678,7 +26873,7 @@ mod tests {
                 )),
                 ..Default::default()
             }),
-        )
+        ))
         .await
         .unwrap_err();
         assert_eq!(
@@ -25802,6 +26997,7 @@ mod tests {
                 workspace_scope: Some(openshell_core::proto::workspace_selector(
                     "other-workspace".to_string(),
                 )),
+                ..Default::default()
             }),
         )
         .await

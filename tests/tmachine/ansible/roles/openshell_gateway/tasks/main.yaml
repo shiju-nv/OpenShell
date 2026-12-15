@@ -5,6 +5,9 @@
 - name: Detect container runtime
   ansible.builtin.include_tasks: detect.yaml
 
+- name: Install the compute driver
+  ansible.builtin.include_tasks: driver.yaml
+
 - name: Create OpenShell state directory
   become: true
   ansible.builtin.file:
@@ -57,6 +60,11 @@
     src: "gateway-{{ openshell_gateway_driver }}.toml.j2"
     dest: /etc/openshell/gateway.toml
     mode: "0644"
+
+- name: Merge environment gateway settings
+  ansible.builtin.include_tasks: merge-settings.yaml
+  vars:
+    openshell_gateway_merge_target: /etc/openshell/gateway.toml
 
 - name: Install OpenShell gateway service
   become: true

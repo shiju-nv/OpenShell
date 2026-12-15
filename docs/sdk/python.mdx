@@ -15,7 +15,9 @@ when possible.
 
 ## Install the SDK
 
-The package requires Python 3.11 or later. Add it to your project with `uv`:
+The package requires Python 3.11 or later. It is developed in
+[ai-openshell/sdk-python](https://github.com/ai-openshell/sdk-python) and
+published to PyPI. Add it to your project with `uv`:
 
 ```shell
 uv add openshell
@@ -147,6 +149,11 @@ Use `create_session()` when you want an object that retains the sandbox name and
 workspace for repeated exec, stop, start, and delete operations. List methods
 return lazy `Pager` instances; use `list_all()` only when you want to fetch the
 complete collection.
+
+Delete calls use the client timeout, 30 seconds by default. Kubernetes gateways
+can hold a delete open until the pod terminates, so pass a larger
+`timeout_seconds` to `delete`, or `delete_timeout_seconds` (for example, 120) to
+`Sandbox`.
 
 ## Call Generated RPCs
 
