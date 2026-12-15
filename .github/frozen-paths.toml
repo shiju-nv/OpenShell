@@ -1,0 +1,33 @@
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Paths frozen in this repository while code moves to another repository.
+# Checked by tasks/scripts/check_frozen_paths.py. A path names a file or a
+# directory (everything beneath it). Added or modified files fail the check;
+# deletions and renames out of a path pass. Edit this file as moves are decided.
+
+# The desktop compute drivers move to ai-openshell/desktop with their history.
+# Keep this list equal to what that repository imports. These paths are
+# identical at v0.1.11 and on main, which is the import reference.
+# The Docker and Podman driver suites (#6041) are frozen by source and manifest
+# only. Their Cargo.lock files stay editable: core keeps them aligned with the
+# root lockfile (tasks/scripts/check_cargo_lockfile_alignment.py), so dependency
+# updates here still need to regenerate them until the suites are removed.
+[[freeze]]
+name = "desktop-drivers"
+message = "Driver changes now go to https://github.com/ai-openshell/desktop. See https://github.com/ai-openshell/openshell/issues/5200. Maintainers can skip this check with the tmp:migrate label."
+paths = [
+  "crates/openshell-driver-docker",
+  "crates/openshell-driver-podman",
+  "crates/openshell-driver-vm",
+  "crates/openshell-container-runtime",
+  "e2e/configs/gateway/docker.toml",
+  "e2e/configs/gateway/podman.toml",
+  "tasks/vm.toml",
+  "tasks/scripts/vm",
+  ".github/workflows/release-vm-kernel.yml",
+  "tests/suites/drivers/docker/Cargo.toml",
+  "tests/suites/drivers/docker/tests",
+  "tests/suites/drivers/podman/Cargo.toml",
+  "tests/suites/drivers/podman/tests",
+]

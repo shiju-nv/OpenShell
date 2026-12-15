@@ -1,0 +1,68 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Add gateway settings to /etc/openshell-test/gateway-overrides.d/<name>.toml,
+# which the `binaries` installer installs as `gateway.d` drop-in configs next to the gateway's configuration
+# (openshell_gateway/tasks/merge-settings.yaml; k3s installers ignore it).
+#
+# Inputs:
+#   gateway_overrides_name     names the drop-in file, such as `cdi`; writing
+#                              the same name again replaces its file
+#   gateway_overrides_content  whole TOML tables, such as
+#                              `[openshell.drivers.podman]`
+#   gateway_overrides_state    `absent` removes the name's file and keeps the
+#                              others; the default is `present`
+#
+# Each name gets its own drop-in file, so writers keep each other's settings
+# and may run in any order, even when modifying different keys in the same
+# table (the gateway merges `gateway.d/*.toml` files key by key).
+#
+# A drop-in config must declare the schema version, so the role prepends
+# `[openshell] version = 2` to each file. Callers leave it out.
+---
+- name: Require a gateway override name and content
+  ansible.builtin.assert:
+    that:
+      - gateway_overrides_name is defined
+      - gateway_overrides_name is match('^[a-z0-9][a-z0-9-]*$')
+      - gateway_overrides_state in ['present', 'absent']
+      - >-
+        gateway_overrides_state == 'absent' or
+        (gateway_overrides_content is defined and
+         gateway_overrides_content | trim is match('\\['))
+    fail_msg: >-
+      gateway_overrides needs gateway_overrides_name (lowercase letters,
+      digits and dashes), gateway_overrides_state present or absent, and
+      gateway_overrides_content that starts with a table header, such as
+      `[openshell.gateway]`, unless the state is absent
+
+- name: Create the gateway overrides directory
+  become: true
+  when: gateway_overrides_state == 'present'
+  ansible.builtin.file:
+    path: "{{ gateway_overrides_dir }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Write the {{ gateway_overrides_name }} gateway overrides
+  become: true
+  ansible.builtin.copy:
+    dest: "{{ gateway_overrides_dir }}/{{ gateway_overrides_name }}.toml"
+    owner: root
+    group: root
+    mode: "0644"
+    content: |
+      [openshell]
+      version = 2
+
+      {{ gateway_overrides_content | trim }}
+  when: gateway_overrides_state == 'present'
+
+- name: Remove the {{ gateway_overrides_name }} gateway overrides
+  become: true
+  ansible.builtin.file:
+    path: "{{ gateway_overrides_dir }}/{{ gateway_overrides_name }}.toml"
+    state: absent
+  when: gateway_overrides_state == 'absent'

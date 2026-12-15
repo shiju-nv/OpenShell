@@ -188,6 +188,8 @@ mod session {
         runtime_generation: SandboxGenerationId,
         auth_epoch: CredentialEpoch,
         component: SessionComponent,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        resource_binding: BTreeMap<String, String>,
     }
 
     /// Claims of the supervisor token. It names no sandbox, generation, or
@@ -388,6 +390,102 @@ mod session {
         }
     }
 
+    /// A PEM private key. Redacted from diagnostics and cleared on drop.
+    #[derive(Clone)]
+    pub struct SecretPrivateKeyPem(Zeroizing<String>);
+
+    impl SecretPrivateKeyPem {
+        #[must_use]
+        pub fn new(value: String) -> Self {
+            Self(Zeroizing::new(value))
+        }
+
+        #[must_use]
+        pub fn expose_secret(&self) -> &str {
+            &self.0
+        }
+    }
+
+    impl fmt::Debug for SecretPrivateKeyPem {
+        fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str("SecretPrivateKeyPem([REDACTED])")
+        }
+    }
+
+    impl Serialize for SecretPrivateKeyPem {
+        fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+        where
+            S: serde::Serializer,
+        {
+            serializer.serialize_str(self.expose_secret())
+        }
+    }
+
+    impl<'de> Deserialize<'de> for SecretPrivateKeyPem {
+        fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+        where
+            D: serde::Deserializer<'de>,
+        {
+            String::deserialize(deserializer).map(Self::new)
+        }
+    }
+
+    /// TLS material for one OTLP collector connection, as PEM. The private
+    /// key is redacted from diagnostics and cleared on drop.
+    #[derive(Clone, Default, Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct OtlpTlsMaterial {
+        /// Certificates trusted to verify the collector instead of the
+        /// platform roots.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub ca_pem: Option<String>,
+        /// Client certificate presented to the collector.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub client: Option<OtlpClientIdentity>,
+    }
+
+    /// The headers and TLS material one supervisor export sends its
+    /// collector.
+    #[derive(Clone, Copy, Debug, Default)]
+    pub struct OtlpExportCredentials<'a> {
+        pub headers: Option<&'a SecretOtlpHeaders>,
+        pub tls: Option<&'a OtlpTlsMaterial>,
+    }
+
+    /// A PEM client certificate chain and its private key.
+    #[derive(Clone, Debug, Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct OtlpClientIdentity {
+        pub cert_pem: String,
+        pub key_pem: SecretPrivateKeyPem,
+    }
+
+    #[cfg(feature = "otel")]
+    impl OtlpTlsMaterial {
+        /// The material as exporter TLS settings.
+        pub fn otlp_tls(&self) -> Result<openshell_otel::OtlpTls, openshell_otel::TlsError> {
+            openshell_otel::OtlpTls::from_pem(
+                self.ca_pem.as_deref().map(str::as_bytes),
+                self.client.as_ref().map(|client| {
+                    (
+                        client.cert_pem.as_bytes(),
+                        client.key_pem.expose_secret().as_bytes(),
+                    )
+                }),
+            )
+        }
+    }
+
+    impl fmt::Debug for OtlpTlsMaterial {
+        fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter
+                .debug_struct("OtlpTlsMaterial")
+                .field("ca_pem", &self.ca_pem.is_some())
+                .field("client", &self.client)
+                .finish()
+        }
+    }
+
     /// Trusted launch input delivered only to `openshell-supervisor`.
     #[derive(Clone, Serialize, Deserialize)]
     #[serde(deny_unknown_fields)]
@@ -406,10 +504,30 @@ mod session {
         /// Never delivered to the workload. Missing only in older bundles.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub ssh_host_private_key: Option<SecretSshHostKey>,
+        /// Headers for the supervisor's trace collector, present only when
+        /// the gateway has them. Never delivered to the workload.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub traces_otlp_headers: Option<SecretOtlpHeaders>,
         /// Headers for the OCSF OTLP collector, present only when the gateway
         /// has them. Never delivered to the workload.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub ocsf_otlp_headers: Option<SecretOtlpHeaders>,
+        /// Headers for the agent trace relay's collector, present only when
+        /// the gateway configures them. Never delivered to the workload.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub agent_otlp_headers: Option<SecretOtlpHeaders>,
+        /// TLS material for the supervisor's collectors, each distinct
+        /// material once, present only when the gateway configures it.
+        /// Never delivered to the workload.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        pub otlp_tls: Vec<OtlpTlsMaterial>,
+        /// Position in `otlp_tls` of each collector's material.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub traces_otlp_tls: Option<usize>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub ocsf_otlp_tls: Option<usize>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub agent_otlp_tls: Option<usize>,
     }
 
     /// Gateway-created authentication input trusted by a compute driver.
@@ -471,7 +589,46 @@ mod session {
             SandboxGenerationId::parse(self.runtime_generation.to_string())
                 .map_err(|_| SessionJwtError::InvalidRuntimeIdentity)?;
             SessionRotation::new(self.session_rotation.get())?;
+            let references = [
+                self.traces_otlp_tls,
+                self.ocsf_otlp_tls,
+                self.agent_otlp_tls,
+            ];
+            if references
+                .into_iter()
+                .flatten()
+                .any(|index| index >= self.otlp_tls.len())
+            {
+                return Err(SessionJwtError::InvalidOtlpTlsReference);
+            }
             Ok(())
+        }
+
+        /// What the supervisor's trace export sends its collector.
+        pub fn traces_otlp(&self) -> OtlpExportCredentials<'_> {
+            self.otlp_credentials(self.traces_otlp_headers.as_ref(), self.traces_otlp_tls)
+        }
+
+        /// What the supervisor's OCSF export sends its collector.
+        pub fn ocsf_otlp(&self) -> OtlpExportCredentials<'_> {
+            self.otlp_credentials(self.ocsf_otlp_headers.as_ref(), self.ocsf_otlp_tls)
+        }
+
+        /// What the agent trace relay sends its collector.
+        pub fn agent_otlp(&self) -> OtlpExportCredentials<'_> {
+            self.otlp_credentials(self.agent_otlp_headers.as_ref(), self.agent_otlp_tls)
+        }
+
+        /// [`Self::validate`] rejects a `tls` index outside `otlp_tls`.
+        fn otlp_credentials<'a>(
+            &'a self,
+            headers: Option<&'a SecretOtlpHeaders>,
+            tls: Option<usize>,
+        ) -> OtlpExportCredentials<'a> {
+            OtlpExportCredentials {
+                headers,
+                tls: tls.and_then(|index| self.otlp_tls.get(index)),
+            }
         }
 
         pub fn sandbox_bearer_slot(&self) -> Result<SessionBearerTokenSlot, SessionJwtError> {
@@ -496,7 +653,13 @@ mod session {
                 .field("sandbox_token", &"[REDACTED]")
                 .field("sandbox_expires_at", &self.sandbox_expires_at)
                 .field("ssh_host_private_key", &self.ssh_host_private_key)
+                .field("traces_otlp_headers", &self.traces_otlp_headers)
                 .field("ocsf_otlp_headers", &self.ocsf_otlp_headers)
+                .field("agent_otlp_headers", &self.agent_otlp_headers)
+                .field("otlp_tls", &self.otlp_tls)
+                .field("traces_otlp_tls", &self.traces_otlp_tls)
+                .field("ocsf_otlp_tls", &self.ocsf_otlp_tls)
+                .field("agent_otlp_tls", &self.agent_otlp_tls)
                 .finish()
         }
     }
@@ -729,6 +892,26 @@ mod session {
             sandbox_token_id: Uuid,
             issued_at: i64,
         ) -> Result<MintedSessionTokenPair, SessionJwtError> {
+            self.mint_bound_pair_with_token_metadata(
+                identity,
+                gateway_token_id,
+                sandbox_token_id,
+                issued_at,
+                BTreeMap::new(),
+            )
+        }
+
+        /// Mint a reproducible pair, binding only the Sandbox Protocol token
+        /// to a prepared runtime's physical resources. Gateway authorization
+        /// continues to use the persisted logical identity and token lineage.
+        pub fn mint_bound_pair_with_token_metadata(
+            &self,
+            identity: &SandboxRuntimeIdentity,
+            gateway_token_id: Uuid,
+            sandbox_token_id: Uuid,
+            issued_at: i64,
+            resource_binding: BTreeMap<String, String>,
+        ) -> Result<MintedSessionTokenPair, SessionJwtError> {
             Ok(MintedSessionTokenPair {
                 gateway: self.mint(
                     SessionTokenProfile::Gateway,
@@ -736,11 +919,12 @@ mod session {
                     gateway_token_id,
                     issued_at,
                 )?,
-                sandbox: self.mint(
+                sandbox: self.mint_bound(
                     SessionTokenProfile::Sandbox,
                     identity,
                     sandbox_token_id,
                     issued_at,
+                    resource_binding,
                 )?,
                 auth_epoch: identity.auth_epoch,
             })
@@ -830,6 +1014,32 @@ mod session {
             token_id: Uuid,
             issued_at: i64,
         ) -> Result<MintedSessionToken, SessionJwtError> {
+            self.mint_bound(profile, identity, token_id, issued_at, BTreeMap::new())
+        }
+
+        /// Authorize initial assignment to an exact driver-provisioned runtime.
+        pub fn mint_bound_sandbox_token(
+            &self,
+            identity: &SandboxRuntimeIdentity,
+            resource_binding: BTreeMap<String, String>,
+        ) -> Result<MintedSessionToken, SessionJwtError> {
+            self.mint_bound(
+                SessionTokenProfile::Sandbox,
+                identity,
+                Uuid::new_v4(),
+                self.clock.now_unix_seconds(),
+                resource_binding,
+            )
+        }
+
+        fn mint_bound(
+            &self,
+            profile: SessionTokenProfile,
+            identity: &SandboxRuntimeIdentity,
+            token_id: Uuid,
+            issued_at: i64,
+            resource_binding: BTreeMap<String, String>,
+        ) -> Result<MintedSessionToken, SessionJwtError> {
             let expires_at = self.ttl.map_or(0, |ttl| {
                 issued_at.saturating_add(i64::try_from(ttl.as_secs()).unwrap_or(i64::MAX))
             });
@@ -844,6 +1054,7 @@ mod session {
                 runtime_generation: identity.runtime_generation.clone(),
                 auth_epoch: identity.auth_epoch,
                 component: SessionComponent::OpenShellSupervisor,
+                resource_binding,
             };
             let mut header = Header::new(Algorithm::EdDSA);
             header.kid = Some(self.key_id.clone());
@@ -887,6 +1098,8 @@ mod session {
 
     #[derive(Clone, Debug, PartialEq, Eq)]
     pub struct AuthenticatedSandboxSession {
+        /// Signed physical-runtime binding, required for initial late assignment.
+        pub resource_binding: BTreeMap<String, String>,
         pub sandbox_id: SandboxId,
         pub runtime_generation: SandboxGenerationId,
         pub auth_epoch: CredentialEpoch,
@@ -991,6 +1204,7 @@ mod session {
             let token_id = Uuid::parse_str(&claims.jti).map_err(|_| SessionJwtError::InvalidJti)?;
             validate_lifetime(claims.iat, claims.exp, self.clock.now_unix_seconds())?;
             Ok(AuthenticatedSandboxSession {
+                resource_binding: claims.resource_binding,
                 sandbox_id: claims.sandbox_id,
                 runtime_generation: claims.runtime_generation,
                 auth_epoch: claims.auth_epoch,
@@ -1164,6 +1378,8 @@ mod session {
         MissingRuntimeIdentity,
         #[error("sandbox runtime identity is invalid")]
         InvalidRuntimeIdentity,
+        #[error("OTLP TLS reference is outside the bundle's TLS material")]
+        InvalidOtlpTlsReference,
         #[error("key ID is invalid")]
         InvalidKeyId,
         #[error("verification key IDs must be unique")]
@@ -1625,7 +1841,13 @@ mod tests {
                 sandbox_token: pair.sandbox.token,
                 sandbox_expires_at: pair.sandbox.expires_at,
                 ssh_host_private_key: None,
+                traces_otlp_headers: None,
                 ocsf_otlp_headers: None,
+                agent_otlp_headers: None,
+                otlp_tls: Vec::new(),
+                traces_otlp_tls: None,
+                ocsf_otlp_tls: None,
+                agent_otlp_tls: None,
             };
             bundle.validate().expect("non-expiring auth bundle");
         }
@@ -1749,6 +1971,50 @@ mod tests {
         }
 
         #[test]
+        fn each_supervisor_export_reads_its_own_credentials() {
+            let (issuer, _gateway, _sandbox, identity) = fixture();
+            let pair = issuer.mint_pair(&identity).expect("token pair");
+            let headers = |lane: &str| Some(SecretOtlpHeaders::new(format!("lane={lane}")));
+            let tls = |lane: &str| OtlpTlsMaterial {
+                ca_pem: Some(format!("{lane}-ca")),
+                client: None,
+            };
+            let bundle = SupervisorAuthBundle {
+                session_id: SandboxSessionId::new(),
+                session_rotation: SessionRotation::new(1).expect("session rotation"),
+                runtime_generation: identity.runtime_generation.clone(),
+                auth_epoch: identity.auth_epoch,
+                gateway_token: pair.gateway.token,
+                gateway_expires_at: pair.gateway.expires_at,
+                sandbox_token: pair.sandbox.token,
+                sandbox_expires_at: pair.sandbox.expires_at,
+                ssh_host_private_key: None,
+                traces_otlp_headers: headers("traces"),
+                ocsf_otlp_headers: headers("ocsf"),
+                agent_otlp_headers: headers("agent"),
+                otlp_tls: vec![tls("agent"), tls("ocsf"), tls("traces")],
+                traces_otlp_tls: Some(2),
+                ocsf_otlp_tls: Some(1),
+                agent_otlp_tls: Some(0),
+            };
+
+            for (lane, credentials) in [
+                ("traces", bundle.traces_otlp()),
+                ("ocsf", bundle.ocsf_otlp()),
+                ("agent", bundle.agent_otlp()),
+            ] {
+                assert_eq!(
+                    credentials.headers.map(SecretOtlpHeaders::expose_secret),
+                    Some(format!("lane={lane}").as_str())
+                );
+                assert_eq!(
+                    credentials.tls.and_then(|tls| tls.ca_pem.as_deref()),
+                    Some(format!("{lane}-ca").as_str())
+                );
+            }
+        }
+
+        #[test]
         fn supervisor_auth_bundle_round_trips_without_exposing_secrets_in_debug() {
             let (issuer, _gateway, _sandbox, identity) = fixture();
             let pair = issuer.mint_pair(&identity).expect("token pair");
@@ -1764,9 +2030,25 @@ mod tests {
                 ssh_host_private_key: Some(SecretSshHostKey::new(
                     "private-ssh-host-key".to_string(),
                 )),
+                traces_otlp_headers: Some(SecretOtlpHeaders::new(
+                    "authorization=traces-token".to_string(),
+                )),
                 ocsf_otlp_headers: Some(SecretOtlpHeaders::new(
                     "authorization=collector-token".to_string(),
                 )),
+                agent_otlp_headers: Some(SecretOtlpHeaders::new(
+                    "authorization=agent-token".to_string(),
+                )),
+                otlp_tls: vec![OtlpTlsMaterial {
+                    ca_pem: Some("agent-ca".to_string()),
+                    client: Some(OtlpClientIdentity {
+                        cert_pem: "agent-cert".to_string(),
+                        key_pem: SecretPrivateKeyPem::new("agent-private-key".to_string()),
+                    }),
+                }],
+                traces_otlp_tls: None,
+                ocsf_otlp_tls: None,
+                agent_otlp_tls: Some(0),
             };
 
             let encoded = serde_json::to_vec(&bundle).expect("serialize auth bundle");
@@ -1787,22 +2069,63 @@ mod tests {
             assert!(!debug.contains(bundle.sandbox_token.expose_secret()));
             assert!(!debug.contains("private-ssh-host-key"));
             assert!(!debug.contains("collector-token"));
-            assert_eq!(debug.matches("[REDACTED]").count(), 4);
+            assert!(!debug.contains("agent-token"));
+            assert!(!debug.contains("traces-token"));
+            assert!(!debug.contains("agent-private-key"));
+            assert_eq!(debug.matches("[REDACTED]").count(), 7);
             assert_eq!(
-                decoded.ssh_host_private_key.unwrap().expose_secret(),
+                decoded
+                    .ssh_host_private_key
+                    .as_ref()
+                    .unwrap()
+                    .expose_secret(),
                 "private-ssh-host-key"
             );
             assert_eq!(
-                decoded.ocsf_otlp_headers.unwrap().expose_secret(),
+                decoded
+                    .traces_otlp_headers
+                    .as_ref()
+                    .unwrap()
+                    .expose_secret(),
+                "authorization=traces-token"
+            );
+            assert_eq!(
+                decoded.ocsf_otlp_headers.as_ref().unwrap().expose_secret(),
                 "authorization=collector-token"
             );
+            assert_eq!(
+                decoded.agent_otlp_headers.as_ref().unwrap().expose_secret(),
+                "authorization=agent-token"
+            );
+            let agent_tls = decoded.agent_otlp().tls.expect("agent collector TLS");
+            assert_eq!(agent_tls.ca_pem.as_deref(), Some("agent-ca"));
+            let client = agent_tls.client.as_ref().unwrap();
+            assert_eq!(client.cert_pem, "agent-cert");
+            assert_eq!(client.key_pem.expose_secret(), "agent-private-key");
             let mut legacy = serde_json::to_value(&bundle).unwrap();
             let fields = legacy.as_object_mut().unwrap();
             fields.remove("ssh_host_private_key");
+            fields.remove("traces_otlp_headers");
             fields.remove("ocsf_otlp_headers");
+            fields.remove("agent_otlp_headers");
+            fields.remove("otlp_tls");
+            fields.remove("agent_otlp_tls");
             let legacy: SupervisorAuthBundle = serde_json::from_value(legacy).unwrap();
             assert!(legacy.ssh_host_private_key.is_none());
+            assert!(legacy.traces_otlp_headers.is_none());
             assert!(legacy.ocsf_otlp_headers.is_none());
+            assert!(legacy.agent_otlp_headers.is_none());
+            assert!(legacy.otlp_tls.is_empty() && legacy.agent_otlp_tls.is_none());
+
+            decoded
+                .validate()
+                .expect("references within the TLS material");
+            let mut dangling = decoded.clone();
+            dangling.traces_otlp_tls = Some(1);
+            assert!(matches!(
+                dangling.validate(),
+                Err(SessionJwtError::InvalidOtlpTlsReference)
+            ));
         }
 
         #[derive(Serialize)]

@@ -7,8 +7,8 @@ use std::sync::Arc;
 use openshell_core::proto::datamodel::v1::ObjectMeta;
 use openshell_core::proto::{
     DeleteServiceRequest, DeleteServiceResponse, ExposeServiceRequest, GetServiceRequest,
-    ListServicesRequest, ListServicesResponse, Sandbox, ServiceAuthorizationMode, ServiceEndpoint,
-    ServiceEndpointResponse,
+    ListServicesRequest, ListServicesResponse, Sandbox, ServiceAuthorizationMode,
+    ServiceBackendHttpVersion, ServiceEndpoint, ServiceEndpointResponse,
 };
 use openshell_core::{GetResourceVersion, ObjectId, ObjectName, ObjectWorkspace};
 use prost::Message as _;
@@ -19,11 +19,13 @@ use crate::ServerState;
 use crate::auth::workspace_authz::{
     AuthorizedWorkspaceScope, MinWorkspaceRole, authorize_list_workspace_selector,
 };
+use crate::compute::MutationScope;
 use crate::pagination::Pagination;
 use crate::persistence::{ObjectListQuery, ObjectType, WriteCondition};
 use crate::service_routing;
 
 const MAX_SERVICE_NAME_LEN: usize = super::MAX_ROUTABLE_NAME_LEN;
+pub(super) const MAX_APP_SERVICE_ROUTES: u32 = 1024;
 
 #[cfg(test)]
 #[derive(Default)]
@@ -52,6 +54,21 @@ pub(super) async fn handle_expose_service(
             .ensure_active()?;
     let authorization_mode =
         validate_service_exposure_request(&req.name, req.target_port, req.authorization_mode)?;
+    let backend_http_version = match ServiceBackendHttpVersion::try_from(req.backend_http_version) {
+        Ok(ServiceBackendHttpVersion::Unspecified | ServiceBackendHttpVersion::Http1) => {
+            // Older supervisors omit zero-valued fields in their installation reports.
+            ServiceBackendHttpVersion::Unspecified
+        }
+        Ok(ServiceBackendHttpVersion::Http2) if state.config.supervisor_app_listener.enabled => {
+            ServiceBackendHttpVersion::Http2
+        }
+        Ok(ServiceBackendHttpVersion::Http2) => {
+            return Err(Status::failed_precondition(
+                "HTTP/2 backends require the supervisor application listener",
+            ));
+        }
+        Err(_) => return Err(Status::invalid_argument("backend_http_version is invalid")),
+    };
     expose_service_endpoint(
         state,
         &workspace,
@@ -59,6 +76,7 @@ pub(super) async fn handle_expose_service(
         &req.name,
         req.target_port,
         authorization_mode,
+        backend_http_version,
     )
     .await
 }
@@ -90,7 +108,30 @@ pub(super) async fn expose_service_endpoint(
     service: &str,
     target_port: u32,
     authorization_mode: ServiceAuthorizationMode,
+    backend_http_version: ServiceBackendHttpVersion,
 ) -> Result<Response<ServiceEndpointResponse>, Status> {
+    // Hold the hardening guard across sandbox validation, route counting and
+    // persistence. Acquisition is unconditional because advertisements also
+    // serialize service edits when the application listener is disabled.
+    let _mutation_guard = state
+        .compute
+        .mutation_guard(MutationScope::sandbox(workspace, sandbox.object_id()))
+        .await
+        .map_err(|error| {
+            super::persistence_error_to_status(error, "acquire sandbox mutation lock")
+        })?;
+    let current = state
+        .store
+        .get_message::<Sandbox>(sandbox.object_id())
+        .await
+        .map_err(|_| Status::unavailable("sandbox storage unavailable"))?
+        .filter(|s| {
+            s.metadata
+                .as_ref()
+                .is_none_or(|m| m.deletion_time.is_none())
+        })
+        .ok_or_else(|| Status::not_found("sandbox removed"))?;
+    let sandbox = &current;
     let sandbox_name = sandbox.object_name();
 
     let now = crate::persistence::current_time_ms();
@@ -102,6 +143,15 @@ pub(super) async fn expose_service_endpoint(
         .get_message_by_name::<ServiceEndpoint>(workspace, &key)
         .await
         .map_err(|e| Status::internal(format!("fetch endpoint failed: {e}")))?;
+
+    if state.config.supervisor_app_listener.enabled
+        && existing.is_none()
+        && app_service_endpoints(state, sandbox).await?.len() >= MAX_APP_SERVICE_ROUTES as usize
+    {
+        return Err(Status::resource_exhausted(
+            "too many application service declarations",
+        ));
+    }
 
     let (id, created_at_ms, condition, created) = if let Some(existing) = existing {
         // Update path: preserve id and created_at, use CAS to prevent conflicts
@@ -153,6 +203,7 @@ pub(super) async fn expose_service_endpoint(
         target_port,
         domain: true,
         authorization_mode: authorization_mode as i32,
+        backend_http_version: backend_http_version as i32,
     };
 
     let route_reserved = state
@@ -186,19 +237,22 @@ pub(super) async fn expose_service_endpoint(
         }
     };
 
+    if state.config.supervisor_app_listener.enabled {
+        crate::config_delivery::discovery_changed(state, Some(workspace));
+        crate::config_delivery::publish_sandbox(state, sandbox.object_id());
+    }
     let mut endpoint = endpoint;
     if let Some(ref mut meta) = endpoint.metadata {
         meta.resource_version = result.resource_version;
     }
 
-    let url = service_routing::endpoint_url(&state.config, workspace, sandbox_name, service)
-        .unwrap_or_default();
-    service_routing::emit_service_endpoint_config_event(&endpoint, &url, created);
-
-    Ok(Response::new(ServiceEndpointResponse {
-        endpoint: Some(endpoint),
-        url,
-    }))
+    let response = service_endpoint_response(state, endpoint);
+    service_routing::emit_service_endpoint_config_event(
+        response.endpoint.as_ref().expect("endpoint populated"),
+        &response.url,
+        created,
+    );
+    Ok(Response::new(response))
 }
 
 pub(super) async fn handle_get_service(
@@ -344,6 +398,11 @@ pub(super) async fn handle_delete_service(
         probe.resume.notified().await;
     }
 
+    let _guard = state
+        .compute
+        .mutation_guard(MutationScope::sandbox(workspace, sandbox.object_id()))
+        .await
+        .map_err(|_| Status::unavailable("service mutation lock unavailable"))?;
     let endpoint_id = endpoint.object_id().to_string();
     let endpoint_version = endpoint.get_resource_version();
     let deleted = state
@@ -360,12 +419,103 @@ pub(super) async fn handle_delete_service(
         state
             .service_route_index
             .remove(workspace, sandbox_name, &req.name);
+        if state.config.supervisor_app_listener.enabled {
+            crate::config_delivery::discovery_changed(state, Some(workspace));
+            crate::config_delivery::publish_sandbox(state, &endpoint.sandbox_id);
+        }
         service_routing::emit_service_endpoint_delete_event(&endpoint);
     }
 
     Ok(Response::new(DeleteServiceResponse {
         outcome: super::deletion_outcome(deleted, req.allow_missing, "service endpoint")?,
     }))
+}
+
+/// Complete bounded allowlist for the supervisor configuration. Disabled
+/// ingress leaves existing gateway-only configurations and fingerprints alone.
+pub(super) async fn configured_app_routes(
+    state: &ServerState,
+    sandbox: &Sandbox,
+) -> Result<Vec<openshell_core::proto::SandboxServiceRoute>, Status> {
+    if !state.config.supervisor_app_listener.enabled {
+        return Ok(Vec::new());
+    }
+    configured_app_routes_from_endpoints(
+        state,
+        sandbox,
+        app_service_endpoints(state, sandbox).await?,
+    )
+}
+
+#[allow(clippy::result_large_err)]
+pub(super) fn configured_app_routes_from_endpoints(
+    state: &ServerState,
+    sandbox: &Sandbox,
+    endpoints: Vec<ServiceEndpoint>,
+) -> Result<Vec<openshell_core::proto::SandboxServiceRoute>, Status> {
+    if !state.config.supervisor_app_listener.enabled {
+        return Ok(Vec::new());
+    }
+    let mut service_routes: Vec<_> = endpoints
+        .into_iter()
+        .filter(|ep| {
+            ep.sandbox_id == sandbox.object_id()
+                && ep.domain
+                && ep
+                    .metadata
+                    .as_ref()
+                    .is_none_or(|m| m.deletion_time.is_none())
+        })
+        .map(|ep| {
+            Ok(openshell_core::proto::SandboxServiceRoute {
+                endpoint_id: ep.object_id().to_string(),
+                name: ep.name.clone(),
+                target_port: ep.target_port,
+                authorization_mode: ep.authorization_mode,
+                backend_http_version: ep.backend_http_version,
+                resource_version: ep.metadata.as_ref().map_or(0, |m| m.resource_version),
+                application_hostname: state
+                    .config
+                    .supervisor_app_listener
+                    .service_hostname(
+                        sandbox.object_workspace(),
+                        sandbox.object_name(),
+                        &ep.name,
+                        state.config.service_routing_discriminator(),
+                    )
+                    .ok_or_else(|| {
+                        Status::failed_precondition("application listener hostname unavailable")
+                    })?,
+            })
+        })
+        .collect::<Result<_, Status>>()?;
+    service_routes.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(service_routes)
+}
+
+async fn app_service_endpoints(
+    state: &ServerState,
+    sandbox: &Sandbox,
+) -> Result<Vec<ServiceEndpoint>, Status> {
+    let selector = format!("sandbox={}", sandbox.object_name());
+    let page = state
+        .store
+        .list_message_page::<ServiceEndpoint>(
+            ObjectListQuery::WorkspaceSelector {
+                workspace: sandbox.object_workspace(),
+                label_selector: &selector,
+            },
+            None,
+            MAX_APP_SERVICE_ROUTES,
+        )
+        .await
+        .map_err(|_| Status::unavailable("service declarations unavailable"))?;
+    if page.next_cursor.is_some() {
+        return Err(Status::resource_exhausted(
+            "too many application service declarations",
+        ));
+    }
+    Ok(page.messages)
 }
 
 async fn get_service_endpoint(
@@ -382,10 +532,7 @@ async fn get_service_endpoint(
         .map_err(|e| Status::internal(format!("fetch endpoint failed: {e}")))
 }
 
-fn service_endpoint_response(
-    state: &Arc<ServerState>,
-    mut endpoint: ServiceEndpoint,
-) -> ServiceEndpointResponse {
+pub(super) fn service_response_endpoint(mut endpoint: ServiceEndpoint) -> ServiceEndpoint {
     endpoint.authorization_mode =
         match ServiceAuthorizationMode::try_from(endpoint.authorization_mode) {
             Ok(ServiceAuthorizationMode::BearerPassthrough) => {
@@ -394,14 +541,55 @@ fn service_endpoint_response(
             Ok(ServiceAuthorizationMode::Unspecified | ServiceAuthorizationMode::Strip)
             | Err(_) => ServiceAuthorizationMode::Strip as i32,
         };
-    let workspace = endpoint.object_workspace();
-    let url =
-        service_routing::endpoint_url(&state.config, workspace, &endpoint.sandbox, &endpoint.name)
-            .unwrap_or_default();
-    ServiceEndpointResponse {
-        endpoint: Some(endpoint),
-        url,
+    if endpoint.backend_http_version == ServiceBackendHttpVersion::Unspecified as i32 {
+        endpoint.backend_http_version = ServiceBackendHttpVersion::Http1 as i32;
     }
+    endpoint
+}
+
+fn service_endpoint_response(
+    state: &Arc<ServerState>,
+    endpoint: ServiceEndpoint,
+) -> ServiceEndpointResponse {
+    let mut response = ServiceEndpointResponse {
+        endpoint: Some(service_response_endpoint(endpoint)),
+        ..Default::default()
+    };
+    refresh_response_urls(state, &mut response);
+    response.url = if response.application_url.is_empty() {
+        response.gateway_url.clone()
+    } else {
+        response.application_url.clone()
+    };
+    response
+}
+
+/// Populate explicit access paths from the current configuration.
+fn refresh_response_urls(state: &ServerState, response: &mut ServiceEndpointResponse) {
+    let Some(endpoint) = response.endpoint.as_ref() else {
+        return;
+    };
+    response.gateway_url = if endpoint.backend_http_version() == ServiceBackendHttpVersion::Http2 {
+        String::new()
+    } else {
+        service_routing::endpoint_url(
+            &state.config,
+            endpoint.object_workspace(),
+            &endpoint.sandbox,
+            &endpoint.name,
+        )
+        .unwrap_or_default()
+    };
+    response.application_url = state
+        .config
+        .supervisor_app_listener
+        .service_url(
+            endpoint.object_workspace(),
+            &endpoint.sandbox,
+            &endpoint.name,
+            state.config.service_routing_discriminator(),
+        )
+        .unwrap_or_default();
 }
 
 #[allow(clippy::result_large_err)]
@@ -437,21 +625,12 @@ fn validate_non_empty_endpoint_name(
             "{field} must not contain '--'"
         )));
     }
-    if !is_dns_label(value) {
+    if !openshell_core::app_listener::valid_dns_label(value) {
         return Err(Status::invalid_argument(format!(
             "{field} must be a lowercase DNS label"
         )));
     }
     Ok(())
-}
-
-fn is_dns_label(value: &str) -> bool {
-    if value.starts_with('-') || value.ends_with('-') {
-        return false;
-    }
-    value
-        .bytes()
-        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
 #[cfg(test)]
@@ -480,9 +659,425 @@ mod tests {
         state.store.put_message(&sandbox).await.unwrap();
     }
 
+    async fn app_listener_state() -> Arc<ServerState> {
+        let mut state = test_server_state().await;
+        Arc::get_mut(&mut state)
+            .unwrap()
+            .config
+            .supervisor_app_listener = openshell_core::app_listener::AppListenerConfig {
+            enabled: true,
+            port: 9443,
+            base_url: Some("https://services.example.com".into()),
+            ..Default::default()
+        };
+        seed_sandbox(&state, "limited").await;
+        state
+    }
+
+    async fn seed_app_services(state: &Arc<ServerState>, count: u32) {
+        for index in 0..count {
+            let name = format!("web-{index}");
+            state
+                .store
+                .put_message(&ServiceEndpoint {
+                    metadata: Some(ObjectMeta {
+                        id: format!("endpoint-{index}"),
+                        name: service_routing::endpoint_key("limited", &name),
+                        workspace: "default".into(),
+                        labels: HashMap::from([("sandbox".into(), "limited".into())]),
+                        ..Default::default()
+                    }),
+                    sandbox_id: "sandbox-limited".into(),
+                    sandbox: "limited".into(),
+                    name,
+                    target_port: 8080,
+                    domain: true,
+                    authorization_mode: ServiceAuthorizationMode::Strip as i32,
+                    backend_http_version: 0,
+                })
+                .await
+                .unwrap();
+        }
+    }
+
+    async fn expose_limited(
+        state: &Arc<ServerState>,
+        name: &str,
+    ) -> Result<Response<ServiceEndpointResponse>, Status> {
+        handle_expose_service(
+            state,
+            authed_request(ExposeServiceRequest {
+                sandbox: "limited".into(),
+                name: name.into(),
+                target_port: 9090,
+                workspace_scope: Some(openshell_core::proto::workspace_selector("default")),
+                ..Default::default()
+            }),
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn app_listener_rejects_overflow_before_persistence_and_keeps_config_deliverable() {
+        let state = app_listener_state().await;
+        seed_app_services(&state, MAX_APP_SERVICE_ROUTES).await;
+        assert_eq!(
+            expose_limited(&state, "overflow").await.unwrap_err().code(),
+            tonic::Code::ResourceExhausted
+        );
+        assert!(
+            get_service_endpoint(&state, "default", "limited", "overflow")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        // Editing a route at capacity must remain possible, as must unrelated
+        // policy changes and the complete configuration that delivers them.
+        expose_limited(&state, "web-0").await.unwrap();
+        super::super::policy::handle_update_config(
+            &state,
+            authed_request(openshell_core::proto::UpdateConfigRequest {
+                sandbox: "limited".into(),
+                workspace_scope: Some(openshell_core::proto::workspace_selector("default")),
+                policy: Some(openshell_policy::restrictive_default_policy()),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        let sandbox = state
+            .store
+            .get_message::<Sandbox>("sandbox-limited")
+            .await
+            .unwrap()
+            .unwrap();
+        let config = super::super::policy::load_sandbox_config(&state, &sandbox)
+            .await
+            .unwrap();
+        assert_eq!(config.service_routes.len(), MAX_APP_SERVICE_ROUTES as usize);
+        assert!(config.policy.is_some());
+        assert_eq!(config.service_routes[0].target_port, 9090);
+    }
+
+    #[tokio::test]
+    async fn app_listener_concurrent_exposures_cannot_exceed_capacity() {
+        let state = app_listener_state().await;
+        seed_app_services(&state, MAX_APP_SERVICE_ROUTES - 1).await;
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+        let spawn_exposure = |name: &'static str| {
+            let state = state.clone();
+            let barrier = barrier.clone();
+            tokio::spawn(async move {
+                barrier.wait().await;
+                expose_limited(&state, name).await
+            })
+        };
+        let (first, second) = tokio::join!(spawn_exposure("first"), spawn_exposure("second"));
+        let results = [first.unwrap(), second.unwrap()];
+        assert_eq!(results.iter().filter(|result| result.is_ok()).count(), 1);
+        assert_eq!(
+            results
+                .iter()
+                .find_map(|result| result.as_ref().err())
+                .unwrap()
+                .code(),
+            tonic::Code::ResourceExhausted
+        );
+    }
+
+    #[tokio::test]
+    async fn application_and_gateway_url_publication_are_independent() {
+        for gateway_enabled in [false, true] {
+            for application_enabled in [false, true] {
+                let mut state = test_server_state().await;
+                let config = &mut Arc::get_mut(&mut state).unwrap().config;
+                config.service_routing.enabled = gateway_enabled;
+                config.supervisor_app_listener = openshell_core::app_listener::AppListenerConfig {
+                    enabled: application_enabled,
+                    port: 9443,
+                    base_url: application_enabled
+                        .then(|| "https://services.example.com:10443".into()),
+                    ..Default::default()
+                };
+                seed_sandbox(&state, "demo").await;
+                for name in ["", "web"] {
+                    let created = handle_expose_service(
+                        &state,
+                        authed_request(ExposeServiceRequest {
+                            workspace_scope: Some(openshell_core::proto::workspace_selector(
+                                "default",
+                            )),
+                            sandbox: "demo".into(),
+                            name: name.into(),
+                            target_port: 8080,
+                            ..Default::default()
+                        }),
+                    )
+                    .await
+                    .unwrap()
+                    .into_inner();
+                    assert_eq!(
+                        created.endpoint.as_ref().unwrap().backend_http_version(),
+                        ServiceBackendHttpVersion::Http1
+                    );
+                    assert_eq!(!created.gateway_url.is_empty(), gateway_enabled);
+                    assert_eq!(!created.application_url.is_empty(), application_enabled);
+                    if application_enabled {
+                        let label = if name.is_empty() {
+                            "default--demo"
+                        } else {
+                            "default--demo--web"
+                        };
+                        assert_eq!(
+                            created.application_url,
+                            format!("https://{label}.services.example.com:10443/")
+                        );
+                        assert_eq!(created.url, created.application_url);
+                    } else {
+                        assert_eq!(created.url, created.gateway_url);
+                    }
+                    let fetched = handle_get_service(
+                        &state,
+                        authed_request(GetServiceRequest {
+                            workspace_scope: Some(openshell_core::proto::workspace_selector(
+                                "default",
+                            )),
+                            sandbox: "demo".into(),
+                            name: name.into(),
+                        }),
+                    )
+                    .await
+                    .unwrap()
+                    .into_inner();
+                    assert_eq!(created, fetched);
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn http2_service_requires_application_ingress_and_reaches_its_route() {
+        let mut state = test_server_state().await;
+        seed_sandbox(&state, "demo").await;
+        let mut request = ExposeServiceRequest {
+            workspace_scope: Some(openshell_core::proto::workspace_selector("default")),
+            sandbox: "demo".into(),
+            name: "agent".into(),
+            target_port: 50051,
+            backend_http_version: ServiceBackendHttpVersion::Http2 as i32,
+            ..Default::default()
+        };
+
+        let error = handle_expose_service(&state, authed_request(request.clone()))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+
+        let config = &mut Arc::get_mut(&mut state).unwrap().config;
+        config.service_routing.enabled = true;
+        config.supervisor_app_listener = openshell_core::app_listener::AppListenerConfig {
+            enabled: true,
+            port: 9443,
+            base_url: Some("https://services.example.com:10443".into()),
+            ..Default::default()
+        };
+
+        let response = handle_expose_service(&state, authed_request(request.clone()))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(
+            response.url,
+            "https://default--demo--agent.services.example.com:10443/"
+        );
+        assert!(response.gateway_url.is_empty());
+        let endpoint = response.endpoint.unwrap();
+        assert_eq!(
+            endpoint.backend_http_version(),
+            ServiceBackendHttpVersion::Http2
+        );
+
+        request.backend_http_version = 99;
+        let error = handle_expose_service(&state, authed_request(request))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), tonic::Code::InvalidArgument);
+
+        let stored = get_service_endpoint(&state, "default", "demo", "agent")
+            .await
+            .unwrap()
+            .unwrap();
+        let sandbox = state
+            .store
+            .get_message::<Sandbox>(&stored.sandbox_id)
+            .await
+            .unwrap()
+            .unwrap();
+        let routes = configured_app_routes_from_endpoints(&state, &sandbox, vec![stored]).unwrap();
+        assert_eq!(
+            routes[0].backend_http_version,
+            ServiceBackendHttpVersion::Http2 as i32
+        );
+    }
+
+    #[tokio::test]
+    async fn hashed_gateway_url_keeps_the_independent_application_origin() {
+        let mut state = test_server_state().await;
+        let config = &mut Arc::get_mut(&mut state).unwrap().config;
+        config.name = "gateway-a".into();
+        config.service_routing.service_hostname_format = ServiceHostnameFormat::Hashed;
+        config.service_routing.base_domains = vec!["gateway.example.com".into()];
+        config.supervisor_app_listener = openshell_core::app_listener::AppListenerConfig {
+            enabled: true,
+            port: 9443,
+            base_url: Some("https://services.example.com:10443".into()),
+            ..Default::default()
+        };
+        let response = service_endpoint_response(
+            &state,
+            ServiceEndpoint {
+                metadata: Some(ObjectMeta {
+                    workspace: "default".into(),
+                    ..Default::default()
+                }),
+                sandbox: "demo".into(),
+                name: "web".into(),
+                ..Default::default()
+            },
+        );
+        let gateway = url::Url::parse(&response.gateway_url).unwrap();
+        let label =
+            service_routing::service_route_hash_label("gateway-a", "default", "demo", Some("web"));
+        assert_eq!(
+            gateway.host_str(),
+            Some(format!("{label}.gateway.example.com").as_str())
+        );
+        assert_eq!(
+            response.application_url,
+            format!("https://{label}.services.example.com:10443/")
+        );
+        assert_eq!(response.url, response.application_url);
+    }
+
     #[test]
     fn validates_good_endpoint_name() {
         validate_endpoint_name("service", "web-api", 28).unwrap();
+    }
+
+    #[tokio::test]
+    async fn service_declarations_update_configuration_identity_and_stay_sandbox_scoped() {
+        let mut state = test_server_state().await;
+        Arc::get_mut(&mut state)
+            .expect("unshared test state")
+            .config
+            .supervisor_app_listener = openshell_core::app_listener::AppListenerConfig {
+            base_url: Some("https://services.example.com".into()),
+            enabled: true,
+            port: 9443,
+            ..Default::default()
+        };
+        seed_sandbox(&state, "first").await;
+        seed_sandbox(&state, "second").await;
+        let sandbox = state
+            .store
+            .get_message::<Sandbox>("sandbox-first")
+            .await
+            .unwrap()
+            .unwrap();
+        let before = super::super::policy::load_sandbox_config(&state, &sandbox)
+            .await
+            .unwrap();
+        for name in ["first", "second"] {
+            handle_expose_service(
+                &state,
+                authed_request(ExposeServiceRequest {
+                    sandbox: name.into(),
+                    name: "web".into(),
+                    target_port: 8080,
+                    workspace_scope: Some(openshell_core::proto::workspace_selector("default")),
+                    ..Default::default()
+                }),
+            )
+            .await
+            .unwrap();
+        }
+        let installed = super::super::policy::load_sandbox_config(&state, &sandbox)
+            .await
+            .unwrap();
+        assert_eq!(installed.service_routes.len(), 1);
+        assert_eq!(installed.service_routes[0].target_port, 8080);
+        assert_ne!(installed.config_revision, before.config_revision);
+
+        handle_expose_service(
+            &state,
+            authed_request(ExposeServiceRequest {
+                sandbox: "first".into(),
+                name: "web".into(),
+                target_port: 9090,
+                workspace_scope: Some(openshell_core::proto::workspace_selector("default")),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        let edited = super::super::policy::load_sandbox_config(&state, &sandbox)
+            .await
+            .unwrap();
+        assert_eq!(edited.service_routes[0].target_port, 9090);
+        assert_eq!(
+            edited.service_routes[0].endpoint_id,
+            installed.service_routes[0].endpoint_id
+        );
+        assert_ne!(edited.config_revision, installed.config_revision);
+
+        handle_delete_service(
+            &state,
+            authed_request(DeleteServiceRequest {
+                sandbox: "first".into(),
+                name: "web".into(),
+                workspace_scope: Some(openshell_core::proto::workspace_selector("default")),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        let removed = super::super::policy::load_sandbox_config(&state, &sandbox)
+            .await
+            .unwrap();
+        assert!(removed.service_routes.is_empty());
+        assert_eq!(removed.config_revision, before.config_revision);
+    }
+
+    #[tokio::test]
+    async fn gateway_only_exposure_does_not_change_supervisor_configuration() {
+        let state = test_server_state().await;
+        seed_sandbox(&state, "gateway-only").await;
+        let sandbox = state
+            .store
+            .get_message::<Sandbox>("sandbox-gateway-only")
+            .await
+            .unwrap()
+            .unwrap();
+        let before = super::super::policy::load_sandbox_config(&state, &sandbox)
+            .await
+            .unwrap();
+        handle_expose_service(
+            &state,
+            authed_request(ExposeServiceRequest {
+                sandbox: "gateway-only".into(),
+                name: "web".into(),
+                target_port: 8080,
+                workspace_scope: Some(openshell_core::proto::workspace_selector("default")),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        let after = super::super::policy::load_sandbox_config(&state, &sandbox)
+            .await
+            .unwrap();
+        assert!(after.service_routes.is_empty());
+        assert_eq!(after.config_revision, before.config_revision);
     }
 
     #[test]
@@ -667,6 +1262,7 @@ mod tests {
                 target_port: 8080,
                 domain: true,
                 authorization_mode: ServiceAuthorizationMode::Unspecified as i32,
+                backend_http_version: 0,
             }),
         )
         .await
@@ -863,6 +1459,7 @@ mod tests {
                     target_port: 8080,
                     domain: true,
                     authorization_mode: ServiceAuthorizationMode::Strip as i32,
+                    backend_http_version: 0,
                 }),
             )
             .await
@@ -882,6 +1479,7 @@ mod tests {
                     target_port: 9090,
                     domain: true,
                     authorization_mode: ServiceAuthorizationMode::Strip as i32,
+                    backend_http_version: 0,
                 }),
             )
             .await
@@ -935,6 +1533,7 @@ mod tests {
                 target_port: 7070,
                 domain: true,
                 authorization_mode: ServiceAuthorizationMode::Strip as i32,
+                backend_http_version: 0,
             }),
         )
         .await
@@ -955,6 +1554,7 @@ mod tests {
                     target_port: 8080,
                     domain: true,
                     authorization_mode: ServiceAuthorizationMode::Strip as i32,
+                    backend_http_version: 0,
                 }),
             )
             .await
@@ -974,6 +1574,7 @@ mod tests {
                     target_port: 9090,
                     domain: true,
                     authorization_mode: ServiceAuthorizationMode::Strip as i32,
+                    backend_http_version: 0,
                 }),
             )
             .await
@@ -1065,6 +1666,7 @@ mod tests {
                 target_port: 8080,
                 domain: true,
                 authorization_mode: ServiceAuthorizationMode::Strip as i32,
+                backend_http_version: 0,
             }),
         )
         .await
@@ -1082,6 +1684,7 @@ mod tests {
                 target_port: 9090,
                 domain: true,
                 authorization_mode: ServiceAuthorizationMode::Strip as i32,
+                backend_http_version: 0,
             }),
         )
         .await
@@ -1226,6 +1829,7 @@ mod tests {
                 target_port: 3000,
                 domain: true,
                 authorization_mode: ServiceAuthorizationMode::Strip as i32,
+                backend_http_version: 0,
             }),
         )
         .await

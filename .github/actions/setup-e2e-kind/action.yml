@@ -8,9 +8,6 @@ inputs:
   cluster-name:
     description: kind cluster name
     required: true
-  image-tag:
-    description: OpenShell image tag to load
-    required: true
   images:
     description: Space-separated OpenShell image components to load
     required: false
@@ -18,7 +15,7 @@ inputs:
   registry:
     description: Container registry and namespace
     required: false
-    default: ghcr.io/nvidia/openshell
+    default: ghcr.io/ai-openshell/openshell
   registry-username:
     description: Registry username
     required: true
@@ -29,6 +26,10 @@ inputs:
     description: mise release to install
     required: false
     default: v2026.9.9
+  worker-nodes:
+    description: Worker nodes beside the control plane, which kind then taints NoSchedule
+    required: false
+    default: "0"
 
 runs:
   using: composite
@@ -45,11 +46,40 @@ runs:
         REGISTRY_PASSWORD: ${{ inputs.registry-password }}
       run: echo "$REGISTRY_PASSWORD" | docker login "${REGISTRY%%/*}" -u "$REGISTRY_USERNAME" --password-stdin
 
+    - name: Configure kind cluster
+      id: kind-config
+      if: inputs.worker-nodes != '0'
+      shell: bash
+      env:
+        WORKER_NODES: ${{ inputs.worker-nodes }}
+      run: |
+        set -euo pipefail
+        config="$RUNNER_TEMP/kind-config.yaml"
+        cat > "$config" <<'YAML'
+        kind: Cluster
+        apiVersion: kind.x-k8s.io/v1alpha4
+        nodes:
+          - role: control-plane
+        YAML
+        for ((worker = 0; worker < WORKER_NODES; worker++)); do
+          echo "  - role: worker" >> "$config"
+        done
+        echo "path=$config" >> "$GITHUB_OUTPUT"
+
+    # kind comes from mise (pinned in mise.lock) rather than a fresh download.
     - name: Create kind cluster
-      uses: helm/kind-action@ef37e7f390d99f746eb8b610417061a60e82a6cc # v1.14.0
-      with:
-        cluster_name: ${{ inputs.cluster-name }}
-        wait: 120s
+      shell: bash
+      env:
+        CLUSTER_NAME: ${{ inputs.cluster-name }}
+        WAIT: 120s
+        CONFIG: ${{ steps.kind-config.outputs.path }}
+      run: |
+        set -euo pipefail
+        args=(create cluster --name "$CLUSTER_NAME" --wait "$WAIT")
+        if [[ -n "$CONFIG" ]]; then
+          args+=(--config "$CONFIG")
+        fi
+        kind "${args[@]}"
 
     - name: Export kind kubeconfig to mise path
       shell: bash
@@ -60,26 +90,12 @@ runs:
         kind get kubeconfig --name "$CLUSTER_NAME" > "$GITHUB_WORKSPACE/kubeconfig"
         chmod 600 "$GITHUB_WORKSPACE/kubeconfig"
 
-    - name: Load OpenShell images into kind
-      shell: bash
-      env:
-        CLUSTER_NAME: ${{ inputs.cluster-name }}
-        IMAGE_COMPONENTS: ${{ inputs.images }}
-        IMAGE_TAG: ${{ inputs.image-tag }}
-        REGISTRY: ${{ inputs.registry }}
-      run: |
-        set -euo pipefail
-        for component in $IMAGE_COMPONENTS; do
-          case "$component" in
-            gateway | sandbox | supervisor) ;;
-            *) echo "ERROR: unsupported OpenShell image component: $component" >&2; exit 1 ;;
-          esac
-          image="${REGISTRY}/${component}:${IMAGE_TAG}"
-          archive="${RUNNER_TEMP:-/tmp}/openshell-${component}-linux-amd64.tar"
-          docker pull --platform linux/amd64 "$image"
-          docker image save --platform linux/amd64 --output "$archive" "$image"
-          kind load image-archive "$archive" --name "$CLUSTER_NAME"
-        done
+    - name: Load OpenShell images into Docker and kind
+      uses: ./.github/actions/load-e2e-images
+      with:
+        images: ${{ inputs.images }}
+        kind-cluster: ${{ inputs.cluster-name }}
+        platform-arch: amd64
 
     - name: Preload default sandbox image into kind
       shell: bash

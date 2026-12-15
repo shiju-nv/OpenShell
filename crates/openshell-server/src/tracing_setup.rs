@@ -52,8 +52,8 @@ where
         {
             return writeln!(
                 writer,
-                "{} OCSF {}",
-                chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ"),
+                "{:.3} OCSF {}",
+                jiff::Timestamp::now(),
                 ocsf.format_shorthand()
             );
         }
@@ -69,16 +69,17 @@ pub fn install(
     driver: Option<openshell_otel::ComputeDriverTracing>,
     gateway: GatewayResourceAttributes<'_>,
 ) -> (TracingHandle, Option<SetupError>) {
-    let driver_endpoint = driver
-        .is_some()
-        .then_some(otlp)
-        .flatten()
-        .and_then(OtlpExport::traces_endpoint);
+    let driver_otlp = driver.is_some().then_some(otlp).flatten();
+    let driver_endpoint = driver_otlp.and_then(OtlpExport::traces_endpoint);
+    let driver_transport = driver_otlp
+        .map(OtlpExport::traces_transport)
+        .unwrap_or_default();
     let (driver_tracer_provider, driver_setup_error) = driver.map_or_else(
         || (None, None),
         |descriptor| {
             descriptor.provider_for(
                 driver_endpoint,
+                &driver_transport,
                 openshell_core::VERSION,
                 gateway.name(),
                 gateway.compute_driver(),
@@ -108,6 +109,7 @@ pub fn install(
         .with(
             tracing_subscriber::fmt::layer()
                 .event_format(GatewayEventFormat)
+                .with_ansi(openshell_core::color::stdout_ansi())
                 .with_filter(filter_from(filter_directives)),
         )
         .with(
@@ -262,11 +264,14 @@ mod tests {
             sandbox_id: "portable-audit".into(),
             sandbox_name: "portable-audit".into(),
             container_image: String::new(),
+            container_image_uid: None,
+            workload_user: Arc::default(),
             hostname: "gateway-host".into(),
             product_version: openshell_core::VERSION.into(),
             proxy_ip: "127.0.0.1".parse().unwrap(),
             proxy_port: 0,
             origin: openshell_ocsf::EventOrigin::Supervisor,
+            container_tags: openshell_ocsf::SandboxTags::default(),
         };
         tracing::subscriber::with_default(subscriber, || {
             emit_ocsf_event_routed("portable-audit", AppLifecycleBuilder::new(&ctx).build());
@@ -317,11 +322,14 @@ mod tests {
             sandbox_id: "sandbox-filter-test".into(),
             sandbox_name: "filter-test".into(),
             container_image: String::new(),
+            container_image_uid: None,
+            workload_user: Arc::default(),
             hostname: "gateway-host".into(),
             product_version: openshell_core::VERSION.into(),
             proxy_ip: "127.0.0.1".parse().unwrap(),
             proxy_port: 0,
             origin: openshell_ocsf::EventOrigin::Supervisor,
+            container_tags: openshell_ocsf::SandboxTags::default(),
         };
 
         tracing::subscriber::with_default(subscriber, || {
@@ -385,6 +393,10 @@ mod gateway_format_tests {
         reader.rewind().unwrap();
         let mut output = String::new();
         reader.read_to_string(&mut output).unwrap();
+        let timestamp = output.split_once(" OCSF ").unwrap().0;
+        timestamp.parse::<jiff::Timestamp>().unwrap();
+        assert_eq!(timestamp.len(), 24);
+        assert!(timestamp.ends_with('Z'));
         assert!(output.contains(&expected), "missing OCSF details: {output}");
         assert!(!output.contains("ocsf_event"));
         assert!(output.contains("ordinary diagnostic"));

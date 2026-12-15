@@ -39,12 +39,20 @@ use tokio::sync::{mpsc, watch};
 use tokio_stream::StreamExt;
 use tracing::{debug, info, warn};
 
+use openshell_core::app_listener::InstallationSnapshot;
 use openshell_core::grpc_client;
 use openshell_core::transport_errors::is_expected_transport_close_status;
 
+use crate::installation_metrics::{ReportAttempt, ReportOutcome};
+
 const INITIAL_BACKOFF: Duration = Duration::from_secs(1);
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
+/// How long a shared host's session waits for the host to attach to a
+/// gateway replica before dialing another address.
+const GATEWAY_HOME_WAIT: Duration = Duration::from_secs(5);
 const CONFIG_APPLY_TIMEOUT: Duration = Duration::from_mins(1);
+const INSTALLATION_RETRY_INITIAL: Duration = Duration::from_secs(2);
+const INSTALLATION_RETRY_MAX: Duration = Duration::from_secs(30);
 
 /// A stream-delivered configuration update awaiting application by the
 /// supervisor runtime, including a session's bootstrap. The response travels
@@ -120,6 +128,7 @@ fn unapplied_update(update_id: String, code: &str, message: &str) -> ConfigUpdat
 
 /// Runtime identity and status channel shared with a supervisor session task.
 pub struct SessionRuntimeContext {
+    pub app_installations: Option<openshell_core::app_listener::InstallationSource>,
     /// Identifies the local supervisor process across gateway reconnects.
     pub instance_id: String,
     /// Publishes the currently accepted gateway session to sibling reporters.
@@ -129,6 +138,11 @@ pub struct SessionRuntimeContext {
     /// Publishes whether the current session pushes configuration, so the
     /// runtime stops polling while it does.
     pub config_push_updates: watch::Sender<bool>,
+    /// Peer endpoint of the gateway replica serving this supervisor's shared
+    /// host. When set, sessions dial it instead of the configured address.
+    pub gateway_home: Option<watch::Receiver<Option<String>>>,
+    /// Versioned policy capabilities advertised by the supervisor.
+    pub supported_capabilities: Vec<String>,
 }
 
 /// Parse a gRPC endpoint URI into an OCSF `Endpoint` (host + port). Falls back
@@ -413,6 +427,7 @@ pub fn spawn_with_readiness(
 ) -> (tokio::task::JoinHandle<()>, watch::Receiver<bool>) {
     let (ready_tx, ready_rx) = watch::channel(false);
     let config = SessionConfig {
+        app_installations: runtime.app_installations,
         gateway,
         sandbox_id,
         ssh_socket_path,
@@ -423,12 +438,15 @@ pub fn spawn_with_readiness(
         session_id_updates: runtime.session_id_updates,
         config_apply_tx: runtime.config_apply_tx,
         config_push_updates: runtime.config_push_updates,
+        gateway_home: runtime.gateway_home,
+        supported_capabilities: runtime.supported_capabilities,
         ready_tx,
     };
     (tokio::spawn(run_session_loop(config)), ready_rx)
 }
 
 struct SessionConfig {
+    app_installations: Option<openshell_core::app_listener::InstallationSource>,
     gateway: grpc_client::GatewayEndpoint,
     sandbox_id: String,
     ssh_socket_path: std::path::PathBuf,
@@ -442,7 +460,107 @@ struct SessionConfig {
     /// Publishes whether the current session pushes configuration. A
     /// reconnect to a gateway that does not push resumes polling.
     config_push_updates: watch::Sender<bool>,
+    gateway_home: Option<watch::Receiver<Option<String>>>,
+    supported_capabilities: Vec<String>,
     ready_tx: watch::Sender<bool>,
+}
+
+/// Only unacknowledged installation snapshots are retried. An acknowledged
+/// snapshot remains valid until attachment or configuration changes.
+struct InstallationReports {
+    source: openshell_core::app_listener::InstallationSource,
+    last_snapshot: Option<InstallationSnapshot>,
+    pending: Option<InstallationSnapshot>,
+    attempt: Option<ReportAttempt>,
+    sequence: u64,
+    retry_at: tokio::time::Instant,
+    retry_delay: Duration,
+}
+
+impl InstallationReports {
+    fn new(source: openshell_core::app_listener::InstallationSource) -> Self {
+        Self {
+            source,
+            last_snapshot: None,
+            pending: None,
+            attempt: None,
+            sequence: 0,
+            retry_at: tokio::time::Instant::now(),
+            retry_delay: INSTALLATION_RETRY_INITIAL,
+        }
+    }
+
+    fn refresh(&mut self) -> Result<(), &'static str> {
+        let snapshot = self.source.snapshot();
+        if self.last_snapshot.as_ref() != Some(&snapshot) {
+            self.sequence = self
+                .sequence
+                .checked_add(1)
+                .ok_or("installation sequence exhausted")?;
+            let mut pending = snapshot.clone();
+            pending.report.lease_sequence = self.sequence;
+            self.finish_attempt(ReportOutcome::Superseded);
+            self.pending = Some(pending);
+            self.last_snapshot = Some(snapshot);
+            self.retry_at = tokio::time::Instant::now();
+            self.retry_delay = INSTALLATION_RETRY_INITIAL;
+        }
+        Ok(())
+    }
+
+    fn next_report(&mut self) -> Option<openshell_core::proto::SupervisorServiceAdvertisement> {
+        let report = self.pending.as_ref()?.report.clone();
+        self.attempt = Some(ReportAttempt::start(
+            report.routes.is_empty(),
+            self.attempt.take(),
+        ));
+        self.retry_at = tokio::time::Instant::now() + self.retry_delay;
+        self.retry_delay = (self.retry_delay * 2).min(INSTALLATION_RETRY_MAX);
+        Some(report)
+    }
+
+    fn acknowledge(&mut self, sequence: u64) {
+        if self.attempt.is_some()
+            && self
+                .pending
+                .as_ref()
+                .is_some_and(|pending| pending.report.lease_sequence == sequence)
+        {
+            let pending = self.pending.take().expect("checked pending sequence");
+            self.source.acknowledge(&pending);
+            self.finish_attempt(ReportOutcome::Accepted);
+        }
+    }
+
+    async fn send_pending(
+        &mut self,
+        tx: &mpsc::Sender<SupervisorMessage>,
+    ) -> Result<(), &'static str> {
+        if let Some(report) = self.next_report()
+            && tx
+                .send(SupervisorMessage {
+                    payload: Some(supervisor_message::Payload::ServiceAdvertisement(report)),
+                })
+                .await
+                .is_err()
+        {
+            self.finish_attempt(ReportOutcome::SendFailed);
+            return Err("outbound channel closed");
+        }
+        Ok(())
+    }
+
+    fn finish_attempt(&mut self, outcome: ReportOutcome) {
+        if let Some(attempt) = self.attempt.take() {
+            attempt.finish(outcome);
+        }
+    }
+}
+
+impl Drop for InstallationReports {
+    fn drop(&mut self) {
+        self.finish_attempt(ReportOutcome::SessionClosed);
+    }
 }
 
 async fn run_session_loop(config: SessionConfig) {
@@ -455,9 +573,22 @@ async fn run_session_loop(config: SessionConfig) {
     // back to the configured address, which load-balances across replicas.
     let mut target = config.gateway.clone();
     let mut redirected = false;
+    // A shared host's sessions dial the replica serving the host, as
+    // redirected so that replica serves them, unless they are following a
+    // redirect away from it.
+    let mut gateway_home = config.gateway_home.clone();
+    let mut follow_home = true;
 
     loop {
         attempt += 1;
+        if follow_home
+            && let Some(home) = gateway_home.as_mut()
+            && let Some(endpoint) = wait_for_home(home, None).await
+        {
+            target = config.gateway.with_url(endpoint);
+            redirected = true;
+        }
+        follow_home = true;
 
         let result = run_single_session(&config, &target, redirected, attempt).await;
         if let Some(updates) = &config.session_id_updates {
@@ -485,9 +616,26 @@ async fn run_session_loop(config: SessionConfig) {
                     peer_endpoint = %peer_endpoint,
                     "supervisor session: following gateway redirect"
                 );
+                // Prefer the replica the shared host moved to.
+                let home = match gateway_home.as_mut() {
+                    Some(home) => wait_for_home(home, Some(target.url())).await,
+                    None => None,
+                };
+                target = config.gateway.with_url(home.unwrap_or(peer_endpoint));
+                redirected = true;
+                follow_home = false;
+                // No backoff: this is an expected handoff, not a failure.
+            }
+            Ok(SessionOutcome::HomeMoved { peer_endpoint }) => {
+                backoff.on_redirect(config.ready_tx.send_replace(false));
+                info!(
+                    sandbox_id = %config.sandbox_id,
+                    peer_endpoint = %peer_endpoint,
+                    "supervisor session: following the shared host to another gateway"
+                );
                 target = config.gateway.with_url(peer_endpoint);
                 redirected = true;
-                // No backoff: this is an expected handoff, not a failure.
+                follow_home = false;
             }
             Err(e) => {
                 let accepted = config.ready_tx.send_replace(false);
@@ -555,6 +703,44 @@ impl ReconnectBackoff {
     }
 }
 
+/// The peer endpoint of the replica serving the shared host, once it is one
+/// other than `avoid`, waiting up to [`GATEWAY_HOME_WAIT`] while no replica
+/// serves the host. `None` at once when the serving replica has no endpoint.
+async fn wait_for_home(
+    home: &mut watch::Receiver<Option<String>>,
+    avoid: Option<&str>,
+) -> Option<String> {
+    tokio::time::timeout(
+        GATEWAY_HOME_WAIT,
+        home.wait_for(|home| home.as_deref().is_some_and(|home| Some(home) != avoid)),
+    )
+    .await
+    .ok()?
+    .ok()
+    .and_then(|home| (*home).clone())
+    .filter(|home| !home.is_empty())
+}
+
+/// The peer endpoint of the shared host, once it is one other than `current`,
+/// including a move that landed before this is first polled. Pending forever
+/// without a shared host.
+async fn home_moved(home: Option<&mut watch::Receiver<Option<String>>>, current: &str) -> String {
+    let Some(home) = home else {
+        return std::future::pending().await;
+    };
+    loop {
+        let endpoint = home.borrow_and_update().clone();
+        if let Some(endpoint) =
+            endpoint.filter(|endpoint| !endpoint.is_empty() && endpoint != current)
+        {
+            return endpoint;
+        }
+        if home.changed().await.is_err() {
+            return std::future::pending().await;
+        }
+    }
+}
+
 /// Keep asking not to be redirected when a redirected attempt never got a
 /// session, so a stale ring pointing at a dead replica cannot bounce us back
 /// to it. A session that was accepted and later dropped starts placement over.
@@ -579,6 +765,29 @@ enum SessionOutcome {
         peer_endpoint: String,
         owner_replica_id: String,
     },
+    /// The shared host reattached to another replica. The caller reconnects
+    /// there.
+    HomeMoved { peer_endpoint: String },
+}
+
+/// The hello opening a session: identity and the capabilities this
+/// supervisor reports to the gateway.
+fn supervisor_hello(
+    config: &SessionConfig,
+    redirected: bool,
+    connection_epoch: u64,
+) -> SupervisorHello {
+    SupervisorHello {
+        sandbox_id: config.sandbox_id.clone(),
+        instance_id: config.instance_id.clone(),
+        connection_epoch,
+        supports_provider_readiness: true,
+        redirected,
+        supports_session_redirect: true,
+        supports_config_push: true,
+        supports_service_advertisements: config.app_installations.is_some(),
+        supported_capabilities: config.supported_capabilities.clone(),
+    }
 }
 
 async fn run_single_session(
@@ -603,15 +812,11 @@ async fn run_single_session(
 
     // Send hello as the first message.
     tx.send(SupervisorMessage {
-        payload: Some(supervisor_message::Payload::Hello(SupervisorHello {
-            sandbox_id: config.sandbox_id.clone(),
-            instance_id: config.instance_id.clone(),
-            connection_epoch,
-            supports_provider_readiness: true,
+        payload: Some(supervisor_message::Payload::Hello(supervisor_hello(
+            config,
             redirected,
-            supports_session_redirect: true,
-            supports_config_push: true,
-        })),
+            connection_epoch,
+        ))),
     })
     .await
     .map_err(|_| "failed to queue hello")?;
@@ -693,9 +898,22 @@ async fn run_single_session(
     // Main loop: receive gateway messages + send heartbeats.
     let mut heartbeat_interval = tokio::time::interval(Duration::from_secs(heartbeat_secs));
     heartbeat_interval.tick().await; // skip immediate tick
-
+    let mut home = config.gateway_home.clone();
+    let mut installations = config
+        .app_installations
+        .clone()
+        .map(InstallationReports::new);
+    if let Some(reports) = installations.as_mut() {
+        reports.refresh()?;
+    }
     loop {
+        let retry_at = installations
+            .as_ref()
+            .map_or_else(tokio::time::Instant::now, |r| r.retry_at);
         tokio::select! {
+            peer_endpoint = home_moved(home.as_mut(), target.url()) => {
+                return Ok(SessionOutcome::HomeMoved { peer_endpoint });
+            }
             msg = inbound.message() => {
                 let msg = match map_session_stream_message(
                     msg,
@@ -716,6 +934,12 @@ async fn run_single_session(
                         owner_replica_id: r.owner_replica_id.clone(),
                     });
                 }
+                if let Some(gateway_message::Payload::ServiceAdvertisementAck(ack)) = &msg.payload {
+                    if let Some(reports) = installations.as_mut() {
+                        reports.acknowledge(ack.sequence);
+                    }
+                    continue;
+                }
                 let context = GatewayMessageContext {
                     sandbox_id: &config.sandbox_id,
                     ssh_socket_path: &config.ssh_socket_path,
@@ -727,6 +951,25 @@ async fn run_single_session(
                     config_apply_tx,
                 };
                 handle_gateway_message(&msg, &context);
+            }
+            changed = async {
+                match installations.as_mut() {
+                    Some(reports) => reports.source.changed().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                if changed.is_err() {
+                    installations = None;
+                    continue;
+                }
+                if let Some(reports) = installations.as_mut() {
+                    reports.refresh()?;
+                }
+            }
+            () = tokio::time::sleep_until(retry_at), if installations.as_ref().is_some_and(|r| r.pending.is_some()) => {
+                if let Some(reports) = installations.as_mut() {
+                    reports.send_pending(&tx).await?;
+                }
             }
             _ = heartbeat_interval.tick() => {
                 let hb = SupervisorMessage {
@@ -1381,11 +1624,14 @@ mod ocsf_event_tests {
             sandbox_id: "sbx-1".into(),
             sandbox_name: "sandbox".into(),
             container_image: "img".into(),
+            container_image_uid: None,
+            workload_user: Arc::default(),
             hostname: "host".into(),
             product_version: "0.0.1".into(),
             proxy_ip: "127.0.0.1".parse().unwrap(),
             proxy_port: 3128,
             origin: openshell_ocsf::EventOrigin::Supervisor,
+            container_tags: openshell_ocsf::SandboxTags::default(),
         }
     }
 
@@ -1404,6 +1650,42 @@ mod ocsf_event_tests {
             .err()
             .expect("missing SSH adapter must fail explicitly");
         assert!(error.to_string().contains("not configured"));
+    }
+
+    #[tokio::test]
+    async fn hello_reports_the_policy_capabilities_it_was_given() {
+        for supported_capabilities in [
+            Vec::new(),
+            vec![openshell_core::extension_protocol::POLICY_CEDAR_V1.to_string()],
+        ] {
+            let config = SessionConfig {
+                app_installations: None,
+                gateway: grpc_client::GatewayEndpoint::new(
+                    "http://127.0.0.1:1",
+                    grpc_client::GatewayCredentials::from_gateway_token("test-token")
+                        .expect("test credentials"),
+                ),
+                sandbox_id: "sbx-1".into(),
+                ssh_socket_path: std::path::PathBuf::new(),
+                port_forward: rpc_test::loopback(Arc::new(UnusedLoopbackConnector)),
+                expected_ssh_peer_pid: None,
+                terminating: Arc::new(AtomicBool::new(false)),
+                instance_id: "instance-1".into(),
+                session_id_updates: None,
+                config_apply_tx: mpsc::channel(1).0,
+                config_push_updates: watch::channel(false).0,
+                gateway_home: None,
+                supported_capabilities: supported_capabilities.clone(),
+                ready_tx: watch::channel(false).0,
+            };
+            let hello = supervisor_hello(&config, false, 3);
+            assert_eq!(hello.supported_capabilities, supported_capabilities);
+            assert!(hello.supports_config_push);
+            assert_eq!(
+                (hello.sandbox_id.as_str(), hello.connection_epoch),
+                ("sbx-1", 3)
+            );
+        }
     }
 
     #[test]
@@ -1636,6 +1918,77 @@ mod ocsf_event_tests {
         assert!(!redirect_survives_failure(false, true));
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn shared_host_sessions_wait_for_the_hosts_gateway() {
+        let (tx, mut home) = watch::channel(None);
+        assert_eq!(wait_for_home(&mut home, None).await, None);
+
+        tx.send_replace(Some("https://gw-a:8443".to_string()));
+        assert_eq!(
+            wait_for_home(&mut home, None).await.as_deref(),
+            Some("https://gw-a:8443")
+        );
+        assert_eq!(
+            wait_for_home(&mut home, Some("https://gw-a:8443")).await,
+            None
+        );
+
+        let mut moving = home.clone();
+        let moved =
+            tokio::spawn(
+                async move { wait_for_home(&mut moving, Some("https://gw-a:8443")).await },
+            );
+        tokio::task::yield_now().await;
+        tx.send_replace(Some("https://gw-b:8443".to_string()));
+        assert_eq!(moved.await.unwrap().as_deref(), Some("https://gw-b:8443"));
+    }
+
+    #[tokio::test]
+    async fn a_host_gateway_without_a_peer_endpoint_is_not_waited_for() {
+        let (_tx, mut home) = watch::channel(Some(String::new()));
+        let started = tokio::time::Instant::now();
+        assert_eq!(wait_for_home(&mut home, None).await, None);
+        assert!(started.elapsed() < GATEWAY_HOME_WAIT);
+
+        let moved = tokio::time::timeout(
+            Duration::from_millis(50),
+            home_moved(Some(&mut home), "https://gw-a:8443"),
+        )
+        .await;
+        assert!(moved.is_err(), "an endpointless gateway is not a move");
+    }
+
+    #[tokio::test]
+    async fn a_host_move_during_session_setup_is_followed() {
+        let (tx, mut home) = watch::channel(Some("https://gw-a:8443".to_string()));
+        // The session dialed A; the host moved to B before it was accepted,
+        // and the move was already observed.
+        tx.send_replace(Some("https://gw-b:8443".to_string()));
+        home.mark_unchanged();
+        assert_eq!(
+            home_moved(Some(&mut home), "https://gw-a:8443").await,
+            "https://gw-b:8443"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_established_session_follows_its_host_to_another_gateway() {
+        let (tx, mut home) = watch::channel(Some("https://gw-a:8443".to_string()));
+        let moved =
+            tokio::spawn(async move { home_moved(Some(&mut home), "https://gw-a:8443").await });
+
+        tx.send_replace(None);
+        tx.send_replace(Some("https://gw-a:8443".to_string()));
+        tokio::task::yield_now().await;
+        assert!(
+            !moved.is_finished(),
+            "a reattach to the same gateway is not a move"
+        );
+
+        tx.send_replace(Some("https://gw-b:8443".to_string()));
+        assert_eq!(moved.await.unwrap(), "https://gw-b:8443");
+    }
+
     #[test]
     fn reconnect_backoff_doubles_until_a_session_is_accepted() {
         let mut backoff = ReconnectBackoff::new();
@@ -1848,5 +2201,179 @@ mod ocsf_event_tests {
             .await
             .unwrap()
             .expect("bridge should finish cleanly on an ordinary round trip");
+    }
+}
+
+#[cfg(test)]
+mod installation_report_tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn unacknowledged_reports_back_off_and_new_installations_send_immediately() {
+        let snapshot = Arc::new(std::sync::Mutex::new(InstallationSnapshot::default()));
+        let view = snapshot.clone();
+        let (_updates, changes) = watch::channel(());
+        let source = openshell_core::app_listener::InstallationSource::new(
+            Arc::new(move || view.lock().unwrap().clone()),
+            changes,
+            Arc::new(|_| {}),
+        );
+        let mut reports = InstallationReports::new(source);
+        reports.refresh().unwrap();
+        assert_eq!(reports.retry_at, tokio::time::Instant::now());
+        for seconds in [2, 4, 8, 16, 30, 30] {
+            assert_eq!(reports.next_report().unwrap().lease_sequence, 1);
+            assert_eq!(
+                reports.retry_at - tokio::time::Instant::now(),
+                Duration::from_secs(seconds)
+            );
+            tokio::time::sleep_until(reports.retry_at).await;
+        }
+        let backed_off_until = reports.retry_at;
+        reports.refresh().unwrap();
+        assert_eq!(reports.retry_at, backed_off_until);
+        snapshot.lock().unwrap().report.config_revision = 2;
+        reports.refresh().unwrap();
+        assert_eq!(reports.retry_at, tokio::time::Instant::now());
+        reports.acknowledge(1);
+        assert_eq!(reports.next_report().unwrap().lease_sequence, 2);
+        assert_eq!(
+            reports.retry_at - tokio::time::Instant::now(),
+            INSTALLATION_RETRY_INITIAL
+        );
+        reports.acknowledge(2);
+        assert!(reports.next_report().is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn acknowledgement_stops_retries_and_cannot_acknowledge_a_newer_snapshot() {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let _guard = metrics::set_default_local_recorder(&recorder);
+        crate::installation_metrics::describe_and_initialize();
+        let initial = recorder.handle().render();
+        let reports = initial.lines().filter(|line| {
+            line.starts_with("openshell_supervisor_service_discovery_reports_total{")
+                && line.ends_with(" 0")
+        });
+        assert_eq!(reports.count(), 10);
+        let snapshot = Arc::new(std::sync::Mutex::new(InstallationSnapshot::default()));
+        let view = snapshot.clone();
+        let (_updates, changes) = watch::channel(());
+        let acknowledgements = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let ack_sequences = acknowledgements.clone();
+        let source = openshell_core::app_listener::InstallationSource::new(
+            Arc::new(move || view.lock().unwrap().clone()),
+            changes,
+            Arc::new(move |snapshot| {
+                ack_sequences
+                    .lock()
+                    .unwrap()
+                    .push(snapshot.report.lease_sequence);
+            }),
+        );
+        let (tx, _outbound) = mpsc::channel(3);
+        let mut reports = InstallationReports::new(source.clone());
+        reports.refresh().unwrap();
+        assert_eq!(reports.pending.as_ref().unwrap().report.lease_sequence, 1);
+        reports.refresh().unwrap();
+        assert_eq!(reports.sequence, 1);
+        reports.send_pending(&tx).await.unwrap();
+        tokio::time::sleep_until(reports.retry_at).await;
+        reports.send_pending(&tx).await.unwrap();
+        tokio::time::advance(Duration::from_millis(250)).await;
+        reports.acknowledge(1);
+        assert!(reports.pending.is_none());
+        reports.refresh().unwrap();
+        assert!(
+            reports.pending.is_none(),
+            "unchanged snapshots need no renewal"
+        );
+        snapshot.lock().unwrap().report.config_revision = 2;
+        reports.refresh().unwrap();
+        reports.send_pending(&tx).await.unwrap();
+        reports.acknowledge(1);
+        assert_eq!(reports.pending.as_ref().unwrap().report.lease_sequence, 2);
+        tokio::time::advance(Duration::from_millis(250)).await;
+        reports.acknowledge(2);
+        assert!(reports.pending.is_none());
+        assert_eq!(*acknowledgements.lock().unwrap(), [1, 2]);
+        let rendered = recorder.handle().render();
+        let samples = rendered
+            .lines()
+            .filter(|line| {
+                line.starts_with("openshell_supervisor_service_discovery_reports_total{")
+            })
+            .collect::<Vec<_>>();
+        assert!(
+            samples
+                .iter()
+                .any(|line| line.contains("reason=\"ack_timeout\"") && line.ends_with(" 1"))
+        );
+        assert!(
+            samples
+                .iter()
+                .any(|line| line.contains("outcome=\"accepted\"") && line.ends_with(" 2"))
+        );
+        for (outcome, elapsed) in [("accepted", "2.5"), ("failed", "2")] {
+            assert!(
+                rendered.lines().any(|line| {
+                    line.starts_with(&format!(
+                        "{}_sum{{",
+                        crate::installation_metrics::REPORT_DURATION
+                    )) && line.contains(&format!("outcome=\"{outcome}\""))
+                        && line.ends_with(&format!(" {elapsed}"))
+                }),
+                "{rendered}"
+            );
+        }
+        let mut reconnected = InstallationReports::new(source);
+        reconnected.refresh().unwrap();
+        assert!(
+            reconnected.pending.is_some(),
+            "a new session resynchronizes the attachment"
+        );
+    }
+
+    #[tokio::test]
+    async fn coalesced_suspend_and_reinstall_requires_a_new_acknowledgement() {
+        let original = InstallationSnapshot {
+            generation: 1,
+            report: openshell_core::proto::SupervisorServiceAdvertisement {
+                configuration_instance_id: "configuration".into(),
+                config_revision: 1,
+                ..Default::default()
+            },
+        };
+        let (changes, snapshots) = watch::channel(original.clone());
+        let (notifier, notifications) = watch::channel(());
+        let source = openshell_core::app_listener::InstallationSource::new(
+            Arc::new(move || snapshots.borrow().clone()),
+            notifications,
+            Arc::new(|_| {}),
+        );
+        let (tx, _outbound) = mpsc::channel(2);
+        let mut reports = InstallationReports::new(source);
+        reports.refresh().unwrap();
+        reports.send_pending(&tx).await.unwrap();
+        reports.acknowledge(1);
+        assert!(reports.pending.is_none());
+
+        changes.send_replace(InstallationSnapshot {
+            generation: 2,
+            ..Default::default()
+        });
+        notifier.send_replace(());
+        changes.send_replace(InstallationSnapshot {
+            generation: 3,
+            ..original
+        });
+        notifier.send_replace(());
+        reports.source.changed().await.unwrap();
+        reports.refresh().unwrap();
+        reports.send_pending(&tx).await.unwrap();
+        reports.acknowledge(1);
+        assert_eq!(reports.pending.as_ref().unwrap().report.lease_sequence, 2);
+        reports.acknowledge(2);
+        assert!(reports.pending.is_none());
     }
 }

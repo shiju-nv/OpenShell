@@ -37,6 +37,14 @@ policy inputs, auth bundle, backend descriptor, and file locations.
 settings, the log sink, and the denial history served by `policy.local`.
 `SandboxInstanceControls` carries the owner's stop signal, suspension requests,
 and readiness.
+Dedicated Docker and Podman drivers pass the workload image reference and its
+resolved immutable ID through `OPENSHELL_CONTAINER_IMAGE` and
+`OPENSHELL_CONTAINER_IMAGE_UID`. The binary carries these into
+`SandboxInstanceConfig` and the instance's `EventContext`; OCSF builders emit
+`device.container.image` only when the ID is nonempty. Without an ID, known
+workload image references are preserved in `unmapped.container_image`. Hosted
+Kubernetes instances currently carry only the image reference and omit the image
+object.
 Everything else, including credential renewal, policy, provider credentials and
 token grants, middleware credentials, the backend connection, and the access
 plane, is created by the instance. Gateway clients receive a `GatewayEndpoint`,
@@ -49,7 +57,13 @@ loads the launch configuration from its arguments and environment and prepares
 push and the OCSF JSON settings with its logging layers, so renewal by either
 gateway client keeps both current. `run_sandbox_with_backend` sets the
 process-wide OCSF context, binds the readiness socket and port to instance
-readiness, and stops the instance on SIGTERM or SIGINT.
+readiness, and stops the instance on SIGTERM or SIGINT. Stopping gives the
+workload 5 seconds to exit after TERM, and the instance stops, including its
+exit report and trace flush, within 8 seconds. Telemetry exporters shut down
+after that and are not covered by this bound. A boundary connection lost while
+the process stops is not recovered; the workload's exit status is reported
+when the boundary returned it, otherwise the workload is reported as
+terminated.
 
 `sandbox_instance_host::SandboxInstanceHost` runs several sandbox instances in
 one process. Each instance gets its own Tokio runtime; every thread of that
@@ -65,8 +79,9 @@ is a single path component, then, under the registry lock, accepts the same
 launch fingerprint for an occupied key again, rejects a different one, and
 rejects any admission while the key is being removed. A new instance gets an
 empty private directory under the host root, and `sandbox_instance_launch`
-prepares its bindings and body there. A failed admission leaves no entry and
-no files.
+prepares its bindings and body there. A failed admission retains no entry;
+its directory is deleted on a best-effort basis, and the next admission of the
+key must delete any stale files before reusing it.
 
 Removing an instance stops its workload, shuts down only its runtime, which
 drops its runtime route, and revokes its gateway credentials; only then is its
@@ -111,13 +126,15 @@ in the shared supervisor bootstrap metadata.
 
 ## Console logging
 
+Dedicated warm supervisors log the claim wait and registration retries to stderr and optional log files before assignment. Sandbox log push and OTLP export start after the claim supplies the sandbox identity and credentials. Pre-claim diagnostics are not replayed into sandbox logs.
+
 Diagnostics and OCSF shorthand share a bounded, nonblocking stderr writer. With `ocsf_json_enabled=true`, the same writer also receives timestamped `OCSF-JSON` records. Each formatter submits a complete line in one write so concurrent producers cannot interleave records in the queue. The 1,024-line queue drops new lines when full rather than waiting for stderr.
 
 Console JSON is installed independently of optional file appenders and uses an INFO filter independent of the diagnostic filter. Its runtime enabled flag and target schema version are shared with the existing JSONL file layer. The supervisor retains the writer guards until shutdown. The gateway log push layer continues to emit shorthand only.
 
 ## OTLP agent trace relay
 
-The `otlp_relay` module forwards the workload's OTLP/HTTP protobuf trace exports to the collector named by `OPENSHELL_OTLP_AGENT_ENDPOINT`. The gateway sets that variable only when `[openshell.gateway.otlp.agent]` is enabled, so trace export alone leaves the relay inactive. Metrics and logs exports to the relay are acknowledged and discarded. The workload exports to the reserved address `192.0.0.8:4318`; the sandbox broker stages that connection to the supervisor, and the network proxy hands the stream to the relay's HTTP/1.1 receiver through the generic reserved-destination hook instead of evaluating policy. The receiver replaces the `openshell.sandbox.id` and `openshell.telemetry.source=agent` resource attributes, pushes the re-encoded batch into a bounded buffer, and a single export task forwards batches over OTLP/gRPC with a lazy connection.
+The `otlp_relay` module forwards the workload's OTLP/HTTP protobuf trace exports to the collector named by `OPENSHELL_OTLP_AGENT_ENDPOINT`, over the transport named by `OPENSHELL_OTLP_AGENT_PROTOCOL` (`grpc` when unset, or `http/protobuf`). Each export carries the collector headers from the launch bundle's `agent_otlp_headers` and, for an `https` collector, verifies it and authenticates with `agent_otlp_tls`; the supervisor's own span and OCSF exporters use the `traces_` and `ocsf_` fields the same way. The gateway sets those variables only when `[openshell.gateway.otlp.agent]` is enabled, so trace export alone leaves the relay inactive. Metrics and logs exports to the relay are acknowledged and discarded. The workload exports to the reserved address `192.0.0.8:4318`; the sandbox broker stages that connection to the supervisor, and the network proxy hands the stream to the relay's HTTP/1.1 receiver through the generic reserved-destination hook instead of evaluating policy. The receiver replaces the `openshell.sandbox.id` and `openshell.telemetry.source=agent` resource attributes, pushes the re-encoded batch into a bounded buffer, and a single export task forwards the encoded batches to the collector with a lazy connection.
 
 Limits are fixed: 2 MiB per request body, at most 512 `ResourceSpans` entries, 256 KiB of encoded `Resource` fields, and 8192 resource attributes per request (each of these answers 413), a 10 second header-read timeout, 16 concurrent connections, 32 buffered batches, and a 5 second deadline per export attempt. Only the resources are decoded; spans are copied byte for byte, at most two requests at a time. Worst-case memory attributable to the agent is about 67 MiB of buffered batches, plus 32 MiB of bodies awaiting enrichment across the 16 connections, plus about 12 MiB for the two enrichments in progress, plus about 4 MiB for the batch being exported and its encoded copy. A full buffer answers 503 with `Retry-After`. Without an agent endpoint nothing starts and the proxy refuses the relay address. After the agent exits, `run_sandbox_with_backend` flushes buffered batches for up to 5 seconds before it reports the exit to the gateway, then logs a final summary of rejected and failed counts. Flushes skip the wait while the most recent export failed, and batches still pending when the relay is dropped without a flush count as failed. The supervisor tells the sandbox runtime through `AgentSpec::otlp_relay_active` whether the relay runs, and the runtime injects the generic `OTEL_EXPORTER_OTLP_*` defaults only then.
 
@@ -177,7 +194,11 @@ control listener: it dials the gateway and receives its assignments from it.
   expired token as a reason to retry later, and the gateway ends a stream
   when the token that opened it expires, so the host reconnects with the
   renewed one. The host never acts with any other identity and has no
-  Kubernetes identity. The stream starts with a hello carrying a per-process
+  Kubernetes API access. With `--identity-token-file`, the host also sends
+  its Pod's projected `ServiceAccount` token, which the gateway verifies and
+  which ends the stream when it expires. `--node-supervisor` requires it: the
+  host serves only its node's sandboxes, as the member named after the node.
+  The stream starts with a hello carrying a per-process
   instance id and a connection epoch; the gateway supersedes an older stream
   of the same process and refuses a delayed older connection.
 - **Assignments.** The gateway owns the desired set and sends it as complete
@@ -244,16 +265,97 @@ control listener: it dials the gateway and receives its assignments from it.
   deferred, reported as starting, and retried at the heartbeat cadence. The
   host follows the gateway's heartbeat interval, offers each instance's
   runtime the recovery deadline of the latest snapshot
-  (`recovery_timeout_secs`) when it attaches, feeds the route directory to the
-  runtime router for redirects, and on SIGTERM announces that it is
+  (`recovery_timeout_secs`) when it attaches, redirects a runtime that reaches
+  it for a route it does not own to the owner the gateway names
+  (`RouteLookup`), and on SIGTERM announces that it is
   leaving, waits up to 40 seconds for the gateway to move its instances, and
   relinquishes what remains.
 
-Sandbox instances get no upstream proxy, extra CA bundle, or provider workload identity:
-the Kubernetes driver refuses the topology when an upstream proxy or provider
-SPIFFE identity is configured, so a workload never silently loses them. The
-host also initializes no OTLP trace or OCSF exporters, because one process
+Sandbox instances get no upstream proxy or extra CA bundle: the Kubernetes driver
+refuses the topology when an upstream proxy is configured, so a workload never
+silently loses it. The process's own SPIFFE identity never stands in for a
+sandbox. Shared sandbox instances obtain final provider access tokens through the gateway's
+`GetSandboxProviderAccessToken` RPC. They hold no SPIRE socket, SVID, or
+intermediate token. The gateway owns identity authorization, acquisition,
+exchange, and caching. The host also initializes no OTLP trace or OCSF exporters, because one process
 cannot export each instance's records with that instance's collector headers and
 identity. Its console logs and each instance's gateway log push remain, and the
 Kubernetes driver warns at startup when the gateway configures supervisor
 export.
+
+## Application listener
+
+The opt-in application TLS listener serves declared HTTP/1.1 and WebSocket
+services through each sandbox instance's `BoundaryLoopbackConnector`. The host
+binds one listener and dispatches accepted TLS streams by SNI to a bounded queue
+on the owning instance's runtime. That runtime owns request handling, credentials,
+policy state, limits, and OCSF context. Stopping an instance unregisters only its
+routes and closes its streams; it does not stop another instance's ingress.
+
+Gateway configuration snapshots carry the declared-service allowlist. Successful
+poll and push application installs it; rejected configuration suspends it. Routes
+remain installed while the sandbox attachment is owned, including during gateway
+or configuration-channel outages. Polling keeps its configured interval. A route
+edit, explicit stop/detach or ownership fence revokes affected streams; reconnect
+alone does not. A missed control-plane revocation takes effect when the supervisor
+receives the current configuration again.
+Initial gateway connection failures retry with backoff capped at four seconds,
+retaining the configuration-update receiver while the gateway recovers. Each
+connection attempt is bounded to ten seconds; terminal gRPC errors are returned.
+
+Rejected route installations emit an OCSF configuration-change failure with
+the reason, configuration revision, and sandbox/workspace identity when available.
+Identical rejections are logged once per configuration instance/revision and
+reason until installation succeeds. Normal shutdown does not emit a rejection.
+
+`OPENSHELL_APP_LISTENER_ENABLED=true` explicitly enables the process listener.
+`OPENSHELL_APP_LISTEN_ADDRESS`, `OPENSHELL_APP_BASE_URL`,
+`OPENSHELL_APP_TLS_CERT`, and `OPENSHELL_APP_TLS_KEY` are then required. The domain
+is derived from the HTTPS base URL; its public port does not change the listen
+address. Hosted
+instances receive the process router explicitly and never read another
+instance's configuration from process environment. TLS configuration uses
+`openshell-crypto`; certificates are read at process startup. Restart the
+supervisor to reload application certificates.
+
+`OPENSHELL_APP_MAX_CONNECTIONS` bounds accepted connections for the process
+listener (default 1024). `OPENSHELL_APP_MAX_CONNECTIONS_PER_SANDBOX` bounds each
+sandbox's connections and backend relays (default 64). Both must be positive,
+and the per-sandbox limit cannot exceed the process limit. The gateway's
+`supervisor.app_listener` configuration and Kubernetes Helm templates propagate
+these budgets; increase supervisor resources before raising them.
+
+This path uses application or trusted-edge authentication independently from
+gateway authentication. It validates Host against SNI, preserves public
+Host/Origin and application cookies, strips gateway/edge identity material, and
+retains service-specific bearer passthrough. Reserved gateway authentication cookies
+are removed from both requests and responses. Hop-by-hop headers are removed from
+requests and responses, preserving successful WebSocket upgrades. An application
+closing its upstream HTTP connection does not close the client connection.
+It has no discovery API or public
+URL selection. Dedicated and shared supervisors expose the app listener on their
+Pod IPs without app Services. Clients must select the member owning their
+sandbox. HA takeover may preserve the workload generation; existing ingress streams
+are not migrated. Runtime ownership fencing must reject stale connectors.
+
+### Installed-route evidence
+
+An enabled listener exposes its current installed allowlist and change
+notifications to the authenticated sandbox session. The session reports on changes
+and reconnects, and retries until the gateway acknowledges acceptance. Suspended,
+stopped or not-yet-serving instances report no active routes. An acknowledgement
+has no serving-expiry deadline; quiet sessions do not generate route renewals.
+
+Reports contain declaration identities/revisions and configuration identity,
+not backend addresses. The gateway resolves trusted endpoints through the compute
+driver and checks attachment authority before storing a snapshot. Shared pools
+publish the acknowledged owner's Pod IP and app port. Ownership epochs fence a
+superseded attachment at the Sandbox Protocol boundary: confirming a takeover
+closes the previous owner's connections. Takeover preserves the workload and
+public hostname while replacing the endpoint; sockets are not migrated.
+
+The gateway supplies a canonical `application_hostname` with each installed
+service route. The listener dispatches exact hashed or readable SNI names to
+the correct sandbox instance, validates HTTP Host against SNI, and fences old
+streams when a hostname changes. Readable aliases remain accepted during
+migration; an older gateway omitting the field retains readable routing.

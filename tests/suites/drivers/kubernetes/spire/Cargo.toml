@@ -1,0 +1,24 @@
+# SPDX-License-Identifier: Apache-2.0
+
+[package]
+name = "spire"
+description = "Kubernetes driver suite: gateway-owned SPIFFE identities for shared supervisors, against real SPIRE"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.95"
+license = "Apache-2.0"
+repository = "https://github.com/ai-openshell/openshell"
+publish = false
+
+[[test]]
+name = "kubernetes-spire-identity"
+path = "tests/spire_identity.rs"
+harness = false
+
+[dependencies]
+futures = "0.3"
+kube-support = { path = "../../../../support/kube" }
+openshell-testkit = { path = "../../../../testkit/testkit" }
+shared-supervisor-support = { path = "../../../../support/shared-supervisor" }
+spire-support = { path = "../../../../support/spire" }
+tokio = { version = "1.43", features = ["time"] }

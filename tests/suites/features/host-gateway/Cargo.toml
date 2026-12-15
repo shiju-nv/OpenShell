@@ -1,0 +1,27 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+[package]
+name = "host-gateway"
+description = "Features suite: sandboxes reach a host server through host.openshell.internal"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.95"
+license = "Apache-2.0"
+repository = "https://github.com/ai-openshell/openshell"
+publish = false
+
+[[test]]
+name = "host-gateway"
+path = "tests/host_gateway.rs"
+harness = false
+
+[[test]]
+name = "host-gateway-response-eof"
+path = "tests/response_eof.rs"
+harness = false
+
+[dependencies]
+host-server-support = { path = "../../../support/host-server" }
+openshell-testkit = { path = "../../../testkit/testkit" }
+sandbox-clients-support = { path = "../../../support/sandbox-clients" }

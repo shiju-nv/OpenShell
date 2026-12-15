@@ -5,6 +5,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use super::KeyValue;
+
 /// OCSF Container object.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Container {
@@ -18,13 +20,21 @@ pub struct Container {
     /// Container image.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub image: Option<Image>,
+
+    /// Key-value tags of the container, such as its sandbox's labels.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tags: Option<Vec<KeyValue>>,
 }
 
 /// OCSF Image object.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Image {
+    /// Resolved image unique identifier. Required by the OCSF schema.
+    pub uid: String,
+
     /// Image name (e.g., "ghcr.io/openshell/sandbox:latest").
-    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
 }
 
 #[cfg(test)]
@@ -37,14 +47,17 @@ mod tests {
             name: "my-sandbox".to_string(),
             uid: Some("sandbox-abc123".to_string()),
             image: Some(Image {
-                name: "ghcr.io/openshell/sandbox:latest".to_string(),
+                uid: "sha256:0123456789abcdef".to_string(),
+                name: Some("ghcr.io/openshell/sandbox:latest".to_string()),
             }),
+            tags: None,
         };
 
         let json = serde_json::to_value(&container).unwrap();
         assert_eq!(json["name"], "my-sandbox");
         assert_eq!(json["uid"], "sandbox-abc123");
         assert_eq!(json["image"]["name"], "ghcr.io/openshell/sandbox:latest");
+        assert_eq!(json["image"]["uid"], "sha256:0123456789abcdef");
     }
 
     #[test]
@@ -53,6 +66,7 @@ mod tests {
             name: "test".to_string(),
             uid: None,
             image: None,
+            tags: None,
         };
         let json = serde_json::to_value(&container).unwrap();
         assert!(json.get("uid").is_none());

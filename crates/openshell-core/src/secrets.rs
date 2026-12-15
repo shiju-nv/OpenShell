@@ -114,9 +114,18 @@ pub struct UnresolvedPlaceholderError {
 enum UnresolvedPlaceholderReason {
     Unavailable,
     EndpointMismatch,
+    PlacementMismatch,
 }
 
+pub const CREDENTIAL_PLACEMENT_MISMATCH: &str =
+    "credential is not authorized for the request location";
+
 impl UnresolvedPlaceholderError {
+    #[must_use]
+    pub fn is_placement_mismatch(&self) -> bool {
+        self.reason == UnresolvedPlaceholderReason::PlacementMismatch
+    }
+
     #[must_use]
     pub fn unavailable(location: &'static str) -> Self {
         unresolved(location)
@@ -136,6 +145,7 @@ impl fmt::Display for UnresolvedPlaceholderError {
             match self.reason {
                 UnresolvedPlaceholderReason::Unavailable =>
                     "credential placeholder could not be resolved",
+                UnresolvedPlaceholderReason::PlacementMismatch => CREDENTIAL_PLACEMENT_MISMATCH,
                 UnresolvedPlaceholderReason::EndpointMismatch =>
                     "credential is not authorized for the request endpoint",
             },
@@ -165,6 +175,7 @@ pub struct RewriteResult {
     // selectively by callers that emit redacted logs.
     #[allow(dead_code)]
     pub redacted_target: Option<String>,
+    pub substitutions: CredentialSubstitutions,
 }
 
 /// Result of rewriting a request target for OPA evaluation.
@@ -174,18 +185,189 @@ pub struct RewriteTargetResult {
     pub resolved: String,
     /// The redacted target (`[CREDENTIAL]` in place of secrets) — for OPA + logs.
     pub redacted: String,
+    pub substitutions: CredentialSubstitutions,
+}
+
+/// Request locations where a rewrite substituted a credential value.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "Independent flags in a set of placements, not a state machine."
+)]
+pub struct CredentialSubstitutions {
+    pub path: bool,
+    pub query: bool,
+    pub header: bool,
+    /// A placeholder inside a `Basic` authorization token.
+    pub basic: bool,
+}
+
+impl CredentialSubstitutions {
+    #[must_use]
+    pub fn is_empty(self) -> bool {
+        self == Self::default()
+    }
+
+    pub fn merge(&mut self, other: Self) {
+        self.path |= other.path;
+        self.query |= other.query;
+        self.header |= other.header;
+        self.basic |= other.basic;
+    }
 }
 
 // ---------------------------------------------------------------------------
 // SecretResolver
 // ---------------------------------------------------------------------------
 
+/// Credential-specific destinations authorized by the provider profile.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CredentialPlacement {
+    Header(String),
+    QueryParam(String),
+    PathTemplate(String),
+    PathSubtree(String),
+}
+
+pub(crate) const CREDENTIAL_PATH_SLOT: &str = "{credential}";
+
+/// Decode each wire segment independently. A subtree match must not gain a
+/// separator or traversal segment when an upstream parses the forwarded URI.
+fn decode_subtree_path(path: &str) -> Option<String> {
+    let mut decoded = String::with_capacity(path.len());
+    for (index, segment) in path.split('/').enumerate() {
+        let segment = percent_decode(segment);
+        if matches!(segment.as_str(), "." | "..")
+            || segment.contains(['/', '\\', '%', '?', '#'])
+            || segment.chars().any(char::is_control)
+        {
+            return None;
+        }
+        if index > 0 {
+            decoded.push('/');
+        }
+        decoded.push_str(&segment);
+    }
+    Some(decoded)
+}
+
+/// The actual destination of a workload-provided credential placeholder.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RequestCredentialLocation {
+    Header(String),
+    QueryParam(String),
+    /// Raw URI path, before percent decoding.
+    Path(String),
+    Body,
+    WebSocket,
+}
+
 #[derive(Clone, Default)]
 pub struct SecretResolver {
     by_placeholder: HashMap<String, SecretValue>,
+    // Enabled only by the secret-free policy projection below, never by runtime callers.
+    policy_redaction_only: bool,
+    placements: HashMap<String, CredentialPlacement>,
+    request_location: Option<RequestCredentialLocation>,
     denied_env_keys: HashSet<String>,
     identity_bound_env_keys: HashSet<String>,
     revision_fallback_allowed_revisions: HashMap<String, Arc<HashSet<u64>>>,
+    /// Where to report that this resolver handed out a real secret.
+    use_record: Option<ResolverUseRecord>,
+}
+
+/// Version that never matches a live credential version.
+///
+/// Recorded for a value served from an older generation, which by definition
+/// is no longer current, so the connection closes at its next check.
+pub const STALE_CREDENTIAL_VERSION: u64 = 0;
+
+/// Records which provider credentials a connection injected, by version.
+///
+/// The supervisor attaches one marker per proxied connection. Every resolver
+/// derived for that connection reports each real secret it hands out, and
+/// token-grant injection reports each grant before adding it. An empty marker
+/// means the connection has never carried a provider credential upstream, so
+/// no credential change can leave it holding stale material.
+///
+/// The provider credential state owns one version per credential, assigned
+/// by comparing content whenever its snapshot changes; a connection keeps only
+/// the version it used:
+///
+/// - static credentials by environment key;
+/// - token grants by `provider:credential` identity.
+///
+/// A use that cannot be attributed to a credential is recorded under its raw
+/// placeholder or key at [`STALE_CREDENTIAL_VERSION`], so the connection
+/// closes on the next credential check rather than never.
+///
+/// Each key keeps its first recorded version. Recording is a superset by
+/// design: some callers resolve to validate rather than to send, which can
+/// only make a connection close more often.
+#[derive(Debug, Default)]
+pub struct CredentialUseMarker {
+    uses: std::sync::Mutex<CredentialUses>,
+}
+
+/// The credentials one connection has injected; see [`CredentialUseMarker`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CredentialUses {
+    /// Static credential environment key to the version sent.
+    pub static_versions: std::collections::BTreeMap<String, u64>,
+    /// Token grant `provider:credential` identity to the version injected.
+    pub grant_versions: std::collections::BTreeMap<String, u64>,
+}
+
+impl CredentialUses {
+    /// Whether nothing has been injected.
+    pub fn is_empty(&self) -> bool {
+        self.static_versions.is_empty() && self.grant_versions.is_empty()
+    }
+}
+
+impl CredentialUseMarker {
+    /// Record that version `version` of the static credential `env_key` was sent.
+    pub fn record_static(&self, env_key: &str, version: u64) {
+        self.with_uses(|uses| {
+            uses.static_versions
+                .entry(env_key.to_owned())
+                .or_insert(version);
+        });
+    }
+
+    /// Record that version `version` of the token grant `identity` was used.
+    pub fn record_grant(&self, identity: &str, version: u64) {
+        self.with_uses(|uses| {
+            uses.grant_versions
+                .entry(identity.to_owned())
+                .or_insert(version);
+        });
+    }
+
+    /// A copy of everything recorded so far.
+    pub fn uses(&self) -> CredentialUses {
+        self.uses
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    fn with_uses(&self, update: impl FnOnce(&mut CredentialUses)) {
+        // A poisoned lock still holds a valid record; never lose a use.
+        let mut uses = self
+            .uses
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        update(&mut uses);
+    }
+}
+
+/// A resolver's link to its connection's [`CredentialUseMarker`].
+#[derive(Clone)]
+struct ResolverUseRecord {
+    marker: Arc<CredentialUseMarker>,
+    /// Static credential versions of that installation.
+    static_versions: Arc<HashMap<String, u64>>,
 }
 
 #[derive(Clone)]
@@ -210,6 +392,76 @@ impl fmt::Debug for SecretResolver {
 }
 
 impl SecretResolver {
+    /// Report every real secret this resolver hands out to `marker`.
+    ///
+    /// `static_versions` is the version of each static credential in the
+    /// installation the resolver was built from.
+    #[must_use]
+    pub fn with_use_marker(
+        mut self,
+        marker: Arc<CredentialUseMarker>,
+        static_versions: Arc<HashMap<String, u64>>,
+    ) -> Self {
+        self.use_record = Some(ResolverUseRecord {
+            marker,
+            static_versions,
+        });
+        self
+    }
+
+    /// Each environment key's current-generation value.
+    ///
+    /// Only canonical entries are read; revision-scoped and stable-handle
+    /// placeholders alias them or carry older generations.
+    pub(crate) fn canonical_values(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.by_placeholder
+            .iter()
+            .filter_map(|(placeholder, secret)| {
+                let key = placeholder.strip_prefix(PLACEHOLDER_PREFIX)?;
+                (placeholder_env_key(placeholder) == Some(key))
+                    .then_some((key, secret.value.as_ref()))
+            })
+    }
+
+    /// The current-generation value of `env_key`, if configured.
+    pub(crate) fn canonical_value(&self, env_key: &str) -> Option<&str> {
+        self.by_placeholder
+            .get(&placeholder_for_env_key(env_key))
+            .map(|secret| secret.value.as_ref())
+    }
+
+    /// Report that this resolver handed out `served` for `placeholder`.
+    ///
+    /// The use is current when `served` is its key's current value, whichever
+    /// placeholder form named it: canonical, stable handle, the current
+    /// revision, a retained revision whose value has not changed since, or an
+    /// aged-out revision that fell back. Revisions are sandbox-wide, so an older
+    /// revision usually means another provider changed, not this credential.
+    /// A retained revision whose value has changed, or a key with no current
+    /// value, records [`STALE_CREDENTIAL_VERSION`]; so does a placeholder with
+    /// no recognisable key, under the placeholder itself.
+    fn note_use(&self, placeholder: &str, served: &str) {
+        let Some(record) = &self.use_record else {
+            return;
+        };
+        let Some(env_key) = placeholder_env_key(placeholder) else {
+            record
+                .marker
+                .record_static(placeholder, STALE_CREDENTIAL_VERSION);
+            return;
+        };
+        let version = if self.canonical_value(env_key) == Some(served) {
+            record
+                .static_versions
+                .get(env_key)
+                .copied()
+                .unwrap_or(STALE_CREDENTIAL_VERSION)
+        } else {
+            STALE_CREDENTIAL_VERSION
+        };
+        record.marker.record_static(env_key, version);
+    }
+
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn from_provider_env(
         provider_env: HashMap<String, String>,
@@ -292,9 +544,13 @@ impl SecretResolver {
         let resolver = |by_placeholder: HashMap<String, SecretValue>| {
             (!by_placeholder.is_empty()).then_some(Self {
                 by_placeholder,
+                policy_redaction_only: false,
+                placements: HashMap::new(),
+                request_location: None,
                 denied_env_keys: HashSet::new(),
                 identity_bound_env_keys: HashSet::new(),
                 revision_fallback_allowed_revisions: HashMap::new(),
+                use_record: None,
             })
         };
         (
@@ -347,9 +603,13 @@ impl SecretResolver {
                 child_env,
                 Some(Self {
                     by_placeholder,
+                    policy_redaction_only: false,
+                    placements: HashMap::new(),
+                    request_location: None,
                     denied_env_keys: HashSet::new(),
                     identity_bound_env_keys: HashSet::new(),
                     revision_fallback_allowed_revisions: HashMap::new(),
+                    use_record: None,
                 }),
             )
         }
@@ -357,11 +617,13 @@ impl SecretResolver {
 
     pub fn merge<'a>(resolvers: impl IntoIterator<Item = &'a Self>) -> Option<Self> {
         let mut by_placeholder = HashMap::new();
+        let mut placements = HashMap::new();
         let mut denied_env_keys = HashSet::new();
         let mut identity_bound_env_keys = HashSet::new();
         let mut revision_fallback_allowed_revisions = HashMap::new();
         for resolver in resolvers {
             by_placeholder.extend(resolver.by_placeholder.clone());
+            placements.extend(resolver.placements.clone());
             denied_env_keys.extend(resolver.denied_env_keys.iter().cloned());
             identity_bound_env_keys.extend(resolver.identity_bound_env_keys.iter().cloned());
             revision_fallback_allowed_revisions
@@ -372,9 +634,13 @@ impl SecretResolver {
         } else {
             Some(Self {
                 by_placeholder,
+                policy_redaction_only: false,
+                placements,
+                request_location: None,
                 denied_env_keys,
                 identity_bound_env_keys,
                 revision_fallback_allowed_revisions,
+                use_record: None,
             })
         }
     }
@@ -405,9 +671,124 @@ impl SecretResolver {
             .collect();
         Self {
             by_placeholder,
+            policy_redaction_only: self.policy_redaction_only,
+            placements: self.placements.clone(),
+            request_location: None,
             denied_env_keys,
             identity_bound_env_keys: bound_keys.clone(),
             revision_fallback_allowed_revisions,
+            use_record: self.use_record.clone(),
+        }
+    }
+
+    /// Attach mandatory placement metadata to a resolver snapshot.
+    pub(crate) fn with_placements(
+        mut self,
+        placements: HashMap<String, CredentialPlacement>,
+    ) -> Self {
+        self.placements = placements;
+        self
+    }
+
+    /// Select the actual structured request destination before resolving input.
+    #[must_use]
+    pub fn with_request_location(&self, location: RequestCredentialLocation) -> Self {
+        let mut scoped = self.clone();
+        scoped.request_location = Some(location);
+        scoped
+    }
+
+    fn placement_permits(&self, placeholder: &str) -> bool {
+        if self.policy_redaction_only {
+            return true;
+        }
+        let Some(key) = placeholder_env_key(placeholder) else {
+            return true;
+        };
+        // Context-free reads are trusted configuration/expiry lookups only.
+        // Bound credentials still require an actual request destination.
+        if self.request_location.is_none()
+            && !self.identity_bound_env_keys.contains(key)
+            && !self.placements.contains_key(key)
+        {
+            return true;
+        }
+        if matches!(
+            self.request_location,
+            Some(RequestCredentialLocation::Body | RequestCredentialLocation::WebSocket)
+        ) {
+            // Only explicit endpoint-policy rewrite wrappers choose these contexts.
+            return true;
+        }
+        let Some(placement) = self.placements.get(key) else {
+            return matches!(self.request_location.as_ref(), Some(RequestCredentialLocation::Header(name)) if name.eq_ignore_ascii_case("authorization"));
+        };
+        match (placement, self.request_location.as_ref()) {
+            (
+                CredentialPlacement::Header(expected),
+                Some(RequestCredentialLocation::Header(actual)),
+            ) => expected.eq_ignore_ascii_case(actual),
+            (
+                CredentialPlacement::QueryParam(expected),
+                Some(RequestCredentialLocation::QueryParam(actual)),
+            ) => expected == actual,
+            (
+                CredentialPlacement::PathTemplate(expected)
+                | CredentialPlacement::PathSubtree(expected),
+                Some(RequestCredentialLocation::Path(raw)),
+            ) => {
+                let subtree = matches!(placement, CredentialPlacement::PathSubtree(_));
+                let actual = if subtree {
+                    let Some(path) = decode_subtree_path(raw) else {
+                        return false;
+                    };
+                    path
+                } else {
+                    percent_decode(raw)
+                };
+                let actual = actual.as_str();
+                let mut normalized = String::new();
+                let mut pos = 0;
+                let mut slots = 0;
+                let mut slot_at = 0;
+                while pos < actual.len() {
+                    let next_canonical = actual[pos..]
+                        .find(PLACEHOLDER_PREFIX)
+                        .map(|offset| pos + offset);
+                    let next_alias = actual[pos..]
+                        .find(PROVIDER_ALIAS_MARKER)
+                        .map(|offset| alias_start_for_marker(actual, pos + offset));
+                    let next = [next_canonical, next_alias].into_iter().flatten().min();
+                    let Some(start) = next else {
+                        normalized.push_str(&actual[pos..]);
+                        break;
+                    };
+                    normalized.push_str(&actual[pos..start]);
+                    let Some((end, token)) = self.credential_token_at(actual, start) else {
+                        return false;
+                    };
+                    if placeholder_env_key(token) == Some(key) {
+                        slot_at = normalized.len();
+                        normalized.push_str(CREDENTIAL_PATH_SLOT);
+                        slots += 1;
+                    } else {
+                        normalized.push_str(token);
+                    }
+                    pos = end;
+                }
+                if slots != 1 {
+                    return false;
+                }
+                if !subtree {
+                    return normalized == *expected;
+                }
+                // Literal "{credential}" text cannot stand in for the actual slot.
+                expected.find(CREDENTIAL_PATH_SLOT) == Some(slot_at)
+                    && normalized.strip_prefix(expected).is_some_and(|tail| {
+                        tail.is_empty() || expected.ends_with('/') || tail.starts_with('/')
+                    })
+            }
+            _ => false,
         }
     }
 
@@ -420,6 +801,8 @@ impl SecretResolver {
             .is_some_and(|key| self.denied_env_keys.contains(key))
         {
             UnresolvedPlaceholderReason::EndpointMismatch
+        } else if !self.placement_permits(placeholder) {
+            UnresolvedPlaceholderReason::PlacementMismatch
         } else {
             UnresolvedPlaceholderReason::Unavailable
         };
@@ -435,6 +818,9 @@ impl SecretResolver {
         // handle retains the original endpoint, epoch, and expiration constraints.
         let canonical_alias = alias_env_key(value).map(placeholder_for_env_key);
         let value = canonical_alias.as_deref().unwrap_or(value);
+        if !self.placement_permits(value) {
+            return None;
+        }
         if placeholder_env_key(value).is_some_and(|key| self.identity_bound_env_keys.contains(key))
             && revisioned_placeholder_parts(value).is_none()
             && stable_placeholder_parts(value).is_none()
@@ -465,7 +851,11 @@ impl SecretResolver {
             let canonical = placeholder_for_env_key(key);
             self.by_placeholder.get(&canonical)?
         };
-        resolve_secret_value(secret)
+        let resolved = resolve_secret_value(secret);
+        if let Some(served) = resolved {
+            self.note_use(value, served);
+        }
+        resolved
     }
 
     /// Resolve the current value for an environment key selected by trusted
@@ -488,10 +878,14 @@ impl SecretResolver {
             });
         }
         let placeholder = placeholder_for_env_key(key);
-        Ok(self
+        let resolved = self
             .by_placeholder
             .get(&placeholder)
-            .and_then(resolve_secret_value))
+            .and_then(resolve_secret_value);
+        if let Some(served) = resolved {
+            self.note_use(&placeholder, served);
+        }
+        Ok(resolved)
     }
 
     /// Resolve a placeholder while preserving endpoint-denial information.
@@ -510,6 +904,9 @@ impl SecretResolver {
                 reason: UnresolvedPlaceholderReason::EndpointMismatch,
             });
         }
+        if !self.placement_permits(value) {
+            return Err(self.unresolved_for(location, value));
+        }
         Ok(self.resolve_placeholder(value))
     }
 
@@ -519,13 +916,36 @@ impl SecretResolver {
             .map(|s| s.expires_at_ms)
     }
 
+    pub fn rewrite_header_value_for_name(
+        &self,
+        name: &str,
+        value: &str,
+    ) -> Result<Option<String>, UnresolvedPlaceholderError> {
+        Ok(self
+            .rewrite_header_value_for_name_reported(name, value)?
+            .map(|(rewritten, _)| rewritten))
+    }
+
     pub fn rewrite_header_value(
         &self,
         value: &str,
     ) -> Result<Option<String>, UnresolvedPlaceholderError> {
+        Ok(self
+            .rewrite_header_value_reported(value)?
+            .map(|(rewritten, _)| rewritten))
+    }
+
+    fn rewrite_header_value_reported(
+        &self,
+        value: &str,
+    ) -> Result<Option<(String, CredentialSubstitutions)>, UnresolvedPlaceholderError> {
+        let header = CredentialSubstitutions {
+            header: true,
+            ..CredentialSubstitutions::default()
+        };
         // Direct placeholder match: `x-api-key: openshell:resolve:env:KEY`
         if let Some(secret) = self.resolve_placeholder(value.trim()) {
-            return Ok(Some(secret.to_string()));
+            return Ok(Some((secret.to_string(), header)));
         }
 
         let trimmed = value.trim();
@@ -535,7 +955,11 @@ impl SecretResolver {
         if let Some(encoded) = basic_auth_token(trimmed)
             && let Some(rewritten) = self.rewrite_basic_auth_token(encoded)?
         {
-            return Ok(Some(format!("Basic {rewritten}")));
+            let basic = CredentialSubstitutions {
+                basic: true,
+                ..CredentialSubstitutions::default()
+            };
+            return Ok(Some((format!("Basic {rewritten}"), basic)));
         }
 
         // Prefixed placeholder: `Bearer openshell:resolve:env:KEY`
@@ -548,7 +972,7 @@ impl SecretResolver {
         let prefix = &trimmed[..split_at];
         let candidate = trimmed[split_at..].trim();
         if let Some(secret) = self.resolve_placeholder(candidate) {
-            return Ok(Some(format!("{prefix} {secret}")));
+            return Ok(Some((format!("{prefix} {secret}"), header)));
         }
 
         if contains_reserved_credential_marker(candidate) {
@@ -558,7 +982,25 @@ impl SecretResolver {
         Ok(None)
     }
 
+    fn rewrite_header_value_for_name_reported(
+        &self,
+        name: &str,
+        value: &str,
+    ) -> Result<Option<(String, CredentialSubstitutions)>, UnresolvedPlaceholderError> {
+        self.with_request_location(RequestCredentialLocation::Header(name.to_string()))
+            .rewrite_header_value_reported(value)
+    }
+
     pub fn rewrite_text_placeholders(
+        &self,
+        text: &mut String,
+        location: &'static str,
+    ) -> Result<usize, UnresolvedPlaceholderError> {
+        self.with_request_location(RequestCredentialLocation::Body)
+            .rewrite_text_placeholders_at_location(text, location)
+    }
+
+    fn rewrite_text_placeholders_at_location(
         &self,
         text: &mut String,
         location: &'static str,
@@ -627,7 +1069,8 @@ impl SecretResolver {
         &self,
         text: &mut String,
     ) -> Result<usize, UnresolvedPlaceholderError> {
-        self.rewrite_text_placeholders(text, "websocket")
+        self.with_request_location(RequestCredentialLocation::WebSocket)
+            .rewrite_text_placeholders_at_location(text, "websocket")
     }
 
     fn credential_token_at<'a>(
@@ -677,7 +1120,7 @@ impl SecretResolver {
         }
 
         let mut rewritten = decoded;
-        let replacements = self.rewrite_text_placeholders(&mut rewritten, "header")?;
+        let replacements = self.rewrite_text_placeholders_at_location(&mut rewritten, "header")?;
 
         if replacements == 0 {
             return Ok(None);
@@ -1003,15 +1446,13 @@ struct RewriteLineResult {
     line: String,
     /// Redacted target for logging (if any rewriting occurred).
     redacted_target: Option<String>,
+    substitutions: CredentialSubstitutions,
 }
 
 /// Rewrite credential placeholders in the request line's URL.
 ///
 /// Given a request line like `GET /bot{TOKEN}/path?key={APIKEY} HTTP/1.1`,
 /// resolves placeholders in both path segments and query parameter values.
-// `resolver` (the credential resolver) and `resolved` (the resolved string
-// output) are intentionally distinct nouns; renaming would obscure intent.
-#[allow(clippy::similar_names)]
 fn rewrite_request_line(
     line: &str,
     resolver: &SecretResolver,
@@ -1022,6 +1463,7 @@ fn rewrite_request_line(
         Ok(RewriteLineResult {
             line: line.to_string(),
             redacted_target: None,
+            substitutions: CredentialSubstitutions::default(),
         })
     };
     let Some(method) = parts.next() else {
@@ -1040,41 +1482,11 @@ fn rewrite_request_line(
         return unchanged();
     }
 
-    // Split URI into path and query
-    let (path, query) = match uri.split_once('?') {
-        Some((p, q)) => (p, Some(q)),
-        None => (uri, None),
-    };
-
-    // Rewrite path segments
-    let (resolved_path, redacted_path) = match rewrite_uri_path(path, resolver)? {
-        Some((resolved, redacted)) => (resolved, redacted),
-        None => (path.to_string(), path.to_string()),
-    };
-
-    // Rewrite query params
-    let (resolved_query, redacted_query) = match query {
-        Some(q) => match rewrite_uri_query_params(q, resolver)? {
-            Some((resolved, redacted)) => (Some(resolved), Some(redacted)),
-            None => (Some(q.to_string()), Some(q.to_string())),
-        },
-        None => (None, None),
-    };
-
-    // Reassemble
-    let resolved_uri = if let Some(q) = resolved_query.as_ref() {
-        format!("{resolved_path}?{q}")
-    } else {
-        resolved_path
-    };
-    let redacted_uri = match &redacted_query {
-        Some(q) => format!("{redacted_path}?{q}"),
-        None => redacted_path,
-    };
-
+    let target = rewrite_target_for_eval(uri, resolver)?;
     Ok(RewriteLineResult {
-        line: format!("{method} {resolved_uri} {version}"),
-        redacted_target: Some(redacted_uri),
+        line: format!("{method} {} {version}", target.resolved),
+        redacted_target: Some(target.redacted),
+        substitutions: target.substitutions,
     })
 }
 
@@ -1085,13 +1497,14 @@ fn rewrite_request_line(
 ///
 /// Returns `Some((resolved_path, redacted_path))` if any placeholders were found,
 /// `None` if no placeholders exist in the path.
-// `resolver` and `resolved` are intentionally distinct nouns; see comment at
-// `rewrite_request_line`.
+// `resolver` and `resolved` are intentionally distinct nouns.
 #[allow(clippy::similar_names)]
 fn rewrite_uri_path(
     path: &str,
     resolver: &SecretResolver,
 ) -> Result<Option<(String, String)>, UnresolvedPlaceholderError> {
+    let scoped = resolver.with_request_location(RequestCredentialLocation::Path(path.to_owned()));
+    let resolver = &scoped;
     let segments: Vec<&str> = path.split('/').collect();
     let mut resolved_segments = Vec::with_capacity(segments.len());
     let mut redacted_segments = Vec::with_capacity(segments.len());
@@ -1126,8 +1539,7 @@ fn rewrite_uri_path(
 ///
 /// Uses the placeholder grammar `openshell:resolve:env:[A-Za-z_][A-Za-z0-9_]*`
 /// to determine placeholder boundaries within concatenated text.
-// `resolver` and `resolved` are intentionally distinct nouns; see comment at
-// `rewrite_request_line`.
+// `resolver` and `resolved` are intentionally distinct nouns.
 #[allow(clippy::similar_names)]
 fn rewrite_path_segment(
     segment: &str,
@@ -1202,8 +1614,11 @@ fn rewrite_uri_query_params(
             let decoded_value = percent_decode(value);
             if contains_raw_reserved_marker(&decoded_value) {
                 let mut rewritten = decoded_value.clone();
+                let decoded_key = percent_decode(&key.replace('+', " "));
+                let scoped = resolver
+                    .with_request_location(RequestCredentialLocation::QueryParam(decoded_key));
                 let replacements =
-                    resolver.rewrite_text_placeholders(&mut rewritten, "query_param")?;
+                    scoped.rewrite_text_placeholders_at_location(&mut rewritten, "query_param")?;
                 if replacements == 0 || contains_raw_reserved_marker(&rewritten) {
                     return Err(unresolved("query_param"));
                 }
@@ -1262,6 +1677,7 @@ pub fn rewrite_http_header_block(
         return Ok(RewriteResult {
             rewritten: raw.to_vec(),
             redacted_target: None,
+            substitutions: CredentialSubstitutions::default(),
         });
     };
 
@@ -1269,6 +1685,7 @@ pub fn rewrite_http_header_block(
         return Ok(RewriteResult {
             rewritten: raw.to_vec(),
             redacted_target: None,
+            substitutions: CredentialSubstitutions::default(),
         });
     };
 
@@ -1278,11 +1695,13 @@ pub fn rewrite_http_header_block(
         return Ok(RewriteResult {
             rewritten: raw.to_vec(),
             redacted_target: None,
+            substitutions: CredentialSubstitutions::default(),
         });
     };
 
     // Rewrite request line (path + query params)
     let rl_result = rewrite_request_line(request_line, resolver)?;
+    let mut substitutions = rl_result.substitutions;
 
     let mut output = Vec::with_capacity(raw.len());
     output.extend_from_slice(rl_result.line.as_bytes());
@@ -1293,7 +1712,9 @@ pub fn rewrite_http_header_block(
             break;
         }
 
-        output.extend_from_slice(rewrite_header_line_checked(line, resolver)?.as_bytes());
+        let (rewritten, line_substitutions) = rewrite_header_line_reported(line, resolver)?;
+        substitutions.merge(line_substitutions);
+        output.extend_from_slice(rewritten.as_bytes());
         output.extend_from_slice(b"\r\n");
     }
 
@@ -1310,6 +1731,7 @@ pub fn rewrite_http_header_block(
     Ok(RewriteResult {
         rewritten: output,
         redacted_target: rl_result.redacted_target,
+        substitutions,
     })
 }
 
@@ -1322,13 +1744,22 @@ pub fn rewrite_header_line_checked(
     line: &str,
     resolver: &SecretResolver,
 ) -> Result<String, UnresolvedPlaceholderError> {
+    rewrite_header_line_reported(line, resolver).map(|(line, _)| line)
+}
+
+pub fn rewrite_header_line_reported(
+    line: &str,
+    resolver: &SecretResolver,
+) -> Result<(String, CredentialSubstitutions), UnresolvedPlaceholderError> {
     let Some((name, value)) = line.split_once(':') else {
-        return Ok(line.to_string());
+        return Ok((line.to_string(), CredentialSubstitutions::default()));
     };
 
-    resolver.rewrite_header_value(value.trim())?.map_or_else(
-        || Ok(line.to_string()),
-        |rewritten| Ok(format!("{name}: {rewritten}")),
+    Ok(
+        match resolver.rewrite_header_value_for_name_reported(name, value.trim())? {
+            Some((rewritten, substitutions)) => (format!("{name}: {rewritten}"), substitutions),
+            None => (line.to_string(), CredentialSubstitutions::default()),
+        },
     )
 }
 
@@ -1336,8 +1767,7 @@ pub fn rewrite_header_line_checked(
 ///
 /// Returns the resolved target (real secrets, for upstream) and a redacted
 /// version (`[CREDENTIAL]` in place of secrets, for OPA input and logs).
-// `resolver` and `resolved` are intentionally distinct nouns; see comment at
-// `rewrite_request_line`.
+// `resolver` and `resolved` are intentionally distinct nouns.
 #[allow(clippy::similar_names)]
 pub fn rewrite_target_for_eval(
     target: &str,
@@ -1347,6 +1777,7 @@ pub fn rewrite_target_for_eval(
         return Ok(RewriteTargetResult {
             resolved: target.to_string(),
             redacted: target.to_string(),
+            substitutions: CredentialSubstitutions::default(),
         });
     }
 
@@ -1355,16 +1786,24 @@ pub fn rewrite_target_for_eval(
         None => (target, None),
     };
 
+    let mut substitutions = CredentialSubstitutions::default();
+
     // Rewrite path
     let (resolved_path, redacted_path) = match rewrite_uri_path(path, resolver)? {
-        Some((resolved, redacted)) => (resolved, redacted),
+        Some((resolved, redacted)) => {
+            substitutions.path = true;
+            (resolved, redacted)
+        }
         None => (path.to_string(), path.to_string()),
     };
 
     // Rewrite query
     let (resolved_query, redacted_query) = match query {
         Some(q) => match rewrite_uri_query_params(q, resolver)? {
-            Some((resolved, redacted)) => (Some(resolved), Some(redacted)),
+            Some((resolved, redacted)) => {
+                substitutions.query = true;
+                (Some(resolved), Some(redacted))
+            }
             None => (Some(q.to_string()), Some(q.to_string())),
         },
         None => (None, None),
@@ -1379,7 +1818,11 @@ pub fn rewrite_target_for_eval(
         None => redacted_path,
     };
 
-    Ok(RewriteTargetResult { resolved, redacted })
+    Ok(RewriteTargetResult {
+        resolved,
+        redacted,
+        substitutions,
+    })
 }
 
 /// Produce the policy/logging representation of a request target without
@@ -1418,9 +1861,10 @@ pub fn redact_target_for_policy(target: &str) -> Result<String, UnresolvedPlaceh
     }
 
     let (_, resolver) = SecretResolver::from_provider_env(provider_env);
-    let Some(resolver) = resolver else {
+    let Some(mut resolver) = resolver else {
         return Err(unresolved("request_target"));
     };
+    resolver.policy_redaction_only = true;
     rewrite_target_for_eval(target, &resolver).map(|result| result.redacted)
 }
 
@@ -1471,6 +1915,356 @@ mod tests {
         assert!(!header_value_contains_reserved_credential_marker(
             "Bearer ordinary-token"
         ));
+    }
+
+    fn placement_resolver(placement: CredentialPlacement) -> SecretResolver {
+        let (_, resolver) = SecretResolver::from_provider_env_for_revision(
+            HashMap::from([("TOKEN".to_string(), "secret-value".to_string())]),
+            HashMap::new(),
+            1,
+        );
+        resolver
+            .unwrap()
+            .with_placements(HashMap::from([("TOKEN".to_string(), placement)]))
+    }
+
+    #[test]
+    fn missing_placement_map_defaults_request_rewriting_to_authorization() {
+        let (_, resolver) = SecretResolver::from_provider_env(HashMap::from([(
+            "TOKEN".into(),
+            "synthetic".into(),
+        )]));
+        let resolver = resolver.unwrap();
+        for token in [
+            "openshell:resolve:env:TOKEN",
+            "vendor-OPENSHELL-RESOLVE-ENV-TOKEN",
+        ] {
+            for scheme in ["Bearer", "token"] {
+                assert_eq!(
+                    resolver
+                        .rewrite_header_value_for_name(
+                            "aUtHoRiZaTiOn",
+                            &format!("{scheme} {token}")
+                        )
+                        .unwrap(),
+                    Some(format!("{scheme} synthetic"))
+                );
+            }
+            let basic = base64::engine::general_purpose::STANDARD.encode(format!("user:{token}"));
+            assert!(
+                resolver
+                    .rewrite_header_value_for_name("Authorization", &format!("Basic {basic}"))
+                    .unwrap()
+                    .is_some()
+            );
+            for name in ["X-Reflect", "X-Api-Key"] {
+                assert!(
+                    resolver
+                        .rewrite_header_value_for_name(name, token)
+                        .unwrap_err()
+                        .is_placement_mismatch()
+                );
+                assert!(
+                    resolver
+                        .rewrite_header_value_for_name(name, &format!("Basic {basic}"))
+                        .unwrap_err()
+                        .is_placement_mismatch()
+                );
+            }
+            for target in [
+                format!("/search?token={token}"),
+                format!(
+                    "/search?token={}&token={}",
+                    fully_percent_encoded(token),
+                    fully_percent_encoded(token)
+                ),
+                format!("/api/{token}"),
+            ] {
+                assert!(
+                    rewrite_target_for_eval(&target, &resolver)
+                        .unwrap_err()
+                        .is_placement_mismatch()
+                );
+            }
+        }
+        // These methods are called only after explicit endpoint-policy opt-in.
+        assert_eq!(
+            resolver
+                .rewrite_text_placeholders(
+                    &mut "openshell:resolve:env:TOKEN".into(),
+                    "request_body"
+                )
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            resolver
+                .rewrite_websocket_text_placeholders(&mut "openshell:resolve:env:TOKEN".into())
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            resolver
+                .resolve_current_env_key_checked("TOKEN", "sigv4")
+                .unwrap(),
+            Some("synthetic")
+        );
+    }
+
+    #[test]
+    fn static_header_placement_cannot_be_overridden_by_request_location() {
+        let resolver = placement_resolver(CredentialPlacement::Header("Authorization".into()));
+        let token = "openshell:resolve:env:v1_TOKEN";
+        assert_eq!(
+            resolver
+                .rewrite_header_value_for_name("aUtHoRiZaTiOn", &format!("token {token}"))
+                .unwrap(),
+            Some("token secret-value".into())
+        );
+        assert!(
+            resolver
+                .rewrite_header_value_for_name("X-Reflect", token)
+                .unwrap_err()
+                .is_placement_mismatch()
+        );
+        assert!(
+            rewrite_target_for_eval(&format!("/search?q={token}"), &resolver)
+                .unwrap_err()
+                .is_placement_mismatch()
+        );
+        assert!(
+            rewrite_target_for_eval(&format!("/bot{token}/events"), &resolver)
+                .unwrap_err()
+                .is_placement_mismatch()
+        );
+        assert_eq!(
+            resolver
+                .rewrite_text_placeholders(&mut token.to_string(), "body")
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            resolver
+                .rewrite_websocket_text_placeholders(&mut token.to_string())
+                .unwrap(),
+            1
+        );
+        assert!(resolver.resolve_placeholder(token).is_none());
+        let basic = base64::engine::general_purpose::STANDARD.encode(format!("user:{token}"));
+        assert!(
+            resolver
+                .rewrite_header_value_for_name("Authorization", &format!("Basic {basic}"))
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            resolver
+                .rewrite_header_value_for_name("X-Reflect", &format!("Basic {basic}"))
+                .unwrap_err()
+                .is_placement_mismatch()
+        );
+    }
+
+    #[test]
+    fn query_placement_checks_each_decoded_parameter_name() {
+        let resolver = placement_resolver(CredentialPlacement::QueryParam("api_key".into()));
+        let token = "openshell:resolve:env:v1_TOKEN";
+        let valid = format!("/search?%61pi_key={token}");
+        assert_eq!(
+            rewrite_target_for_eval(&valid, &resolver).unwrap().resolved,
+            "/search?%61pi_key=secret-value"
+        );
+        for target in [
+            format!("/search?other={token}"),
+            format!("/search?api_key={token}&other={token}"),
+            "/search?other=vendor-OPENSHELL-RESOLVE-ENV-v1_TOKEN".to_string(),
+        ] {
+            assert!(
+                rewrite_target_for_eval(&target, &resolver)
+                    .unwrap_err()
+                    .is_placement_mismatch()
+            );
+        }
+        assert!(
+            rewrite_target_for_eval(
+                &format!("/search?api_key={token}&api_key={token}"),
+                &resolver
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn path_placement_checks_exact_slot_and_literal_template() {
+        let resolver = placement_resolver(CredentialPlacement::PathTemplate(
+            "/bot{credential}/events".into(),
+        ));
+        let token = "openshell:resolve:env:v1_TOKEN";
+        assert_eq!(
+            rewrite_target_for_eval(&format!("/bot{token}/events"), &resolver)
+                .unwrap()
+                .resolved,
+            "/botsecret-value/events"
+        );
+        assert!(
+            rewrite_target_for_eval(&format!("/bot{token}/echo"), &resolver)
+                .unwrap_err()
+                .is_placement_mismatch()
+        );
+        assert!(
+            rewrite_target_for_eval(&format!("/echo/{token}/events"), &resolver)
+                .unwrap_err()
+                .is_placement_mismatch()
+        );
+        assert!(
+            rewrite_target_for_eval(
+                &format!("/bot{}/events", fully_percent_encoded(token)),
+                &resolver
+            )
+            .is_ok()
+        );
+        let alias_resolver = placement_resolver(CredentialPlacement::PathTemplate(
+            "/{credential}/events".into(),
+        ));
+        assert!(
+            rewrite_target_for_eval(
+                "/vendor-OPENSHELL-RESOLVE-ENV-v1_TOKEN/events",
+                &alias_resolver
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn path_subtree_template_permits_the_base_and_every_descendant() {
+        let resolver =
+            placement_resolver(CredentialPlacement::PathSubtree("/bot{credential}".into()));
+        let token = "openshell:resolve:env:v1_TOKEN";
+        for (suffix, resolved) in [
+            ("/sendMessage", "/botsecret-value/sendMessage"),
+            ("/getUpdates", "/botsecret-value/getUpdates"),
+            ("/files/a/b", "/botsecret-value/files/a/b"),
+            ("/", "/botsecret-value/"),
+            ("", "/botsecret-value"),
+        ] {
+            let result = rewrite_target_for_eval(&format!("/bot{token}{suffix}"), &resolver)
+                .unwrap_or_else(|error| panic!("{suffix:?} must be permitted: {error}"));
+            assert_eq!(result.resolved, resolved);
+            assert_eq!(result.redacted, format!("/bot[CREDENTIAL]{suffix}"));
+        }
+        let encoded = format!("/bot{}/getMe", fully_percent_encoded(token));
+        assert!(rewrite_target_for_eval(&encoded, &resolver).is_ok());
+    }
+
+    #[test]
+    fn path_subtree_template_keeps_the_credential_in_its_declared_slot() {
+        let resolver =
+            placement_resolver(CredentialPlacement::PathSubtree("/bot{credential}".into()));
+        let token = "openshell:resolve:env:v1_TOKEN";
+        let forged_slot = "{credential}";
+        let encoded_forged_slot = "%7Bcredential%7D";
+        for target in [
+            // The fixed text around the slot must match.
+            format!("/other{token}/getMe"),
+            format!("/prefix/bot{token}/getMe"),
+            // The slot ends at a path boundary, so a sibling segment is not a descendant.
+            format!("/bot{token}.suffix/getMe"),
+            format!("/bot{token}-extra/getMe"),
+            // One occurrence only, even when the second one is in the wildcard tail.
+            format!("/bot{token}/echo/{token}"),
+            // Literal `{credential}` text is not a credential slot. The real token
+            // would otherwise land in the wildcard tail.
+            format!("/bot{forged_slot}/echo/{token}"),
+            format!("/bot{encoded_forged_slot}/echo/{token}"),
+            // The credential may not appear where the template declares no slot.
+            format!("/{token}/getMe"),
+        ] {
+            assert!(
+                rewrite_target_for_eval(&target, &resolver)
+                    .unwrap_err()
+                    .is_placement_mismatch(),
+                "{target} must be a placement mismatch"
+            );
+        }
+    }
+
+    #[test]
+    fn path_subtree_template_rejects_dot_segments_in_the_wildcard_tail() {
+        let resolver =
+            placement_resolver(CredentialPlacement::PathSubtree("/bot{credential}".into()));
+        let token = "openshell:resolve:env:v1_TOKEN";
+        for target in [
+            format!("/bot{token}/../admin"),
+            format!("/bot{token}/a/./b"),
+            format!("/bot{token}/%2e%2e/admin"),
+            format!("/bot{token}%2Fadmin"),
+            format!("/bot{token}/%252e%252e/admin"),
+            format!("/bot{token}/..%5cadmin"),
+        ] {
+            assert!(
+                rewrite_target_for_eval(&target, &resolver)
+                    .unwrap_err()
+                    .is_placement_mismatch(),
+                "{target} must be a placement mismatch"
+            );
+        }
+        // A dot inside a segment name is an ordinary character.
+        assert!(rewrite_target_for_eval(&format!("/bot{token}/file..txt"), &resolver).is_ok());
+    }
+
+    #[test]
+    fn path_subtree_template_does_not_widen_other_credentials() {
+        let (_, resolver) = SecretResolver::from_provider_env_for_revision(
+            HashMap::from([
+                ("TOKEN".to_string(), "secret-value".to_string()),
+                ("OTHER".to_string(), "other-value".to_string()),
+            ]),
+            HashMap::new(),
+            1,
+        );
+        let resolver = resolver.unwrap().with_placements(HashMap::from([
+            (
+                "TOKEN".to_string(),
+                CredentialPlacement::PathSubtree("/bot{credential}".into()),
+            ),
+            (
+                "OTHER".to_string(),
+                CredentialPlacement::Header("x-other".into()),
+            ),
+        ]));
+        // OTHER declares a header, so the TOKEN wildcard tail cannot carry it.
+        assert!(
+            rewrite_target_for_eval(
+                "/botopenshell:resolve:env:v1_TOKEN/openshell:resolve:env:v1_OTHER",
+                &resolver
+            )
+            .unwrap_err()
+            .is_placement_mismatch()
+        );
+    }
+
+    #[test]
+    fn literal_star_in_an_exact_path_template_stays_literal() {
+        for template in [
+            "/bot{credential}/**",
+            "/bot{credential}/*",
+            "/bot{credential}/a*",
+            "/*/{credential}",
+        ] {
+            let resolver = placement_resolver(CredentialPlacement::PathTemplate(template.into()));
+            let token = "openshell:resolve:env:v1_TOKEN";
+            let literal = template.replace("{credential}", token);
+            assert!(
+                rewrite_target_for_eval(&literal, &resolver).is_ok(),
+                "{template} must still match itself literally"
+            );
+            assert!(
+                rewrite_target_for_eval(&format!("/bot{token}/sendMessage"), &resolver)
+                    .unwrap_err()
+                    .is_placement_mismatch(),
+                "{template} must not match other paths"
+            );
+        }
     }
 
     fn fully_percent_encoded(marker: &str) -> String {
@@ -1553,7 +2347,10 @@ mod tests {
                 .into_iter()
                 .collect(),
         );
-        let resolver = resolver.expect("resolver");
+        let resolver = resolver.expect("resolver").with_placements(HashMap::from([(
+            "CUSTOM_TOKEN".into(),
+            CredentialPlacement::Header("x-api-key".into()),
+        )]));
 
         assert_eq!(
             rewrite_header_line("x-api-key: openshell:resolve:env:CUSTOM_TOKEN", &resolver),
@@ -1632,7 +2429,10 @@ mod tests {
             .into_iter()
             .collect(),
         );
-        let resolver = resolver.expect("resolver");
+        let resolver = resolver.expect("resolver").with_placements(HashMap::from([(
+            "CHAT_APP_TOKEN".into(),
+            CredentialPlacement::Header("x-app-token".into()),
+        )]));
 
         assert_eq!(
             rewrite_header_line(
@@ -1711,6 +2511,12 @@ mod tests {
              x-api-key: {token_value}\r\n\
              Content-Length: 0\r\n\r\n"
         );
+        let resolver = resolver.map(|resolver| {
+            resolver.with_placements(HashMap::from([(
+                "CUSTOM_SERVICE_TOKEN".into(),
+                CredentialPlacement::Header("x-api-key".into()),
+            )]))
+        });
 
         let result =
             rewrite_http_header_block(raw.as_bytes(), resolver.as_ref()).expect("should succeed");
@@ -1815,6 +2621,12 @@ mod tests {
                 .into_iter()
                 .collect(),
         );
+        let resolver = resolver.map(|resolver| {
+            resolver.with_placements(HashMap::from([(
+                "YOUTUBE_API_KEY".into(),
+                CredentialPlacement::QueryParam("key".into()),
+            )]))
+        });
         let placeholder = child_env.get("YOUTUBE_API_KEY").unwrap();
 
         let raw = format!(
@@ -1843,6 +2655,12 @@ mod tests {
             .into_iter()
             .collect(),
         );
+        let resolver = resolver.map(|resolver| {
+            resolver.with_placements(HashMap::from([(
+                "API_KEY".into(),
+                CredentialPlacement::QueryParam("token".into()),
+            )]))
+        });
         let placeholder = child_env.get("API_KEY").unwrap();
 
         let raw = format!("GET /api?token={placeholder} HTTP/1.1\r\nHost: x\r\n\r\n");
@@ -1863,6 +2681,12 @@ mod tests {
                 .into_iter()
                 .collect(),
         );
+        let resolver = resolver.map(|resolver| {
+            resolver.with_placements(HashMap::from([(
+                "KEY".into(),
+                CredentialPlacement::QueryParam("key".into()),
+            )]))
+        });
         let placeholder = child_env.get("KEY").unwrap();
 
         let raw = format!("GET /api?key={placeholder}&format=json HTTP/1.1\r\nHost: x\r\n\r\n");
@@ -1974,6 +2798,104 @@ mod tests {
         assert!(!rewritten.contains("openshell:resolve:env:"));
     }
 
+    // === Substitution reports ===
+
+    fn substitution_resolver() -> (HashMap<String, String>, SecretResolver) {
+        let (child_env, resolver) = SecretResolver::from_provider_env(
+            [
+                ("TOKEN".to_string(), "path-secret".to_string()),
+                ("KEY".to_string(), "query-secret".to_string()),
+                ("API_KEY".to_string(), "header-secret".to_string()),
+                ("PASS".to_string(), "basic-secret".to_string()),
+            ]
+            .into_iter()
+            .collect(),
+        );
+        let resolver = resolver.expect("resolver").with_placements(HashMap::from([
+            (
+                "TOKEN".into(),
+                CredentialPlacement::PathTemplate("/bot{credential}/x".into()),
+            ),
+            ("KEY".into(), CredentialPlacement::QueryParam("key".into())),
+            (
+                "API_KEY".into(),
+                CredentialPlacement::Header("X-Api-Key".into()),
+            ),
+        ]));
+        (child_env, resolver)
+    }
+
+    #[test]
+    fn header_block_reports_each_substituted_placement() {
+        let (env, resolver) = substitution_resolver();
+        let basic = base64::engine::general_purpose::STANDARD.encode(format!("u:{}", env["PASS"]));
+        let raw = format!(
+            "GET /bot{}/x?key={} HTTP/1.1\r\nX-Api-Key: {}\r\nAuthorization: Basic {basic}\r\n\r\n",
+            env["TOKEN"], env["KEY"], env["API_KEY"],
+        );
+
+        let result = rewrite_http_header_block(raw.as_bytes(), Some(&resolver)).unwrap();
+
+        assert_eq!(
+            result.substitutions,
+            CredentialSubstitutions {
+                path: true,
+                query: true,
+                header: true,
+                basic: true,
+            }
+        );
+    }
+
+    #[test]
+    fn header_block_without_placeholders_reports_nothing() {
+        let (_, resolver) = substitution_resolver();
+        let raw = b"GET /x?key=plain HTTP/1.1\r\nAuthorization: Bearer plain\r\n\r\n";
+
+        let result = rewrite_http_header_block(raw, Some(&resolver)).unwrap();
+
+        assert!(result.substitutions.is_empty());
+        let result = rewrite_http_header_block(raw, None).unwrap();
+        assert!(result.substitutions.is_empty());
+    }
+
+    #[test]
+    fn header_line_reports_basic_separately_from_plain_header() {
+        let (env, resolver) = substitution_resolver();
+        let basic = base64::engine::general_purpose::STANDARD.encode(format!("u:{}", env["PASS"]));
+
+        let (_, plain) = rewrite_header_line_reported(
+            &format!("X-Api-Key: Bearer {}", env["API_KEY"]),
+            &resolver,
+        )
+        .unwrap();
+        let (_, encoded) =
+            rewrite_header_line_reported(&format!("Authorization: Basic {basic}"), &resolver)
+                .unwrap();
+        let (_, untouched) = rewrite_header_line_reported("Accept: */*", &resolver).unwrap();
+
+        assert!(plain.header && !plain.basic);
+        assert!(encoded.basic && !encoded.header);
+        assert!(untouched.is_empty());
+    }
+
+    #[test]
+    fn target_rewrite_reports_path_and_query() {
+        let (env, resolver) = substitution_resolver();
+
+        let both = rewrite_target_for_eval(
+            &format!("/bot{}/x?key={}", env["TOKEN"], env["KEY"]),
+            &resolver,
+        )
+        .unwrap();
+        let query = rewrite_target_for_eval(&format!("/x?key={}", env["KEY"]), &resolver).unwrap();
+        let none = rewrite_target_for_eval("/x?key=plain", &resolver).unwrap();
+
+        assert!(both.substitutions.path && both.substitutions.query);
+        assert!(!query.substitutions.path && query.substitutions.query);
+        assert!(none.substitutions.is_empty());
+    }
+
     // === Percent encoding tests (absorbed from PR #631) ===
 
     #[test]
@@ -2004,7 +2926,10 @@ mod tests {
                 .into_iter()
                 .collect(),
         );
-        let resolver = resolver.expect("resolver");
+        let resolver = resolver.expect("resolver").with_placements(HashMap::from([(
+            "TOKEN".into(),
+            CredentialPlacement::PathTemplate("/api/{credential}/data".into()),
+        )]));
         let placeholder = child_env.get("TOKEN").unwrap();
 
         let raw = format!("GET /api/{placeholder}/data HTTP/1.1\r\nHost: x\r\n\r\n");
@@ -2032,7 +2957,10 @@ mod tests {
             .into_iter()
             .collect(),
         );
-        let resolver = resolver.expect("resolver");
+        let resolver = resolver.expect("resolver").with_placements(HashMap::from([(
+            "TELEGRAM_TOKEN".into(),
+            CredentialPlacement::PathTemplate("/bot{credential}/sendMessage".into()),
+        )]));
         let placeholder = child_env.get("TELEGRAM_TOKEN").unwrap();
 
         let raw = format!(
@@ -2067,6 +2995,16 @@ mod tests {
         let resolver = resolver.expect("resolver");
         let org_ph = child_env.get("ORG_ID").unwrap();
         let key_ph = child_env.get("API_KEY").unwrap();
+        let resolver = resolver.with_placements(HashMap::from([
+            (
+                "ORG_ID".into(),
+                CredentialPlacement::PathTemplate(format!("/orgs/{{credential}}/keys/{key_ph}")),
+            ),
+            (
+                "API_KEY".into(),
+                CredentialPlacement::PathTemplate(format!("/orgs/{org_ph}/keys/{{credential}}")),
+            ),
+        ]));
 
         let raw = format!("GET /orgs/{org_ph}/keys/{key_ph} HTTP/1.1\r\nHost: x\r\n\r\n");
         let result =
@@ -2100,7 +3038,10 @@ mod tests {
                 .into_iter()
                 .collect(),
         );
-        let resolver = resolver.expect("resolver");
+        let resolver = resolver.expect("resolver").with_placements(HashMap::from([(
+            "TOKEN".into(),
+            CredentialPlacement::PathTemplate("/bot{credential}/method".into()),
+        )]));
         let placeholder = child_env.get("TOKEN").unwrap();
 
         let raw = format!("GET /bot{placeholder}/method?format=json HTTP/1.1\r\nHost: x\r\n\r\n");
@@ -2121,7 +3062,10 @@ mod tests {
                 .into_iter()
                 .collect(),
         );
-        let resolver = resolver.expect("resolver");
+        let resolver = resolver.expect("resolver").with_placements(HashMap::from([(
+            "BAD".into(),
+            CredentialPlacement::PathTemplate("/api/{credential}/data".into()),
+        )]));
         let placeholder = child_env.get("BAD").unwrap();
 
         let raw = format!("GET /api/{placeholder}/data HTTP/1.1\r\nHost: x\r\n\r\n");
@@ -2139,7 +3083,10 @@ mod tests {
                 .into_iter()
                 .collect(),
         );
-        let resolver = resolver.expect("resolver");
+        let resolver = resolver.expect("resolver").with_placements(HashMap::from([(
+            "BAD".into(),
+            CredentialPlacement::PathTemplate("/api/{credential}".into()),
+        )]));
         let placeholder = child_env.get("BAD").unwrap();
 
         let raw = format!("GET /api/{placeholder} HTTP/1.1\r\nHost: x\r\n\r\n");
@@ -2157,7 +3104,10 @@ mod tests {
                 .into_iter()
                 .collect(),
         );
-        let resolver = resolver.expect("resolver");
+        let resolver = resolver.expect("resolver").with_placements(HashMap::from([(
+            "BAD".into(),
+            CredentialPlacement::PathTemplate("/api/{credential}".into()),
+        )]));
         let placeholder = child_env.get("BAD").unwrap();
 
         let raw = format!("GET /api/{placeholder} HTTP/1.1\r\nHost: x\r\n\r\n");
@@ -2175,7 +3125,10 @@ mod tests {
                 .into_iter()
                 .collect(),
         );
-        let resolver = resolver.expect("resolver");
+        let resolver = resolver.expect("resolver").with_placements(HashMap::from([(
+            "BAD".into(),
+            CredentialPlacement::PathTemplate("/api/{credential}".into()),
+        )]));
         let placeholder = child_env.get("BAD").unwrap();
 
         let raw = format!("GET /api/{placeholder} HTTP/1.1\r\nHost: x\r\n\r\n");
@@ -2196,7 +3149,10 @@ mod tests {
                 .into_iter()
                 .collect(),
         );
-        let resolver = resolver.expect("resolver");
+        let resolver = resolver.expect("resolver").with_placements(HashMap::from([(
+            "TOKEN".into(),
+            CredentialPlacement::PathTemplate("/api/{credential}/data".into()),
+        )]));
         let placeholder = child_env.get("TOKEN").unwrap();
 
         // Space in the credential should trigger path validation rejection
@@ -2283,7 +3239,10 @@ mod tests {
                 .into_iter()
                 .collect(),
         );
-        let resolver = resolver.expect("resolver");
+        let resolver = resolver.expect("resolver").with_placements(HashMap::from([(
+            "API_TOKEN".into(),
+            CredentialPlacement::QueryParam("token".into()),
+        )]));
         let encoded = "openshell%3Aresolve%3Aenv%3AAPI_TOKEN";
         let raw = format!("GET /api?token={encoded} HTTP/1.1\r\nHost: x\r\n\r\n");
 
@@ -2305,16 +3264,31 @@ mod tests {
             [
                 ("KEY1".to_string(), "secret1".to_string()),
                 ("KEY2".to_string(), "secret2".to_string()),
+                ("KEY3".to_string(), "secret3".to_string()),
             ]
             .into_iter()
             .collect(),
         );
+        let resolver = resolver.map(|resolver| {
+            resolver.with_placements(HashMap::from([
+                (
+                    "KEY1".into(),
+                    CredentialPlacement::PathTemplate("/api/{credential}".into()),
+                ),
+                (
+                    "KEY2".into(),
+                    CredentialPlacement::QueryParam("token".into()),
+                ),
+                ("KEY3".into(), CredentialPlacement::Header("x-auth".into())),
+            ]))
+        });
         let ph1 = child_env.get("KEY1").unwrap();
         let ph2 = child_env.get("KEY2").unwrap();
+        let ph3 = child_env.get("KEY3").unwrap();
 
         let raw = format!(
             "GET /api/{ph1}?token={ph2} HTTP/1.1\r\n\
-             x-auth: {ph1}\r\n\r\n"
+             x-auth: {ph3}\r\n\r\n"
         );
         let result =
             rewrite_http_header_block(raw.as_bytes(), resolver.as_ref()).expect("should succeed");
@@ -2498,7 +3472,10 @@ mod tests {
                 .into_iter()
                 .collect(),
         );
-        let resolver = resolver.expect("resolver");
+        let resolver = resolver.expect("resolver").with_placements(HashMap::from([(
+            "TOKEN".into(),
+            CredentialPlacement::PathTemplate("/bot{credential}/sendMessage".into()),
+        )]));
         let placeholder = child_env.get("TOKEN").unwrap();
 
         let result = rewrite_target_for_eval(&format!("/bot{placeholder}/sendMessage"), &resolver)
@@ -2516,7 +3493,10 @@ mod tests {
                 .into_iter()
                 .collect(),
         );
-        let resolver = resolver.expect("resolver");
+        let resolver = resolver.expect("resolver").with_placements(HashMap::from([(
+            "KEY".into(),
+            CredentialPlacement::QueryParam("key".into()),
+        )]));
         let placeholder = child_env.get("KEY").unwrap();
 
         let result =
@@ -2614,7 +3594,13 @@ mod tests {
             .into_iter()
             .collect(),
         );
-        let resolver = resolver.expect("resolver");
+        let resolver = resolver.expect("resolver").with_placements(HashMap::from([
+            (
+                "TOKEN".into(),
+                CredentialPlacement::PathTemplate("/bot{credential}/method".into()),
+            ),
+            ("KEY".into(), CredentialPlacement::QueryParam("key".into())),
+        ]));
         let tok_ph = child_env.get("TOKEN").unwrap();
         let key_ph = child_env.get("KEY").unwrap();
 

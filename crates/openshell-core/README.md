@@ -58,6 +58,25 @@ router agree on provider defaults. Profiles define:
 Do not duplicate provider-specific inference behavior in callers. Add shared
 behavior here, then consume it from the gateway, sandbox, and router.
 
+## Static Credential Resolution
+
+Static credential bindings retain endpoint authorization. The gateway includes
+static `ProviderProfileCredential` auth metadata in the existing runtime
+credential map under `static-env:<ENV_KEY>`. Provider state extracts those entries
+before storing dynamic token grants and compiles placement locally alongside the
+matching static binding. Missing metadata defaults to the `Authorization` header;
+malformed reserved metadata or an invalid selected placement fails closed
+atomically. The same header default applies to request rewriting with standalone
+resolver snapshots.
+The credential's `auth_style` selects the placement; unused fields for other
+styles are ignored and do not authorize additional locations.
+
+Request rewriting supplies the actual header name, query key, or path slot.
+Header authorization is independent of authentication scheme, including Basic.
+Explicit body/WebSocket rewrite policies and trusted signing retain their
+existing permissions. Existing placeholder and stable-handle derivation remain
+unchanged. Protobuf message shapes and service interfaces remain unchanged.
+
 ## Middleware Contracts
 
 Built-in supervisor middleware identifiers, host-selector matching, and pure
@@ -85,3 +104,13 @@ Use `openshell_core::proto_struct` when crossing between `serde_json` values and
 `prost_types::{Struct, Value}`. Both conversion directions live in this module;
 JSON-to-protobuf conversion is fallible so callers cannot silently replace an
 unrepresentable number.
+
+## Sandbox Identity
+
+`sandbox_identity::SandboxIdentityProvider` is the gateway's interface for
+obtaining a `SandboxIdentityAssertion`: a signed assertion of a sandbox's stable
+identity, verified for one audience. The gateway passes its persisted driver
+runtime identity as the workload reference. The implementation decides the
+assertion's format and how it is verified. The interface reports the sanitized
+`TokenGrantFailure`, and `SandboxIdentityAssertion` omits the token from `Debug`
+output. `openshell-spire` implements the interface.

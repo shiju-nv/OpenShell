@@ -11,7 +11,7 @@ on:
         description: "GitHub Actions runner label"
         required: false
         type: string
-        default: "linux-amd64-cpu8"
+        default: "ubuntu-24.04"
       checkout-ref:
         description: "Git ref to check out for test inputs (defaults to the workflow SHA)"
         required: false
@@ -62,21 +62,21 @@ on:
         required: false
         type: string
         default: "v2026.9.9"
-      gateway-artifact:
-        description: "Optional prebuilt gateway artifact used to compose a local test image"
+      conformance:
+        description: "Run the conformance suite before the Rust e2e tests"
         required: false
-        type: string
-        default: ""
-      external-driver-binary:
-        description: "Optional standalone compute driver binary used to compose a local test image"
+        type: boolean
+        default: true
+      prebuilt-conformance:
+        description: "Run conformance with the openshell-conformance artifact instead of building it"
         required: false
-        type: string
-        default: ""
-      cluster-images:
-        description: "Space-separated published images to preload into kind"
+        type: boolean
+        default: false
+      worker-nodes:
+        description: "kind worker nodes beside the control plane"
         required: false
-        type: string
-        default: "gateway sandbox supervisor"
+        type: number
+        default: 0
 
 permissions:
   actions: read
@@ -107,39 +107,31 @@ jobs:
 
       - name: Use prebuilt OpenShell CLI
         uses: ./.github/actions/setup-e2e-cli
-
-      - name: Use prebuilt OpenShell gateway
-        if: inputs.gateway-artifact != ''
-        uses: ./.github/actions/setup-e2e-gateway
         with:
-          artifact-name: ${{ inputs.gateway-artifact }}
-
-      - name: Use prebuilt external compute driver
-        if: inputs.external-driver-binary != ''
-        uses: ./.github/actions/setup-e2e-driver
-        with:
-          binary: ${{ inputs.external-driver-binary }}
+          conformance: ${{ inputs.prebuilt-conformance }}
 
       - name: Set up kind cluster
         uses: ./.github/actions/setup-e2e-kind
         with:
           cluster-name: ${{ env.KIND_CLUSTER_NAME }}
-          image-tag: ${{ inputs.image-tag }}
-          images: ${{ inputs.cluster-images }}
           registry-username: ${{ github.actor }}
           registry-password: ${{ secrets.GITHUB_TOKEN }}
           mise-version: ${{ inputs.mise-version }}
+          worker-nodes: ${{ inputs.worker-nodes }}
 
       - name: Run Kubernetes E2E
         env:
+          NEXTEST_TEST_THREADS: "4"
           AGENT_SANDBOX_VERSION: ${{ inputs.agent-sandbox-version }}
           OPENSHELL_E2E_KUBE_CONTEXT: kind-${{ env.KIND_CLUSTER_NAME }}
           OPENSHELL_E2E_KUBE_EXTRA_VALUES: ${{ inputs.extra-helm-values }}
           OPENSHELL_E2E_KUBE_EXTERNAL_POSTGRES_SECRET: ${{ inputs.external-postgres-secret }}
           OPENSHELL_E2E_KUBE_TEST: ${{ inputs.test-name }}
+          OPENSHELL_E2E_KUBE_CONFORMANCE: ${{ !inputs.conformance && '0' || '' }}
           OPENSHELL_E2E_KUBERNETES_FEATURES: ${{ inputs.kubernetes-features }}
           OPENSHELL_E2E_KUBE_USE_ENVOY: ${{ inputs.use-envoy-gateway && '1' || '0' }}
           IMAGE_TAG: ${{ inputs.image-tag }}
-          OPENSHELL_REGISTRY: ghcr.io/nvidia/openshell
+          OPENSHELL_REGISTRY: ghcr.io/ai-openshell/openshell
           E2E_TASK: ${{ inputs.e2e-task }}
         run: mise run --no-deps --skip-deps "$E2E_TASK"
+
