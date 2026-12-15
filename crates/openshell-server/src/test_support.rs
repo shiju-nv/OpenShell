@@ -38,7 +38,7 @@ use crate::supervisor_session::SupervisorSessionRegistry;
 use crate::tracing_bus::TracingLogBus;
 use futures::{Stream, stream};
 use openshell_core::Config;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use openshell_core::proto::compute::v1::compute_driver_server::ComputeDriverServer;
 use openshell_core::proto::compute::v1::{
     CreateSandboxRequest, CreateSandboxResponse, DeleteSandboxRequest, DeleteSandboxResponse,
@@ -50,17 +50,17 @@ use openshell_core::proto::compute::v1::{
     WatchSandboxesEvent, WatchSandboxesRequest, compute_driver_server::ComputeDriver,
 };
 use std::collections::HashMap;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use std::io;
 #[cfg(unix)]
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use std::task::{Context, Poll};
 #[cfg(unix)]
 use tokio::net::{UnixListener, UnixStream};
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use tokio::task::JoinHandle;
 use tonic::{Request, Response, Status};
 
@@ -306,12 +306,40 @@ impl FakeComputeDriver {
         let task = tokio::spawn(async move {
             tonic::transport::Server::builder()
                 .add_service(ComputeDriverServer::new(driver.clone()))
-                .add_service(openshell_core::proto::compute::v1::compute_driver_app_endpoints_server::ComputeDriverAppEndpointsServer::new(driver.clone()))
                 .add_service(openshell_core::proto::compute::v1::compute_driver_configuration_updates_server::ComputeDriverConfigurationUpdatesServer::new(driver.clone()))
                 .serve_with_incoming(UnixIncoming { listener })
                 .await
         });
         Ok(FakeComputeDriverServerHandle { socket_path, task })
+    }
+
+    /// Serve the fake driver on the Windows named pipe `pipe_path`.
+    ///
+    /// The first pipe instance is created before this returns, so a client that
+    /// connects right away finds the pipe.
+    #[cfg(windows)]
+    pub fn serve_named_pipe(&self, pipe_path: &str) -> io::Result<FakeComputeDriverPipeHandle> {
+        let first = windows_pipe_server::ServerOptions::new()
+            .first_pipe_instance(true)
+            .create(pipe_path)?;
+        let pipe_path = pipe_path.to_string();
+        let driver = self.clone();
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let task = tokio::spawn(async move {
+            tonic::transport::Server::builder()
+                .add_service(ComputeDriverServer::new(driver.clone()))
+                .serve_with_incoming_shutdown(
+                    windows_pipe_server::incoming(pipe_path, first),
+                    async {
+                        let _ = stopped.await;
+                    },
+                )
+                .await
+        });
+        Ok(FakeComputeDriverPipeHandle {
+            task,
+            stop: Some(stop),
+        })
     }
 
     pub fn pause_image_updates(&self) -> (Arc<tokio::sync::Notify>, Arc<tokio::sync::Semaphore>) {
@@ -378,6 +406,95 @@ impl Stream for UnixIncoming {
             Poll::Ready(Err(err)) => Poll::Ready(Some(Err(err))),
             Poll::Pending => Poll::Pending,
         }
+    }
+}
+
+#[cfg(windows)]
+#[derive(Debug)]
+pub struct FakeComputeDriverPipeHandle {
+    task: JoinHandle<Result<(), tonic::transport::Error>>,
+    /// Asks the server to stop, as a driver process exiting would: open
+    /// connections are told to go away, and the pipe name is released.
+    stop: Option<tokio::sync::oneshot::Sender<()>>,
+}
+
+#[cfg(windows)]
+impl Drop for FakeComputeDriverPipeHandle {
+    fn drop(&mut self) {
+        if let Some(stop) = self.stop.take() {
+            let _ = stop.send(());
+        }
+        // A server that does not wind down in time must not outlive the test.
+        let task = self.task.abort_handle();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+            task.abort();
+        });
+    }
+}
+
+/// Adapts Tokio's named-pipe server to tonic's incoming-connection interface.
+#[cfg(windows)]
+mod windows_pipe_server {
+    use super::{Context, Pin, Poll, io};
+    use futures::Stream;
+    use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+    use tokio::net::windows::named_pipe::NamedPipeServer;
+    pub use tokio::net::windows::named_pipe::ServerOptions;
+    use tonic::transport::server::Connected;
+
+    pub struct PipeConnection(NamedPipeServer);
+
+    impl Connected for PipeConnection {
+        type ConnectInfo = ();
+        fn connect_info(&self) -> Self::ConnectInfo {}
+    }
+
+    impl AsyncRead for PipeConnection {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.0).poll_read(cx, buf)
+        }
+    }
+
+    impl AsyncWrite for PipeConnection {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Pin::new(&mut self.0).poll_write(cx, buf)
+        }
+        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.0).poll_flush(cx)
+        }
+        fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.0).poll_shutdown(cx)
+        }
+    }
+
+    /// Yield each client as it connects, creating the next instance first so
+    /// the pipe name is never without a waiting server.
+    pub fn incoming(
+        pipe_path: String,
+        first: NamedPipeServer,
+    ) -> impl Stream<Item = io::Result<PipeConnection>> {
+        futures::stream::unfold(Some(first), move |server| {
+            let pipe_path = pipe_path.clone();
+            async move {
+                let server = server?;
+                if let Err(error) = server.connect().await {
+                    return Some((Err(error), None));
+                }
+                match ServerOptions::new().create(&pipe_path) {
+                    Ok(next) => Some((Ok(PipeConnection(server)), Some(next))),
+                    Err(error) => Some((Err(error), None)),
+                }
+            }
+        })
     }
 }
 
@@ -615,21 +732,5 @@ impl ComputeDriver for FakeComputeDriver {
         _request: Request<DeleteWorkspaceRequest>,
     ) -> Result<Response<DeleteWorkspaceResponse>, Status> {
         Ok(Response::new(DeleteWorkspaceResponse {}))
-    }
-}
-
-#[tonic::async_trait]
-impl openshell_core::proto::compute::v1::compute_driver_app_endpoints_server::ComputeDriverAppEndpoints for FakeComputeDriver {
-    async fn resolve_supervisor_app_endpoint(
-        &self,
-        request: Request<openshell_core::proto::compute::v1::ResolveSupervisorAppEndpointRequest>,
-    ) -> Result<
-        Response<openshell_core::proto::compute::v1::ResolveSupervisorAppEndpointResponse>,
-        Status,
-    > {
-        self.record_traceparent(request.metadata());
-        Err(Status::unimplemented(
-            "supervisor application endpoint resolution is not supported",
-        ))
     }
 }

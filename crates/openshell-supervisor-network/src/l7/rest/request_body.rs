@@ -12,6 +12,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::l7::request_delivery::{RequestDelivery, RequestDeliveryState};
+use crate::metrics::Outcome;
 use futures::FutureExt as _;
 use openshell_supervisor_middleware::{HttpBodyOutput, HttpPipelineFinish, HttpRequestFailureKind};
 
@@ -141,7 +142,7 @@ fn chunked_body_is_complete(bytes: &[u8]) -> bool {
     }
 }
 
-fn request_header_end(raw_header: &[u8]) -> usize {
+pub(super) fn request_header_end(raw_header: &[u8]) -> usize {
     raw_header
         .windows(4)
         .position(|window| window == b"\r\n\r\n")
@@ -731,6 +732,10 @@ where
         biased;
         uploaded = upload.as_mut() => {
             drop(upload);
+            if let Some(correlation) = correlation {
+                // A live upload can still be rejected after writing headers.
+                correlation.finish_inspection(live_inspection_outcome(&uploaded));
+            }
             if let Err(error) = uploaded {
                 if error.downcast_ref::<UpstreamWriteFailed>().is_some() {
                     let _ = upstream_writer.shutdown().await;
@@ -769,6 +774,13 @@ where
             drop(response);
             // Dropping the upload cancels every request middleware stage.
             drop(upload);
+            if let Some(correlation) = correlation {
+                correlation.finish_inspection(if responded.is_ok() {
+                    Outcome::Cancelled
+                } else {
+                    Outcome::Error
+                });
+            }
             body.cancelled("upstream_response", correlation);
             let _ = upstream_writer.shutdown().await;
             match responded? {
@@ -778,6 +790,38 @@ where
                 }
             }
         }
+    }
+}
+
+fn live_inspection_outcome(uploaded: &Result<()>) -> Outcome {
+    let Err(error) = uploaded else {
+        return Outcome::Success;
+    };
+    if error.downcast_ref::<UpstreamWriteFailed>().is_some() {
+        return Outcome::Error;
+    }
+    match error.downcast_ref::<LiveRequestFailure>() {
+        Some(LiveRequestFailure::ClientTimeout { .. }) => Outcome::Timeout,
+        Some(LiveRequestFailure::Middleware {
+            denial: Some(_), ..
+        }) => Outcome::Denied,
+        Some(LiveRequestFailure::Middleware {
+            kind: Some(kind), ..
+        }) if kind.deadline_scope().is_some() => Outcome::Timeout,
+        Some(LiveRequestFailure::Middleware {
+            kind:
+                Some(
+                    HttpRequestFailureKind::Cancelled
+                    | HttpRequestFailureKind::StalePolicyGeneration,
+                ),
+            ..
+        }) => Outcome::Cancelled,
+        _ if error.downcast_ref::<BodyCredentialError>().is_some()
+            || error.downcast_ref::<UnresolvedPlaceholderError>().is_some() =>
+        {
+            Outcome::Denied
+        }
+        _ => Outcome::Error,
     }
 }
 
@@ -901,6 +945,8 @@ where
                         head = require_identity_response_coding(&head)
                             .map_err(LiveWriteError::Failed)?;
                     }
+                    let head = apply_upstream_propagation(head, options.propagation, correlation)
+                        .map_err(LiveWriteError::Failed)?;
                     let head =
                         rewrite_credential_header_block(&head, options.resolver, correlation)
                             .map_err(|error| LiveWriteError::Failed(miette::Report::new(error)))?
@@ -976,9 +1022,20 @@ where
         }
         return Ok(());
     }
+    write_live_trailers(upstream, finish.trailers, options).await
+}
+
+async fn write_live_trailers<U: AsyncWrite + Unpin>(
+    upstream: &mut U,
+    trailers: Vec<HttpHeader>,
+    options: RelayRequestOptions<'_>,
+) -> Result<()> {
     write_body_bytes(upstream, b"0\r\n", options).await?;
-    for trailer in finish.trailers {
+    for trailer in trailers {
         let encoded = format!("{}: {}\r\n", trailer.name, trailer.value);
+        if protected_trailer(encoded.as_bytes(), true, options.propagation.trace_context) {
+            continue;
+        }
         if options.deny_uninspected_credentials
             && contains_reserved_credential_marker_bytes(encoded.as_bytes())
         {
@@ -1064,6 +1121,16 @@ mod tests {
             assert!(failed.load(Ordering::Acquire));
             assert_eq!(delivery.state(), RequestDeliveryState::Started);
         }
+    }
+
+    #[test]
+    fn upstream_write_failure_is_an_inspection_error() {
+        let write = Err(miette::Report::new(UpstreamWriteFailed {
+            kind: HttpRequestFailureKind::Io,
+            detail: "write failed".into(),
+            delivery: RequestDelivery::default().state(),
+        }));
+        assert!(matches!(live_inspection_outcome(&write), Outcome::Error));
     }
 
     #[tokio::test]
@@ -1311,6 +1378,34 @@ mod tests {
             client.read_to_end(&mut remaining).await.unwrap();
             assert_eq!(remaining, next, "prefix={prefix_len}");
         }
+    }
+
+    #[tokio::test]
+    async fn live_middleware_cannot_override_correlation_in_trailers() {
+        let mut writer = Vec::new();
+        let trailers = [
+            "X-OpenShell-Request-ID",
+            "Traceparent",
+            "TraceState",
+            "X-Checksum",
+        ]
+        .into_iter()
+        .map(|name| HttpHeader {
+            name: name.into(),
+            value: "value".into(),
+        })
+        .collect();
+        let options = RelayRequestOptions {
+            propagation: crate::l7::UpstreamPropagation {
+                request_id: true,
+                trace_context: true,
+            },
+            ..Default::default()
+        };
+        write_live_trailers(&mut writer, trailers, options)
+            .await
+            .unwrap();
+        assert_eq!(writer, b"0\r\nX-Checksum: value\r\n\r\n");
     }
 
     #[test]

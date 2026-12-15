@@ -23,6 +23,7 @@ mod network_egress;
 mod network_l7;
 mod persistent_workspace;
 mod policy_advisor;
+mod policy_dns;
 mod policy_dns_ipv6;
 mod policy_enforcement;
 mod policy_update;

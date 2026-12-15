@@ -16,6 +16,7 @@ fn gateway_ctx() -> EventContext {
         sandbox_name: String::new(),
         container_image: String::new(),
         container_image_uid: None,
+        workload_user: std::sync::Arc::default(),
         hostname: "openshell-gateway-0".to_string(),
         product_version: "0.42.1".to_string(),
         proxy_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
@@ -23,6 +24,7 @@ fn gateway_ctx() -> EventContext {
         origin: EventOrigin::Gateway {
             name: "production-us-west".to_string(),
         },
+        container_tags: openshell_ocsf::SandboxTags::default(),
     }
 }
 
@@ -32,11 +34,13 @@ fn supervisor_ctx() -> EventContext {
         sandbox_name: "agent-01".to_string(),
         container_image: "ghcr.io/nvidia/openshell/sandbox:0.42.1".to_string(),
         container_image_uid: None,
+        workload_user: std::sync::Arc::default(),
         hostname: "openshell-sb-1".to_string(),
         product_version: "0.42.1".to_string(),
         proxy_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
         proxy_port: 8888,
         origin: EventOrigin::Supervisor,
+        container_tags: openshell_ocsf::SandboxTags::default(),
     }
 }
 

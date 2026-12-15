@@ -53,7 +53,6 @@ share/python-wheels/
 *.egg
 MANIFEST
 
-python/*.data
 
 # Virtual environments
 .venv/
@@ -103,10 +102,6 @@ dmypy.json
 
 # Cython debug symbols
 cython_debug/
-
-# Generated Python protobuf stubs (keep package marker)
-python/openshell/_proto/*
-!python/openshell/_proto/__init__.py
 
 # =============================================================================
 # IDE / Editor
@@ -190,7 +185,7 @@ logs/
 tmp/
 temp/
 *.tmp
-e2e/gpu/images/.build/
+tests/suites/features/gpu/images/.build/
 
 # Ansible Galaxy roles
 /tests/tmachine/ansible/.roles/
@@ -219,7 +214,7 @@ deploy/helm/openshell/charts/
 # SBOM generated output (JSON, CSV) — release artifacts, not committed
 deploy/sbom/output/
 
-# Debian package build output (default OPENSHELL_OUTPUT_DIR for tasks/scripts/package-deb.sh)
+# Local build and test output (for example artifacts/test-results from tests/runner)
 artifacts/
 
 # Local mise settings

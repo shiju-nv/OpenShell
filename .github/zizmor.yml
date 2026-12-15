@@ -9,6 +9,5 @@ rules:
       - frozen-paths.yml:6
       - maintainers-change-alert.yml:6
       - pr-issue-acceptance.yml:6
-      - release-canary.yml:3
       - required-ci-gates.yml:7
       - review-readiness.yml:6

@@ -1,0 +1,26 @@
+# SPDX-License-Identifier: Apache-2.0
+
+[package]
+name = "app-listener"
+description = "Kubernetes driver suite: the supervisor's application listener serves exposed sandbox services directly on its Pod IP"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.95"
+license = "Apache-2.0"
+repository = "https://github.com/ai-openshell/openshell"
+publish = false
+
+[[test]]
+name = "kubernetes-app-listener"
+path = "tests/app_listener.rs"
+harness = false
+
+[dependencies]
+kube-support = { path = "../../../../support/kube" }
+openshell-crypto = { path = "../../../../../crates/openshell-crypto" }
+openshell-testkit = { path = "../../../../testkit/testkit" }
+rustls = { version = "0.23", default-features = false, features = ["std"] }
+serde = "1"
+serde_json = "1"
+tokio = { version = "1.43", features = ["io-util", "net", "time"] }
+tokio-rustls = { version = "0.26", default-features = false }

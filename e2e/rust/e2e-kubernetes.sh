@@ -28,14 +28,8 @@ source "${ROOT}/e2e/support/conformance.sh"
 
 # Unset or empty selects Rust defaults; e2e-conformance-only skips Rust tests.
 # Reusable-workflow inputs are exported as an explicitly empty environment
-# variable when the caller uses their default. Treat that the same as unset so
-# the focused additional-CA row retains the upstream Kubernetes feature set.
+# variable when the caller uses their default. Treat that the same as unset.
 E2E_FEATURES="${OPENSHELL_E2E_KUBERNETES_FEATURES:-e2e,e2e-host-gateway,e2e-kubernetes}"
-
-if [ "${OPENSHELL_E2E_KUBE_TEST:-}" = "additional_ca" ]; then
-  export OPENSHELL_E2E_ADDITIONAL_CA=1
-  E2E_FEATURES="${E2E_FEATURES},e2e-additional-ca"
-fi
 
 # Fixed output path of the `e2e-kubernetes` nextest profile (`.config/nextest.toml`).
 JUNIT_XML="${ROOT}/results/e2e-kubernetes.xml"
@@ -69,17 +63,9 @@ if [ -n "${OPENSHELL_E2E_KUBE_TEST:-}" ]; then
   test_filter+=(--test "${OPENSHELL_E2E_KUBE_TEST}")
 fi
 
-is_operator_workspace_mode() {
-  [[ ",${E2E_FEATURES}," == *",e2e-kubernetes-workspace-operator,"* ]]
-}
-
 run_conformance() {
   if [ "${OPENSHELL_E2E_KUBE_CONFORMANCE:-1}" = "0" ]; then
     echo "note: skipping conformance suites (OPENSHELL_E2E_KUBE_CONFORMANCE=0)."
-    return 0
-  fi
-  if is_operator_workspace_mode; then
-    echo "note: skipping conformance suites in Kubernetes operator workspace mode; default workspace is not operator-allowlisted (see #2971)."
     return 0
   fi
 
@@ -104,20 +90,10 @@ run_suite() {
 }
 
 run_e2e() {
-  if [ "${OPENSHELL_E2E_KUBE_TEST:-}" = "kubernetes_image_update" ]; then
-    cargo test --locked --manifest-path "${ROOT}/tests/suites/features/Cargo.toml" \
-      -p openshell-test-feature-kubernetes-updates -- --nocapture
-    return
-  fi
   run_conformance
   if [ "${E2E_FEATURES}" = "e2e-conformance-only" ]; then
     echo "::notice::Skipping Rust e2e tests (e2e-conformance-only)"
     return 0
-  fi
-
-  if [ -z "${OPENSHELL_E2E_KUBE_TEST:-}" ]; then
-    cargo test --locked --manifest-path "${ROOT}/tests/suites/features/Cargo.toml" \
-      -p openshell-test-feature-kubernetes-updates -- --nocapture
   fi
 
   # Pin `--target-dir` so the profile `junit.path` resolves regardless of `CARGO_TARGET_DIR`.
@@ -135,13 +111,4 @@ if [ "${1:-}" = "${RUN_WITH_GATEWAY_COMMAND}" ]; then
   exit 0
 fi
 
-# Credential-driver mode: run once per storage backend, each with its own report.
-if [ "${OPENSHELL_E2E_CREDENTIAL_DRIVERS:-0}" = "1" ] \
-   && [ -z "${OPENSHELL_E2E_CREDENTIAL_DRIVER:-}" ]; then
-  OPENSHELL_E2E_CREDENTIAL_DRIVER=kubernetes-secrets \
-    OPENSHELL_E2E_REPORT_NAME=e2e-kubernetes-secrets run_suite
-  OPENSHELL_E2E_CREDENTIAL_DRIVER=vault \
-    OPENSHELL_E2E_REPORT_NAME=e2e-kubernetes-vault run_suite
-else
-  run_suite
-fi
+run_suite

@@ -171,13 +171,8 @@ impl Context {
         &self.handles.client
     }
 
-    /// The SDK client for the whole gateway, not scoped to a workspace.
-    pub(crate) fn gateway_client(&self) -> &OpenShellClient {
-        &self.handles.grpc.client
-    }
-
-    pub(crate) fn cleanup_list(&self) -> &Cleanup {
-        &self.handles.cleanup
+    pub(crate) fn handles(&self) -> &Handles {
+        &self.handles
     }
 
     /// A resource name unique to this run: `test-<run-id>-<suffix>`.
@@ -196,16 +191,7 @@ impl Context {
     /// [`MAX_SANDBOX_NAME_LEN`].
     #[track_caller]
     pub fn sandbox(&self, suffix: &str) -> SandboxBuilder {
-        SandboxBuilder {
-            handles: self.handles.clone(),
-            policy: None,
-            driver_config: None,
-            log_level: None,
-            spec: SandboxSpec {
-                name: Some(self.sandbox_name(suffix)),
-                ..SandboxSpec::default()
-            },
-        }
+        SandboxBuilder::new(self.handles.clone(), self.sandbox_name(suffix))
     }
 
     /// Start describing a sandbox named `cx.name(suffix)` from
@@ -317,7 +303,8 @@ impl Context {
 
     /// The gateway's compute driver, such as `docker` or `kubernetes`, for
     /// tests whose setup depends on it. Fails unless gateway info reports
-    /// exactly one driver, under the same configured and driver name.
+    /// exactly one driver, under the same configured and driver name (the VM
+    /// driver reports `openshell-driver-vm`).
     pub async fn compute_driver(&self) -> Result<String> {
         single_compute_driver(&self.gateway_info().await?)
     }
@@ -359,7 +346,7 @@ fn single_compute_driver(info: &proto::GetGatewayInfoResponse) -> Result<String>
         })
         .collect();
     match drivers.as_slice() {
-        [(configured, reported)] if configured == reported && !configured.is_empty() => {
+        [(configured, reported)] if !configured.is_empty() && agree(configured, reported) => {
             Ok((*configured).to_string())
         }
         _ => Err(Error::msg(format!(
@@ -368,29 +355,31 @@ fn single_compute_driver(info: &proto::GetGatewayInfoResponse) -> Result<String>
     }
 }
 
+/// Whether a driver configured as `configured` may report itself as
+/// `reported`. The VM driver reports its binary name.
+fn agree(configured: &str, reported: &str) -> bool {
+    configured == reported || (configured, reported) == ("vm", "openshell-driver-vm")
+}
+
 /// Register the cleanup hook that deletes sandbox `name`, unless it is
 /// already tracked.
-pub(crate) fn track_sandbox(cleanup: &Cleanup, client: &WorkspaceScopedClient, name: &str) {
+fn track_sandbox(cleanup: &Cleanup, client: &WorkspaceScopedClient, key: Key, name: &str) {
     let client = client.clone();
     let owned = name.to_string();
     // The timeout wraps the whole hook, not just the wait, so a gateway that
     // never answers the delete cannot hang cleanup.
-    cleanup.push_keyed(
-        Key::Sandbox(name.to_string()),
-        format!("delete sandbox {name}"),
-        async move || {
-            client
-                .delete_sandbox(
-                    &owned,
-                    DeleteOptions {
-                        allow_missing: true,
-                    },
-                )
-                .await?;
-            client.wait_deleted(&owned, CLEANUP_TIMEOUT, None).await?;
-            Ok(())
-        },
-    );
+    cleanup.push_keyed(key, format!("delete sandbox {name}"), async move || {
+        client
+            .delete_sandbox(
+                &owned,
+                DeleteOptions {
+                    allow_missing: true,
+                },
+            )
+            .await?;
+        client.wait_deleted(&owned, CLEANUP_TIMEOUT, None).await?;
+        Ok(())
+    });
 }
 
 /// The generated gRPC client, for public API the SDK does not wrap yet.
@@ -423,6 +412,27 @@ pub(crate) struct Handles {
 }
 
 impl Handles {
+    /// The same handles, acting in `workspace` instead.
+    pub(crate) fn in_workspace(&self, workspace: &str) -> Self {
+        Self {
+            client: self.grpc.client.workspace(workspace),
+            grpc: Grpc {
+                client: self.grpc.client.clone(),
+                workspace: workspace.to_string(),
+            },
+            cli: self.cli.clone().in_workspace(workspace),
+            cleanup: self.cleanup.clone(),
+        }
+    }
+
+    pub(crate) fn gateway_client(&self) -> &OpenShellClient {
+        &self.grpc.client
+    }
+
+    pub(crate) fn cleanup(&self) -> &Cleanup {
+        &self.cleanup
+    }
+
     pub(crate) fn cli(&self) -> &Cli {
         &self.cli
     }
@@ -432,7 +442,16 @@ impl Handles {
     }
 
     pub(crate) fn track(&self, name: &str) {
-        track_sandbox(&self.cleanup, &self.client, name);
+        track_sandbox(&self.cleanup, &self.client, self.sandbox_key(name), name);
+    }
+
+    /// The cleanup key of sandbox `name`. Sandboxes in different workspaces
+    /// may share a name.
+    fn sandbox_key(&self, name: &str) -> Key {
+        Key::Sandbox {
+            workspace: self.grpc.workspace.clone(),
+            name: name.to_string(),
+        }
     }
 
     pub(crate) async fn adopt(&self, name: &str) -> Result<Sandbox> {
@@ -458,9 +477,45 @@ pub struct SandboxBuilder {
     driver_config: Option<serde_json::Value>,
     log_level: Option<String>,
     spec: SandboxSpec,
+    keep: bool,
 }
 
 impl SandboxBuilder {
+    pub(crate) fn new(handles: Handles, name: String) -> Self {
+        Self {
+            handles,
+            policy: None,
+            driver_config: None,
+            log_level: None,
+            spec: SandboxSpec {
+                name: Some(name),
+                ..SandboxSpec::default()
+            },
+            keep: false,
+        }
+    }
+
+    /// Name the sandbox `name` instead of `cx.name(suffix)`, for a sandbox a
+    /// later test finds by name.
+    ///
+    /// # Panics
+    ///
+    /// If `name` is longer than [`MAX_SANDBOX_NAME_LEN`].
+    #[track_caller]
+    pub fn named(mut self, name: impl Into<String>) -> Self {
+        let name = name.into();
+        check_sandbox_name(&name);
+        self.spec.name = Some(name);
+        self
+    }
+
+    /// Leave the sandbox for a later test: cleanup doesn't delete it. That
+    /// test should [`Context::adopt`] it, so its cleanup deletes it.
+    pub fn keep(mut self) -> Self {
+        self.keep = true;
+        self
+    }
+
     /// The sandbox's main command. Empty selects the gateway's default.
     pub fn command<I, S>(mut self, command: I) -> Self
     where
@@ -534,12 +589,14 @@ impl SandboxBuilder {
         Ok(sandbox)
     }
 
-    /// Create the sandbox. It is tracked for cleanup before the request is
-    /// sent, so a create that fails after the gateway accepted it is still
-    /// cleaned up.
+    /// Create the sandbox. Unless it is [kept](Self::keep), it is tracked for
+    /// cleanup before the request is sent, so a create that fails after the
+    /// gateway accepted it is still cleaned up.
     pub async fn create(self) -> Result<Sandbox> {
         let name = self.spec.name.clone().unwrap_or_default();
-        self.handles.track(&name);
+        if !self.keep {
+            self.handles.track(&name);
+        }
         let id = if self.policy.is_none()
             && self.driver_config.is_none()
             && self.log_level.is_none()
@@ -1098,7 +1155,7 @@ impl Sandbox {
             .context(format!("wait for sandbox {} to be deleted", self.name))?;
         self.handles
             .cleanup
-            .remove(&Key::Sandbox(self.name.clone()));
+            .remove(&self.handles.sandbox_key(&self.name));
         Ok(())
     }
 }
@@ -1126,7 +1183,7 @@ pub const MAX_SANDBOX_NAME_LEN: usize = 19;
 /// Panic, at the test's call, on a sandbox name the gateway would reject, so
 /// the test fails with this message instead of the gateway's.
 #[track_caller]
-fn check_sandbox_name(name: &str) {
+pub(crate) fn check_sandbox_name(name: &str) {
     assert!(
         name.len() <= MAX_SANDBOX_NAME_LEN,
         "sandbox name {name:?} has {} characters; the gateway allows {MAX_SANDBOX_NAME_LEN}, so a suffix after `test-<run-id>-` can have at most 5",
@@ -1243,9 +1300,15 @@ mod tests {
             single_compute_driver(&gateway_info(&[("docker", "docker")])).expect("one driver"),
             "docker"
         );
+        assert_eq!(
+            single_compute_driver(&gateway_info(&[("vm", "openshell-driver-vm")]))
+                .expect("the VM driver"),
+            "vm"
+        );
         for drivers in [
             &[][..],
             &[("docker", "podman")][..],
+            &[("docker", "openshell-driver-vm")][..],
             &[("", "")][..],
             &[("docker", "docker"), ("podman", "podman")][..],
         ] {

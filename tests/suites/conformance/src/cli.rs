@@ -187,6 +187,35 @@ async fn cli_no_keep_removes_sandbox_after_main_exit(cx: &mut Context) -> testki
     Ok(())
 }
 
+/// `sandbox create` rejects a name that isn't a DNS-1123 label: one with an
+/// underscore or an uppercase letter, or one ending in a hyphen.
+#[testkit::test]
+async fn cli_create_rejects_invalid_sandbox_names(cx: &mut Context) -> testkit::Result {
+    let run_id = cx.run_id().to_string();
+    for (name, expected) in [
+        (format!("bad_{run_id}"), "lowercase alphanumeric"),
+        (format!("Bad{run_id}"), "lowercase alphanumeric"),
+        (
+            format!("bad-{run_id}-"),
+            "must not start or end with a hyphen",
+        ),
+    ] {
+        let output = cx
+            .cli([
+                "sandbox", "create", "--name", &name, "--no-tty", "--", "echo", "nope",
+            ])
+            .await?
+            .failure()?;
+        testkit::ensure!(
+            output.report_text().contains(expected),
+            "`{}` should report {expected:?}: {}",
+            output.command,
+            output.output()
+        );
+    }
+    Ok(())
+}
+
 /// Fail unless the CLI printed `marker` from the main process.
 fn expect_streamed(output: &testkit::CliOutput, marker: &str) -> testkit::Result {
     testkit::ensure!(

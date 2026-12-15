@@ -61,9 +61,7 @@ async fn network_events_are_json_on_supervisor_stderr_only(cx: &mut Context) -> 
         .log_level("info")
         .create_ready()
         .await?;
-    let supervisor = engine
-        .container_for_role(sandbox.name(), "supervisor")
-        .await?;
+    let supervisor = engine.supervisor(sandbox.name()).await?;
     let workload = engine.container_for_role(sandbox.name(), "sandbox").await?;
     let image_uid = engine.inspect_container(&workload, "{{.Image}}").await?;
 

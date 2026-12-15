@@ -7,8 +7,7 @@
 //! Health stays public.
 //!
 //! Ported from `e2e/python/test_security_tls.py`. The suite needs a gateway
-//! registered with mTLS, such as the packaged gateway or the one
-//! `e2e/with-docker-gateway.sh` starts.
+//! registered with mTLS.
 
 use std::path::{Path, PathBuf};
 

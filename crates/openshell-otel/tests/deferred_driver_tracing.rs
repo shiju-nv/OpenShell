@@ -26,6 +26,7 @@ async fn export_starts_after_install_once_and_keeps_the_parent_trace() {
         ca_file: None,
         cert_file: None,
         key_file: None,
+        tls_reload_interval: None,
         gateway_name: Some("test-gateway"),
         service_version: "1.2.3",
         headers: "",

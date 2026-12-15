@@ -36,8 +36,8 @@ SKIP_DOCKERFILES=(
 HELM_PROFILES=(
   cert-manager credential-driver-kubernetes-secrets credential-driver-vault
   gateway gateway-tls high-availability openshift-route-cert-manager spire
-  tls-disabled workspace-managed workspace-operator
-  corporate-proxy-e2e keycloak skaffold
+  tls-disabled workspace-empty-dir workspace-managed workspace-operator
+  corporate-proxy keycloak skaffold
 )
 
 # Reject ignore entries broader than one concrete basename.

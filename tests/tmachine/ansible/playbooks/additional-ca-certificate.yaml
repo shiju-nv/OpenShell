@@ -1,0 +1,46 @@
+# SPDX-License-Identifier: Apache-2.0
+
+# Create the additional destination CA in `additional_ca_dir`: ca.pem, which
+# the gateway reads, and ca-key.pem, which only the tests, running as the
+# tmachine user, read. Tests sign certificates for the servers they start
+# with it (TestCa::from_env in tests/support/host-server).
+---
+- name: Install OpenSSL
+  become: true
+  ansible.builtin.package:
+    name: [openssl]
+    state: present
+
+- name: Create the additional CA directory
+  become: true
+  ansible.builtin.file:
+    path: "{{ additional_ca_dir }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Create the additional CA
+  become: true
+  ansible.builtin.shell:
+    cmd: |
+      set -eu
+      dir={{ additional_ca_dir }}
+      work=$(mktemp -d)
+      trap 'rm -rf "$work"' EXIT
+      openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out "$work/ca-key.pem"
+      openssl req -x509 -new -key "$work/ca-key.pem" -out "$work/ca.pem" -days 3650 \
+        -subj '/CN=OpenShell test additional CA' \
+        -addext 'basicConstraints=critical,CA:TRUE' \
+        -addext 'keyUsage=critical,keyCertSign,cRLSign'
+      install -m 0600 -o tmachine -g tmachine "$work/ca-key.pem" "$dir/ca-key.pem"
+      install -m 0644 "$work/ca.pem" "$dir/ca.pem"
+    creates: "{{ additional_ca_dir }}/ca.pem"
+
+- name: Publish additional CA test variables
+  ansible.builtin.include_tasks: test-env.yaml
+  vars:
+    test_env_name: additional-ca
+    test_env_vars:
+      OPENSHELL_TEST_ADDITIONAL_CA_CERT: "{{ additional_ca_dir }}/ca.pem"
+      OPENSHELL_TEST_ADDITIONAL_CA_KEY: "{{ additional_ca_dir }}/ca-key.pem"

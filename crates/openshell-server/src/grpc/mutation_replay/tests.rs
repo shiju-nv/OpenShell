@@ -212,6 +212,7 @@ async fn create_replay_preserves_all_recorded_urls_when_origins_change() {
         enabled: true,
         port: 9443,
         base_url: Some("https://services.example.com:10443".into()),
+        ..Default::default()
     };
     let replay = run(&state, authed_request(request)).await.unwrap();
     assert_eq!(replay.metadata().get("openshell-replayed").unwrap(), "true");
@@ -240,6 +241,7 @@ async fn expose_replay_preserves_recorded_url_when_origins_change_or_are_disable
         enabled: true,
         port: 9443,
         base_url: Some("https://old.example.com:10443".into()),
+        ..Default::default()
     };
     run(
         &state,

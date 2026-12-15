@@ -36,6 +36,15 @@ def test_rename_out_passes_and_in_fails():
     assert v(("crates/openshell-container-runtime/x.rs", "renamed"))
 
 
+def test_driver_suite_sources_are_frozen_but_lockfiles_are_not():
+    assert v(("tests/suites/drivers/podman/tests/userns.rs", "modified"))
+    assert v(("tests/suites/drivers/docker/tests/new.rs", "added"))
+    assert v(("tests/suites/drivers/podman/Cargo.toml", "modified"))
+    assert v(("tests/suites/drivers/docker/Cargo.lock", "modified")) == []
+    assert v(("tests/suites/drivers/podman/Cargo.lock", "modified")) == []
+    assert v(("tests/suites/drivers/kubernetes/tests/x.rs", "added")) == []
+
+
 def test_outside_and_prefix_lookalikes_pass():
     assert v(("crates/openshell-driver-docker-extra/lib.rs", "modified")) == []
     assert v(("crates/openshell-core/src/lib.rs", "modified")) == []
@@ -43,20 +52,18 @@ def test_outside_and_prefix_lookalikes_pass():
     assert v(("crates/openshell-gateway/src/docker.rs", "modified")) == []
 
 
-def test_python_sdk_group():
-    assert c.violations(
-        [{"filename": "python/openshell/x.py", "status": "modified"}],
-        FREEZES["python-sdk"],
-    )
-    assert v(("python/openshell/x.py", "modified")) == []
-
-
 def test_group_selection(tmp_path):
+    config = tmp_path / "frozen-paths.toml"
+    config.write_text(
+        '[[freeze]]\nname = "a"\nmessage = "a moved"\npaths = ["a"]\n'
+        '[[freeze]]\nname = "b"\nmessage = "b moved"\npaths = ["b"]\n'
+    )
     f = tmp_path / "f.json"
-    f.write_text(json.dumps([{"filename": "python/a.py", "status": "added"}]))
-    assert c.main(["--files-json", str(f), "--group", "desktop-drivers"]) == 0
-    assert c.main(["--files-json", str(f), "--group", "python-sdk"]) == 1
-    assert c.main(["--files-json", str(f)]) == 1
+    f.write_text(json.dumps([{"filename": "b/x.py", "status": "added"}]))
+    args = ["--config", str(config), "--files-json", str(f)]
+    assert c.main([*args, "--group", "a"]) == 0
+    assert c.main([*args, "--group", "b"]) == 1
+    assert c.main(args) == 1
 
 
 def test_cli_exit_codes(tmp_path):

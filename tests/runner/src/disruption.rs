@@ -35,16 +35,10 @@ impl Disruption {
     }
 }
 
-const ALL: &[Disruption] = &[
-    Disruption {
-        name: "gateway-restart",
-        description: "restart the gateway service",
-    },
-    Disruption {
-        name: "upgrade",
-        description: "upgrade to the candidate the installer staged (see deb-upgrade-source)",
-    },
-];
+const ALL: &[Disruption] = &[Disruption {
+    name: "gateway-restart",
+    description: "restart the gateway service",
+}];
 
 /// The disruption called `name`.
 pub fn find(name: &str) -> Result<&'static Disruption> {

@@ -135,15 +135,10 @@ assert_linux_package_method() {
 
 assert_linux_package_method "deb is the default despite snap" "" "" 1 1 1 deb
 assert_linux_package_method "rpm is the default despite snap" "" "" 1 0 1 rpm
-assert_linux_package_method "dev uses deb despite snap" "" dev 1 1 1 deb
 assert_linux_package_method "snap is opt-in" snap "" 1 1 1 snap
-assert_linux_package_method "snap opt-in with dev" snap dev 1 1 1 snap
 assert_linux_package_method "explicit deb" deb "" installed 0 1 deb
 assert_linux_package_method "explicit rpm" rpm "" 1 1 1 rpm
 assert_linux_package_method "existing snap install keeps refreshing" "" "" installed 1 1 snap
-assert_linux_package_method "existing snap install keeps refreshing dev" "" dev installed 1 1 snap
-assert_linux_package_method "pre uses deb despite existing snap" "" pre installed 1 1 deb
-assert_linux_package_method "numbered prerelease uses deb despite existing snap" "" v0.1.0-pre.3 installed 1 1 deb
 assert_linux_package_method "pinned stable uses rpm despite existing snap" "" v1.2.3 installed 0 1 rpm
 assert_linux_package_method "deb is selected without snap" "" "" 0 1 1 deb
 assert_linux_package_method "rpm is selected without snap or deb" "" "" 0 0 1 rpm
@@ -222,35 +217,18 @@ fi
 out="$(mktemp)"
 err="$(mktemp)"
 
-if ! OPENSHELL_VERSION=dev openshell_snap_channel >"$out" 2>"$err"; then
-  echo "FAIL: dev must select the latest/edge snap channel" >&2
-  cat "$err" >&2 || true
-  exit 1
-fi
-if [ "$(cat "$out")" != "latest/edge" ]; then
-  echo "FAIL: dev must select the latest/edge snap channel" >&2
-  exit 1
-fi
-if [ -s "$err" ]; then
-  echo "FAIL: dev must not warn about an ignored version" >&2
-  cat "$err" >&2 || true
-  exit 1
-fi
-
-if ! OPENSHELL_VERSION=pre openshell_snap_channel >"$out" 2>"$err"; then
-  echo "FAIL: pre must select the latest/beta snap channel" >&2
-  cat "$err" >&2 || true
-  exit 1
-fi
-if [ "$(cat "$out")" != "latest/beta" ]; then
-  echo "FAIL: pre must select the latest/beta snap channel" >&2
-  exit 1
-fi
-if [ -s "$err" ]; then
-  echo "FAIL: pre must not warn about an ignored version" >&2
-  cat "$err" >&2 || true
-  exit 1
-fi
+for version in dev pre v1.2.3-pre.4; do
+  if OPENSHELL_INSTALL_SH_TEST=0 OPENSHELL_VERSION="$version" OPENSHELL_INSTALL_METHOD=snap \
+    sh "${ROOT}/install.sh" >"$out" 2>"$err"; then
+    echo "FAIL: OPENSHELL_VERSION=$version must exit without installing" >&2
+    exit 1
+  fi
+  if ! grep -Fq 'warning: Development and prerelease installs have moved to https://github.com/ai-openshell/desktop' "$err"; then
+    echo "FAIL: OPENSHELL_VERSION=$version must warn about the desktop repository" >&2
+    cat "$err" >&2
+    exit 1
+  fi
+done
 
 if ! OPENSHELL_VERSION="" openshell_snap_channel >"$out" 2>"$err"; then
   echo "FAIL: unset OPENSHELL_VERSION must select the latest/stable snap channel" >&2
@@ -400,18 +378,6 @@ assert_snap_install_flow \
   1 0 "" \
   "wait:user-docker
 root:snap install openshell --channel=latest/stable
-root:systemctl --global disable snap.openshell.user-gateway.service
-target:systemctl --user daemon-reload
-target:systemctl --user enable --now snap.openshell.user-gateway.service
-wait:user-gateway-listener
-register:user-gateway
-wait:gateway-status"
-
-assert_snap_install_flow \
-  "prerelease snap tracks beta" \
-  1 0 "pre" \
-  "wait:user-docker
-root:snap install openshell --channel=latest/beta
 root:systemctl --global disable snap.openshell.user-gateway.service
 target:systemctl --user daemon-reload
 target:systemctl --user enable --now snap.openshell.user-gateway.service
@@ -897,170 +863,6 @@ if [ -s "$rpm_err" ]; then
   cat "$rpm_err" >&2
   exit 1
 fi
-
-mock_gh_log="${tmpdir}/gh.log"
-PLATFORM=linux
-linux_package_method() {
-  printf 'deb\n'
-}
-uname() {
-  case "${1:-}" in
-    -m) printf 'x86_64\n' ;;
-    *) command uname "$@" ;;
-  esac
-}
-gh() {
-  printf '%s\n' "$*" >>"$mock_gh_log"
-  case "$1:$2" in
-    auth:status)
-      return 0
-      ;;
-    api:*)
-      case "$*" in
-        *"git/matching-refs/tags/v"*)
-          printf '%s\n' v2.0.0-pre.1 v1.0.0-pre.2 v0.1.0-pre.9
-          ;;
-        *"?name=openshell-v2.0.0-pre.1-linux-amd64-deb"*)
-          [ "${MOCK_NO_PRERELEASE:-0}" = "1" ] || printf '999\n'
-          ;;
-        *"?name=openshell-v1.0.0-pre.2-linux-amd64-deb"*)
-          [ "${MOCK_NO_PRERELEASE:-0}" = "1" ] || printf '101\n'
-          ;;
-        *"?name=openshell-v0.1.0-pre.9-linux-amd64-deb"*)
-          [ "${MOCK_NO_PRERELEASE:-0}" = "1" ] || printf '123456\n'
-          ;;
-        *"actions/runs/999"*)
-          printf '%s\n' '{"path":".github/workflows/branch.yml","status":"completed","conclusion":"success"}' | jq -r "$4"
-          ;;
-        *"actions/runs/101"*)
-          jq -n --arg path "${MOCK_PRERELEASE_WORKFLOW:-.github/workflows/release-prerelease.yml}" \
-            --arg status "${MOCK_PRERELEASE_STATUS:-completed}" \
-            --arg conclusion "${MOCK_PRERELEASE_CONCLUSION:-failure}" \
-            '{path: $path, status: $status, conclusion: $conclusion}' | jq -r "$4"
-          ;;
-        *)
-          ;;
-      esac
-      ;;
-    run:download)
-      while [ "$#" -gt 0 ]; do
-        if [ "$1" = "--dir" ]; then
-          shift
-          mkdir -p "$1"
-          printf 'checksums\n' >"$1/$CHECKSUMS_NAME"
-          return 0
-        fi
-        shift
-      done
-      return 1
-      ;;
-    *) return 1 ;;
-  esac
-}
-
-resolved_prerelease="$(OPENSHELL_VERSION=pre resolve_release_tag)"
-if [ "$resolved_prerelease" != "v1.0.0-pre.2" ]; then
-  echo "FAIL: pre alias resolved to ${resolved_prerelease}, expected v1.0.0-pre.2" >&2
-  exit 1
-fi
-if ! grep -Fq 'git/matching-refs/tags/v' "$mock_gh_log"; then
-  echo "FAIL: pre alias did not query prerelease tags" >&2
-  cat "$mock_gh_log" >&2
-  exit 1
-fi
-if ! grep -Fq 'actions/artifacts?name=openshell-v1.0.0-pre.2-linux-amd64-deb' "$mock_gh_log"; then
-  echo "FAIL: pre alias did not query the platform artifact by name" >&2
-  cat "$mock_gh_log" >&2
-  exit 1
-fi
-if ! grep -Fq 'actions/runs/999' "$mock_gh_log" ||
-  ! grep -Fq 'actions/runs/101' "$mock_gh_log"; then
-  echo "FAIL: pre alias did not skip an unrelated workflow" >&2
-  cat "$mock_gh_log" >&2
-  exit 1
-fi
-for workflow_state in completed:failure in_progress:null completed:success; do
-  resolved_prerelease="$(MOCK_PRERELEASE_STATUS="${workflow_state%:*}" \
-    MOCK_PRERELEASE_CONCLUSION="${workflow_state#*:}" OPENSHELL_VERSION=pre resolve_release_tag)"
-  if [ "$resolved_prerelease" != "v1.0.0-pre.2" ]; then
-    echo "FAIL: published prerelease was hidden by qualification state ${workflow_state}" >&2
-    exit 1
-  fi
-done
-
-resolved_prerelease="$(MOCK_PRERELEASE_WORKFLOW=.github/workflows/release-tag.yml \
-  MOCK_PRERELEASE_CONCLUSION=success OPENSHELL_VERSION=pre resolve_release_tag)"
-if [ "$resolved_prerelease" != "v1.0.0-pre.2" ]; then
-  echo "FAIL: pre alias did not accept packages published by the legacy release workflow" >&2
-  exit 1
-fi
-if grep -Fq -- '--paginate' "$mock_gh_log"; then
-  echo "FAIL: pre alias must not scan every workflow run or artifact" >&2
-  cat "$mock_gh_log" >&2
-  exit 1
-fi
-
-if (MOCK_NO_PRERELEASE=1 OPENSHELL_VERSION=pre resolve_release_tag) >"$out" 2>"$err"; then
-  echo "FAIL: pre alias should fail when no unexpired prerelease artifacts exist" >&2
-  exit 1
-fi
-if ! grep -Fq 'no unexpired prerelease artifacts found' "$err"; then
-  echo "FAIL: missing prerelease resolution failure was not explained" >&2
-  cat "$err" >&2
-  exit 1
-fi
-
-RELEASE_TAG=v0.1.0-pre.9
-prerelease_tmp="${tmpdir}/prerelease"
-prepare_prerelease_assets "$prerelease_tmp"
-if [ "$RELEASE_ASSET_DIR" != "${prerelease_tmp}/release" ]; then
-  echo "FAIL: prerelease artifact directory was not recorded" >&2
-  exit 1
-fi
-if ! grep -Fq 'select(.expired == false)' "$mock_gh_log"; then
-  echo "FAIL: prerelease lookup did not filter expired artifacts" >&2
-  cat "$mock_gh_log" >&2
-  exit 1
-fi
-if ! grep -Fq 'actions/artifacts?name=openshell-v0.1.0-pre.9-linux-amd64-deb' "$mock_gh_log"; then
-  echo "FAIL: prerelease lookup did not select the current platform artifact" >&2
-  cat "$mock_gh_log" >&2
-  exit 1
-fi
-if ! grep -Fq 'run download 123456 --repo ai-openshell/openshell --name openshell-v0.1.0-pre.9-linux-amd64-deb' "$mock_gh_log"; then
-  echo "FAIL: prerelease download did not select the current platform artifact" >&2
-  cat "$mock_gh_log" >&2
-  exit 1
-fi
-
-downloaded_checksum="${tmpdir}/downloaded-checksums.txt"
-download_release_asset "$RELEASE_TAG" "$CHECKSUMS_NAME" "$downloaded_checksum"
-if [ "$(cat "$downloaded_checksum")" != "checksums" ]; then
-  echo "FAIL: prerelease checksum was not copied from the platform artifact" >&2
-  exit 1
-fi
-
-for asset in "$HOMEBREW_CLI_ASSET" "$HOMEBREW_GATEWAY_ASSET" "$HOMEBREW_DRIVER_VM_ASSET" "$HOMEBREW_DRIVER_PODMAN_ASSET" "$HOMEBREW_DRIVER_DOCKER_ASSET" "$HOMEBREW_PROVER_ASSET"; do
-  : >"${RELEASE_ASSET_DIR}/${asset}"
-done
-prerelease_formula="${tmpdir}/openshell.rb"
-printf '%s\n' \
-  "  url \"${GITHUB_URL}/releases/download/${RELEASE_TAG}/${HOMEBREW_CLI_ASSET}\"" \
-  "    url \"${GITHUB_URL}/releases/download/${RELEASE_TAG}/${HOMEBREW_GATEWAY_ASSET}\"" \
-  "    url \"${GITHUB_URL}/releases/download/${RELEASE_TAG}/${HOMEBREW_DRIVER_VM_ASSET}\"" \
-  "    url \"${GITHUB_URL}/releases/download/${RELEASE_TAG}/${HOMEBREW_DRIVER_PODMAN_ASSET}\"" \
-  "    url \"${GITHUB_URL}/releases/download/${RELEASE_TAG}/${HOMEBREW_DRIVER_DOCKER_ASSET}\"" \
-  "    url \"${GITHUB_URL}/releases/download/${RELEASE_TAG}/${HOMEBREW_PROVER_ASSET}\"" \
-  >"$prerelease_formula"
-patch_prerelease_homebrew_formula_urls "$prerelease_formula"
-for asset in "$HOMEBREW_CLI_ASSET" "$HOMEBREW_GATEWAY_ASSET" "$HOMEBREW_DRIVER_VM_ASSET" "$HOMEBREW_DRIVER_PODMAN_ASSET" "$HOMEBREW_DRIVER_DOCKER_ASSET" "$HOMEBREW_PROVER_ASSET"; do
-  if ! grep -Fq "file://${RELEASE_ASSET_DIR}/${asset}" "$prerelease_formula"; then
-    echo "FAIL: prerelease formula did not use local asset ${asset}" >&2
-    exit 1
-  fi
-done
-
-unset -f gh uname linux_package_method
 
 # The installer must look for gateway entries and client certs where the CLI
 # keeps them, which is $XDG_CONFIG_HOME/openshell when that variable is set.

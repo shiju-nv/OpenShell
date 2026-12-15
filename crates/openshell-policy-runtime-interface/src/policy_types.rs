@@ -245,6 +245,8 @@ pub struct EndpointConfig {
     pub allow_encoded_slash: bool,
     pub websocket_credential_rewrite: bool,
     pub request_body_credential_rewrite: bool,
+    pub forward_request_id: bool,
+    pub forward_trace_context: bool,
     pub allow_uninspected_credentials: bool,
     pub provider_credentialed: bool,
     /// Set by the Cedar engine for a `websocket-graphql` endpoint; a YAML

@@ -6,7 +6,7 @@ your local machine through port forwarding.
 
 ## Prerequisites
 
-- A running OpenShell gateway (`mise run gateway:docker` for local development)
+- A running OpenShell gateway
 - Docker or Podman running, matching the gateway driver
 
 ## What's in this example

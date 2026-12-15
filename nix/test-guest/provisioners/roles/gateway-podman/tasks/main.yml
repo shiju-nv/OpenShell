@@ -22,7 +22,7 @@
       - openshell_gateway_bin is defined
       - openshell_gateway_service is defined
       - openshell_gateway_endpoint is defined
-      - openshell_install_source in ['development', 'rpm']
+      - openshell_install_source == 'development'
       - openshell_podman_mode in ['rootless', 'rootful']
     fail_msg: >-
       gateway-podman requires an earlier OpenShell installation role and a

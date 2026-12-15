@@ -27,6 +27,10 @@ pub struct Process {
     /// Process start time, in milliseconds since the Unix epoch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created_time: Option<i64>,
+
+    /// The account the process runs as.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user: Option<User>,
 }
 
 impl Process {
@@ -39,6 +43,7 @@ impl Process {
             cmd_line: None,
             parent_process: None,
             created_time: None,
+            user: None,
         }
     }
 

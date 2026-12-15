@@ -4,9 +4,8 @@
 //! Settings suite: sandbox-scoped settings.
 //!
 //! Conformance tests only read gateway-global settings. The global override
-//! test changes a setting for every sandbox on the gateway, so it stays in
-//! `e2e/rust/tests/settings_management.rs` until #5527 decides where
-//! destructive tests run.
+//! test changes a setting for every sandbox on the gateway, so it is in the
+//! destructive suite (`tests/suites/destructive/global-settings`).
 
 use std::time::Duration;
 

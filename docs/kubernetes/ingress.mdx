@@ -99,6 +99,24 @@ helm upgrade --install openshell \
 
 The existing Gateway listener must allow routes from the OpenShell release namespace.
 
+### Set the backend protocol
+
+Gateway API implementations read the `appProtocol` of the OpenShell Service port to choose how they connect to the gateway pod. The chart sets `service.appProtocol=grpc` by default, which works with Envoy Gateway. Some implementations reject that value. Traefik, for example, leaves the GRPCRoute with `ResolvedRefs=False`, and the CLI then reports `invalid compression flag: 123`.
+
+For Traefik, set `kubernetes.io/h2c` when the gateway pod serves plaintext (`server.disableTls=true`), or `https` when it serves TLS:
+
+```shell
+helm upgrade --install openshell \
+  oci://quay.io/ai-openshell/charts/openshell \
+  --version <version> \
+  --namespace openshell \
+  --set grpcRoute.enabled=true \
+  --set server.disableTls=true \
+  --set service.appProtocol=kubernetes.io/h2c
+```
+
+The value also applies to the per-replica Services used by [replica routing](#replica-routing). Set it to an empty string to omit the field.
+
 ## Get the external address
 
 With the Envoy Gateway example above, the controller creates a LoadBalancer service in the `openshell` namespace. Wait for it to get an external address:

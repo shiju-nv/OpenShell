@@ -29,7 +29,7 @@ cat > "$tmp/review-threads.json" <<'JSON'
               "id": "resolved-gator-thread",
               "isResolved": true,
               "isOutdated": false,
-              "path": "tasks/scripts/package-deb.sh",
+              "path": "tasks/scripts/release.py",
               "line": 170,
               "resolvedBy": {
                 "login": "drew"
@@ -485,7 +485,7 @@ rg -q 'COPY bin/review-team /usr/local/bin/review-team' \
   "$GATOR_DIR/Dockerfile"
 ruby -ryaml -e '
   manifest = YAML.load_file(ARGV.fetch(0))
-   abort unless manifest.fetch("payload_version") == 24
+   abort unless manifest.fetch("payload_version") == 30
   resource = manifest.fetch("resources").find {
     |entry| entry.fetch("id") == "gator-review-findings-schema"
   }
@@ -495,7 +495,7 @@ ruby -ryaml -e '
 rg -Fq 'manifest.fetch("resources", [])' "$ROOT_DIR/scripts/agents/run.sh"
 rg -Fq 'Gator payload version: {{PAYLOAD_VERSION}}' \
     "$GATOR_DIR/prompts/gator.md"
-rg -q 'review-feedback-ledger ai-openshell openshell <pr-number>' \
+rg -Fq 'review-feedback-ledger "${REPO%/*}" "${REPO#*/}" <pr-number>' \
     "$GATOR_DIR/skills/gator-gate/SKILL.md"
 rg -q 'Keep the same GitHub identity for the life of a watcher' \
     "$GATOR_DIR/skills/gator-gate/SKILL.md"
@@ -504,6 +504,18 @@ rg -Fq 'gh pr checks <pr-number> --required' "$GATOR_DIR/skills/gator-gate/SKILL
 rg -Fq 'Non-required' "$GATOR_DIR/skills/gator-gate/SKILL.md"
 rg -Fq 'checks, including advisory compatibility review, never block review' \
     "$GATOR_DIR/skills/gator-gate/SKILL.md"
+rg -Fq 'or approval-blocked required workflows do not defer initial or follow-up review.' \
+    "$GATOR_DIR/skills/gator-gate/SKILL.md"
+rg -Fq 'Do not defer reviewing new commits until workflow approval clears.' \
+    "$GATOR_DIR/skills/gator-gate/SKILL.md"
+rg -Fq 'Pending test dispatch or workflow approval need not clear for this first review.' \
+    "$GATOR_DIR/skills/gator-gate/SKILL.md"
+rg -Fq 'Gator approval means code review is clear; GitHub enforces CI merge requirements.' \
+    "$GATOR_DIR/skills/gator-gate/SKILL.md"
+rg -Fq 'never describe skipped suites as passing test coverage or a code approval as' \
+    "$GATOR_DIR/skills/gator-gate/SKILL.md"
+rg -Fq 'Gator approves code; GitHub enforces CI and merge requirements.' \
+    "$GATOR_DIR/prompts/gator.md"
 # Keep security routing consistent across the gate, top-level prompt, and
 # independent reviewer; PR-owned regressions must remain actionable reviews.
 rg -Fq 'PR in that PR' "$GATOR_DIR/skills/gator-gate/SKILL.md"

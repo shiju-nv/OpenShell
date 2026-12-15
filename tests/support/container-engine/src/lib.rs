@@ -17,8 +17,8 @@
 //! The value is split on whitespace, so it can't hold arguments with spaces.
 //! Under `openshell-test-runner`, every tmachine Docker and Podman base
 //! environment publishes it (`tests/tmachine/ansible/playbooks/docker.yaml`,
-//! `podman-rootful.yaml` and `podman-rootless.yaml`), and the `e2e:oci-image`
-//! tasks set it. A missing variable fails the test; it never skips it.
+//! `podman-rootful.yaml` and `podman-rootless.yaml`). A missing variable fails
+//! the test; it never skips it.
 
 mod tar;
 
@@ -151,6 +151,11 @@ impl Engine {
     pub async fn inspect_container(&self, id: &str, format: &str) -> Result<String> {
         self.output(["container", "inspect", "--format", format, id])
             .await
+    }
+
+    /// The supervisor container the driver created for `sandbox`.
+    pub async fn supervisor(&self, sandbox: &str) -> Result<String> {
+        self.container_for_role(sandbox, "supervisor").await
     }
 
     /// The IDs of every container, running or not, that the driver labeled

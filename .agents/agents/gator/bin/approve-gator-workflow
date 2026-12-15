@@ -8,9 +8,10 @@ if [[ $# != 3 || "$1" != --operator-authorized || ! "$2" =~ ^[0-9]+$ || ! "$3" =
     echo 'Usage: approve-gator-workflow --operator-authorized PR_NUMBER RUN_ID' >&2
     exit 2
 fi
-repo=ai-openshell/openshell
 pr="$2" run="$3"
 deny() { echo "Workflow not approved: $*" >&2; exit 1; }
+repo="${OPENSHELL_AGENT_OPTION_REPO:-}"
+[[ -n "$repo" ]] || deny 'no target repository'
 # A user identity must have write access. A GitHub App installation token has
 # no user; GitHub enforces the installation's actions permission instead.
 if [[ "${OPENSHELL_AGENT_OPTION_GITHUB:-user}" != app ]]; then

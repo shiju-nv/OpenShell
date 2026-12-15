@@ -1,43 +1,25 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-# Python development, build, lint, and format tasks
-
-["python:dev"]
-description = "Install the Python SDK in development mode"
-depends = ["python:proto"]
-env = { SETUPTOOLS_SCM_PRETEND_VERSION_FOR_OPENSHELL = "0.0.0" }
-run = "uv sync --group dev"
-hide = true
+# Lint, format, and type-check tasks for the repository's Python scripts
 
 ["python:lint"]
 description = "Lint Python code with ruff"
-depends = ["python:proto"]
-env = { SETUPTOOLS_SCM_PRETEND_VERSION_FOR_OPENSHELL = "0.0.0", UV_NO_SYNC = "1" }
+env = { UV_NO_SYNC = "1" }
 run = "uv run ruff check {{vars.python_paths}}"
 hide = true
 
 ["python:format"]
 description = "Format Python code with ruff"
-env = { SETUPTOOLS_SCM_PRETEND_VERSION_FOR_OPENSHELL = "0.0.0" }
 run = "uv run ruff format {{vars.python_paths}}"
 hide = true
 
 ["python:format:check"]
 description = "Check Python formatting with ruff"
-env = { SETUPTOOLS_SCM_PRETEND_VERSION_FOR_OPENSHELL = "0.0.0" }
 run = "uv run ruff format --check {{vars.python_paths}}"
 hide = true
 
 ["python:typecheck"]
 description = "Type check Python code with ty"
-depends = ["python:proto"]
-env = { SETUPTOOLS_SCM_PRETEND_VERSION_FOR_OPENSHELL = "0.0.0" }
 run = "uv run ty check --extra-search-path tasks/scripts --extra-search-path .agents/agents/labeler/bin {{vars.python_paths}}"
-hide = true
-
-["python:proto"]
-description = "Generate Python protobuf stubs from .proto files"
-env = { SETUPTOOLS_SCM_PRETEND_VERSION_FOR_OPENSHELL = "0.0.0" }
-run = "uv run --frozen python tasks/scripts/generate_python_proto.py"
 hide = true
