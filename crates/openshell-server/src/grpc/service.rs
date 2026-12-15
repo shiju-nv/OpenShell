@@ -239,6 +239,7 @@ pub(super) async fn expose_service_endpoint(
     };
 
     if state.config.supervisor_app_listener.enabled {
+        crate::config_delivery::discovery_changed(state, Some(workspace));
         crate::config_delivery::publish_sandbox(state, sandbox.object_id());
     }
     let mut endpoint = endpoint;
@@ -420,6 +421,7 @@ pub(super) async fn handle_delete_service(
             .service_route_index
             .remove(workspace, sandbox_name, &req.name);
         if state.config.supervisor_app_listener.enabled {
+            crate::config_delivery::discovery_changed(state, Some(workspace));
             crate::config_delivery::publish_sandbox(state, &endpoint.sandbox_id);
         }
         service_routing::emit_service_endpoint_delete_event(&endpoint);
@@ -672,6 +674,7 @@ mod tests {
             enabled: true,
             port: 9443,
             base_url: Some("https://services.example.com".into()),
+            ..Default::default()
         };
         seed_sandbox(&state, "limited").await;
         state
@@ -800,6 +803,7 @@ mod tests {
                     port: 9443,
                     base_url: application_enabled
                         .then(|| "https://services.example.com:10443".into()),
+                    ..Default::default()
                 };
                 seed_sandbox(&state, "demo").await;
                 for name in ["", "web"] {
@@ -881,6 +885,7 @@ mod tests {
             enabled: true,
             port: 9443,
             base_url: Some("https://services.example.com:10443".into()),
+            ..Default::default()
         };
 
         let response = handle_expose_service(&state, authed_request(request.clone()))
@@ -946,6 +951,7 @@ mod tests {
             enabled: true,
             port: 9443,
             base_url: Some("https://services.example.com:10443".into()),
+            ..Default::default()
         };
         let response = service_endpoint_response(
             &state,
@@ -988,6 +994,7 @@ mod tests {
             base_url: Some("https://services.example.com".into()),
             enabled: true,
             port: 9443,
+            ..Default::default()
         };
         seed_sandbox(&state, "first").await;
         seed_sandbox(&state, "second").await;

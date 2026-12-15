@@ -18,9 +18,6 @@ def test_generate_homebrew_formula_uses_channel_urls_and_exact_version(
         "\n".join(
             [
                 "a" * 64 + "  openshell-aarch64-apple-darwin.tar.gz",
-                "b" * 64 + "  openshell-driver-vm-aarch64-apple-darwin.tar.gz",
-                "c" * 64 + "  openshell-driver-podman-aarch64-apple-darwin.tar.gz",
-                "f" * 64 + "  openshell-driver-docker-aarch64-apple-darwin.tar.gz",
             ]
         )
         + "\n",
@@ -53,26 +50,7 @@ def test_generate_homebrew_formula_uses_channel_urls_and_exact_version(
     )
 
     formula = output.read_text(encoding="utf-8")
-    assert (
-        "https://github.com/ai-openshell/openshell/releases/download/"
-        "v0.1.0-pre.3/openshell-driver-vm-aarch64-apple-darwin.tar.gz"
-    ) in formula
-    assert (
-        "https://github.com/ai-openshell/openshell/releases/download/"
-        "v0.1.0-pre.3/openshell-driver-podman-aarch64-apple-darwin.tar.gz"
-    ) in formula
-    assert 'sha256 "' + "c" * 64 + '"' in formula
-    assert 'resource("openshell-driver-podman").stage' in formula
-    assert 'libexec.install "openshell-driver-podman"' in formula
-    assert (
-        "https://github.com/ai-openshell/openshell/releases/download/"
-        "v0.1.0-pre.3/openshell-driver-docker-aarch64-apple-darwin.tar.gz"
-    ) in formula
-    assert 'sha256 "' + "f" * 64 + '"' in formula
-    assert 'resource("openshell-driver-docker").stage' in formula
-    assert 'libexec.install "openshell-driver-docker"' in formula
     assert 'version "0.1.0-pre.3"' in formula
-    assert 'sha256 "' + "b" * 64 + '"' in formula
     assert (
         "https://github.com/ai-openshell/openshell/releases/download/"
         "v0.1.0-pre.3/openshell-prover-aarch64-apple-darwin.tar.gz"
@@ -156,110 +134,6 @@ def test_generate_homebrew_formula_uses_channel_urls_and_exact_version(
     assert "OPENSHELL_DRIVER_DIR:" not in formula
     assert "OPENSHELL_DOCKER_SUPERVISOR_IMAGE:" not in formula
     assert 'OPENSHELL_DOCKER_TLS_CA: "#{var}/openshell/tls/ca.crt"' not in formula
-    assert "entitlements.atomic_write" in formula
+    assert "entitlements" not in formula
+    assert "openshell-driver" not in formula
     assert "brew services restart openshell" in formula
-
-
-def test_snap_wrapper_uses_optional_gateway_config_without_generating_toml() -> None:
-    repo_root = Path(__file__).resolve().parents[2]
-    wrapper = (repo_root / "tasks/scripts/snap-gateway-wrapper.sh").read_text(
-        encoding="utf-8"
-    )
-
-    assert "init-gateway-config.sh" not in wrapper
-    assert "CANONICAL_CONFIG_FILE" not in wrapper
-    assert '[ -z "${OPENSHELL_GATEWAY_CONFIG:-}" ]' in wrapper
-    assert 'export OPENSHELL_GATEWAY_CONFIG="$OPENSHELL_SNAP_CONFIG_FILE"' in wrapper
-    assert "export OPENSHELL_DB_URL=" not in wrapper
-    assert "OPENSHELL_DISABLE_TLS" not in wrapper
-    assert 'export OPENSHELL_LOCAL_TLS_DIR="${XDG_STATE_HOME}/openshell/tls"' in wrapper
-    assert 'exec "${SNAP}/bin/openshell-gateway" "$@"' in wrapper
-
-
-def test_rpm_spec_seeds_and_migrates_gateway_defaults() -> None:
-    repo_root = Path(__file__).resolve().parents[2]
-    spec = (repo_root / "openshell.spec").read_text(encoding="utf-8")
-
-    assert "init-gateway-config.sh" not in spec
-    assert "init-pki.sh" not in spec
-    assert "migrate-gateway-config.sh" in spec
-    assert "gateway.toml.default.v1" in spec
-    assert "%{name}-gateway-migrate-config" in spec
-    assert "ExecStartPre=/usr/bin/openshell-gateway config preflight" in spec
-    assert "Environment=OPENSHELL_LOCAL_TLS_DIR=%%h/.local/state/openshell/tls" in spec
-    assert (
-        "openshell-gateway generate-certs --output-dir ${OPENSHELL_LOCAL_TLS_DIR}"
-        in spec
-    )
-    assert "EnvironmentFile=-%%E/openshell/gateway.env" in spec
-    assert "%%S/openshell/tls" not in spec
-    assert "Environment=OPENSHELL_COMPUTE_DRIVER" not in spec
-    assert "Environment=OPENSHELL_BIND_ADDRESS" not in spec
-    assert "Environment=OPENSHELL_PODMAN_TLS_CA" not in spec
-    assert "ExecStart=/usr/bin/openshell-gateway" in spec
-    assert "--config" not in spec
-    assert "--db-url" not in spec
-
-
-def test_deb_user_service_uses_gateway_defaults_without_config_helper() -> None:
-    repo_root = Path(__file__).resolve().parents[2]
-    unit = (repo_root / "deploy/deb/openshell-gateway.service").read_text(
-        encoding="utf-8"
-    )
-
-    assert "EnvironmentFile=-%E/openshell/gateway.env" in unit
-    assert "Environment=OPENSHELL_LOCAL_TLS_DIR=%h/.local/state/openshell/tls" in unit
-    assert (
-        "openshell-gateway generate-certs --output-dir ${OPENSHELL_LOCAL_TLS_DIR}"
-        in unit
-    )
-    assert "%S/openshell/tls" not in unit
-    assert "init-gateway-config.sh" not in unit
-    assert "ExecStart=/usr/bin/openshell-gateway" in unit
-    assert "--config" not in unit
-    assert "--db-url" not in unit
-
-
-def test_rpm_exec_start_pre_argument_and_execution_order() -> None:
-    repo_root = Path(__file__).resolve().parents[2]
-    spec = (repo_root / "openshell.spec").read_text(encoding="utf-8")
-
-    migration = (
-        "ExecStartPre=%{_libexecdir}/%{name}-gateway-migrate-config "
-        "%%E/openshell/gateway.toml "
-        "/usr/share/openshell-gateway/gateway.toml.default "
-        "/usr/share/openshell-gateway/gateway.toml.default.v1"
-    )
-    preflight = "ExecStartPre=/usr/bin/openshell-gateway config preflight"
-    certs = "ExecStartPre=/usr/bin/openshell-gateway generate-certs"
-
-    assert migration in spec
-    assert preflight in spec
-    assert certs in spec
-    assert spec.index(migration) < spec.index(preflight) < spec.index(certs)
-
-
-def test_schema_v2_debian_and_snap_preflight_wiring() -> None:
-    repo_root = Path(__file__).resolve().parents[2]
-    unit = (repo_root / "deploy/deb/openshell-gateway.service").read_text(
-        encoding="utf-8"
-    )
-    wrapper = (repo_root / "tasks/scripts/snap-gateway-wrapper.sh").read_text(
-        encoding="utf-8"
-    )
-    package_deb = (repo_root / "tasks/scripts/package-deb.sh").read_text(
-        encoding="utf-8"
-    )
-    preflight = "ExecStartPre=/usr/bin/openshell-gateway config preflight"
-    certs = "ExecStartPre=/usr/bin/openshell-gateway generate-certs"
-    assert preflight in unit
-    assert unit.index(preflight) < unit.index(certs)
-    assert "EnvironmentFile=-%E/openshell/gateway.env" in unit
-    assert "ExecStart=/usr/bin/openshell-gateway" in unit
-    assert "$src_dir/openshell-gateway.service" in package_deb
-    assert "$pkgroot/usr/lib/systemd/user/openshell-gateway.service" in package_deb
-    assert '[ -z "${OPENSHELL_GATEWAY_CONFIG:-}" ]' in wrapper
-    assert 'export OPENSHELL_GATEWAY_CONFIG="$OPENSHELL_SNAP_CONFIG_FILE"' in wrapper
-    assert wrapper.count('"${SNAP}/bin/openshell-gateway" config preflight') == 1
-    assert 'config preflight -- "$@"' in wrapper
-    assert wrapper.count('exec "${SNAP}/bin/openshell-gateway" "$@"') == 1

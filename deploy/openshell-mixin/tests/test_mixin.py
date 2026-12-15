@@ -36,6 +36,19 @@ def objects(value):
 
 
 class MixinTest(unittest.TestCase):
+    def test_database_panels_use_gateway_scope_and_bounded_dimensions(self):
+        health = self.default["grafanaDashboards"]["openshell-operational-health.json"]
+        panels = [p for p in health["panels"] if 40 <= p["id"] <= 45]
+        self.assertEqual(len(panels), 6)
+        expressions = [t["expr"] for p in panels for t in p["targets"]]
+        for expression in expressions:
+            self.assertIn("openshell_server_database_", expression)
+            self.assertIn('${instance:regex}', expression)
+            self.assertIn('${cluster:regex}', expression)
+        self.assertIn("max by (backend)", expressions[0])
+        self.assertTrue(any("operation_duration_seconds_bucket" in e for e in expressions))
+        self.assertTrue(any("pool_acquire_duration_seconds_bucket" in e for e in expressions))
+
     @classmethod
     def setUpClass(cls):
         cls.default = evaluate('import "mixin.libsonnet"')
@@ -68,6 +81,10 @@ class MixinTest(unittest.TestCase):
         )
         self.assertEqual(health["panels"][-1]["id"], 100)
         self.assertEqual(health["panels"][-1]["title"], "Runbook")
+        self.assertEqual(
+            health["panels"][-1]["gridPos"]["y"],
+            max(p["gridPos"]["y"] + p["gridPos"]["h"] for p in health["panels"][:-1]),
+        )
 
     def test_metric_matcher_validation(self):
         invalid = [
@@ -208,9 +225,7 @@ class MixinTest(unittest.TestCase):
                 check=True,
                 capture_output=True,
             )
-            vendor_import = (
-                "github.com/ai-openshell/openshell/deploy/openshell-mixin/mixin.libsonnet"
-            )
+            vendor_import = "github.com/ai-openshell/openshell/deploy/openshell-mixin/mixin.libsonnet"
             expression = (
                 '(import "'
                 + vendor_import
@@ -292,7 +307,10 @@ class MixinTest(unittest.TestCase):
         ]
         self.assertTrue(queries)
         for query in queries:
-            self.assertIn('job=~"gateway|openshell-gateway"', query)
+            if 'job=~"supervisor|openshell-supervisor"' in query:
+                self.assertIn("openshell_supervisor_", query)
+            else:
+                self.assertIn('job=~"gateway|openshell-gateway"', query)
             self.assertNotIn('job="openshell-gateway"', query)
             self.assertNotIn("cluster=~", query.replace("kubernetes_cluster=~", ""))
         self.assertNotIn('"type": "tempo"', json.dumps(custom))
@@ -301,6 +319,54 @@ class MixinTest(unittest.TestCase):
             v for v in custom["templating"]["list"] if v["name"] == "metrics"
         )
         self.assertEqual(metrics["regex"], "^production-metrics$")
+
+    def test_supervisor_panels_have_independent_target_selection(self):
+        health = self.default["grafanaDashboards"]["openshell-operational-health.json"]
+        variables = {
+            variable["name"]: variable for variable in health["templating"]["list"]
+        }
+        supervisor = variables["supervisor"]["definition"]
+        self.assertIn(
+            "openshell_supervisor_app_listener_services_registered", supervisor
+        )
+        self.assertIn('job="openshell-supervisor"', supervisor)
+        self.assertIn('job="openshell-gateway"', variables["instance"]["definition"])
+        panels = [
+            panel
+            for panel in health["panels"]
+            if 29 <= panel["id"] <= 38 and panel["type"] == "timeseries"
+        ]
+        self.assertEqual(len(panels), 9)
+        for panel_id, name in (
+            (36, "policy_evaluation"),
+            (37, "request_inspection"),
+            (38, "upstream_connect"),
+        ):
+            panel = next(panel for panel in panels if panel["id"] == panel_id)
+            self.assertIn(
+                f"openshell_supervisor_{name}_duration_seconds_bucket",
+                panel["targets"][0]["expr"],
+            )
+        discovery = next(panel for panel in panels if panel["id"] == 32)
+        supervisor_target, gateway_target = discovery["targets"]
+        self.assertIn(
+            "openshell_server_service_discovery_report_failures_total",
+            gateway_target["expr"],
+        )
+        self.assertIn('job="openshell-gateway"', gateway_target["expr"])
+        self.assertIn('instance=~"${instance:regex}"', gateway_target["expr"])
+        self.assertNotIn("${supervisor:regex}", gateway_target["expr"])
+        self.assertIn(
+            "openshell_supervisor_service_discovery_reports_total",
+            supervisor_target["expr"],
+        )
+        for panel in panels:
+            for target in panel["targets"]:
+                if target is gateway_target:
+                    continue
+                self.assertIn('job="openshell-supervisor"', target["expr"])
+                self.assertIn('instance=~"${supervisor:regex}"', target["expr"])
+                self.assertNotIn("${instance:regex}", target["expr"])
 
     def test_log_label_overrides_and_escaping(self):
         namespace = 'team"\\namespace.*'

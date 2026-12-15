@@ -8,7 +8,7 @@ use super::l7::{UNREGISTERED_PERSISTED_QUERY, staged_audit_event};
 use super::routes::{AliasTarget, BinaryAliases, RequestRoute, UNMATCHED_PATH};
 use super::*;
 use crate::L7PolicyContext as L7EvalContext;
-use crate::l7::L7RequestInfo;
+use crate::l7::{L7Decision, L7RequestInfo};
 use crate::policy_types::{DnsRecord, EndpointProtocol, TlsSetting};
 
 const POLICY: &str = r#"
@@ -153,12 +153,102 @@ when { context.binary_path == "/usr/bin/curl" };
     assert!(authorization.endpoint_configs.is_empty());
 }
 
+const ATTRIBUTION_POLICY: &str = r#"
+@id("z_connect")
+permit (
+    principal is Sandbox::Process,
+    action    == Sandbox::Action::"NetworkConnect",
+    resource  == Sandbox::NetworkEndpoint::"api.example.com:443"
+)
+when { context.binary_path == "/usr/bin/curl" };
+
+@id("a_connect")
+permit (
+    principal is Sandbox::Process,
+    action    == Sandbox::Action::"NetworkConnect",
+    resource  == Sandbox::NetworkEndpoint::"api.example.com:443"
+)
+when { context.binary_path == "/usr/bin/curl" };
+
+@id("a_read")
+permit (
+    principal is Sandbox::Process,
+    action    == Sandbox::Action::"HttpRequest",
+    resource  == Sandbox::NetworkEndpoint::"api.example.com:443"
+)
+when { (context.method == "GET" && context.path == "/item") || context.path == "/shared" };
+
+@id("b_write")
+permit (
+    principal is Sandbox::Process,
+    action    == Sandbox::Action::"HttpRequest",
+    resource  == Sandbox::NetworkEndpoint::"api.example.com:443"
+)
+when { (context.method == "PUT" && context.path == "/item") || context.path == "/shared" };
+
+@id("no_delete")
+forbid (
+    principal is Sandbox::Process,
+    action    == Sandbox::Action::"HttpRequest",
+    resource  == Sandbox::NetworkEndpoint::"api.example.com:443"
+)
+when { context.method == "DELETE" };
+"#;
+
+#[test]
+fn l7_decision_names_the_cedar_policies_that_decided_it() {
+    let engine = CedarOnlyEngine::from_policy_str(ATTRIBUTION_POLICY).expect("policy parses");
+    let handle = engine.l7_handle(engine.current_generation());
+    let decide = |method: &str, path: &str| {
+        handle
+            .evaluate_request(&ctx(), &request(method, path))
+            .expect("request evaluates")
+    };
+
+    assert_eq!(decide("GET", "/item").matched_policies, ["a_read"]);
+    assert_eq!(decide("PUT", "/item").matched_policies, ["b_write"]);
+    assert_eq!(
+        decide("GET", "/shared").matched_policies,
+        ["a_read", "b_write"]
+    );
+    let forbidden = decide("DELETE", "/shared");
+    assert!(!forbidden.allowed);
+    assert_eq!(forbidden.matched_policies, ["no_delete"]);
+    let unmatched = decide("POST", "/item");
+    assert!(!unmatched.allowed);
+    assert!(unmatched.matched_policies.is_empty());
+}
+
+#[test]
+fn connection_names_the_least_cedar_policy_that_permits_it() {
+    let engine = CedarOnlyEngine::from_policy_str(ATTRIBUTION_POLICY).expect("policy parses");
+    let input = NetworkInput {
+        host: "api.example.com".to_string(),
+        port: 443,
+        binary_path: "/usr/bin/curl".into(),
+        binary_sha256: "deadbeef".to_string(),
+        ancestors: Vec::new(),
+        cmdline_paths: Vec::new(),
+    };
+    for _ in 0..32 {
+        let authorization = engine.authorize_egress(&input).expect("request evaluates");
+        assert!(
+            matches!(
+                &authorization.action,
+                NetworkAction::Allow { matched_policy: Some(policy) } if policy == "a_connect"
+            ),
+            "{:?}",
+            authorization.action
+        );
+    }
+}
+
 #[test]
 fn l7_override_allows_the_permitted_request() {
     let engine = CedarOnlyEngine::from_policy_str(POLICY).expect("policy parses");
     let generation = engine.current_generation();
     let handle = engine.l7_handle(generation);
-    let (allowed, _) = handle
+    let L7Decision { allowed, .. } = handle
         .evaluate_request(&ctx(), &request("GET", "/v1/status"))
         .expect("request evaluates");
     assert!(allowed);
@@ -169,7 +259,9 @@ fn l7_override_denies_a_different_path() {
     let engine = CedarOnlyEngine::from_policy_str(POLICY).expect("policy parses");
     let generation = engine.current_generation();
     let handle = engine.l7_handle(generation);
-    let (allowed, reason) = handle
+    let L7Decision {
+        allowed, reason, ..
+    } = handle
         .evaluate_request(&ctx(), &request("GET", "/v1/admin"))
         .expect("request evaluates");
     assert!(!allowed);
@@ -222,7 +314,7 @@ fn tunnel_engine_delegates_l7_decisions_to_cedar() {
         .tunnel_engine(cedar.current_generation())
         .expect("tunnel builds");
 
-    let (allowed, _) = tunnel
+    let L7Decision { allowed, .. } = tunnel
         .evaluate_request(&ctx(), &request("GET", "/v1/status"))
         .expect("request evaluates");
     assert!(allowed, "Cedar must decide the request");
@@ -413,6 +505,45 @@ fn middleware_only_reload_advances_the_cedar_generation_and_closes_tunnels() {
         tunnel
             .evaluate_request(&ctx(), &request("GET", "/v1/status"))
             .is_err()
+    );
+}
+
+/// Policy load events record `decision_generation` as `active_generation`, so
+/// it must be the generation Cedar decisions report, not the middleware
+/// generation the configuration guard pins.
+#[test]
+fn decision_generation_reports_the_cedar_generation_after_a_commit() {
+    let cedar = Arc::new(
+        CedarOnlyEngine::from_proto(&middleware_policy("api.example.com")).expect("policy loads"),
+    );
+    let engine = openshell_policy_runtime_interface::PolicyEngine::from(Arc::clone(&cedar));
+    // A registry swap advances only the middleware generation, so the two
+    // counters diverge.
+    engine
+        .replace_middleware_registry(MiddlewareRegistry::default())
+        .expect("registry swap");
+    let staged = cedar
+        .stage(&middleware_policy("other.example.com"), 0)
+        .expect("stage");
+    let guard = cedar
+        .commit_configuration(staged, None, || {})
+        .expect("commit");
+    let decision = engine
+        .authorize_egress(&middleware_input("api.example.com"))
+        .expect("authorize");
+
+    assert_ne!(
+        guard.captured_generation(),
+        decision.generation,
+        "the configuration guard pins the middleware generation"
+    );
+    assert_eq!(engine.decision_generation(&guard), decision.generation);
+    let startup_guard = engine
+        .configuration_generation_guard()
+        .expect("configuration guard");
+    assert_eq!(
+        engine.decision_generation(&startup_guard),
+        decision.generation
     );
 }
 
@@ -1084,12 +1215,14 @@ fn audit_endpoint_configs_use_audit_enforcement() {
 fn audit_endpoint_reports_the_policy_decision_for_the_relay_to_log() {
     let engine = CedarOnlyEngine::from_policy_str(AUDIT_POLICY).expect("policy parses");
     let tunnel = engine.l7_handle(engine.current_generation());
-    let (allowed, reason) = tunnel
+    let L7Decision {
+        allowed, reason, ..
+    } = tunnel
         .evaluate_request(&ctx(), &request("DELETE", "/v1/items/1"))
         .expect("request evaluates");
     assert!(!allowed, "the relay logs and forwards an audit deny");
     assert!(!reason.is_empty());
-    let (allowed, _) = tunnel
+    let L7Decision { allowed, .. } = tunnel
         .evaluate_request(&ctx(), &request("GET", "/v1/items/1"))
         .expect("request evaluates");
     assert!(allowed);
@@ -1387,11 +1520,11 @@ fn host_glob_selects_inspection_for_every_matching_host() {
             host: host.to_string(),
             ..ctx()
         };
-        let (allowed, _) = handle
+        let L7Decision { allowed, .. } = handle
             .evaluate_request(&ctx, &request("GET", "/x"))
             .expect("evaluates");
         assert!(allowed, "{host}: GET is allowed");
-        let (allowed, _) = handle
+        let L7Decision { allowed, .. } = handle
             .evaluate_request(&ctx, &request("DELETE", "/x"))
             .expect("evaluates");
         assert!(!allowed, "{host}: DELETE is denied");
@@ -1662,6 +1795,140 @@ when {
 };
 "#;
 
+#[test]
+fn graphql_decision_names_the_permits_that_allowed_each_operation() {
+    const POLICY: &str = r#"
+permit (principal, action == Sandbox::Action::"NetworkConnect",
+        resource == Sandbox::NetworkEndpoint::"api.example.com:443");
+@id("viewer") @protocol("graphql")
+permit (principal, action == Sandbox::Action::"HttpRequest",
+        resource == Sandbox::NetworkEndpoint::"api.example.com:443")
+when { ["viewer"].containsAll(context.graphql_fields) };
+@id("repos") @protocol("graphql")
+permit (principal, action == Sandbox::Action::"HttpRequest",
+        resource == Sandbox::NetworkEndpoint::"api.example.com:443")
+when { ["repos"].containsAll(context.graphql_fields) };
+"#;
+    let engine = CedarOnlyEngine::from_policy_str(POLICY).expect("policy parses");
+    let operation = |field: &str| crate::l7::graphql::GraphqlOperationInfo {
+        operation_type: "query".to_string(),
+        operation_name: None,
+        fields: vec![field.to_string()],
+        persisted_query: false,
+        persisted_query_hash: None,
+        persisted_query_id: None,
+    };
+    let request = L7RequestInfo {
+        graphql: Some(crate::l7::graphql::GraphqlRequestInfo {
+            operations: vec![operation("viewer"), operation("repos")],
+            error: None,
+        }),
+        ..request("POST", "/graphql")
+    };
+
+    let decision = evaluate(&engine, &request);
+
+    assert!(decision.allowed, "{}", decision.reason);
+    assert_eq!(decision.matched_policies, ["repos", "viewer"]);
+}
+
+#[test]
+fn graphql_attribution_after_a_denial_emits_no_staged_audit() {
+    const POLICY: &str = r#"
+permit (principal, action == Sandbox::Action::"NetworkConnect",
+        resource == Sandbox::NetworkEndpoint::"api.example.com:443");
+@protocol("graphql")
+permit (principal, action == Sandbox::Action::"HttpRequest",
+        resource == Sandbox::NetworkEndpoint::"api.example.com:443");
+@id("no_admin")
+forbid (principal, action == Sandbox::Action::"HttpRequest",
+        resource == Sandbox::NetworkEndpoint::"api.example.com:443")
+when { context.graphql_fields.contains("admin") };
+@id("staged_viewer") @enforcement("staged")
+forbid (principal, action == Sandbox::Action::"HttpRequest",
+        resource == Sandbox::NetworkEndpoint::"api.example.com:443")
+when { context.graphql_fields.contains("viewer") };
+"#;
+    let engine = CedarOnlyEngine::from_policy_str(POLICY).expect("policy parses");
+    let graphql = |fields: &[&str]| L7RequestInfo {
+        graphql: Some(crate::l7::graphql::GraphqlRequestInfo {
+            operations: fields
+                .iter()
+                .map(|field| crate::l7::graphql::GraphqlOperationInfo {
+                    operation_type: "query".to_string(),
+                    operation_name: None,
+                    fields: vec![(*field).to_string()],
+                    persisted_query: false,
+                    persisted_query_hash: None,
+                    persisted_query_id: None,
+                })
+                .collect(),
+            error: None,
+        }),
+        ..request("POST", "/graphql")
+    };
+    let staged_records = |fields: &[&str]| {
+        let capture = openshell_ocsf::test_support::OcsfCapture::default();
+        let decision = {
+            let _guard = capture.install();
+            evaluate(&engine, &graphql(fields))
+        };
+        let staged = capture
+            .json_events()
+            .into_iter()
+            .filter(|event| event["unmapped"]["cedar_audit"].is_string())
+            .count();
+        (decision.allowed, staged)
+    };
+
+    assert_eq!(staged_records(&["viewer"]), (true, 1));
+    assert_eq!(staged_records(&["admin", "viewer"]), (false, 0));
+}
+
+#[test]
+fn graphql_decision_names_the_forbids_that_denied_each_operation() {
+    const POLICY: &str = r#"
+permit (principal, action == Sandbox::Action::"NetworkConnect",
+        resource == Sandbox::NetworkEndpoint::"api.example.com:443");
+@protocol("graphql")
+permit (principal, action == Sandbox::Action::"HttpRequest",
+        resource == Sandbox::NetworkEndpoint::"api.example.com:443");
+@id("no_admin")
+forbid (principal, action == Sandbox::Action::"HttpRequest",
+        resource == Sandbox::NetworkEndpoint::"api.example.com:443")
+when { context.graphql_fields.contains("admin") };
+@id("no_billing")
+forbid (principal, action == Sandbox::Action::"HttpRequest",
+        resource == Sandbox::NetworkEndpoint::"api.example.com:443")
+when { context.graphql_fields.contains("billing") };
+"#;
+    let engine = CedarOnlyEngine::from_policy_str(POLICY).expect("policy parses");
+    let operation = |field: &str| crate::l7::graphql::GraphqlOperationInfo {
+        operation_type: "query".to_string(),
+        operation_name: None,
+        fields: vec![field.to_string()],
+        persisted_query: false,
+        persisted_query_hash: None,
+        persisted_query_id: None,
+    };
+    let graphql = |fields: &[&str]| L7RequestInfo {
+        graphql: Some(crate::l7::graphql::GraphqlRequestInfo {
+            operations: fields.iter().map(|field| operation(field)).collect(),
+            error: None,
+        }),
+        ..request("POST", "/graphql")
+    };
+
+    for fields in [["admin", "billing"], ["billing", "admin"]] {
+        let first = evaluate(&engine, &graphql(&fields[..1]));
+        let decision = evaluate(&engine, &graphql(&fields));
+
+        assert!(!decision.allowed);
+        assert_eq!(decision.reason, first.reason);
+        assert_eq!(decision.matched_policies, ["no_admin", "no_billing"]);
+    }
+}
+
 fn registry_setting(mode: &str) -> openshell_core::proto::NetworkEndpoint {
     let mut registry = setting("api.example.com", "");
     registry.persisted_queries = mode.to_string();
@@ -1701,7 +1968,7 @@ fn persisted(hash: Option<&str>, id: Option<&str>) -> L7RequestInfo {
     }
 }
 
-fn evaluate(engine: &CedarOnlyEngine, request: &L7RequestInfo) -> (bool, String) {
+fn evaluate(engine: &CedarOnlyEngine, request: &L7RequestInfo) -> L7Decision {
     engine
         .l7_handle(engine.current_generation())
         .evaluate_request(&ctx(), request)
@@ -1715,11 +1982,13 @@ fn hash_only_persisted_queries_resolve_through_the_registry() {
         vec![registry_setting("allow_registered")],
     ))
     .expect("policy loads");
-    assert!(evaluate(&engine, &persisted(Some("abc123"), None)).0);
+    assert!(evaluate(&engine, &persisted(Some("abc123"), None)).allowed);
     // The registered operation, not an empty one, is what Cedar judges.
-    assert!(!evaluate(&engine, &persisted(None, Some("saved-admin"))).0);
+    assert!(!evaluate(&engine, &persisted(None, Some("saved-admin"))).allowed);
     // The hash is the key whenever it is present.
-    let (allowed, reason) = evaluate(&engine, &persisted(Some("missing"), Some("abc123")));
+    let L7Decision {
+        allowed, reason, ..
+    } = evaluate(&engine, &persisted(Some("missing"), Some("abc123")));
     assert!(!allowed);
     assert_eq!(reason, UNREGISTERED_PERSISTED_QUERY);
 }
@@ -1729,7 +1998,9 @@ fn hash_only_persisted_queries_are_denied_without_allow_registered() {
     for settings in [vec![registry_setting("deny")], Vec::new()] {
         let engine = CedarOnlyEngine::from_proto(&settings_policy(GRAPHQL_POLICY, settings))
             .expect("policy loads");
-        let (allowed, reason) = evaluate(&engine, &persisted(Some("abc123"), None));
+        let L7Decision {
+            allowed, reason, ..
+        } = evaluate(&engine, &persisted(Some("abc123"), None));
         assert!(!allowed);
         assert_eq!(reason, UNREGISTERED_PERSISTED_QUERY);
     }
@@ -1804,13 +2075,13 @@ fn requests_take_the_inspection_of_their_routed_path() {
             .evaluate_request(&ctx_for("api.example.com"), request)
             .expect("request evaluates")
     };
-    assert!(evaluate(&request("GET", "/api/items")).0);
+    assert!(evaluate(&request("GET", "/api/items")).allowed);
     assert_eq!(
         evaluate(&request("GET", "/other")),
-        (false, UNMATCHED_PATH.to_string()),
+        L7Decision::deny(UNMATCHED_PATH, Vec::new()),
         "no inspected path matches, as the relay denies it"
     );
-    assert!(evaluate(&request("GET", "/ws")).0, "the upgrade");
+    assert!(evaluate(&request("GET", "/ws")).allowed, "the upgrade");
     let message = |operation_type: &str| L7RequestInfo {
         graphql: Some(crate::l7::graphql::GraphqlRequestInfo {
             operations: vec![crate::l7::graphql::GraphqlOperationInfo {
@@ -1825,15 +2096,15 @@ fn requests_take_the_inspection_of_their_routed_path() {
         }),
         ..request("WEBSOCKET_TEXT", "/ws")
     };
-    assert!(evaluate(&message("subscription")).0);
-    assert!(!evaluate(&message("mutation")).0);
+    assert!(evaluate(&message("subscription")).allowed);
+    assert!(!evaluate(&message("mutation")).allowed);
     // Routed to the audit path, the denial is reported for the relay to
     // log and forward.
     let mutation = L7RequestInfo {
         graphql: message("mutation").graphql,
         ..request("POST", "/graphql")
     };
-    assert!(!evaluate(&mutation).0);
+    assert!(!evaluate(&mutation).allowed);
 }
 
 fn ctx_for(host: &str) -> L7EvalContext {
@@ -1947,9 +2218,9 @@ fn query_params_reach_cedar_decoded() {
             .evaluate_request(&ctx(), &with_query(query))
             .expect("request evaluates")
     };
-    assert!(decide(&[("tag", &["foo-a", "foo-b"])]).0);
-    assert!(!decide(&[("tag", &["foo-a", "evil"])]).0);
-    assert!(!decide(&[]).0);
+    assert!(decide(&[("tag", &["foo-a", "foo-b"])]).allowed);
+    assert!(!decide(&[("tag", &["foo-a", "evil"])]).allowed);
+    assert!(!decide(&[]).allowed);
 }
 
 #[test]
@@ -1960,12 +2231,14 @@ fn query_over_the_combination_cap_is_denied_with_a_reason() {
         .map(|value| format!("foo-{value}"))
         .collect();
     let values: Vec<&str> = values.iter().map(String::as_str).collect();
-    let (allowed, reason) = tunnel
+    let L7Decision {
+        allowed, reason, ..
+    } = tunnel
         .evaluate_request(&ctx(), &with_query(&[("tag", &values)]))
         .expect("an over-cap query is a decision, not an error");
     assert!(!allowed);
     assert!(reason.contains("value combinations"), "{reason}");
-    let (allowed, _) = tunnel
+    let L7Decision { allowed, .. } = tunnel
         .evaluate_request(&ctx(), &with_query(&[("tag", &values[1..])]))
         .unwrap();
     assert!(allowed, "the cap itself is evaluated");
@@ -2054,7 +2327,7 @@ fn requests_carry_the_aliases_of_their_binary() {
             .l7_handle(engine.current_generation())
             .evaluate_request(&python_ctx, &request(method, "/v1/status"))
             .expect("evaluates")
-            .0
+            .allowed
     };
     assert!(evaluate("GET"));
     assert!(!evaluate("DELETE"), "the forbid reaches the alias");
@@ -2062,7 +2335,7 @@ fn requests_carry_the_aliases_of_their_binary() {
         .l7_handle(engine.current_generation())
         .evaluate_request(&ctx(), &request("DELETE", "/v1/status"))
         .expect("evaluates")
-        .0;
+        .allowed;
     assert!(curl, "another binary has no alias");
 }
 
@@ -2136,7 +2409,7 @@ fn requests_carry_the_globs_matching_their_binary() {
             .l7_handle(engine.current_generation())
             .evaluate_request(ctx, &request(method, "/v1/status"))
             .expect("evaluates")
-            .0
+            .allowed
     };
     assert!(evaluate(&tool_ctx, "GET"));
     assert!(
@@ -2217,7 +2490,7 @@ when { context.path == "/graphql" && context.graphql_operation_type == "query" }
             .l7_handle(engine.current_generation())
             .evaluate_request(&ctx(), request)
             .expect("evaluates")
-            .0
+            .allowed
     };
     let operation = |operation_type: &str| L7RequestInfo {
         graphql: Some(crate::l7::graphql::GraphqlRequestInfo {
@@ -2286,7 +2559,7 @@ when { context.method == "POST" };
             .l7_handle(engine.current_generation())
             .evaluate_request(&ctx(), &request(method, target))
             .expect("evaluates")
-            .0
+            .allowed
     };
     assert!(!evaluate("DELETE", "/api/item"), "the audit forbid decides");
     assert!(evaluate("GET", "/api/item"), "the audit permit decides");

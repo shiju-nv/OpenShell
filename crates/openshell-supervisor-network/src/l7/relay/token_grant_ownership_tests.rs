@@ -1489,7 +1489,7 @@ fn jsonrpc_batch_requires_one_owner_to_admit_every_member() {
         assert!(
             evaluate_l7_request(&engine, &ctx, &info)
                 .expect("batch admission")
-                .0
+                .allowed
         );
         let owners =
             admitted_token_grant_owners(&engine, &ctx, &info).expect("batch owner admission");
@@ -1930,6 +1930,13 @@ impl openshell_core::middleware::InProcessMiddleware for DenyAfterOutputStage {
 
 #[tokio::test]
 async fn duplex_request_deny_after_upstream_start_returns_403_and_aborts_upstream() {
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new()
+        .set_buckets(&[0.001, 0.01, 0.1, 1.0])
+        .unwrap()
+        .build_recorder();
+    let _guard = ::metrics::set_default_local_recorder(&recorder);
+    metrics::describe_latency_histograms();
+
     let mut fixture = Fixture::new(
         &[Route {
             method: "POST",
@@ -1974,6 +1981,18 @@ async fn duplex_request_deny_after_upstream_start_returns_403_and_aborts_upstrea
     let capture = connection.finish().await;
 
     assert!(response.starts_with("HTTP/1.1 403"), "{response}");
+    let rendered = recorder.handle().render();
+    let inspection_counts: Vec<_> = rendered
+        .lines()
+        .filter(|line| {
+            line.starts_with("openshell_supervisor_request_inspection_duration_seconds_count{")
+        })
+        .collect();
+    assert_eq!(inspection_counts.len(), 1, "{rendered}");
+    assert!(
+        inspection_counts[0].contains("result=\"denied\"") && inspection_counts[0].ends_with(" 1"),
+        "{rendered}"
+    );
     assert!(
         !response.contains("HTTP/1.1 204"),
         "no upstream response is relayed: {response}"

@@ -6,9 +6,7 @@ name: OpenShell Rust and SDKs
 paths:
   - crates
   - examples
-  - python/openshell
 
 paths-ignore:
   # Integration-test targets are not removed by the Rust cfg override.
   - crates/*/tests
-  - python/openshell/_proto

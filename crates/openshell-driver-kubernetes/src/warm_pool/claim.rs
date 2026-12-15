@@ -834,7 +834,7 @@ impl KubernetesComputeDriver {
             ),
             (
                 ANNOTATION_SUPERVISOR_TOPOLOGY.into(),
-                GATEWAY_TOPOLOGY.into(),
+                shared_topology(self.config.supervisor_topology).into(),
             ),
             (ANNOTATION_SUPERVISOR_SESSION.into(), record.route()),
             (

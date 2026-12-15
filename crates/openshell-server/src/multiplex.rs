@@ -231,6 +231,10 @@ pub struct MultiplexService {
 }
 
 impl MultiplexService {
+    pub(crate) fn track_connection(&self) -> Arc<crate::supervisor_drain::RelayLease> {
+        self.state.gateway_connections.track()
+    }
+
     /// Create a new multiplex service.
     #[must_use]
     #[allow(clippy::missing_const_for_fn)]
@@ -376,7 +380,15 @@ impl MultiplexService {
             self.state.config.auth.discovery_grants_file.clone(),
         )
         .with_connection_source(source)
-        .with_logons(self.state.logons.clone());
+        .with_logons(self.state.logons.clone())
+        .with_captured_labels(
+            self.state
+                .config
+                .audit
+                .capture_sandbox_labels
+                .as_slice()
+                .into(),
+        );
         let mut grpc_service =
             GrpcRateLimitService::new(grpc_service, self.state.grpc_rate_limiter.clone());
         grpc_service.provider_token_limiter = self.state.provider_token_rate_limiter.clone();
@@ -393,7 +405,8 @@ impl MultiplexService {
         let grpc_service = request_id_middleware!(grpc_service);
         let http_service = request_id_middleware!(http_service);
 
-        let service = MultiplexedService::new(grpc_service, http_service);
+        let mut service = MultiplexedService::new(grpc_service, http_service);
+        service.state = Some(self.state.clone());
 
         let mut builder = Builder::new(TokioExecutor::new());
         // Server-side HTTP/2 keepalive: supervisors hold long-lived sessions, and without
@@ -412,9 +425,17 @@ impl MultiplexService {
             .keep_alive_interval(Some(Duration::from_secs(20)))
             .keep_alive_timeout(Duration::from_secs(10));
 
-        builder
-            .serve_connection_with_upgrades(TokioIo::new(stream), service)
-            .await?;
+        let _connection = self.track_connection();
+        let mut draining = self.state.gateway_connections.subscribe();
+        let connection = builder.serve_connection_with_upgrades(TokioIo::new(stream), service);
+        tokio::pin!(connection);
+        tokio::select! {
+            result = &mut connection => result?,
+            () = async { let _ = draining.wait_for(|draining| *draining).await; } => {
+                connection.as_mut().graceful_shutdown();
+                connection.await?;
+            }
+        }
 
         Ok(())
     }
@@ -427,16 +448,47 @@ impl MultiplexService {
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
-        let http_service = TowerToHyperService::new(request_id_middleware!(service_http_router(
-            self.state.clone()
-        )));
+        let http_service = TowerToHyperService::new(request_id_middleware!(
+            service_http_router(self.state.clone()).layer(axum::middleware::from_fn_with_state(
+                self.state.clone(),
+                shutdown_http_admission
+            ))
+        ));
 
-        Builder::new(TokioExecutor::new())
-            .serve_connection_with_upgrades(TokioIo::new(stream), http_service)
-            .await?;
+        let _connection = self.track_connection();
+        let mut draining = self.state.gateway_connections.subscribe();
+        let builder = Builder::new(TokioExecutor::new());
+        let connection = builder.serve_connection_with_upgrades(TokioIo::new(stream), http_service);
+        tokio::pin!(connection);
+        tokio::select! {
+            result = &mut connection => result?,
+            () = async { let _ = draining.wait_for(|draining| *draining).await; } => {
+                connection.as_mut().graceful_shutdown();
+                connection.await?;
+            }
+        }
 
         Ok(())
     }
+}
+
+async fn shutdown_http_admission(
+    axum::extract::State(state): axum::extract::State<Arc<ServerState>>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    use axum::response::IntoResponse as _;
+    if state
+        .gateway_shutting_down
+        .load(std::sync::atomic::Ordering::Acquire)
+    {
+        return (
+            http::StatusCode::SERVICE_UNAVAILABLE,
+            "gateway is shutting down",
+        )
+            .into_response();
+    }
+    next.run(request).await
 }
 
 /// Routes the private supervisor host service past the gateway interceptors
@@ -1200,9 +1252,11 @@ pub fn build_authenticator_chain(state: &ServerState) -> Option<AuthenticatorCha
         authenticators.push(driver);
     }
     if let Some(authority) = state.sandbox_session_jwt_authority.clone() {
-        authenticators.push(Arc::new(
-            crate::auth::supervisor_token::SupervisorTokenAuthenticator::new(authority.clone()),
-        ));
+        authenticators.push(state.supervisor_authenticator.clone().unwrap_or_else(|| {
+            Arc::new(
+                crate::auth::supervisor_token::SupervisorTokenAuthenticator::new(authority.clone()),
+            )
+        }));
         authenticators.push(Arc::new(
             crate::auth::sandbox_jwt::SandboxSessionJwtAuthenticator::new(
                 authority,
@@ -1247,6 +1301,7 @@ pub struct AuthGrpcRouter<S> {
     discovery_grants_file: Option<std::path::PathBuf>,
     connection_source: Option<ConnectionSource>,
     logons: audit::Logons,
+    captured_labels: Arc<[String]>,
 }
 
 impl<S> AuthGrpcRouter<S> {
@@ -1280,6 +1335,7 @@ impl<S> AuthGrpcRouter<S> {
             discovery_grants_file: None,
             connection_source: None,
             logons: audit::Logons::default(),
+            captured_labels: Arc::default(),
         }
     }
 
@@ -1313,6 +1369,12 @@ impl<S> AuthGrpcRouter<S> {
     /// Share logon records with the gateway's other connections.
     fn with_logons(mut self, logons: audit::Logons) -> Self {
         self.logons = logons;
+        self
+    }
+
+    /// Record the sandbox labels with these keys in mutation records.
+    fn with_captured_labels(mut self, keys: Arc<[String]>) -> Self {
+        self.captured_labels = keys;
         self
     }
 }
@@ -1359,6 +1421,7 @@ where
         let discovery_grants_file = self.discovery_grants_file.clone();
         let connection_source = self.connection_source;
         let logons = self.logons.clone();
+        let captured_labels = self.captured_labels.clone();
         let peer_certificate_sha256 = self.peer_certificate_sha256.clone();
         let mut inner = self.inner.clone();
 
@@ -1559,7 +1622,7 @@ where
             }
             req.extensions_mut().insert(principal.clone());
             let call = inner.ready().await?.call(req);
-            audit::with_audited_request(path, origin, &principal, call).await
+            audit::with_audited_request(path, origin, &principal, captured_labels, call).await
         })
     }
 }
@@ -1569,13 +1632,18 @@ where
 pub struct MultiplexedService<G, H> {
     grpc: G,
     http: H,
+    state: Option<Arc<ServerState>>,
 }
 
 impl<G, H> MultiplexedService<G, H> {
     /// Create a new multiplexed service from gRPC and HTTP services.
     #[must_use]
     pub fn new(grpc: G, http: H) -> Self {
-        Self { grpc, http }
+        Self {
+            grpc,
+            http,
+            state: None,
+        }
     }
 }
 
@@ -1601,6 +1669,27 @@ where
             .headers()
             .get("content-type")
             .is_some_and(|v| v.as_bytes().starts_with(b"application/grpc"));
+
+        // A reverse stream only claims a relay admitted before shutdown. Fresh
+        // client and peer work must not enter through an existing connection.
+        if self.state.as_ref().is_some_and(|state| {
+            state
+                .gateway_shutting_down
+                .load(std::sync::atomic::Ordering::Acquire)
+        }) && !(is_grpc && req.uri().path() == "/openshell.v1.OpenShell/RelayStream")
+        {
+            return Box::pin(async move {
+                let response = if is_grpc {
+                    tonic::Status::unavailable("gateway is shutting down").into_http()
+                } else {
+                    Response::builder()
+                        .status(http::StatusCode::SERVICE_UNAVAILABLE)
+                        .body(tonic::body::Body::empty())
+                        .expect("valid shutdown response")
+                };
+                Ok(response.map(|body| BoxBody(body.map_err(Into::into).boxed_unsync())))
+            });
+        }
 
         if is_grpc {
             let method = grpc_method_from_path(req.uri().path());
@@ -3727,6 +3816,71 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn shutdown_rejects_new_work_on_an_existing_http2_connection() {
+        use openshell_core::proto::{
+            CreateSandboxRequest, GetGatewayInfoRequest, RelayFrame, RelayInit,
+            open_shell_client::OpenShellClient, relay_frame,
+        };
+        let mut state = crate::grpc::test_support::test_server_state().await;
+        Arc::get_mut(&mut state)
+            .unwrap()
+            .config
+            .auth
+            .allow_unauthenticated_users = true;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let service = MultiplexService::new(state.clone());
+        let server = tokio::spawn(async move {
+            let (stream, peer) = listener.accept().await.unwrap();
+            service
+                .serve(stream, ConnectionSource::Peer(peer))
+                .await
+                .unwrap();
+        });
+        let channel = tonic::transport::Endpoint::from_shared(format!("http://{address}"))
+            .unwrap()
+            .connect()
+            .await
+            .unwrap();
+        let mut client = OpenShellClient::new(channel);
+        client
+            .get_gateway_info(GetGatewayInfoRequest::default())
+            .await
+            .unwrap();
+        // Keep the connection alive through control cleanup, as an active relay would.
+        state.gateway_shutting_down.store(true, Ordering::Release);
+        state.supervisor_sessions.close_admission();
+        state
+            .supervisor_sessions
+            .shutdown(Duration::from_secs(1))
+            .await
+            .unwrap();
+        let status = client
+            .create_sandbox(CreateSandboxRequest::default())
+            .await
+            .unwrap_err();
+        assert_eq!(status.code(), tonic::Code::Unavailable);
+        assert_eq!(status.message(), "gateway is shutting down");
+        // Reverse handshakes must still reach authentication and relay lookup.
+        let status = client
+            .relay_stream(tokio_stream::iter([RelayFrame {
+                payload: Some(relay_frame::Payload::Init(RelayInit {
+                    channel_id: "expired-channel".into(),
+                })),
+            }]))
+            .await
+            .unwrap_err();
+        assert_ne!(status.code(), tonic::Code::Unavailable);
+        assert!(
+            state
+                .gateway_connections
+                .drain(Duration::from_secs(1))
+                .await
+        );
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
     async fn served_connection_reports_its_peer_and_generated_request_id() {
         use openshell_core::proto::{ListSandboxesRequest, open_shell_client::OpenShellClient};
         use openshell_ocsf::test_support::OcsfCapture;
@@ -3995,6 +4149,7 @@ mod tests {
                     subject: "openshell-supervisor:test".to_string(),
                     token_id: "token".to_string(),
                     expires_at: i64::MAX,
+                    node: None,
                 },
             });
             let supervisor_chain = || {

@@ -151,10 +151,14 @@ impl ProcessActivityBuilder<'_, HasActor> {
         self.ctx
             .apply_common_fields(&mut base, self.status, self.message);
 
+        let mut process = self.process.unwrap_or_else(|| Process::new("unknown", 0));
+        self.ctx.attribute_process(&mut process);
+        let mut actor = self.actor;
+        self.ctx.attribute_actor(&mut actor);
         OcsfEvent::ProcessActivity(ProcessActivityEvent {
             base,
-            process: self.process.unwrap_or_else(|| Process::new("unknown", 0)),
-            actor: self.actor,
+            process,
+            actor,
             launch_type: self.launch_type,
             exit_code: self.exit_code,
             action: self.action,

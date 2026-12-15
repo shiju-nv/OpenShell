@@ -14,7 +14,10 @@ impl OtlpTarget {
         self.check_tls()?;
         match self.protocol {
             Protocol::Grpc => Ok(self
-                .configure(LogExporter::builder().with_tonic())
+                .configure(
+                    LogExporter::builder().with_tonic(),
+                    "OTEL_EXPORTER_OTLP_LOGS_TIMEOUT",
+                )?
                 .build()?),
             Protocol::HttpProtobuf => Ok(self
                 .configure_http(

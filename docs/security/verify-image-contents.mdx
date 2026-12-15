@@ -38,3 +38,17 @@ Every SBOM lists the base-image packages. Release Dev, Release, and Pre-release 
 <Note>
 OpenShell also publishes minimal SLSA provenance. It records how BuildKit produced the image, including its source revision, build platform, and base-image materials, without the extra build parameters included by full provenance.
 </Note>
+
+## Verify Signatures
+
+The release workflows sign the `gateway`, `sandbox`, and `supervisor` images and the `openshell` and `openshell-workspace` Helm charts with keyless [cosign](https://docs.sigstore.dev/cosign/system_config/installation/) signatures. A signature covers a digest, so verify the digest you deploy. Use cosign 3.0.1 or later. Artifacts published before signing started carry no signature.
+
+```shell
+cosign verify quay.io/ai-openshell/gateway@sha256:<digest> \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+  --certificate-github-workflow-repository ai-openshell/openshell \
+  --certificate-identity https://github.com/ai-openshell/openshell/.github/workflows/release-publish.yml@refs/heads/main \
+  --certificate-github-workflow-ref refs/heads/main
+```
+
+For a chart, pass `quay.io/ai-openshell/charts/openshell@sha256:<digest>`. These flags accept stable releases and prereleases dispatched from `main`. Keep the repository flag: the identity alone names a workflow file that any repository can call. For any prerelease, replace the last two flags with `--certificate-identity-regexp '^https://github\.com/ai-openshell/openshell/\.github/workflows/release-publish\.yml@refs/(heads/main|tags/v[0-9]+\.[0-9]+\.[0-9]+-pre\.[1-9][0-9]*)$'`. For a dev build, replace them with `--certificate-identity https://github.com/ai-openshell/openshell/.github/workflows/release-dev.yml@refs/heads/main`.

@@ -1,0 +1,23 @@
+# SPDX-License-Identifier: Apache-2.0
+
+[package]
+name = "spire-support"
+description = "Gateway-owned SPIFFE identities against the SPIRE fixture: a token service, a protected target, and registration entries"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.95"
+license = "Apache-2.0"
+repository = "https://github.com/ai-openshell/openshell"
+publish = false
+
+[dependencies]
+base64 = "0.22"
+host-server-support = { path = "../host-server" }
+kube-support = { path = "../kube" }
+openshell-testkit = { path = "../../testkit/testkit" }
+sandbox-clients-support = { path = "../sandbox-clients" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+shared-supervisor-support = { path = "../shared-supervisor" }
+toml = "0.8"
+url = "2"

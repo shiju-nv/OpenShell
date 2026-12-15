@@ -265,11 +265,13 @@ mod tests {
             sandbox_name: "portable-audit".into(),
             container_image: String::new(),
             container_image_uid: None,
+            workload_user: Arc::default(),
             hostname: "gateway-host".into(),
             product_version: openshell_core::VERSION.into(),
             proxy_ip: "127.0.0.1".parse().unwrap(),
             proxy_port: 0,
             origin: openshell_ocsf::EventOrigin::Supervisor,
+            container_tags: openshell_ocsf::SandboxTags::default(),
         };
         tracing::subscriber::with_default(subscriber, || {
             emit_ocsf_event_routed("portable-audit", AppLifecycleBuilder::new(&ctx).build());
@@ -321,11 +323,13 @@ mod tests {
             sandbox_name: "filter-test".into(),
             container_image: String::new(),
             container_image_uid: None,
+            workload_user: Arc::default(),
             hostname: "gateway-host".into(),
             product_version: openshell_core::VERSION.into(),
             proxy_ip: "127.0.0.1".parse().unwrap(),
             proxy_port: 0,
             origin: openshell_ocsf::EventOrigin::Supervisor,
+            container_tags: openshell_ocsf::SandboxTags::default(),
         };
 
         tracing::subscriber::with_default(subscriber, || {

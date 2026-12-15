@@ -389,11 +389,6 @@ pub struct Config {
     /// Disabled for local gateways by default.
     pub enable_websocket_tunnel: bool,
 
-    /// Operator activation after all gateways and outstanding legacy driver
-    /// operations have been drained onto the configuration-update-compatible protocol.
-    /// Disabled by default; not a license to run mixed-version writers.
-    pub enable_sandbox_updates: bool,
-
     /// Workspace secret activation and reveal settings.
     pub workspace_secrets: WorkspaceSecretsConfig,
 
@@ -684,7 +679,7 @@ pub struct MetricsTlsConfig {
     pub require_client_auth: bool,
 }
 
-/// Workspace secret settings. Both default to off.
+/// Workspace secret settings. All default to off.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkspaceSecretsConfig {
     /// Operator activation for creating workspace secrets and referencing them
@@ -694,6 +689,10 @@ pub struct WorkspaceSecretsConfig {
     /// Allow `RevealSecret` to return values to mTLS operators. Enable only
     /// for a control-plane service that needs it.
     pub reveal_enabled: bool,
+    /// Allow `SetSecretRefreshUse` to change a secret's allowed token
+    /// endpoints for mTLS operators. Approving an endpoint can disclose the
+    /// value to it, so treat this like reveal.
+    pub endpoint_updates_enabled: bool,
 }
 
 /// OIDC (`OpenID` Connect) configuration for JWT-based authentication.
@@ -757,8 +756,8 @@ pub struct OidcConfig {
     pub scopes_claim: String,
 }
 
-/// `[openshell.gateway.audit]`: optional details gateway mutation records
-/// capture. Secrets are never captured.
+/// `[openshell.gateway.audit]`: optional details OCSF records capture.
+/// Secrets are never captured.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GatewayAuditConfig {
@@ -771,7 +770,15 @@ pub struct GatewayAuditConfig {
     /// input are never recorded.
     #[serde(default)]
     pub capture_exec_command: bool,
+    /// Keys of the sandbox labels recorded as tags of the sandbox, at most
+    /// [`MAX_CAPTURED_SANDBOX_LABELS`].
+    #[serde(default)]
+    pub capture_sandbox_labels: Vec<String>,
 }
+
+/// Most label keys `capture_sandbox_labels` may name, which bounds the tags
+/// of each sandbox an event records.
+pub const MAX_CAPTURED_SANDBOX_LABELS: usize = 16;
 
 /// mTLS user authentication for gateway users.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -810,6 +817,8 @@ pub struct GatewayAuthConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct DiscoveryLimits {
+    /// Maximum accounted object-index bytes per cached workspace.
+    pub max_workspace_cache_bytes: usize,
     pub max_watches: usize,
     pub max_watches_per_principal: usize,
 }
@@ -817,6 +826,7 @@ pub struct DiscoveryLimits {
 impl Default for DiscoveryLimits {
     fn default() -> Self {
         Self {
+            max_workspace_cache_bytes: 64 * 1024 * 1024,
             max_watches: 128,
             max_watches_per_principal: 64,
         }
@@ -1379,7 +1389,6 @@ impl Config {
             oidc: None,
             auth: GatewayAuthConfig::default(),
             enable_websocket_tunnel: false,
-            enable_sandbox_updates: false,
             workspace_secrets: WorkspaceSecretsConfig::default(),
             gateway_interceptors: Vec::new(),
             provider_profile_sources: vec![GatewayProviderProfileSourceConfig::User],

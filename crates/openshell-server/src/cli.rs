@@ -228,8 +228,9 @@ struct RunArgs {
     )]
     compute_driver: Option<String>,
 
-    /// Path to a Unix domain socket served by a remote compute driver
-    /// implementing `compute_driver.proto`.
+    /// Path to a Unix domain socket, or on Windows a local named pipe
+    /// (`\\.\pipe\NAME`), served by a remote compute driver implementing
+    /// `compute_driver.proto`.
     ///
     /// When set, the socket is associated with the driver name supplied by
     /// `--compute-driver` or `OPENSHELL_COMPUTE_DRIVER` and replaces normal
@@ -385,10 +386,9 @@ struct RunArgs {
     )]
     enable_websocket_tunnel: bool,
 
-    /// Activate stopped-sandbox configuration updates only after retiring every incompatible gateway
-    /// and settling its outstanding driver operations. See HA upgrade guidance.
-    #[arg(long, env = "OPENSHELL_ENABLE_SANDBOX_UPDATES", default_value_t = false, action = ArgAction::Set)]
-    enable_sandbox_updates: bool,
+    /// Deprecated and ignored. Sandbox updates no longer require an opt-in.
+    #[arg(long = "enable-sandbox-updates", env = "OPENSHELL_ENABLE_SANDBOX_UPDATES", default_value_t = false, action = ArgAction::Set)]
+    _enable_sandbox_updates: bool,
 
     /// Activate workspace secrets only after every gateway that can serve traffic supports
     /// them. See the workspace secrets activation guidance.
@@ -398,6 +398,10 @@ struct RunArgs {
     /// Allow `RevealSecret` to return workspace secret values to mTLS operators.
     #[arg(long, env = "OPENSHELL_ENABLE_SECRET_REVEAL", default_value_t = false, action = ArgAction::Set)]
     enable_secret_reveal: bool,
+
+    /// Allow `SetSecretRefreshUse` to change workspace secret token endpoints for mTLS operators.
+    #[arg(long, env = "OPENSHELL_ENABLE_SECRET_ENDPOINT_UPDATES", default_value_t = false, action = ArgAction::Set)]
+    enable_secret_endpoint_updates: bool,
 }
 
 pub fn command() -> Command {
@@ -776,9 +780,9 @@ fn assemble_server_config(
         .validate(&config.name)
         .map_err(|error| miette::miette!("invalid service routing configuration: {error}"))?;
 
-    config.enable_sandbox_updates = args.enable_sandbox_updates;
     config.workspace_secrets.enabled = args.enable_workspace_secrets;
     config.workspace_secrets.reveal_enabled = args.enable_secret_reveal;
+    config.workspace_secrets.endpoint_updates_enabled = args.enable_secret_endpoint_updates;
 
     config.supervisor_app_listener = file
         .as_ref()
@@ -993,6 +997,14 @@ fn validate_user_auth(config: &openshell_core::Config) -> Result<()> {
     Ok(())
 }
 
+fn warn_deprecated_sandbox_update_setting(file: Option<&ConfigFile>) {
+    if file.is_some_and(|file| file.openshell.gateway.enable_sandbox_updates == Some(false)) {
+        warn!(
+            "[openshell.gateway] enable_sandbox_updates = false is deprecated and ignored; this setting no longer disables sandbox updates."
+        );
+    }
+}
+
 async fn run_from_args(
     mut args: RunArgs,
     matches: ArgMatches,
@@ -1068,6 +1080,7 @@ async fn run_from_args(
     if prepared.legacy_compute_driver_env_seen {
         warn!("OPENSHELL_DRIVERS is deprecated; migrate to OPENSHELL_COMPUTE_DRIVER");
     }
+    warn_deprecated_sandbox_update_setting(prepared.config_file.as_ref());
     for field in prepared
         .config_file
         .iter()
@@ -1954,11 +1967,6 @@ fn merge_file_into_args(args: &mut RunArgs, file: &GatewayFileSection, matches: 
     {
         args.enable_websocket_tunnel = enabled;
     }
-    if let Some(enabled) = file.enable_sandbox_updates
-        && arg_defaulted(matches, "enable_sandbox_updates")
-    {
-        args.enable_sandbox_updates = enabled;
-    }
     if let Some(enabled) = file.enable_workspace_secrets
         && arg_defaulted(matches, "enable_workspace_secrets")
     {
@@ -1968,6 +1976,11 @@ fn merge_file_into_args(args: &mut RunArgs, file: &GatewayFileSection, matches: 
         && arg_defaulted(matches, "enable_secret_reveal")
     {
         args.enable_secret_reveal = enabled;
+    }
+    if let Some(enabled) = file.enable_secret_endpoint_updates
+        && arg_defaulted(matches, "enable_secret_endpoint_updates")
+    {
+        args.enable_secret_endpoint_updates = enabled;
     }
     if let Some(mtls_auth) = &file.mtls_auth
         && arg_defaulted(matches, "enable_mtls_auth")
@@ -3760,37 +3773,60 @@ mod tests {
     }
 
     #[test]
-    fn sandbox_update_activation_defaults_off_and_file_requires_explicit_opt_in() {
-        Environment::new().remove("OPENSHELL_ENABLE_SANDBOX_UPDATES").run(|| {
-            let (mut args, matches) = parse_with_args(&["openshell-gateway"]);
-            assert!(!args.enable_sandbox_updates);
-            assert!(!openshell_core::Config::new(None).enable_sandbox_updates);
-            let file = config_file_from_toml("[openshell]\nversion = 2\n[openshell.gateway]\nenable_sandbox_updates = true\n");
-            merge_file_into_args(&mut args, &file.openshell.gateway, &matches);
-            assert!(args.enable_sandbox_updates);
-        });
+    fn legacy_sandbox_update_flag_and_env_are_accepted() {
+        for (value, expected) in [("false", false), ("true", true)] {
+            Environment::new()
+                .remove("OPENSHELL_ENABLE_SANDBOX_UPDATES")
+                .run(|| {
+                    let (_, matches) =
+                        parse_with_args(&["openshell-gateway", "--enable-sandbox-updates", value]);
+                    assert_eq!(
+                        matches.get_one::<bool>("_enable_sandbox_updates"),
+                        Some(&expected)
+                    );
+                });
+            Environment::new()
+                .set("OPENSHELL_ENABLE_SANDBOX_UPDATES", value)
+                .run(|| {
+                    let (_, matches) = parse_with_args(&["openshell-gateway"]);
+                    assert_eq!(
+                        matches.get_one::<bool>("_enable_sandbox_updates"),
+                        Some(&expected)
+                    );
+                });
+        }
     }
 
     #[test]
-    fn explicit_cli_or_environment_disable_overrides_file_activation() {
-        let file = config_file_from_toml(
-            "[openshell]\nversion = 2\n[openshell.gateway]\nenable_sandbox_updates = true\n",
-        );
-        Environment::new()
-            .remove("OPENSHELL_ENABLE_SANDBOX_UPDATES")
-            .run(|| {
-                let (mut args, matches) =
-                    parse_with_args(&["openshell-gateway", "--enable-sandbox-updates", "false"]);
-                merge_file_into_args(&mut args, &file.openshell.gateway, &matches);
-                assert!(!args.enable_sandbox_updates);
+    fn only_explicit_false_in_toml_warns_about_legacy_sandbox_updates() {
+        for (line, setting) in [
+            ("", None),
+            ("enable_sandbox_updates = true", Some(true)),
+            ("enable_sandbox_updates = false", Some(false)),
+        ] {
+            let file = config_file_from_toml(&format!(
+                "[openshell]\nversion = 2\n[openshell.gateway]\n{line}\n"
+            ));
+            assert_eq!(file.openshell.gateway.enable_sandbox_updates, setting);
+            let log = tempfile::NamedTempFile::new().unwrap();
+            let subscriber = tracing_subscriber::fmt()
+                .without_time()
+                .with_ansi(false)
+                .with_writer(std::sync::Mutex::new(log.reopen().unwrap()))
+                .finish();
+            tracing::subscriber::with_default(subscriber, || {
+                super::warn_deprecated_sandbox_update_setting(None);
+                super::warn_deprecated_sandbox_update_setting(Some(&file));
             });
-        Environment::new()
-            .set("OPENSHELL_ENABLE_SANDBOX_UPDATES", "false")
-            .run(|| {
-                let (mut args, matches) = parse_with_args(&["openshell-gateway"]);
-                merge_file_into_args(&mut args, &file.openshell.gateway, &matches);
-                assert!(!args.enable_sandbox_updates);
-            });
+            let output = std::fs::read_to_string(log.path()).unwrap();
+            if setting == Some(false) {
+                assert_eq!(output.lines().count(), 1);
+                assert!(output.contains("WARN"));
+                assert!(output.contains("[openshell.gateway] enable_sandbox_updates = false is deprecated and ignored; this setting no longer disables sandbox updates."));
+            } else {
+                assert!(output.is_empty());
+            }
+        }
     }
 
     #[test]

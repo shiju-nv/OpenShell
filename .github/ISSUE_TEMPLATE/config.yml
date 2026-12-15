@@ -5,6 +5,11 @@ contact_links:
     about: >
       Install the public OpenShell skills for CLI usage, cluster and inference
       debugging, and policy generation. See CONTRIBUTING.md for details.
+  - name: Python SDK issue?
+    url: https://github.com/ai-openshell/sdk-python/issues
+    about: >
+      The Python SDK (the `openshell` package on PyPI) lives in
+      ai-openshell/sdk-python. Report SDK bugs and requests there.
   - name: Security vulnerability?
     url: https://github.com/ai-openshell/openshell/blob/main/SECURITY.md
     about: >

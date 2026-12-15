@@ -251,14 +251,18 @@ mod tests {
     // and the public/durable overlap remain unchanged.
     // The service backend HTTP version is part of both schemas. Legacy
     // endpoint records omit it and continue to use HTTP/1.1.
+    // Installation acknowledgements and peer discovery invalidation extend
+    // control protocols without changing durable schemas or discovery fields.
+    // The unused legacy lease message and envelope field are deprecated.
+    // Peer discovery notifications now carry an explicit workspace selector.
     // Ingress admission adds one status message and scope enum to both schemas.
     // Older sandboxes decode with no envelope. Forward ports are request-only.
     const PUBLIC_RPC_SCHEMA_SHA256: &str =
-        "b6302b1c51b8e9c8f05503dabfd4ccf7faafbfc95278557cbb67efce94ffc129";
+        "b6275417da8e0185adbd6a8d772642ef60b06cb5984f535b9ba3b7d30716ea31";
     // The storage.v2 refresh root adds retired handles and the first mint's
     // provider revision. All fields from the prior root retain their wire tags.
     const DURABLE_SCHEMA_SHA256: &str =
-        "2f8aa1d5c2bb7ada8d1c72f7a0e8255572dc92a554f46514647d801c5b1e13d7";
+        "7b40c67ba7978bec8acffac81a5de28e3c3ba2b7894af5a87972f568f16c05ad";
     const PUBLIC_DURABLE_OVERLAP_SHA256: &str =
         "4bc5207a374b50b60ce07e872429a0676a208888b2422c7f2b904f1cbcb17519";
     // Encoded with the schema that omitted stable_placeholder. Keep these
@@ -761,7 +765,7 @@ mod tests {
         );
         assert_eq!(
             methods.len(),
-            91 + PROVIDER_READINESS_RPC_SIGNATURES.len()
+            92 + PROVIDER_READINESS_RPC_SIGNATURES.len()
                 + PEER_OWNER_RPC_SIGNATURES.len()
                 + PEER_CONFIG_RPC_SIGNATURES.len(),
             "inventory every public gateway RPC"
@@ -771,7 +775,7 @@ mod tests {
                 .iter()
                 .filter(|method| method.starts_with("openshell.v1.OpenShell/"))
                 .count(),
-            88 + PROVIDER_READINESS_RPC_SIGNATURES.len()
+            89 + PROVIDER_READINESS_RPC_SIGNATURES.len()
                 + PEER_OWNER_RPC_SIGNATURES.len()
                 + PEER_CONFIG_RPC_SIGNATURES.len()
         );
@@ -822,7 +826,7 @@ mod tests {
                 overlap_hash.as_str(),
             ),
             (
-                (370, 33),
+                (374, 33),
                 (105, 24),
                 (89, 24),
                 PUBLIC_RPC_SCHEMA_SHA256,
@@ -831,6 +835,20 @@ mod tests {
             ),
             "the public/durable schema inventory changed; review API and storage ownership, preserve prior-payload decoding, and update the reviewed fingerprints"
         );
+    }
+
+    #[test]
+    fn legacy_network_endpoint_keeps_upstream_propagation_disabled() {
+        // Encoded with c930a6d3 before NetworkEndpoint fields 28 and 29 existed.
+        let bytes = legacy_bytes("0a0f6170692e6578616d706c652e636f6d10bb031a0472657374");
+        let endpoint = openshell_core::proto::NetworkEndpoint::decode(bytes.as_slice())
+            .expect("stored network endpoint must decode");
+
+        assert_eq!(endpoint.host, "api.example.com");
+        assert_eq!(endpoint.port, 443);
+        assert_eq!(endpoint.protocol, "rest");
+        assert!(!endpoint.forward_request_id);
+        assert!(!endpoint.forward_trace_context);
     }
 
     #[test]
