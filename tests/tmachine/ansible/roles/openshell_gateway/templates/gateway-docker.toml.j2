@@ -5,6 +5,6 @@
 [openshell.drivers.docker]
 socket_path = "{{ openshell_runtime_socket }}"
 image_pull_policy = "if_not_present"
-sandbox_label = "tmachine"
+sandbox_label = "openshell"
 grpc_endpoint = "http://127.0.0.1:17670"
 {% endblock %}

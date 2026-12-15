@@ -189,11 +189,11 @@
     "9: opa.rs::l7_mcp_denial_reason_matches_request_path_and_protocol/MCP tools/list / request": "allow"
   },
   "Overlapping glob and host-less allowed_ips": {
-    "0: overlap public outside allowlist / destination": "rejected",
-    "1: overlap private inside allowlist / destination": {
+    "0: overlap public outside allowlist / destination": {
       "cedar": "rejected",
       "yaml": "admitted"
     },
+    "1: overlap private inside allowlist / destination": "rejected",
     "2: overlap host-less only / destination": "admitted"
   },
   "Overlapping policy outputs": {

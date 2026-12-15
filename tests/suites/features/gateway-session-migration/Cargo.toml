@@ -1,0 +1,23 @@
+# SPDX-License-Identifier: Apache-2.0
+
+[package]
+name = "gateway-session-migration"
+description = "Gateway scale-out and graceful rollout session transfers"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.95"
+license = "Apache-2.0"
+repository = "https://github.com/ai-openshell/openshell"
+publish = false
+
+[[test]]
+name = "gateway-session-migration"
+path = "tests/migration.rs"
+harness = false
+
+[dependencies]
+http = "1"
+kube-support = { path = "../../../support/kube" }
+openshell-testkit = { path = "../../../testkit/testkit" }
+serde_json = "1"
+tokio = { version = "1", features = ["io-util", "process", "time"] }

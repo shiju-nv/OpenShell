@@ -36,8 +36,9 @@ runs:
         echo "$HOME/.local/share/mise/shims" >> "$GITHUB_PATH"
         mise install --locked
 
+    # Only main's caches are visible to other branches.
     - name: Save mise cache
-      if: steps.mise-cache.outputs.cache-hit != 'true'
+      if: github.ref == 'refs/heads/main' && steps.mise-cache.outputs.cache-hit != 'true'
       uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
       with:
         path: |

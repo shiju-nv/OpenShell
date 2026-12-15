@@ -3,6 +3,10 @@
 
 //! Podman helpers for driver suites.
 //!
+//! Core runs no Podman driver suite. `ai-openshell/desktop`'s Podman
+//! user-namespace suite depends on this crate through git, so keep it while
+//! desktop does.
+//!
 //! The environment runs a Podman gateway configured with one user-namespace
 //! mode and publishes the mode in `OPENSHELL_TEST_PODMAN_USERNS`:
 //!

@@ -151,6 +151,11 @@ impl SelectedBackend {
         &self.descriptor.backend_name
     }
 
+    /// The account the runtime and workload run as.
+    pub fn workload_identity(&self) -> &ResolvedWorkloadIdentity {
+        &self.identity.workload_identity
+    }
+
     /// Carry the selected backend's VM identity constraint into policy handling.
     pub fn vm_policy_identity(&self) -> Option<super::VmPolicyIdentity> {
         self.identity.vm_policy_identity

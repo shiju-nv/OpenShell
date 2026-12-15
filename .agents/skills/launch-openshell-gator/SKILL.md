@@ -98,6 +98,10 @@ images must match the local manifest's agent ID and payload version and support
 the runtime task contract; legacy baked-task images fail startup. See
 `.agents/agents/gator/README.md` for examples and option compatibility.
 
+Each Gator works in one repository, set with `--option repo=OWNER/NAME`. Only
+the default, `ai-openshell/openshell`, is accepted until provider profiles are
+generated per repository (#6553).
+
 ### Step 5: Verify Gateway Is Registered And Alive
 
 Use the target gateway from the operator request or current session context. Do not assume a gateway name. If the operator did not specify one, list registered gateways and ask before launching when the correct target is ambiguous.
@@ -267,7 +271,8 @@ GATOR_GITHUB_APP_PRIVATE_KEY_FILE=/secure/path/gator-review-bot.pem \
 
 Selecting `--option github=app` enables guarded PR approval without extra
 instructions in the launch prompt. Gator submits a separate approving review
-on the current head of a maintainer-authored PR once review and CI are complete.
+on the current head of a maintainer-authored PR once code review is clear,
+independently of CI readiness.
 The required `OpenShell / Maintainer Approval` check decides whether it counts, including
 whether every commit has verified maintainer provenance. When that check,
 required CI, and any CODEOWNER reviews are satisfied, the PR author can merge
@@ -412,6 +417,11 @@ transport diagnostics.
 For `review_thread_resolution_required`, GitHub will not let the current
 identity resolve a fixed or waived thread. A permitted user can resolve the
 thread in GitHub; Gator keeps watching without repeating the review on that head.
+
+For `test_dispatch_required`, Gator continues due code reviews while testing
+awaits human action. Code approval is independent of CI; GitHub enforces merge
+requirements. A watcher deferring new-head review solely for workflow
+approval needs an updated payload.
 
 ## Restarting A Gator
 

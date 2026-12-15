@@ -511,7 +511,7 @@ impl InstancePlacement for Placement {
     fn recorded(&self) -> PlacementFuture<BTreeMap<String, i64>> {
         panic!("unexpected recovery")
     }
-    fn record_recovered(&self, _: SandboxInstanceAssignment) -> PlacementFuture {
+    fn record_recovered(&self, _: SandboxInstanceAssignment, _: Option<String>) -> PlacementFuture {
         panic!("unexpected recovery")
     }
 }
@@ -779,6 +779,8 @@ fn fixture(state: Arc<Mutex<State>>) -> KubernetesComputeDriver {
         service_namespace: "openshell".into(),
         runtime_port: 5500,
         token_secret_name: "token".into(),
+        service_account_name: Some("supervisor".into()),
+        require_identity_token: false,
     };
     let config = KubernetesComputeConfig {
         namespace: "openshell".into(),
@@ -930,7 +932,7 @@ impl InstancePlacement for ApiTestPlacement {
     fn recorded(&self) -> PlacementFuture<BTreeMap<String, i64>> {
         panic!("unexpected recovery")
     }
-    fn record_recovered(&self, _: SandboxInstanceAssignment) -> PlacementFuture {
+    fn record_recovered(&self, _: SandboxInstanceAssignment, _: Option<String>) -> PlacementFuture {
         panic!("unexpected recovery")
     }
 }
@@ -1269,6 +1271,7 @@ fn mark_prepared_ready(driver: &KubernetesComputeDriver, prepared: &[WarmRuntime
                 auth_epoch: 1,
                 supervisor_instance_id: None,
                 takeover: None,
+                pinned_node: None,
             },
         );
         view.desired.insert(route.clone());

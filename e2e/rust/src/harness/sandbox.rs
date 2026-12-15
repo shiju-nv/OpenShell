@@ -21,14 +21,6 @@ use super::output::{extract_field, strip_ansi};
 ///
 /// Product defaults remain on the minimal NVIDIA Ubuntu image. Tests that
 /// explicitly pass `--from` or `--template` retain their requested workload.
-/// Docker and Podman setup build this Noble-based fixture before running the
-/// tests.
-#[cfg(any(feature = "e2e-docker", feature = "e2e-podman"))]
-pub const E2E_WORKLOAD_IMAGE: &str = "openshell/e2e-python:dev";
-
-/// Preserve the existing pullable fixture for E2E lanes that cannot build the
-/// local container-engine fixture.
-#[cfg(not(any(feature = "e2e-docker", feature = "e2e-podman")))]
 pub const E2E_WORKLOAD_IMAGE: &str = "ghcr.io/astral-sh/uv:0.12.17-python3.12-trixie-slim@sha256:9a59bb7206905ccaae4f7dab222fbac47c125a21e5fc16f43f427cd6c940ade3";
 
 /// Extract the sandbox name from CLI create output.
@@ -638,9 +630,8 @@ impl Drop for SandboxGuard {
 
         // A detached thread here would get killed along with the test
         // process before the delete command finishes, leaking the sandbox.
-        // Use a blocking std::process::Command instead, matching the
-        // ManagedCleanup pattern in workspace_namespace_managed.rs, so
-        // cleanup completes before this function returns.
+        // Use a blocking std::process::Command instead, so cleanup completes
+        // before this function returns.
         if let Some(mut child) = self.child.take() {
             let _ = child.start_kill();
         }

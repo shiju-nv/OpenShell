@@ -4,6 +4,7 @@
 //! What audited mutations acted on and how they ended, read from their typed
 //! requests and responses.
 
+use std::collections::HashMap;
 use std::future::Future;
 
 use openshell_core::proto::datamodel::v1::ObjectMeta;
@@ -39,6 +40,8 @@ pub(super) struct Produced<'a> {
     type_label: &'static str,
     name: &'a str,
     uid: &'a str,
+    /// Stored labels, of which the request's records capture some as tags.
+    labels: Option<&'a HashMap<String, String>>,
 }
 
 /// A response to an audited mutation.
@@ -91,6 +94,7 @@ impl Audited for DeleteSandboxResponse {
             type_label: "sandbox",
             name: "",
             uid: &self.sandbox_id,
+            labels: None,
         }]
     }
 
@@ -105,6 +109,7 @@ fn stored<'a>(type_label: &'static str, metadata: Option<&'a ObjectMeta>) -> Vec
             type_label,
             name: &metadata.name,
             uid: &metadata.id,
+            labels: None,
         })
         .into_iter()
         .collect()
@@ -115,14 +120,21 @@ fn stored_profile(profile: &ProviderProfile) -> Produced<'_> {
         type_label: "provider_profile",
         name: &profile.id,
         uid: "",
+        labels: None,
     }
 }
 
 fn stored_sandbox(sandbox: Option<&Sandbox>) -> Vec<Produced<'_>> {
-    stored(
-        "sandbox",
-        sandbox.and_then(|sandbox| sandbox.metadata.as_ref()),
-    )
+    sandbox
+        .and_then(|sandbox| sandbox.metadata.as_ref())
+        .map(|metadata| Produced {
+            type_label: "sandbox",
+            name: &metadata.name,
+            uid: &metadata.id,
+            labels: Some(&metadata.labels),
+        })
+        .into_iter()
+        .collect()
 }
 
 impl Audited for SandboxResponse {
@@ -174,6 +186,7 @@ impl Audited for ServiceEndpointResponse {
                     .metadata
                     .as_ref()
                     .map_or("", |metadata| &metadata.id),
+                labels: None,
             })
             .into_iter()
             .collect()
@@ -239,6 +252,7 @@ impl Audited for AddWorkspaceMemberResponse {
                 type_label: "workspace_member",
                 name: &member.principal_subject,
                 uid: member.metadata.as_ref().map_or("", |metadata| &metadata.id),
+                labels: None,
             })
             .into_iter()
             .collect()
@@ -264,6 +278,7 @@ fn refreshed_provider(status: Option<&ProviderCredentialRefreshStatus>) -> Vec<P
             type_label: "provider",
             name: &status.provider,
             uid: &status.provider_id,
+            labels: None,
         })
         .into_iter()
         .collect()
@@ -288,6 +303,7 @@ fn stored_policy(hash: &str) -> Vec<Produced<'_>> {
             type_label: "policy",
             name: "",
             uid: hash,
+            labels: None,
         })
         .into_iter()
         .collect()
@@ -333,6 +349,7 @@ impl Audited for CreateSshSessionResponse {
             type_label: "sandbox",
             name: "",
             uid: &self.sandbox_id,
+            labels: None,
         }]
     }
 }
@@ -517,6 +534,20 @@ pub(super) fn record_forward_relay(
     record_relay("forward", sandbox, channel_id, data);
 }
 
+/// Tag the deleted sandbox with the `labels` its records capture. Its
+/// response carries only its ID.
+pub(super) fn record_deleted_sandbox_labels(labels: &HashMap<String, String>) {
+    let tags = audit::sandbox_tags(labels);
+    audit::amend_targets(|targets| {
+        if let Some(sandbox) = targets
+            .iter_mut()
+            .find(|target| target.type_label.as_deref() == Some("sandbox"))
+        {
+            sandbox.tags = tags;
+        }
+    });
+}
+
 /// Record the relay opened to `sandbox` as a `type_label` resource whose
 /// `uid` is its channel ID.
 fn record_relay(
@@ -533,6 +564,7 @@ fn record_relay(
             name: None,
             type_label: Some(type_label.to_string()),
             data,
+            tags: None,
         });
     });
 }
@@ -550,6 +582,7 @@ pub(super) fn record_revoked_ssh_session(session: &SshSession) {
         name: None,
         type_label: Some("sandbox".to_string()),
         data: None,
+        tags: None,
     });
     record_ssh_session(session.object_name());
 }
@@ -579,6 +612,7 @@ fn complete(targets: &mut Vec<ResourceDetails>, produced: Vec<Produced<'_>>) {
                 name: None,
                 type_label: Some(produced.type_label.to_string()),
                 data: None,
+                tags: None,
             });
             targets.last_mut().expect("target just added")
         };
@@ -587,6 +621,9 @@ fn complete(targets: &mut Vec<ResourceDetails>, produced: Vec<Produced<'_>>) {
         }
         if !produced.uid.is_empty() {
             target.uid = Some(produced.uid.to_string());
+        }
+        if let Some(labels) = produced.labels {
+            target.tags = audit::sandbox_tags(labels);
         }
     }
 }

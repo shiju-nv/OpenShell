@@ -1070,6 +1070,42 @@ mod tests {
         .expect("render supervisor Pod")
     }
 
+    /// A supervisor Pod whose upstream proxy is `https_proxy`, with
+    /// credentials in `auth_secret` (Secret name, key).
+    fn supervisor_pod_with_upstream_proxy(https_proxy: &str, auth_secret: (&str, &str)) -> Pod {
+        supervisor_pod(
+            "sandbox",
+            &SandboxRuntimeNames::new("pair"),
+            "pair",
+            "demo",
+            "gateway",
+            "supervisor:latest",
+            None,
+            "sandbox-sa",
+            1000,
+            1000,
+            &[],
+            "https://gateway:8080",
+            SupervisorClientTls::Disabled,
+            "{}",
+            "info",
+            600,
+            Some(https_proxy),
+            None,
+            Some(auth_secret),
+            false,
+            false,
+            false,
+            &[],
+            None,
+            None,
+            owner(),
+            &[],
+            None,
+        )
+        .expect("render supervisor Pod")
+    }
+
     fn tls_env_and_volumes(pod: &Pod) -> (BTreeMap<String, String>, Vec<String>) {
         let spec = pod.spec.as_ref().expect("Pod spec");
         let env = spec.containers[0]
@@ -1217,6 +1253,47 @@ mod tests {
         assert_eq!(
             env(Some(900))["OPENSHELL_ATTACH_REQUEST_TIMEOUT_SECONDS"],
             "900"
+        );
+    }
+
+    /// A missing or unreadable proxy credential Secret must keep the
+    /// supervisor from starting, never let it run without the credential and
+    /// fall back to connecting directly: the Secret volume is required.
+    #[test]
+    fn supervisor_pod_requires_the_upstream_proxy_auth_secret() {
+        let pod = supervisor_pod_with_upstream_proxy(
+            "https://proxy.example:3128",
+            ("corp-proxy-auth", "proxy-auth"),
+        );
+        let spec = pod.spec.expect("Pod spec");
+        let volume = spec
+            .volumes
+            .expect("volumes")
+            .into_iter()
+            .find(|volume| volume.name == "upstream-proxy-auth")
+            .expect("upstream proxy auth volume");
+        let secret = volume.secret.expect("Secret volume");
+        assert_eq!(secret.secret_name.as_deref(), Some("corp-proxy-auth"));
+        assert_ne!(secret.optional, Some(true));
+        let items = secret.items.expect("Secret items");
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].key, "proxy-auth");
+        let container = &spec.containers[0];
+        assert!(
+            container
+                .volume_mounts
+                .iter()
+                .flatten()
+                .any(|mount| mount.name == "upstream-proxy-auth" && mount.read_only == Some(true))
+        );
+        let command = container.command.as_ref().expect("command");
+        let flag = command
+            .iter()
+            .position(|arg| arg == "--upstream-proxy-auth-file")
+            .expect("--upstream-proxy-auth-file");
+        assert_eq!(
+            command[flag + 1],
+            openshell_core::container_paths::UPSTREAM_PROXY_AUTH_MOUNT_PATH
         );
     }
 

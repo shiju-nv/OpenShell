@@ -44,7 +44,9 @@ async fn ws_tunnel_handler(
     State(state): State<Arc<ServerState>>,
     ws: WebSocketUpgrade,
 ) -> impl IntoResponse {
+    let connection = state.gateway_connections.track();
     ws.on_upgrade(move |socket| async move {
+        let _connection = connection;
         if let Err(e) = handle_ws_tunnel(socket, state).await {
             warn!(error = %e, "WebSocket tunnel connection failed");
         }

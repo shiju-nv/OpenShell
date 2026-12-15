@@ -24,10 +24,6 @@ class Versions:
     cargo: str
     npm: str
     docker: str
-    deb: str
-    snap: str
-    rpm_version: str
-    rpm_release: str
     git_tag: str
     git_sha: str
     git_distance: int
@@ -36,9 +32,6 @@ class Versions:
 HOMEBREW_TARGET = "aarch64-apple-darwin"
 HOMEBREW_CLI_ASSET = f"openshell-{HOMEBREW_TARGET}.tar.gz"
 HOMEBREW_GATEWAY_ASSET = f"openshell-gateway-{HOMEBREW_TARGET}.tar.gz"
-HOMEBREW_DRIVER_VM_ASSET = f"openshell-driver-vm-{HOMEBREW_TARGET}.tar.gz"
-HOMEBREW_DRIVER_PODMAN_ASSET = f"openshell-driver-podman-{HOMEBREW_TARGET}.tar.gz"
-HOMEBREW_DRIVER_DOCKER_ASSET = f"openshell-driver-docker-{HOMEBREW_TARGET}.tar.gz"
 HOMEBREW_PROVER_ASSET = f"openshell-prover-{HOMEBREW_TARGET}.tar.gz"
 GITHUB_RELEASE_DOWNLOADS = "https://github.com/ai-openshell/openshell/releases/download"
 LOCAL_GATEWAY_PORT = 17670
@@ -117,13 +110,9 @@ def _versions_from_parts(
 ) -> Versions:
     if git_distance == 0:
         python_version = _format_semver(base_version)
-        rpm_version = python_version
-        rpm_release = "1"
     else:
         next_version = _format_semver(_next_patch(base_version))
         python_version = f"{next_version}.dev{git_distance}+g{git_sha}"
-        rpm_version = next_version
-        rpm_release = f"0.dev.{git_distance}.g{git_sha}"
 
     # Convert PEP 440 to a SemVer-ish string for Cargo:
     # 0.1.0.dev3+gabcdef -> 0.1.0-dev.3+gabcdef
@@ -138,26 +127,11 @@ def _versions_from_parts(
     # Docker tags can't contain '+'.
     docker_version = cargo_version.replace("+", "-")
 
-    # Snap versions cannot contain '+' and are limited to 32 characters.
-    snap_version = re.sub(r"\.d\d{8}$", "", docker_version)
-    if len(snap_version) > 32:
-        raise ValueError(f"snap version must be at most 32 characters: {snap_version}")
-
-    # Debian versions use '~' so prereleases sort before the eventual release.
-    deb_version = cargo_version
-    deb_version = deb_version[1:] if deb_version.startswith("v") else deb_version
-    deb_version = deb_version.replace("-dev.", "~dev.", 1)
-    deb_version = f"{deb_version}-1"
-
     return Versions(
         python=python_version,
         cargo=cargo_version,
         npm=npm_version,
         docker=docker_version,
-        deb=deb_version,
-        snap=snap_version,
-        rpm_version=rpm_version,
-        rpm_release=rpm_release,
         git_tag=git_tag,
         git_sha=git_sha,
         git_distance=git_distance,
@@ -176,10 +150,6 @@ def _versions_from_prerelease(
         cargo=version,
         npm=version,
         docker=version,
-        deb=f"{_format_semver(base_version)}~pre.{sequence}-1",
-        snap=version,
-        rpm_version=_format_semver(base_version),
-        rpm_release=f"0.pre.{sequence}",
         git_tag=git_tag,
         git_sha=git_sha,
         git_distance=0,
@@ -236,10 +206,6 @@ def _print_env(versions: Versions) -> None:
     print(f"VERSION_CARGO={versions.cargo}")
     print(f"VERSION_NPM={versions.npm}")
     print(f"VERSION_DOCKER={versions.docker}")
-    print(f"VERSION_DEB={versions.deb}")
-    print(f"VERSION_SNAP={versions.snap}")
-    print(f"VERSION_RPM={versions.rpm_version}")
-    print(f"VERSION_RPM_RELEASE={versions.rpm_release}")
     print(f"GIT_TAG={versions.git_tag}")
     print(f"GIT_SHA={versions.git_sha}")
     print(f"GIT_DISTANCE={versions.git_distance}")
@@ -255,14 +221,6 @@ def get_version(format: str, *, dev: bool = False) -> None:
         print(versions.npm)
     elif format == "docker":
         print(versions.docker)
-    elif format == "deb":
-        print(versions.deb)
-    elif format == "snap":
-        print(versions.snap)
-    elif format == "rpm-version":
-        print(versions.rpm_version)
-    elif format == "rpm-release":
-        print(versions.rpm_release)
     elif format == "json":
         print(json.dumps(asdict(versions), sort_keys=True))
     else:
@@ -312,9 +270,6 @@ def render_homebrew_formula(
     release_tag: str,
     cli_sha256: str,
     gateway_sha256: str,
-    driver_vm_sha256: str,
-    driver_podman_sha256: str,
-    driver_docker_sha256: str,
     prover_sha256: str,
 ) -> str:
     if not _RELEASE_TAG_RE.fullmatch(release_tag):
@@ -342,21 +297,6 @@ class Openshell < Formula
     sha256 "{gateway_sha256}"
   end
 
-  resource "openshell-driver-vm" do
-    url "{_asset_url(release_tag, HOMEBREW_DRIVER_VM_ASSET)}"
-    sha256 "{driver_vm_sha256}"
-  end
-
-  resource "openshell-driver-podman" do
-    url "{_asset_url(release_tag, HOMEBREW_DRIVER_PODMAN_ASSET)}"
-    sha256 "{driver_podman_sha256}"
-  end
-
-  resource "openshell-driver-docker" do
-    url "{_asset_url(release_tag, HOMEBREW_DRIVER_DOCKER_ASSET)}"
-    sha256 "{driver_docker_sha256}"
-  end
-
   resource "openshell-prover" do
     url "{_asset_url(release_tag, HOMEBREW_PROVER_ASSET)}"
     sha256 "{prover_sha256}"
@@ -369,18 +309,6 @@ class Openshell < Formula
 
     resource("openshell-gateway").stage do
       bin.install "openshell-gateway"
-    end
-
-    resource("openshell-driver-vm").stage do
-      libexec.install "openshell-driver-vm"
-    end
-
-    resource("openshell-driver-podman").stage do
-      libexec.install "openshell-driver-podman"
-    end
-
-    resource("openshell-driver-docker").stage do
-      libexec.install "openshell-driver-docker"
     end
 
     resource("openshell-prover").stage do
@@ -438,7 +366,6 @@ class Openshell < Formula
 
   def post_install
     (var/"openshell/gateway").mkpath
-    (var/"openshell/vm-driver").mkpath
     (var/"log/openshell").mkpath
     system bin/"openshell-gateway", "generate-certs", "--output-dir", var/"openshell/tls", "--server-san", "host.openshell.internal"
 
@@ -473,20 +400,6 @@ class Openshell < Formula
         gateway_config.atomic_write gateway_config_contents
       end
     end
-
-    entitlements = var/"openshell/openshell-driver-vm.entitlements.plist"
-    entitlements.atomic_write <<~XML
-      <?xml version="1.0" encoding="UTF-8"?>
-      <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-      <plist version="1.0">
-      <dict>
-          <key>com.apple.security.hypervisor</key>
-          <true/>
-      </dict>
-      </plist>
-    XML
-
-    system "/usr/bin/codesign", "--entitlements", entitlements, "--force", "-s", "-", libexec/"openshell-driver-vm"
   end
 
   service do
@@ -535,21 +448,6 @@ def generate_homebrew_formula(
             HOMEBREW_GATEWAY_ASSET,
             gateway_checksums_path,
         ),
-        driver_vm_sha256=_required_checksum(
-            checksums,
-            HOMEBREW_DRIVER_VM_ASSET,
-            checksums_path,
-        ),
-        driver_podman_sha256=_required_checksum(
-            checksums,
-            HOMEBREW_DRIVER_PODMAN_ASSET,
-            checksums_path,
-        ),
-        driver_docker_sha256=_required_checksum(
-            checksums,
-            HOMEBREW_DRIVER_DOCKER_ASSET,
-            checksums_path,
-        ),
         prover_sha256=_required_checksum(
             prover_checksums,
             HOMEBREW_PROVER_ASSET,
@@ -579,18 +477,6 @@ def build_parser() -> argparse.ArgumentParser:
     )
     get_version_parser.add_argument(
         "--docker", action="store_true", help="Print Docker version only."
-    )
-    get_version_parser.add_argument(
-        "--deb", action="store_true", help="Print Debian package version only."
-    )
-    get_version_parser.add_argument(
-        "--snap", action="store_true", help="Print snap package version only."
-    )
-    get_version_parser.add_argument(
-        "--rpm-version", action="store_true", help="Print RPM Version only."
-    )
-    get_version_parser.add_argument(
-        "--rpm-release", action="store_true", help="Print RPM Release only."
     )
     get_version_parser.add_argument(
         "--json", action="store_true", help="Print all versions as JSON."
@@ -634,14 +520,6 @@ def main() -> None:
             get_version("npm", dev=args.dev)
         elif args.docker:
             get_version("docker", dev=args.dev)
-        elif args.deb:
-            get_version("deb", dev=args.dev)
-        elif args.snap:
-            get_version("snap", dev=args.dev)
-        elif args.rpm_version:
-            get_version("rpm-version", dev=args.dev)
-        elif args.rpm_release:
-            get_version("rpm-release", dev=args.dev)
         elif args.json:
             get_version("json", dev=args.dev)
         else:

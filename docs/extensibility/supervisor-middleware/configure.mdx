@@ -207,11 +207,11 @@ When a running sandbox receives a configuration change, its supervisor validates
 
 ## Observe Middleware Decisions
 
-OpenShell records middleware activity in its [OCSF logs](/observability/logging):
+OpenShell records middleware activity in its [OCSF logs](/observability/logs):
 
 - Each invocation records the policy entry, middleware name, decision, whether it changed the traffic, and any failure.
 - Failed middleware emits a detection finding, whether OpenShell blocks the traffic or skips the middleware.
 - Coverage events record traffic that selected middleware could not inspect, such as WebSocket binary messages.
 - Configuration changes emit state-change events on success and failure.
 
-For denials and findings, OpenShell logs the middleware name and a validated reason code or finding label. It does not log free-form text from your service. [OCSF JSON Export](/observability/ocsf-json-export) describes how to send these events to other systems.
+For denials and findings, OpenShell logs the middleware name and a validated reason code or finding label. It does not log free-form text from your service. [OCSF Events](/observability/ocsf-events) describes how to send these events to other systems.

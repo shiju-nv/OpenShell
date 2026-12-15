@@ -34,12 +34,30 @@ use crate::status::SandboxInstanceStatusReport;
 /// Interval at which [`SharedSupervision::wait_for_ready`] re-reads the
 /// host's observations.
 const READINESS_POLL: Duration = Duration::from_secs(1);
+/// Interval at which [`SharedSupervision::launch`] retries a pinned member's
+/// refusal.
+const PINNED_PLACEMENT_RETRY: Duration = Duration::from_secs(1);
 /// Age, before a driver recovery began listing, past which a pool record the
 /// listing omits is withdrawn.
 ///
 /// Younger records may come from a launch the listing raced on another
 /// gateway replica, whose clock may also differ.
 const RECOVERY_PRUNE_MARGIN: Duration = Duration::from_mins(1);
+
+const PINNED_MEMBER_REFUSAL: &str = "is not attached or has no room for another sandbox";
+
+/// The placement error when the only member an instance is pinned to is not
+/// attached or full. Nothing was placed.
+#[must_use]
+pub fn pinned_member_refusal(member: &str) -> String {
+    format!("the shared supervisor {member:?} {PINNED_MEMBER_REFUSAL}")
+}
+
+/// Whether a placement error is a [`pinned_member_refusal`].
+#[must_use]
+pub fn is_pinned_member_refusal(error: &str) -> bool {
+    error.starts_with("the shared supervisor ") && error.ends_with(PINNED_MEMBER_REFUSAL)
+}
 
 /// Why a launch was not assigned.
 #[derive(Debug, thiserror::Error)]
@@ -69,6 +87,9 @@ pub struct PlacementRequest {
     pub assignment: crate::proto::SandboxInstanceAssignment,
     /// Credential epoch of the launch credentials.
     pub auth_epoch: u64,
+    /// The only pool member that may supervise the instance, at launch and
+    /// on every takeover; `None` lets the pool choose.
+    pub member: Option<String>,
 }
 
 impl std::fmt::Debug for PlacementRequest {
@@ -79,6 +100,7 @@ impl std::fmt::Debug for PlacementRequest {
             .field("sandbox_id", &self.assignment.sandbox_id)
             .field("generation", &self.assignment.generation)
             .field("auth_epoch", &self.auth_epoch)
+            .field("member", &self.member)
             .finish_non_exhaustive()
     }
 }
@@ -96,6 +118,9 @@ pub struct PreparationRequest {
     pub workspace: String,
     /// Epoch installed in the runtime bootstrap; activation must use it.
     pub auth_epoch: openshell_core::jwt::CredentialEpoch,
+    /// The only pool member that may supervise the runtime, as in
+    /// [`PlacementRequest::member`]; activation keeps it.
+    pub member: Option<String>,
 }
 
 /// Exact durable preparation observed by a warm-pool controller. Pass this
@@ -341,9 +366,10 @@ pub trait InstancePlacement: Send + Sync + std::fmt::Debug {
         Box::pin(async { Err("warm-pool journals are not supported".into()) })
     }
     /// Durably record a new instance, launch material included, and the
-    /// owner of its launch term: the pool member the consistent-hash ring
-    /// prefers among live members with room, and its current process. Fails
-    /// when no live member has room.
+    /// owner of its launch term: the request's member, or else the pool
+    /// member the consistent-hash ring prefers among live members with room,
+    /// and its current process. Fails when that member, or every live
+    /// member, has no room.
     fn place_launch(&self, request: PlacementRequest) -> PlacementFuture;
 
     /// Reserve a live member and one capacity slot before releasing a warm runtime.
@@ -381,10 +407,12 @@ pub trait InstancePlacement: Send + Sync + std::fmt::Debug {
 
     /// Durably record an instance a driver recovery found without a record,
     /// such as one launched before the host became a pool; the pool places
-    /// it, fencing whichever process may supervise it.
+    /// it, fencing whichever process may supervise it, on `member` only when
+    /// one is given.
     fn record_recovered(
         &self,
         assignment: crate::proto::SandboxInstanceAssignment,
+        member: Option<String>,
     ) -> PlacementFuture;
 }
 
@@ -404,6 +432,8 @@ pub struct RecoveryBaseline {
 pub struct RecoverableInstance<R> {
     pub route: String,
     pub sandbox_id: String,
+    /// The pool member the instance was launched on, when it is pinned.
+    pub member: Option<String>,
     pub record: R,
 }
 
@@ -783,10 +813,15 @@ impl SharedSupervision {
     /// every gateway replica, on a live member with room; without one the
     /// launch fails as [`LaunchError::Unplaced`], and beyond the pool's
     /// capacity as [`LaunchError::Refused`], so the caller fails its create
-    /// before the workload runs. An identical assignment changes nothing.
+    /// before the workload runs. `member` pins the instance, as
+    /// [`PlacementRequest::member`] describes. Until `place_until`, a
+    /// [`pinned_member_refusal`] is retried, as while that member's
+    /// supervisor restarts. An identical assignment changes nothing.
     pub async fn launch<E, F>(
         &self,
         registration: &SandboxInstanceRegistration,
+        member: Option<&str>,
+        place_until: Option<tokio::time::Instant>,
         persist: impl FnOnce(Vec<u8>) -> F + Send,
     ) -> Result<(), LaunchError<E>>
     where
@@ -806,13 +841,20 @@ impl SharedSupervision {
             tracing::warn!(route = %registration.route, "{NOT_READY}");
             return Err(LaunchError::Unplaced(NOT_READY.to_string()));
         };
-        if let Err(error) = placement
-            .place_launch(PlacementRequest {
-                assignment: assignment.clone(),
-                auth_epoch: registration.auth.auth_epoch.get(),
-            })
-            .await
-        {
+        let request = PlacementRequest {
+            assignment: assignment.clone(),
+            auth_epoch: registration.auth.auth_epoch.get(),
+            member: member.map(str::to_string),
+        };
+        while let Err(error) = placement.place_launch(request.clone()).await {
+            if is_pinned_member_refusal(&error)
+                && place_until.is_some_and(|until| {
+                    tokio::time::Instant::now() + PINNED_PLACEMENT_RETRY < until
+                })
+            {
+                tokio::time::sleep(PINNED_PLACEMENT_RETRY).await;
+                continue;
+            }
             tracing::warn!(
                 route = %registration.route,
                 sandbox_id = %registration.sandbox_id,
@@ -912,7 +954,11 @@ impl SharedSupervision {
                 }
             };
             let recorded = match assignment {
-                Ok(assignment) => placement.record_recovered(assignment).await,
+                Ok(assignment) => {
+                    placement
+                        .record_recovered(assignment, candidate.member.clone())
+                        .await
+                }
                 Err(error) => Err(error.to_string()),
             };
             if let Err(error) = recorded {
@@ -1079,7 +1125,11 @@ mod tests {
             Box::pin(async move { Ok(recorded) })
         }
 
-        fn record_recovered(&self, assignment: SandboxInstanceAssignment) -> PlacementFuture {
+        fn record_recovered(
+            &self,
+            assignment: SandboxInstanceAssignment,
+            _member: Option<String>,
+        ) -> PlacementFuture {
             self.recovered.lock().unwrap().push(assignment.route);
             Box::pin(async { Ok(()) })
         }
@@ -1089,6 +1139,7 @@ mod tests {
         RecoverableInstance {
             route: route.to_string(),
             sandbox_id: sandbox_id.to_string(),
+            member: None,
             record: if route.starts_with("rt-unreadable") {
                 "unreadable"
             } else {

@@ -50,6 +50,8 @@ pub struct PreparedRuntimeBootstrap {
     pub pod_uid: String,
     pub secret_name: String,
     pub session_id: SandboxSessionId,
+    /// Pool member the runtime is pinned to, as in `PreparationRequest`.
+    pub member: Option<String>,
 }
 
 impl PreparedRuntimeBootstrap {
@@ -174,6 +176,7 @@ impl PreparedRuntimeBootstrap {
             pool_id: self.pool_id.clone(),
             auth_epoch: config.auth_epoch,
             registration,
+            member: self.member.clone(),
         })
     }
 

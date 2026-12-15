@@ -841,6 +841,9 @@ impl<'a> ConfigureInputs<'a> {
                 ca_file: path(collector.ca_file()),
                 cert_file: path(collector.cert_file()),
                 key_file: path(collector.key_file()),
+                reload_interval: collector
+                    .tls_reload_interval()
+                    .and_then(|interval| interval.try_into().ok()),
             }),
             // Secret: it travels only here, over the private socket.
             trace_headers: openshell_server::gateway_trace_headers(self.otlp)

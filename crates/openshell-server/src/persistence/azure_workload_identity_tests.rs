@@ -37,6 +37,79 @@ async fn token_response(server: &MockServer, value: &str) {
         .await;
 }
 
+fn assert_checkout_outcome(capture: &crate::gateway_metrics::MetricsCapture, outcome: &str) {
+    for metric in [
+        "openshell_server_database_pool_acquires_total",
+        "openshell_server_database_pool_acquire_duration_seconds_count",
+    ] {
+        assert_eq!(
+            capture.value(&format!("{metric}{{pool=\"data\",outcome=\"{outcome}\"}}")),
+            Some(1)
+        );
+    }
+}
+
+#[tokio::test]
+async fn pool_credential_failures_remain_checkout_errors() {
+    let (_directory, server, identity) = fixture().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(503))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let pool = CredentialPool::azure(
+        PgPoolOptions::new()
+            .max_connections(1)
+            .acquire_timeout(Duration::from_secs(2)),
+        PgConnectOptions::new(),
+        identity,
+    );
+    let capture = crate::gateway_metrics::MetricsCapture::install();
+    let error = pool.acquire().await.unwrap_err();
+    assert!(matches!(error, sqlx::Error::Io(_)));
+    assert_checkout_outcome(&capture, "error");
+    assert!(!capture.render().contains("outcome=\"timeout\""));
+    pool.close().await;
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL; run mise run test:rust:postgres"]
+async fn postgres_azure_saturated_pool_deadline_records_checkout_timeout() {
+    let url = std::env::var(super::super::test_postgres::TEST_POSTGRES_URL_ENV).unwrap();
+    let parsed = url::Url::parse(&url).unwrap();
+    let (_directory, server, identity) = fixture().await;
+    token_response(
+        &server,
+        parsed.password().expect("disposable database password"),
+    )
+    .await;
+    let pool = CredentialPool::azure(
+        PgPoolOptions::new()
+            .max_connections(1)
+            .acquire_timeout(Duration::from_secs(2)),
+        url.parse().unwrap(),
+        Arc::clone(&identity),
+    );
+    let mut held = pool.acquire().await.unwrap();
+    identity.token.lock().await.as_mut().unwrap().expires_at = Instant::now();
+    server.reset().await;
+    let capture = crate::gateway_metrics::MetricsCapture::install();
+    let error = pool.acquire().await.unwrap_err();
+    assert!(
+        matches!(error, sqlx::Error::Io(ref error) if error.kind() == std::io::ErrorKind::TimedOut)
+    );
+    assert_eq!(
+        error.to_string(),
+        "error communicating with database: Azure database connection acquisition timed out; check workload identity and PostgreSQL connectivity"
+    );
+    assert_checkout_outcome(&capture, "timeout");
+    assert!(!capture.render().contains("outcome=\"error\""));
+    assert!(server.received_requests().await.unwrap().is_empty());
+    held.ping().await.unwrap();
+    drop(held);
+    pool.close().await;
+}
+
 #[tokio::test]
 async fn concurrent_acquisitions_share_one_cached_token() {
     let (_directory, server, identity) = fixture().await;

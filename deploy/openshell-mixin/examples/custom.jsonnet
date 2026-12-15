@@ -5,6 +5,7 @@
   _config+:: {
     openshell+: {
       metricsMatchers: [{ name: 'job', operator: '=~', value: 'gateway|openshell-gateway' }],
+      supervisorMetricsMatchers: [{ name: 'job', operator: '=~', value: 'supervisor|openshell-supervisor' }],
       metricsClusterLabel: 'kubernetes_cluster',
       namespaceRegex: 'openshell.*|team-sandboxes',
       tracesEnabled: false,

@@ -4,6 +4,7 @@
   _config+:: {
     openshell+: {
       metricsMatchers: [{ name: 'job', operator: '=', value: 'openshell-gateway' }],
+      supervisorMetricsMatchers: [{ name: 'job', operator: '=', value: 'openshell-supervisor' }],
       uidPrefix: '',
       dashboardUids: {},
       tags: ['openshell'],

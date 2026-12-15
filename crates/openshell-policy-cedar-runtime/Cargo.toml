@@ -29,4 +29,5 @@ ipnet = "2"
 workspace = true
 
 [dev-dependencies]
+openshell-ocsf = { path = "../openshell-ocsf", features = ["test-support"] }
 tempfile = "3"

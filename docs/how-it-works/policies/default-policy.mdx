@@ -14,14 +14,16 @@ policies at runtime.
 
 ## When the Default Applies
 
-OpenShell uses the restrictive default only when no global policy is active, the
-sandbox has no saved policy, and its image contains no policy. Creating a
+OpenShell falls back to the restrictive default when no global policy is active,
+the sandbox has no saved policy, and its image contains no policy. Creating a
 sandbox without `--policy` does not by itself mean the default is active,
-because the image or `OPENSHELL_SANDBOX_POLICY` can supply one. An invalid image
-policy keeps the workload from starting until you repair it. It does not select
-the default. Refer to [Where the Active Policy Comes
-From](/how-it-works/policies/overview#where-the-active-policy-comes-from) for
-the complete selection order.
+because the image or `OPENSHELL_SANDBOX_POLICY` can supply one. Creating a
+sandbox from a custom image in the TUI (`openshell term`) sends the restrictive
+default in the creation request, overriding any image policy unless a global
+policy is active. An invalid image policy keeps the workload from starting until
+you repair it. It does not select the default. Refer to [Where the Active Policy
+Comes From](/how-it-works/policies/overview#where-the-active-policy-comes-from)
+for the complete selection order.
 
 ## Default Filesystem Access
 
@@ -35,9 +37,27 @@ grants read-only access to these paths:
 - `/dev/urandom`
 - `/etc`
 - `/var/log`
+- `/sys/fs/cgroup`
 
 It grants read-write access to `/tmp` and `/dev/null`. Landlock user-policy
 compatibility is `best_effort`.
+
+Read-only `/sys/fs/cgroup` lets cgroup-aware runtimes (such as Rust/Tokio, Go,
+JVM, and Node.js) read container CPU and memory limits instead of falling back
+to the host CPU count or host memory. `/sys/fs/cgroup` is part of the
+restrictive default only, not the [baseline paths](#baseline-filesystem-paths)
+added at runtime. If you supply an explicit `filesystem_policy`, include
+`/sys/fs/cgroup` in `read_only` when workloads need to read container limits.
+
+A sandbox sees only its own cgroup hierarchy when the container runtime mounts
+cgroup2 inside a private cgroup namespace (`cgroupns=private`) or bind-mounts
+only the container's cgroup subtree. If `/sys/fs/cgroup` exposes a broader host
+cgroup mount, omit `/sys/fs/cgroup` (and parent paths such as `/sys`) from an
+explicit policy to keep sibling cgroups hidden. Supply this explicit policy when
+creating the sandbox, because the gateway rejects removing a read-only path
+after the workload starts. The TUI has no policy option, so opt out through the
+CLI, the API, or a global policy. If the sandbox already started with the
+default grant, recreate it with the explicit policy.
 
 ## Default Network Access
 

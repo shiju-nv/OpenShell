@@ -4,6 +4,7 @@
 use super::*;
 use http_body_util::BodyExt as _;
 use hyper_util::rt::TokioExecutor;
+use openshell_core::app_listener::DEFAULT_APP_MAX_CONNECTIONS_PER_SANDBOX;
 use tonic::codegen::{BoxFuture, BoxStream};
 
 async fn http2_tls(f: &Fixture) -> tokio_rustls::client::TlsStream<tokio::net::TcpStream> {
@@ -61,9 +62,9 @@ async fn http2_frontend_limits_concurrent_relays_across_connections() {
     let mut clients = Vec::new();
     let mut responses = Vec::new();
     let max_streams = MAX_HTTP2_STREAMS as usize;
-    for _ in 0..MAX_INSTANCE_CONNECTIONS.div_ceil(max_streams) {
+    for _ in 0..DEFAULT_APP_MAX_CONNECTIONS_PER_SANDBOX.div_ceil(max_streams) {
         let mut client = http2_client(&f).await;
-        for _ in 0..max_streams.min(MAX_INSTANCE_CONNECTIONS - responses.len()) {
+        for _ in 0..max_streams.min(DEFAULT_APP_MAX_CONNECTIONS_PER_SANDBOX - responses.len()) {
             let response = client.send_request(request()).await.unwrap();
             assert_eq!(response.status(), StatusCode::OK);
             responses.push(response);
@@ -80,7 +81,7 @@ async fn http2_frontend_limits_concurrent_relays_across_connections() {
     assert!(clients.iter().all(|client| !client.is_closed()));
     assert_eq!(
         f.connector.calls.load(Ordering::SeqCst),
-        MAX_INSTANCE_CONNECTIONS
+        DEFAULT_APP_MAX_CONNECTIONS_PER_SANDBOX
     );
 }
 

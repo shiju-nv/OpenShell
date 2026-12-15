@@ -1,0 +1,22 @@
+# SPDX-License-Identifier: Apache-2.0
+
+[package]
+name = "credential-drivers"
+description = "Kubernetes driver suite: where the gateway's credential driver stores provider credentials"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.95"
+license = "Apache-2.0"
+repository = "https://github.com/ai-openshell/openshell"
+publish = false
+
+[[test]]
+name = "kubernetes-credential-drivers"
+path = "tests/credential_backends.rs"
+harness = false
+
+[dependencies]
+http = "1"
+kube-support = { path = "../../../../support/kube" }
+openshell-testkit = { path = "../../../../testkit/testkit" }
+serde_json = "1"

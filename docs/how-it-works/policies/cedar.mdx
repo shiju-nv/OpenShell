@@ -417,7 +417,7 @@ forbid (
 when { context.path like("/repos/*/*/hooks/**", "/") };
 ```
 
-Logs name policies by their `@id` annotation when they have one.
+Logs name policies by their `@id` annotation. A policy without one is named by Cedar's generated ID, such as `policy0`, which changes when policies before it are added or removed. Give each `permit` and `forbid` a unique `@id` so that logs keep naming it the same way.
 
 ## Providers and Credentials
 

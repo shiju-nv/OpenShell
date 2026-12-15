@@ -36,8 +36,9 @@ impl Error {
     }
 
     /// An error with its sources, so a wrapper such as tonic's
-    /// "transport error" still says what went wrong underneath.
-    pub(crate) fn from_error(error: &(dyn std::error::Error + 'static)) -> Self {
+    /// "transport error" still says what went wrong underneath. Use it for
+    /// a client error testkit has no `From` conversion for.
+    pub fn from_error(error: &(dyn std::error::Error + 'static)) -> Self {
         let mut message = error.to_string();
         let mut source = error.source();
         while let Some(cause) = source {

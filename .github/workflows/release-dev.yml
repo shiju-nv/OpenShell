@@ -34,9 +34,6 @@ jobs:
       python_version: ${{ steps.v.outputs.python }}
       docs_version: ${{ steps.v.outputs.docs_version }}
       cargo_version: ${{ steps.v.outputs.cargo }}
-      deb_version: ${{ steps.v.outputs.deb }}
-      rpm_version: ${{ steps.v.outputs.rpm_version }}
-      rpm_release: ${{ steps.v.outputs.rpm_release }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -58,9 +55,6 @@ jobs:
             echo "python=${python_version}"
             echo "docs_version=${python_version%%+*}"
             echo "cargo=$(uv run python tasks/scripts/release.py get-version --dev --cargo)"
-            echo "deb=$(uv run python tasks/scripts/release.py get-version --dev --deb)"
-            echo "rpm_version=$(uv run python tasks/scripts/release.py get-version --dev --rpm-version)"
-            echo "rpm_release=$(uv run python tasks/scripts/release.py get-version --dev --rpm-release)"
           } >> "$GITHUB_OUTPUT"
 
   build-binaries-linux:
@@ -89,32 +83,8 @@ jobs:
     secrets:
       CACHIX_AUTH_TOKEN: ${{ secrets.CACHIX_AUTH_TOKEN }}
 
-  build-vm-driver-linux:
-    needs: [compute-versions, build-binaries-linux]
-    permissions:
-      contents: read
-    uses: ./.github/workflows/build-vm-driver-linux.yml
-    with:
-      cargo-version: ${{ needs.compute-versions.outputs.cargo_version }}
-      supervisor-image-tag: dev
-      checkout-ref: ${{ github.sha }}
-    secrets:
-      CACHIX_AUTH_TOKEN: ${{ secrets.CACHIX_AUTH_TOKEN }}
-
-  build-vm-driver-macos:
-    needs: [compute-versions, build-binaries-linux, build-binaries-macos]
-    permissions:
-      contents: read
-    uses: ./.github/workflows/build-vm-driver-macos.yml
-    with:
-      cargo-version: ${{ needs.compute-versions.outputs.cargo_version }}
-      supervisor-image-tag: dev
-      checkout-ref: ${{ github.sha }}
-    secrets:
-      CACHIX_AUTH_TOKEN: ${{ secrets.CACHIX_AUTH_TOKEN }}
-
   package-binaries:
-    needs: [build-binaries-linux, build-binaries-macos, build-vm-driver-linux, build-vm-driver-macos]
+    needs: [build-binaries-linux, build-binaries-macos]
     permissions:
       actions: read
       contents: read
@@ -132,15 +102,12 @@ jobs:
       checkout-ref: ${{ github.sha }}
 
   prepare-integration:
-    needs: [build-binaries-linux, build-binaries-macos, build-deb, build-images, build-rpm]
+    needs: [build-binaries-linux, build-binaries-macos, build-images]
     permissions:
       actions: read
       contents: read
       packages: read
     uses: ./.github/workflows/prepare-integration-inputs.yml
-    with:
-      deb-artifact-name: deb-linux-amd64
-      rpm-artifact-name: rpm-linux-x86_64
 
   # The same program Branch E2E builds, published with the test inputs.
   build-conformance:
@@ -155,7 +122,7 @@ jobs:
 
   # Immutable per-commit copy of the test inputs for downstream repositories.
   publish-test-inputs:
-    needs: [prepare-integration, build-conformance, build-vm-driver-linux]
+    needs: [prepare-integration, build-conformance]
     permissions:
       actions: read
       contents: read
@@ -188,7 +155,6 @@ jobs:
     uses: ./.github/workflows/e2e-suites.yml
     with:
       family: continuity
-      upgrade-source: true
       cancel-in-progress: false
       source-sha: ${{ needs.prepare-integration.outputs.source_sha }}
       integration-inputs-artifact-id: ${{ needs.prepare-integration.outputs.integration_inputs_artifact_id }}
@@ -210,29 +176,6 @@ jobs:
     secrets:
       CACHIX_AUTH_TOKEN: ${{ secrets.CACHIX_AUTH_TOKEN }}
 
-  docker-e2e:
-    needs: [build-binaries-linux, build-binaries-macos, build-images]
-    permissions:
-      actions: read
-      contents: read
-      packages: read
-    uses: ./.github/workflows/e2e-docker-test.yml
-    with:
-      image-tag: ${{ github.sha }}
-      checkout-ref: ${{ github.sha }}
-      external-driver-binary: openshell-driver-docker
-      runner: ubuntu-24.04-arm
-
-  vm-e2e:
-    needs: [build-binaries-linux, build-binaries-macos, build-vm-driver-linux, build-vm-driver-macos]
-    permissions:
-      actions: read
-      contents: read
-      packages: read
-    uses: ./.github/workflows/e2e-vm-test.yml
-    with:
-      checkout-ref: ${{ github.sha }}
-
   tag-ghcr-dev:
     name: Promote Dev Images to Quay
     needs: [build-images, release-dev]
@@ -253,6 +196,13 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Download image archives
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          pattern: image-*
+          path: artifacts/
+          merge-multiple: true
+
       - name: Log in to the CI registry
         run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${GITHUB_ACTOR}" --password-stdin
 
@@ -270,12 +220,14 @@ jobs:
           set -euo pipefail
           CI_REGISTRY="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/openshell"
           for component in gateway sandbox supervisor; do
-            echo "Promoting ${CI_REGISTRY}/${component}:${SOURCE_SHA} to quay.io/ai-openshell/${component}..."
+            # The SHA tag in the CI registry can be another run's build.
+            digest="$(tar -xOf "artifacts/images/${component}.tar" index.json | jq -er '.manifests[0].digest')"
+            echo "Promoting ${CI_REGISTRY}/${component}@${digest} to quay.io/ai-openshell/${component}..."
             docker buildx imagetools create \
               --prefer-index=false \
               -t "quay.io/ai-openshell/${component}:${SOURCE_SHA}" \
               -t "quay.io/ai-openshell/${component}:dev" \
-              "${CI_REGISTRY}/${component}:${SOURCE_SHA}"
+              "${CI_REGISTRY}/${component}@${digest}"
             tasks/scripts/verify-image-sbom.sh "quay.io/ai-openshell/${component}:dev" --require-cargo
           done
 
@@ -300,49 +252,8 @@ jobs:
     secrets:
       CACHIX_AUTH_TOKEN: ${{ secrets.CACHIX_AUTH_TOKEN }}
 
-  build-deb:
-    name: Build Debian Packages
-    needs: [compute-versions, build-binaries-linux, build-binaries-macos, build-vm-driver-linux, build-vm-driver-macos]
-    uses: ./.github/workflows/deb-package.yml
-    with:
-      deb-version: ${{ needs.compute-versions.outputs.deb_version }}
-      checkout-ref: ${{ github.sha }}
-
-  build-snap:
-    name: Build snap
-    needs: [compute-versions, build-binaries-linux, build-binaries-macos]
-    uses: ./.github/workflows/snap-package.yml
-    with:
-      checkout-ref: ${{ github.sha }}
-
-  build-rpm:
-    name: Build RPM Packages
-    needs: [compute-versions, build-binaries-linux, build-binaries-macos]
-    uses: ./.github/workflows/rpm-package.yml
-    with:
-      checkout-ref: ${{ github.sha }}
-      rpm-version: ${{ needs.compute-versions.outputs.rpm_version }}
-      rpm-release: ${{ needs.compute-versions.outputs.rpm_release }}
-      cargo-version: ${{ needs.compute-versions.outputs.cargo_version }}
-
-  publish-snap:
-    name: Publish snap
-    needs: build-snap
-    # TODO: Move dev snap publishing to the upcoming packages repository under
-    # ai-openshell. Keep disabled here until that migration.
-    if: ${{ success() && false }}
-    permissions:
-      actions: read
-      contents: read
-    uses: ./.github/workflows/snap-publish.yml
-    with:
-      upload-channel: latest/edge
-      github-environment: latest/edge
-    secrets:
-      SNAPCRAFT_STORE_CREDENTIALS: ${{ secrets.SNAPCRAFT_STORE_CREDENTIALS }}
-
   # ---------------------------------------------------------------------------
-  # Create / update the dev GitHub Release with CLI, gateway, and driver packages
+  # Create / update the dev GitHub Release with CLI and gateway packages
   # ---------------------------------------------------------------------------
   release-dev:
     name: Release Dev
@@ -352,17 +263,11 @@ jobs:
       - conformance-integration
       - continuity-integration
       - feature-specific-integration
-      - docker-e2e
-      - vm-e2e
-      - build-deb
-      - build-rpm
-      - build-snap
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
       contents: write
       id-token: write
-      attestations: write
       artifact-metadata: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -395,27 +300,6 @@ jobs:
           path: release/
           merge-multiple: true
 
-      - name: Download VM driver artifacts
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
-        with:
-          pattern: driver-vm-*
-          path: release/
-          merge-multiple: true
-
-      - name: Download Podman driver artifacts
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
-        with:
-          pattern: driver-podman-*
-          path: release/
-          merge-multiple: true
-
-      - name: Download Docker driver artifacts
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
-        with:
-          pattern: driver-docker-*
-          path: release/
-          merge-multiple: true
-
       - name: Download prover binary artifacts
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
@@ -429,52 +313,6 @@ jobs:
           name: prover-checksums
           path: release/
 
-      - name: Download Debian package artifacts
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
-        with:
-          pattern: deb-linux-*
-          path: release/
-          merge-multiple: true
-
-      - name: Download RPM package artifacts
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
-        with:
-          pattern: rpm-linux-*
-          path: release/
-          merge-multiple: true
-
-      - name: Download snap artifacts
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
-        with:
-          pattern: snap-linux-*
-          path: release/
-          merge-multiple: true
-
-      - name: Normalize dev package filenames
-        run: |
-          set -euo pipefail
-          shopt -s nullglob
-
-          move_one() {
-            local dest="$1"
-            shift
-            local matches=("$@")
-            if [ "${#matches[@]}" -ne 1 ]; then
-              echo "expected exactly one source for ${dest}, found ${#matches[@]}: ${matches[*]-}" >&2
-              exit 1
-            fi
-            mv "${matches[0]}" "release/${dest}"
-          }
-
-          move_one openshell-dev-amd64.deb release/openshell_*_amd64.deb
-          move_one openshell-dev-arm64.deb release/openshell_*_arm64.deb
-          move_one openshell-dev-x86_64.rpm release/openshell-[0-9]*.x86_64.rpm
-          move_one openshell-dev-aarch64.rpm release/openshell-[0-9]*.aarch64.rpm
-          move_one openshell-gateway-dev-x86_64.rpm release/openshell-gateway-[0-9]*.x86_64.rpm
-          move_one openshell-gateway-dev-aarch64.rpm release/openshell-gateway-[0-9]*.aarch64.rpm
-
-          ls -la release/
-
       - name: Generate checksums
         run: |
           set -euo pipefail
@@ -482,18 +320,7 @@ jobs:
           sha256sum -- \
             openshell-x86_64-unknown-linux-musl.tar.gz \
             openshell-aarch64-unknown-linux-musl.tar.gz \
-            openshell-aarch64-apple-darwin.tar.gz \
-            openshell-driver-vm-x86_64-unknown-linux-gnu.tar.gz \
-            openshell-driver-vm-aarch64-unknown-linux-gnu.tar.gz \
-            openshell-driver-vm-aarch64-apple-darwin.tar.gz \
-            openshell-driver-podman-x86_64-unknown-linux-gnu.tar.gz \
-            openshell-driver-docker-x86_64-unknown-linux-gnu.tar.gz \
-            openshell-driver-podman-aarch64-unknown-linux-gnu.tar.gz \
-            openshell-driver-docker-aarch64-unknown-linux-gnu.tar.gz \
-            openshell-driver-podman-aarch64-apple-darwin.tar.gz \
-            openshell-driver-docker-aarch64-apple-darwin.tar.gz \
-            *.deb \
-            openshell-*.rpm > openshell-checksums-sha256.txt
+            openshell-aarch64-apple-darwin.tar.gz > openshell-checksums-sha256.txt
           cat openshell-checksums-sha256.txt
           sha256sum -- \
             openshell-gateway-x86_64-unknown-linux-gnu.tar.gz \
@@ -517,20 +344,6 @@ jobs:
             --release-dir release \
             --output release/openshell.rb
           cat release/openshell.rb
-
-      - name: Attest driver artifacts
-        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
-        with:
-          subject-path: |
-            release/openshell-driver-vm-x86_64-unknown-linux-gnu.tar.gz
-            release/openshell-driver-vm-aarch64-unknown-linux-gnu.tar.gz
-            release/openshell-driver-vm-aarch64-apple-darwin.tar.gz
-            release/openshell-driver-podman-x86_64-unknown-linux-gnu.tar.gz
-            release/openshell-driver-docker-x86_64-unknown-linux-gnu.tar.gz
-            release/openshell-driver-podman-aarch64-unknown-linux-gnu.tar.gz
-            release/openshell-driver-docker-aarch64-unknown-linux-gnu.tar.gz
-            release/openshell-driver-podman-aarch64-apple-darwin.tar.gz
-            release/openshell-driver-docker-aarch64-apple-darwin.tar.gz
 
       - name: Prune managed assets from dev release
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9
@@ -561,10 +374,7 @@ jobs:
               (
                 name.endsWith('.tar.gz') ||
                 name.endsWith('.txt') ||
-                name.endsWith('.whl') ||
-                name.endsWith('.deb') ||
-                name.endsWith('.rpm') ||
-                name.endsWith('.snap')
+                name.endsWith('.whl')
               )
             );
 
@@ -600,20 +410,12 @@ jobs:
 
             > **NOTE**: This is a development build, not a tagged release, and may be unstable.
 
-            ### Quick install
-
-            ```
-            curl -LsSf https://raw.githubusercontent.com/ai-openshell/openshell/main/install.sh | OPENSHELL_VERSION=dev sh
-            ```
+            For desktop development installs, see [ai-openshell/desktop](https://github.com/ai-openshell/desktop).
 
           files: |
             release/openshell-x86_64-unknown-linux-musl.tar.gz
             release/openshell-aarch64-unknown-linux-musl.tar.gz
             release/openshell-aarch64-apple-darwin.tar.gz
-            release/openshell-dev-amd64.deb
-            release/openshell-dev-arm64.deb
-            release/openshell-*.rpm
-            release/*.snap
             release/openshell-gateway-x86_64-unknown-linux-gnu.tar.gz
             release/openshell-gateway-aarch64-unknown-linux-gnu.tar.gz
             release/openshell-gateway-aarch64-apple-darwin.tar.gz
@@ -621,15 +423,6 @@ jobs:
             release/openshell-sandbox-aarch64-unknown-linux-musl.tar.gz
             release/openshell-supervisor-x86_64-unknown-linux-gnu.tar.gz
             release/openshell-supervisor-aarch64-unknown-linux-gnu.tar.gz
-            release/openshell-driver-vm-x86_64-unknown-linux-gnu.tar.gz
-            release/openshell-driver-vm-aarch64-unknown-linux-gnu.tar.gz
-            release/openshell-driver-vm-aarch64-apple-darwin.tar.gz
-            release/openshell-driver-podman-x86_64-unknown-linux-gnu.tar.gz
-            release/openshell-driver-docker-x86_64-unknown-linux-gnu.tar.gz
-            release/openshell-driver-podman-aarch64-unknown-linux-gnu.tar.gz
-            release/openshell-driver-docker-aarch64-unknown-linux-gnu.tar.gz
-            release/openshell-driver-podman-aarch64-apple-darwin.tar.gz
-            release/openshell-driver-docker-aarch64-apple-darwin.tar.gz
             release/openshell-prover-x86_64-unknown-linux-musl.tar.gz
             release/openshell-prover-aarch64-unknown-linux-musl.tar.gz
             release/openshell-prover-aarch64-apple-darwin.tar.gz
@@ -650,17 +443,58 @@ jobs:
     permissions:
       contents: read
       id-token: write
+    outputs:
+      pushed: ${{ steps.charts.outputs.pushed }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
       - uses: ./.github/actions/release-helm-oci
+        id: charts
         with:
           chart-version: 0.0.0-dev
           app-version: dev
           release-kind: dev
           pin-sha: ${{ github.sha }}
+
+  sign-oci-artifacts:
+    name: Sign OCI Artifacts
+    needs: [tag-ghcr-dev, release-helm]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    # Only jobs in this environment can trade their OIDC token for the Quay robot.
+    environment: release
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download image archives
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          pattern: image-*
+          path: artifacts/
+          merge-multiple: true
+
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+
+      - name: Log in to Quay
+        uses: ai-openshell/workflows/quay-login@96e33d5551ba4e706203648eb90710c48466e543 # main
+        with:
+          robot: ai-openshell+openshell_release
+          clients: docker
+
+      - name: Sign and verify published artifacts
+        env:
+          RELEASE_CHANNEL: dev
+          IMAGE_TAG: ${{ github.sha }}
+          CHART_VERSIONS: 0.0.0-dev 0.0.0-dev.${{ github.sha }}
+          PUSHED_CHARTS: ${{ needs.release-helm.outputs.pushed }}
+        run: tasks/scripts/sign-oci-artifacts.sh
 
   publish-fern-docs:
     name: Sync and Publish Fern Docs
