@@ -27,6 +27,7 @@ static OCSF_CTX_FALLBACK: LazyLock<EventContext> = LazyLock::new(|| EventContext
     proxy_ip: std::net::IpAddr::from([127, 0, 0, 1]),
     proxy_port: 3128,
     origin: EventOrigin::Supervisor,
+    container_tags: crate::SandboxTags::default(),
 });
 
 std::thread_local! {

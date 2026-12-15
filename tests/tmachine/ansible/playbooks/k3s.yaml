@@ -8,6 +8,7 @@
   gather_facts: false
   vars:
     helm_version: 4.2.0
+    k3s_agent_sandbox_releases: "{{ query('ansible.builtin.varnames', '^agent_sandbox_manifest_') | sort }}"
   tasks:
     - name: Wait for SSH
       ansible.builtin.wait_for_connection:
@@ -87,6 +88,15 @@
         state: directory
         mode: "0755"
 
+    # agent_sandbox_manifest_<name> inputs stage other releases as
+    # agent-sandbox-<name>.yaml, for installers that pick one.
+    - name: Stage the other Agent Sandbox releases
+      ansible.builtin.copy:
+        src: "{{ lookup('ansible.builtin.vars', item) }}"
+        dest: "/var/lib/openshell/k3s/{{ item | replace('agent_sandbox_manifest_', 'agent-sandbox-') }}.yaml"
+        mode: "0644"
+      loop: "{{ k3s_agent_sandbox_releases }}"
+
     - name: Stage the Agent Sandbox manifest and fixtures
       ansible.builtin.copy:
         src: "{{ item.src }}"
@@ -101,6 +111,8 @@
           src: "{{ openbao_fixture_values }}"
         - name: postgres.yaml
           src: "{{ postgres_fixture }}"
+        - name: otlp-collector.yaml
+          src: "{{ otlp_collector_fixture }}"
         - name: spire-crds.tgz
           src: "{{ spire_crds_chart }}"
         - name: spire.tgz
@@ -135,7 +147,11 @@
       vars:
         k3s_staged_manifests: >-
           {{ lookup('ansible.builtin.file', agent_sandbox_manifest) }}
+          {% for release in k3s_agent_sandbox_releases %}
+          {{ lookup('ansible.builtin.file', lookup('ansible.builtin.vars', release)) }}
+          {% endfor %}
           {{ lookup('ansible.builtin.file', postgres_fixture) }}
+          {{ lookup('ansible.builtin.file', otlp_collector_fixture) }}
           {{ k3s_openbao_render.stdout }}
           {{ k3s_spire_render.stdout }}
         k3s_image_pattern: 'image:[ \t]*"?([^\s"]+)'

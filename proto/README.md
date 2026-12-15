@@ -90,27 +90,30 @@ identifies the service being exposed.
   Run `mise run pre-commit`, the affected SDK checks, and relevant server tests
   before submitting the change.
 
-## Compute-driver application endpoints
+## Supervisor application endpoints
 
-`compute_driver.proto` is the internal gateway/driver contract. Ordinary
-`GetSandbox` observation does not resolve application routing endpoints.
-The optional `ComputeDriverAppEndpoints.ResolveSupervisorAppEndpoint` RPC accepts
-a shared supervisor member ID and runtime address, and returns those coordinates
-with a trusted application listener's host and port. The runtime address locates
-the host for driver validation; it is not the ingress listener. Drivers without
-support return `UNIMPLEMENTED`; an absent endpoint prevents application
-publication while the host remains attached for sandbox assignments.
+Supervisor application endpoints identify the host and port of an application
+listener on a supervisor process. In the shared topology, registration uses the
+authenticated `SupervisorHost.Attach` session, independently of the workload
+compute driver. The gateway combines the IP in `PoolMember.runtime_address` with
+its configured application-listener port. Both listeners must be reachable on
+the same IP.
+The host hello also confirms the successfully bound application-listener port.
+The gateway persists confirmation with the member/process identity and listener
+endpoint. The same process may reuse it across control-stream reconnects for the
+same configured port. A different process or port needs fresh confirmation. Sandbox
+assignment delivery continues while confirmation is unavailable.
+Loopback and link-local addresses are rejected, including IPv4-mapped IPv6
+forms. Private network addresses remain supported.
+The supervisor credential authorizes this address claim; registration does not
+resolve Kubernetes Pods or Services. Keep these credentials outside workloads
+and restrict supervisor and ingress connectivity to the intended network.
 
-The gateway retries this RPC for the authenticated host session, persists the
-listener binding with the host process, and reuses it across reconnects while
-the member retains assignments. The authenticated sandbox identity and runtime
-generation select a durable gateway assignment lookup. Installation reports
-carry only their installed configuration; the gateway supplies the assignment
-and validates ownership, declarations, and observed attachment. Neither sandbox
-identity nor ownership evidence comes from the endpoint RPC. Replacement processes register again.
-This experimental internal contract is version-locked with the gateway and
-driver. The baseline `ComputeDriver` service and the public discovery API retain
-their existing shape.
+The gateway persists the listener with the member's process identity. A process
+cannot change its runtime address on reconnect; replacement processes register
+again. Sandbox identity, runtime generation, assignment ownership and installed
+declarations determine which services a registered supervisor may advertise.
+No application-endpoint extension is required on the compute-driver RPC service.
 
 ## Supervisor host protocol
 

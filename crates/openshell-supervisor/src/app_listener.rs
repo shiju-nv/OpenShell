@@ -188,8 +188,10 @@ impl Config {
         let socket = std::net::TcpListener::bind(self.address).into_diagnostic()?;
         socket.set_nonblocking(true).into_diagnostic()?;
         let listener = tokio::net::TcpListener::from_std(socket).into_diagnostic()?;
+        let port = listener.local_addr().into_diagnostic()?.port();
         Ok(BoundListener {
             listener,
+            port,
             acceptor: TlsAcceptor::from(Arc::new(tls)),
             domain: self.domain,
             limits: self.limits,
@@ -574,6 +576,7 @@ impl Routes {
 
 pub struct BoundListener {
     listener: tokio::net::TcpListener,
+    port: u16,
     acceptor: TlsAcceptor,
     domain: String,
     limits: Arc<AppListenerConfig>,
@@ -706,9 +709,15 @@ impl Registration {
 pub struct HostHandle {
     task: tokio::task::JoinHandle<()>,
     router: Router,
+    port: u16,
 }
 
 impl HostHandle {
+    #[must_use]
+    pub fn bound_port(&self) -> u16 {
+        self.port
+    }
+
     #[must_use]
     pub fn router(&self) -> Router {
         self.router.clone()
@@ -774,6 +783,7 @@ impl Router {
 impl BoundListener {
     #[must_use]
     pub fn start(self) -> HostHandle {
+        let port = self.port;
         let router = Router {
             domain: self.domain.clone(),
             limits: self.limits.clone(),
@@ -812,7 +822,7 @@ impl BoundListener {
                 }
             }
         });
-        HostHandle { task, router }
+        HostHandle { task, router, port }
     }
 }
 
@@ -1435,6 +1445,7 @@ mod tests {
             workspace: "default".into(),
             policy_validation_failure_mode: openshell_core::PolicyValidationFailureMode::default(),
             extension_authentication_enabled: false,
+            captured_labels: std::collections::HashMap::new(),
         }
     }
 
@@ -1726,6 +1737,7 @@ mod tests {
                 .with_no_client_auth(),
         );
         let host = bound.start();
+        assert_eq!(host.bound_port(), address.port());
         let instance = host.router().instance("sandbox-a").unwrap();
         let routes = instance.routes.clone();
         let route = SandboxServiceRoute {

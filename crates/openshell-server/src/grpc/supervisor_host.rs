@@ -166,21 +166,71 @@ impl SupervisorHost for SupervisorHostService {
                     },
                 )
                 .await?;
-        let handoff = futures::stream::once(async move {
-            let stopping = *state.supervisor_sessions.subscribe_shutdown().borrow();
-            stopping
-                .then(|| host_home(&state, &member_id, true))
-                .flatten()
-                .map(|peer_endpoint| Ok(redirect(peer_endpoint)))
-        })
-        .filter_map(std::future::ready);
-        let outbound = outbound
-            .take_until(async move {
-                let _ = shutdown.wait_for(|shutdown| *shutdown).await;
-            })
-            .chain(handoff);
+        let outbound = async_stream::stream! {
+            let mut outbound = outbound;
+            let mut tick = tokio::time::interval(state.supervisor_session_config.interval());
+            loop {
+                tokio::select! {
+                    () = async { let _ = shutdown.wait_for(|shutdown| *shutdown).await; } => {
+                        if let Some(endpoint) = host_home(&state, &member_id, true) {
+                            yield Ok(redirect(endpoint));
+                        }
+                        break;
+                    }
+                    _ = tick.tick(), if state.supervisor_session_config.rebalance_enabled => {
+                        if let Some(endpoint) = rebalance_host(&state, &member_id) {
+                            tracing::info!(member_id, peer_endpoint = %endpoint, "handing off idle supervisor host");
+                            yield Ok(redirect(endpoint));
+                            break;
+                        }
+                    }
+                    message = outbound.next() => match message {
+                        Some(message) => yield message,
+                        None => break,
+                    }
+                }
+            }
+        };
         Ok(Response::new(Box::pin(outbound)))
     }
+}
+
+fn rebalance_host(state: &ServerState, member_id: &str) -> Option<String> {
+    if state.store.is_single_replica() || state.gateway_shutting_down.load(Ordering::Acquire) {
+        return None;
+    }
+    let sandbox_ids = state
+        .compute
+        .supervisor_host()?
+        .member_sandboxes(member_id)?;
+    let ring = state.gateway_ring.read().ok()?.clone();
+    let peers = state.gateway_peers.read().ok()?;
+    let mut endpoint = None;
+    state.supervisor_spread.rebalance(
+        &ring,
+        &state.replica_id,
+        member_id,
+        state.supervisor_session_config.interval(),
+        |target| {
+            let Some(peer_endpoint) = peers.get(target).filter(|endpoint| !endpoint.is_empty())
+            else {
+                return false;
+            };
+            if !state.supervisor_sessions.handoff_idle(
+                &sandbox_ids,
+                openshell_core::proto::SessionRedirect {
+                    peer_endpoint: peer_endpoint.clone(),
+                    owner_replica_id: target.to_string(),
+                },
+                state.supervisor_session_config.interval(),
+            ) {
+                return false;
+            }
+            endpoint = Some(peer_endpoint.clone());
+            true
+        },
+    )?;
+    endpoint
 }
 
 /// Peer endpoint of the replica that should serve the shared supervisor

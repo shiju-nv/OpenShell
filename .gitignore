@@ -185,7 +185,7 @@ logs/
 tmp/
 temp/
 *.tmp
-e2e/gpu/images/.build/
+tests/suites/features/gpu/images/.build/
 
 # Ansible Galaxy roles
 /tests/tmachine/ansible/.roles/

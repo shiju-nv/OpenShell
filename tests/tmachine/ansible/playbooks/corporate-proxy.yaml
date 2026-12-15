@@ -11,9 +11,29 @@
   pre_tasks:
     - name: Wait for SSH
       ansible.builtin.wait_for_connection:
+
+    - name: Require the environment's compute driver
+      ansible.builtin.assert:
+        that: [environment_driver is defined]
+        fail_msg: environment_driver names the gateway driver and comes from the environment's base in config.nix
   roles:
     - corporate_proxy
   tasks:
+    # Basic credentials go over the proxy's TLS listener, so the gateway needs
+    # no proxy_auth_allow_insecure. The CA covers the listener and the
+    # re-signed tunnels, for both the supervisor and the workload.
+    - name: Point the gateway's driver at the corporate proxy
+      ansible.builtin.include_role:
+        name: gateway_overrides
+      vars:
+        gateway_overrides_name: corporate-proxy
+        gateway_overrides_content: |
+          [openshell.drivers.{{ environment_driver }}]
+          https_proxy = "https://{{ corporate_proxy_host }}:{{ corporate_proxy_port }}"
+          proxy_auth_file = "{{ corporate_proxy_config_dir }}/auth"
+          proxy_ca_bundle = "{{ corporate_proxy_config_dir }}/ca.pem"
+          no_proxy = "{{ corporate_proxy_host }}:{{ corporate_proxy_bypass_port }}"
+
     - name: Publish corporate proxy test variables
       ansible.builtin.include_tasks: test-env.yaml
       vars:

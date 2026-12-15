@@ -26,6 +26,13 @@ workload:
   # gateways; this override exists for operators who explicitly require
   # StatefulSet identity or storage semantics.
   allowMultiReplicaStatefulSet: false
+  rollout:
+    # -- Extra gateway pods allowed during a Deployment rollout (integer or percentage). Requires spare pod and database capacity.
+    maxSurge: 1
+    # -- Gateway pods allowed to be unavailable during a Deployment rollout (integer or percentage).
+    maxUnavailable: 0
+    # -- Seconds a replacement Deployment gateway must remain ready before replacing an old pod.
+    minReadySeconds: 10
 
 gateway:
   image:
@@ -365,14 +372,14 @@ podLifecycle:
   # -- Maximum time, in seconds, Kubernetes waits for the gateway to exit before
   # killing it. The gateway exits as soon as shutdown completes; the limit
   # covers supervisor session cleanup and draining queued OCSF records.
-  terminationGracePeriodSeconds: 30
+  terminationGracePeriodSeconds: 60
 
 # Optional HorizontalPodAutoscaler (autoscaling/v2) for the gateway workload.
 # When enabled, the Deployment or StatefulSet omits spec.replicas and the HPA
 # owns the replica count; replicaCount is ignored. Multi-replica limits
 # (server.externalDbSecret, and workload.allowMultiReplicaStatefulSet for a
-# StatefulSet) apply to maxReplicas. Scaling out does not move established
-# supervisor sessions; read the High Availability guide before choosing metrics.
+# StatefulSet) apply to maxReplicas. Idle supervisor sessions rebalance gradually;
+# read the High Availability guide before choosing metrics.
 # The workload can drop to one replica when you enable this on an existing
 # release, until the HPA scales it back up; read the chart README before you
 # upgrade.

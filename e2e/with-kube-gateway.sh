@@ -65,12 +65,6 @@
 #   cluster without SPIRE CRDs and creates a fresh namespace
 #   (OPENSHELL_E2E_SPIRE_NAMESPACE, default openshell-e2e-spire); it removes
 #   both, and the registration entries tests label with that namespace, on exit.
-#
-# Trace collector fixture:
-#   Set OPENSHELL_E2E_KUBE_JAEGER=1 to deploy a Jaeger collector, point the
-#   gateway's OTLP export at it, and export OPENSHELL_E2E_JAEGER_QUERY_URL for
-#   tests that query the spans it received. Otherwise the gateway exports no
-#   traces.
 
 set -euo pipefail
 
@@ -123,27 +117,12 @@ SPIRE_CRDS=(clusterspiffeids.spire.spiffe.io clusterstaticentries.spire.spiffe.i
 SPIRE_CHART_REPO="https://spiffe.github.io/helm-charts-hardened/"
 SPIRE_CHART_VERSION="${OPENSHELL_E2E_SPIRE_CHART_VERSION:-0.30.3}"
 SPIRE_CRDS_CHART_VERSION="${OPENSHELL_E2E_SPIRE_CRDS_CHART_VERSION:-0.6.1}"
-CORPORATE_PROXY_FIXTURE_DEPLOYED=0
-CORPORATE_PROXY_FIXTURE_SECRET="openshell-e2e-proxy-auth"
-CORPORATE_PROXY_FIXTURE_CA_CONFIGMAP="openshell-e2e-proxy-ca"
-CORPORATE_PROXY_CA_FIXTURE_DEPLOYED=0
 OPENSHIFT_DETECTED=0
 OPENSHIFT_POSTGRES_SCC_GRANTED=0
 OPENSHIFT_ROUTE_HOST=""
 # Temp dir holding the client mTLS material extracted from openshell-client-tls
 # for the OpenShift Route transport. Removed by cleanup().
 OPENSHIFT_PKI_DIR="${WORKDIR}/openshift-pki"
-ADDITIONAL_CA_MODE="${OPENSHELL_E2E_ADDITIONAL_CA:-0}"
-ADDITIONAL_CA_SOURCE_CONFIG_MAP="openshell-e2e-additional-ca"
-ADDITIONAL_CA_SERVER_PID=""
-ADDITIONAL_CA_SERVER_LOG="${WORKDIR}/additional-ca-server.log"
-ADDITIONAL_CA_DIR="${WORKDIR}/additional-ca"
-ADDITIONAL_CA_SOURCE_CREATED=0
-JAEGER_FIXTURE_MANIFEST="${ROOT}/e2e/kubernetes/jaeger-fixture.yaml"
-JAEGER_FIXTURE_SERVICE="openshell-e2e-jaeger"
-JAEGER_FIXTURE_DEPLOYED=0
-JAEGER_PORTFORWARD_PID=""
-JAEGER_PORTFORWARD_LOG="${WORKDIR}/portforward-jaeger.log"
 
 # Isolate CLI/SDK gateway metadata from the developer's real config.
 export XDG_CONFIG_HOME="${WORKDIR}/config"
@@ -197,7 +176,6 @@ verify_gateway_config_rollout() {
     "${helm_values_args[@]}" \
     --set "fullnameOverride=openshell" \
     "${helm_extra_args[@]}" \
-    "${helm_post_renderer_args[@]}" \
     --set-string 'gatewayConfig.openshell\.gateway.log_level=debug' \
     --wait --timeout 5m
 
@@ -257,41 +235,6 @@ deploy_postgres_fixture() {
     --ignore-not-found >/dev/null 2>&1 || true
   kctl -n "${NAMESPACE}" create secret generic "${secret_name}" \
     --from-literal=uri="${pg_uri}"
-}
-
-deploy_jaeger_fixture() {
-  local values_file="$1"
-
-  echo "Deploying Jaeger trace collector fixture ${JAEGER_FIXTURE_SERVICE}..."
-  kctl create namespace "${NAMESPACE}" --dry-run=client -o yaml | kctl apply -f -
-  kctl -n "${NAMESPACE}" apply -f "${JAEGER_FIXTURE_MANIFEST}"
-  JAEGER_FIXTURE_DEPLOYED=1
-  kctl -n "${NAMESPACE}" rollout status "deployment/${JAEGER_FIXTURE_SERVICE}" --timeout=120s
-
-  cat >"${values_file}" <<EOF
-gatewayConfig:
-  openshell.gateway.otlp:
-    endpoint: http://${JAEGER_FIXTURE_SERVICE}.${NAMESPACE}.svc.cluster.local:4317
-EOF
-}
-
-start_jaeger_portforward() {
-  local port
-  port="$(e2e_pick_port)"
-  kctl -n "${NAMESPACE}" port-forward "svc/${JAEGER_FIXTURE_SERVICE}" \
-    "${port}:16686" >"${JAEGER_PORTFORWARD_LOG}" 2>&1 &
-  JAEGER_PORTFORWARD_PID=$!
-
-  for _ in $(seq 1 30); do
-    if curl -sf -o /dev/null --connect-timeout 1 "http://127.0.0.1:${port}/api/v3/services"; then
-      export OPENSHELL_E2E_JAEGER_QUERY_URL="http://127.0.0.1:${port}"
-      return 0
-    fi
-    sleep 1
-  done
-  echo "ERROR: Jaeger query port-forward did not become reachable" >&2
-  cat "${JAEGER_PORTFORWARD_LOG}" >&2 || true
-  return 1
 }
 
 use_envoy_gateway() {
@@ -613,16 +556,6 @@ cleanup() {
   local exit_code=$?
 
   stop_gateway_portforward
-  e2e_stop_process "${ADDITIONAL_CA_SERVER_PID}" "additional CA HTTPS fixture"
-  e2e_stop_process "${JAEGER_PORTFORWARD_PID}" "Jaeger query port-forward"
-
-  if [ "${ADDITIONAL_CA_SOURCE_CREATED}" = "1" ] \
-     && [ -n "${KUBE_CONTEXT}" ] && [ -n "${NAMESPACE}" ] \
-     && command -v kubectl >/dev/null 2>&1; then
-    kctl -n "${NAMESPACE}" delete configmap "${ADDITIONAL_CA_SOURCE_CONFIG_MAP}" \
-      --ignore-not-found >/dev/null 2>&1 || true
-    ADDITIONAL_CA_SOURCE_CREATED=0
-  fi
 
   if [ "${exit_code}" -ne 0 ] && [ -n "${KUBE_CONTEXT}" ] && [ -n "${NAMESPACE}" ]; then
     if command -v kubectl >/dev/null 2>&1 \
@@ -680,12 +613,6 @@ cleanup() {
     cleanup_postgres_fixture "${EXTERNAL_PG_FIXTURE_SECRET}"
   fi
 
-  if [ "${JAEGER_FIXTURE_DEPLOYED}" = "1" ] && [ -n "${KUBE_CONTEXT}" ]; then
-    kctl -n "${NAMESPACE}" delete -f "${JAEGER_FIXTURE_MANIFEST}" \
-      --ignore-not-found >/dev/null 2>&1 || true
-    JAEGER_FIXTURE_DEPLOYED=0
-  fi
-
   if [ "${ENVOY_GATEWAY_CONFIG_APPLIED}" = "1" ] && [ -n "${KUBE_CONTEXT}" ]; then
     if command -v kubectl >/dev/null 2>&1; then
       kctl -n "${NAMESPACE}" delete backendtrafficpolicy.gateway.envoyproxy.io \
@@ -695,16 +622,6 @@ cleanup() {
         --ignore-not-found --wait=false >/dev/null 2>&1 || true
     fi
     ENVOY_GATEWAY_CONFIG_APPLIED=0
-  fi
-
-  if [ "${CORPORATE_PROXY_FIXTURE_DEPLOYED}" = "1" ]; then
-    kctl -n "${NAMESPACE}" delete secret "${CORPORATE_PROXY_FIXTURE_SECRET}" \
-      --ignore-not-found >/dev/null 2>&1 || true
-  fi
-
-  if [ "${CORPORATE_PROXY_CA_FIXTURE_DEPLOYED}" = "1" ]; then
-    kctl -n "${NAMESPACE}" delete configmap "${CORPORATE_PROXY_FIXTURE_CA_CONFIGMAP}" \
-      --ignore-not-found >/dev/null 2>&1 || true
   fi
 
   # Remove the extracted client mTLS material (also covered by the WORKDIR sweep
@@ -831,7 +748,6 @@ run_scenario() {
     "${GATEWAY_HELM_IMAGE_ARGS[@]}" \
     "${SUPERVISOR_HELM_IMAGE_ARGS[@]}" \
     "${SANDBOX_RUNTIME_HELM_IMAGE_ARGS[@]}" \
-    "${helm_post_renderer_args[@]}" \
     "$@" \
     --wait --timeout 5m
   HELM_INSTALLED=1
@@ -883,12 +799,6 @@ run_scenario() {
   export OPENSHELL_E2E_KUBE_CHART="${ROOT}/deploy/helm/openshell"
   export OPENSHELL_E2E_KUBECONFIG="${KUBECONFIG:-}"
   export OPENSHELL_PROVISION_TIMEOUT="${OPENSHELL_PROVISION_TIMEOUT:-300}"
-  if [ "${ADDITIONAL_CA_MODE}" = "1" ]; then
-    export OPENSHELL_E2E_ADDITIONAL_CA_HELM_NAMESPACE="${NAMESPACE}"
-    export OPENSHELL_E2E_ADDITIONAL_CA_HELM_RELEASE="${RELEASE_NAME}"
-    export OPENSHELL_E2E_ADDITIONAL_CA_HELM_CHART="${ROOT}/deploy/helm/openshell"
-    export OPENSHELL_E2E_KUBE_GATEWAY_LOCAL_PORT="${LOCAL_PORT:-}"
-  fi
 
   e2e_import_example_provider_profiles \
     "${OPENSHELL_BIN:-${ROOT}/target/debug/openshell}" "${ROOT}" || return 1
@@ -1162,8 +1072,6 @@ if [ -z "${OPENSHELL_E2E_KUBE_BUILD_IMAGES+x}" ]; then
   fi
 fi
 
-reuse_sandbox_image=0
-reuse_supervisor_image=0
 if [ "${OPENSHELL_E2E_KUBE_BUILD_IMAGES}" = "1" ]; then
   REGISTRY_VALUE="${OPENSHELL_REGISTRY:-openshell}"
   IMAGE_TAG_VALUE="${IMAGE_TAG:-e2e-${CLUSTER_NAME:-local}}"
@@ -1276,54 +1184,15 @@ fi
 if [ "${OPENSHELL_E2E_KUBE_BUILD_IMAGES}" = "1" ]; then
   require_cmd docker
   echo "Building local Kubernetes e2e images (${BUILD_GATEWAY_IMAGE}, ${BUILD_SUPERVISOR_IMAGE})..."
-  if [ "${OPENSHELL_E2E_EXTERNAL_COMPUTE_DRIVER:-0}" = "1" ]; then
-    if [ "$(uname -s)" != "Linux" ]; then
-      echo "ERROR: external Kubernetes driver image composition currently requires a Linux build host." >&2
-      exit 2
-    fi
-    external_gateway="${OPENSHELL_GATEWAY_BIN:-${ROOT}/target/debug/openshell-gateway}"
-    external_driver="${OPENSHELL_EXTERNAL_DRIVER_BIN:-${ROOT}/target/debug/openshell-driver-kubernetes}"
-    if [ -z "${OPENSHELL_GATEWAY_BIN:-}" ]; then
-      cargo build -p openshell-gateway --bin openshell-gateway \
-        --no-default-features --features telemetry,vendored-z3
-    fi
-    if [ -z "${OPENSHELL_EXTERNAL_DRIVER_BIN:-}" ]; then
-      cargo build -p openshell-driver-kubernetes --bin openshell-driver-kubernetes
-    fi
-    case "$(uname -m)" in
-      x86_64) external_arch=amd64 ;;
-      aarch64|arm64) external_arch=arm64 ;;
-      *) echo "ERROR: unsupported external Kubernetes driver architecture: $(uname -m)" >&2; exit 2 ;;
-    esac
-    external_stage="${ROOT}/deploy/docker/.build/prebuilt-binaries/${external_arch}"
-    mkdir -p "${external_stage}"
-    cp "${external_gateway}" "${external_stage}/openshell-gateway"
-    cp "${external_driver}" "${external_stage}/openshell-driver-kubernetes"
-    docker build \
-      --build-arg "TARGETARCH=${external_arch}" \
-      --build-arg "SUPERVISOR_IMAGE=${BUILD_SUPERVISOR_IMAGE}" \
-      --build-arg "SANDBOX_RUNTIME_IMAGE=${REGISTRY_VALUE}/sandbox:${IMAGE_TAG_VALUE}" \
-      --tag "${BUILD_GATEWAY_IMAGE}" \
-      --file "${ROOT}/e2e/docker/Dockerfile.external-kubernetes-gateway" \
-      "${ROOT}"
-  else
-    CONTAINER_ENGINE=docker IMAGE_REGISTRY="${REGISTRY_VALUE}" IMAGE_TAG="${IMAGE_TAG_VALUE}" \
-      bash "${ROOT}/tasks/scripts/docker-build-image.sh" gateway
-  fi
+  CONTAINER_ENGINE=docker IMAGE_REGISTRY="${REGISTRY_VALUE}" IMAGE_TAG="${IMAGE_TAG_VALUE}" \
+    bash "${ROOT}/tasks/scripts/docker-build-image.sh" gateway
   sandbox_image="${REGISTRY_VALUE}/sandbox:${IMAGE_TAG_VALUE}"
   if [ "${GATEWAY_IMAGE}" != "${BUILD_GATEWAY_IMAGE}" ]; then
     if e2e_image_reference_has_digest "${GATEWAY_IMAGE}"; then echo "ERROR: digest-pinned GATEWAY_IMAGE requires OPENSHELL_E2E_KUBE_BUILD_IMAGES=0" >&2; exit 2; fi
     docker tag "${BUILD_GATEWAY_IMAGE}" "${GATEWAY_IMAGE}"
   fi
-  supervisor_image="${BUILD_SUPERVISOR_IMAGE}"
-  if [ "${OPENSHELL_E2E_EXTERNAL_COMPUTE_DRIVER:-0}" != "1" ] \
-     || ! docker image inspect "${sandbox_image}" >/dev/null 2>&1; then
-    CONTAINER_ENGINE=docker IMAGE_REGISTRY="${REGISTRY_VALUE}" IMAGE_TAG="${IMAGE_TAG_VALUE}" \
-      bash "${ROOT}/tasks/scripts/docker-build-image.sh" sandbox
-  else
-    reuse_sandbox_image=1
-    echo "Reusing existing sandbox image ${sandbox_image}"
-  fi
+  CONTAINER_ENGINE=docker IMAGE_REGISTRY="${REGISTRY_VALUE}" IMAGE_TAG="${IMAGE_TAG_VALUE}" \
+    bash "${ROOT}/tasks/scripts/docker-build-image.sh" sandbox
   if [ "${SANDBOX_RUNTIME_IMAGE}" != "${sandbox_image}" ]; then
     if e2e_image_reference_has_digest "${SANDBOX_RUNTIME_IMAGE}"; then
       echo "ERROR: digest-pinned SANDBOX_IMAGE requires OPENSHELL_E2E_KUBE_BUILD_IMAGES=0" >&2
@@ -1331,14 +1200,8 @@ if [ "${OPENSHELL_E2E_KUBE_BUILD_IMAGES}" = "1" ]; then
     fi
     docker tag "${sandbox_image}" "${SANDBOX_RUNTIME_IMAGE}"
   fi
-  if [ "${OPENSHELL_E2E_EXTERNAL_COMPUTE_DRIVER:-0}" != "1" ] \
-     || ! docker image inspect "${supervisor_image}" >/dev/null 2>&1; then
-    CONTAINER_ENGINE=docker IMAGE_REGISTRY="${REGISTRY_VALUE}" IMAGE_TAG="${IMAGE_TAG_VALUE}" \
-      bash "${ROOT}/tasks/scripts/docker-build-image.sh" supervisor
-  else
-    reuse_supervisor_image=1
-    echo "Reusing existing supervisor image ${supervisor_image}"
-  fi
+  CONTAINER_ENGINE=docker IMAGE_REGISTRY="${REGISTRY_VALUE}" IMAGE_TAG="${IMAGE_TAG_VALUE}" \
+    bash "${ROOT}/tasks/scripts/docker-build-image.sh" supervisor
   if [ "${SUPERVISOR_IMAGE}" != "${BUILD_SUPERVISOR_IMAGE}" ]; then
     if e2e_image_reference_has_digest "${SUPERVISOR_IMAGE}"; then echo "ERROR: digest-pinned SUPERVISOR_IMAGE requires OPENSHELL_E2E_KUBE_BUILD_IMAGES=0" >&2; exit 2; fi
     docker tag "${BUILD_SUPERVISOR_IMAGE}" "${SUPERVISOR_IMAGE}"
@@ -1361,19 +1224,7 @@ elif [ "${OPENSHELL_E2E_KUBE_BUILD_IMAGES}" = "1" ] \
    && [[ "${KUBE_CONTEXT}" == kind-* ]] \
    && command -v kind >/dev/null 2>&1; then
   kind_cluster_name="${KUBE_CONTEXT#kind-}"
-  kind_images=("${GATEWAY_IMAGE}")
-  # The CI workflow loads its published sandbox archive before invoking this
-  # wrapper. Load a replacement only when this script rebuilt or retagged it.
-  if [ "${reuse_sandbox_image}" != "1" ] \
-     || [ "${SANDBOX_RUNTIME_IMAGE}" != "${sandbox_image}" ]; then
-    kind_images+=("${SANDBOX_RUNTIME_IMAGE}")
-  fi
-  # The CI workflow loads its published supervisor archive before invoking this
-  # wrapper. Only load a supervisor image here when this script rebuilt it.
-  if [ "${reuse_supervisor_image}" != "1" ] \
-     || [ "${SUPERVISOR_IMAGE}" != "${BUILD_SUPERVISOR_IMAGE}" ]; then
-    kind_images+=("${SUPERVISOR_IMAGE}")
-  fi
+  kind_images=("${GATEWAY_IMAGE}" "${SANDBOX_RUNTIME_IMAGE}" "${SUPERVISOR_IMAGE}")
   for image in "${kind_images[@]}"; do
     echo "Loading ${image} into kind cluster ${kind_cluster_name}..."
     kind load docker-image "${image}" --name "${kind_cluster_name}"
@@ -1396,47 +1247,9 @@ if kctl api-resources --api-group=route.openshift.io --no-headers 2>/dev/null | 
   fi
 fi
 
-start_additional_ca_fixture() {
-  [ "${ADDITIONAL_CA_MODE}" = "1" ] || return 0
-  if [ "${OPENSHELL_E2E_EXTERNAL_COMPUTE_DRIVER:-0}" = "1" ]; then
-    echo "ERROR: Kubernetes additional CA e2e requires the in-process Kubernetes driver." >&2
-    return 1
-  fi
-  if [ -z "${HOST_GATEWAY_IP}" ]; then
-    echo "ERROR: Kubernetes additional CA e2e requires a host gateway IP for host.openshell.internal." >&2
-    return 1
-  fi
-
-  e2e_start_additional_ca_fixture \
-    "${ADDITIONAL_CA_DIR}" "${ADDITIONAL_CA_SERVER_LOG}" \
-    ADDITIONAL_CA_SERVER_PID ADDITIONAL_CA_PORT
-  kctl create namespace "${NAMESPACE}" --dry-run=client -o yaml | kctl apply -f -
-  kctl -n "${NAMESPACE}" create configmap "${ADDITIONAL_CA_SOURCE_CONFIG_MAP}" \
-    --from-file="ca.crt=${ADDITIONAL_CA_DIR}/ca.crt" \
-    --dry-run=client -o yaml | kctl apply -f -
-  ADDITIONAL_CA_SOURCE_CREATED=1
-}
-
-start_additional_ca_fixture
-
 helm_extra_args=()
-helm_post_renderer_args=()
 helm_extra_args+=(--set "server.telemetryEnabled=${OPENSHELL_TELEMETRY_ENABLED}")
 helm_extra_args+=(--set supervisor.sandboxRuntime.networkPolicyEnforced=true)
-if [ "${ADDITIONAL_CA_MODE}" = "1" ]; then
-  helm_extra_args+=(--set "supervisor.network.additionalCaConfigMapName=${ADDITIONAL_CA_SOURCE_CONFIG_MAP}")
-fi
-if [ "${OPENSHELL_E2E_EXTERNAL_COMPUTE_DRIVER:-0}" = "1" ]; then
-  if [ "${OPENSHELL_E2E_KUBE_BUILD_IMAGES}" != "1" ]; then
-    echo "ERROR: external Kubernetes driver e2e requires OPENSHELL_E2E_KUBE_BUILD_IMAGES=1." >&2
-    exit 2
-  fi
-  export HELM_PLUGINS="${ROOT}/e2e/helm-plugins"
-  export OPENSHELL_E2E_EXPECTED_HOST_GATEWAY_IP="${HOST_GATEWAY_IP}"
-  helm_post_renderer_args+=(
-    --post-renderer openshell-external-compute-driver
-  )
-fi
 if [ -n "${HOST_GATEWAY_IP}" ]; then
   # server.hostGatewayIP owns both the gateway runtime field and sandbox-pod
   # hostAliases. Exercise the public chart input rather than bypassing it with
@@ -1469,105 +1282,6 @@ if [ "${OPENSHIFT_DETECTED}" = "1" ]; then
   helm_extra_args+=(--set "openshiftRoute.host=${OPENSHIFT_ROUTE_HOST}")
   helm_extra_args+=(--set "pkiInitJob.serverDnsNames[0]=${OPENSHIFT_ROUTE_HOST}")
 fi
-if [ "${OPENSHELL_E2E_KUBE_CORPORATE_PROXY:-0}" = "1" ]; then
-  if [ -z "${HOST_GATEWAY_IP}" ]; then
-    echo "ERROR: corporate proxy e2e requires a host gateway IP for host.openshell.internal" >&2
-    exit 2
-  fi
-  CORPORATE_PROXY_PORT="$(e2e_pick_port)"
-  CORPORATE_PROXY_MODE="${OPENSHELL_E2E_KUBE_CORPORATE_PROXY_MODE:-authenticated}"
-  CORPORATE_PROXY_UPSTREAM_PORT=""
-  if [ "${CORPORATE_PROXY_MODE}" = "missing-secret" ] || [ "${CORPORATE_PROXY_MODE}" = "malformed" ]; then
-    export OPENSHELL_PROVISION_TIMEOUT="${OPENSHELL_PROVISION_TIMEOUT:-45}"
-  fi
-  CORPORATE_PROXY_VALUES="${WORKDIR}/corporate-proxy-values.yaml"
-  # `https-ca` terminates TLS on the proxy listener itself, so the supervisor
-  # must trust the operator CA bundle before it can even issue CONNECT.
-  CORPORATE_PROXY_SCHEME="http"
-  if [ "${CORPORATE_PROXY_MODE}" = "https-ca" ]; then
-    CORPORATE_PROXY_SCHEME="https"
-  fi
-  cat >"${CORPORATE_PROXY_VALUES}" <<EOF
-upstreamProxy:
-  url: ${CORPORATE_PROXY_SCHEME}://host.openshell.internal:${CORPORATE_PROXY_PORT}
-EOF
-  if [ "${CORPORATE_PROXY_MODE}" = "no-proxy" ]; then
-    CORPORATE_PROXY_UPSTREAM_PORT="$(e2e_pick_port)"
-    cat >>"${CORPORATE_PROXY_VALUES}" <<EOF
-  noProxy: host.openshell.internal
-EOF
-  fi
-  case "${CORPORATE_PROXY_MODE}" in
-    authenticated|no-proxy)
-      kctl create namespace "${NAMESPACE}" --dry-run=client -o yaml | kctl apply -f -
-      kctl -n "${NAMESPACE}" create secret generic "${CORPORATE_PROXY_FIXTURE_SECRET}" \
-        --from-literal=proxy-auth=proxyuser:proxypass --dry-run=client -o yaml | kctl apply -f -
-      CORPORATE_PROXY_FIXTURE_DEPLOYED=1
-      ;;
-    malformed)
-      kctl create namespace "${NAMESPACE}" --dry-run=client -o yaml | kctl apply -f -
-      kctl -n "${NAMESPACE}" create secret generic "${CORPORATE_PROXY_FIXTURE_SECRET}" \
-        --from-literal=proxy-auth=malformed --dry-run=client -o yaml | kctl apply -f -
-      CORPORATE_PROXY_FIXTURE_DEPLOYED=1
-      ;;
-    https-ca)
-      kctl create namespace "${NAMESPACE}" --dry-run=client -o yaml | kctl apply -f -
-      kctl -n "${NAMESPACE}" create secret generic "${CORPORATE_PROXY_FIXTURE_SECRET}" \
-        --from-literal=proxy-auth=proxyuser:proxypass --dry-run=client -o yaml | kctl apply -f -
-      CORPORATE_PROXY_FIXTURE_DEPLOYED=1
-
-      # Mint a private CA and a listener leaf for the proxy. The leaf must be
-      # CA:FALSE with a serverAuth EKU, or rustls rejects it regardless of
-      # whether the issuing CA is trusted.
-      CORPORATE_PROXY_TLS_DIR="${WORKDIR}/corporate-proxy-tls"
-      mkdir -p "${CORPORATE_PROXY_TLS_DIR}"
-      openssl req -x509 -newkey rsa:2048 -nodes -days 1 \
-        -keyout "${CORPORATE_PROXY_TLS_DIR}/ca.key" \
-        -out "${CORPORATE_PROXY_TLS_DIR}/ca.crt" \
-        -subj "/CN=OpenShell E2E Corporate Proxy CA" >/dev/null 2>&1
-      openssl req -newkey rsa:2048 -nodes \
-        -keyout "${CORPORATE_PROXY_TLS_DIR}/proxy.key" \
-        -out "${CORPORATE_PROXY_TLS_DIR}/proxy.csr" \
-        -subj "/CN=host.openshell.internal" >/dev/null 2>&1
-      cat >"${CORPORATE_PROXY_TLS_DIR}/leaf.ext" <<EXT
-basicConstraints=critical,CA:FALSE
-keyUsage=critical,digitalSignature,keyEncipherment
-extendedKeyUsage=serverAuth
-subjectAltName=DNS:host.openshell.internal
-EXT
-      openssl x509 -req -days 1 \
-        -in "${CORPORATE_PROXY_TLS_DIR}/proxy.csr" \
-        -CA "${CORPORATE_PROXY_TLS_DIR}/ca.crt" \
-        -CAkey "${CORPORATE_PROXY_TLS_DIR}/ca.key" \
-        -CAcreateserial \
-        -extfile "${CORPORATE_PROXY_TLS_DIR}/leaf.ext" \
-        -out "${CORPORATE_PROXY_TLS_DIR}/proxy.crt" >/dev/null 2>&1
-
-      # The CA ConfigMap belongs to the gateway release namespace: the gateway
-      # reads it and stages the bundle per sandbox, so it is never sourced
-      # from a workload namespace.
-      kctl -n "${NAMESPACE}" create configmap "${CORPORATE_PROXY_FIXTURE_CA_CONFIGMAP}" \
-        --from-file=ca.crt="${CORPORATE_PROXY_TLS_DIR}/ca.crt" \
-        --dry-run=client -o yaml | kctl apply -f -
-      CORPORATE_PROXY_CA_FIXTURE_DEPLOYED=1
-      cat >>"${CORPORATE_PROXY_VALUES}" <<EOF
-  caBundle:
-    configMapName: ${CORPORATE_PROXY_FIXTURE_CA_CONFIGMAP}
-EOF
-      OPENSHELL_E2E_CORPORATE_PROXY_TLS_CERT="$(cat "${CORPORATE_PROXY_TLS_DIR}/proxy.crt")"
-      OPENSHELL_E2E_CORPORATE_PROXY_TLS_KEY="$(cat "${CORPORATE_PROXY_TLS_DIR}/proxy.key")"
-      export OPENSHELL_E2E_CORPORATE_PROXY_TLS_CERT
-      export OPENSHELL_E2E_CORPORATE_PROXY_TLS_KEY
-      ;;
-    missing-secret) ;;
-    *) echo "ERROR: unknown corporate proxy e2e mode '${CORPORATE_PROXY_MODE}'" >&2; exit 2 ;;
-  esac
-  export OPENSHELL_E2E_CORPORATE_PROXY_PORT="${CORPORATE_PROXY_PORT}"
-  export OPENSHELL_E2E_CORPORATE_PROXY_UPSTREAM_PORT="${CORPORATE_PROXY_UPSTREAM_PORT}"
-  export OPENSHELL_E2E_CORPORATE_PROXY_MODE="${CORPORATE_PROXY_MODE}"
-  helm_values_args+=(--values "${ROOT}/deploy/helm/openshell/ci/values-corporate-proxy-e2e.yaml")
-  helm_values_args+=(--values "${CORPORATE_PROXY_VALUES}")
-fi
 if [ -n "${OPENSHELL_E2E_KUBE_EXTRA_VALUES:-}" ]; then
   IFS=':' read -r -a extra_values_files <<< "${OPENSHELL_E2E_KUBE_EXTRA_VALUES}"
   for values_file in "${extra_values_files[@]}"; do
@@ -1577,11 +1291,6 @@ if [ -n "${OPENSHELL_E2E_KUBE_EXTRA_VALUES:-}" ]; then
     fi
     helm_values_args+=(--values "${values_file}")
   done
-fi
-if [ "${OPENSHELL_E2E_KUBE_JAEGER:-0}" = "1" ]; then
-  JAEGER_VALUES="${WORKDIR}/jaeger-values.yaml"
-  deploy_jaeger_fixture "${JAEGER_VALUES}"
-  helm_values_args+=(--values "${JAEGER_VALUES}")
 fi
 if use_envoy_gateway; then
   helm_values_args+=(--values "${ROOT}/deploy/helm/openshell/ci/values-gateway.yaml")
@@ -1637,7 +1346,6 @@ else
     "${SUPERVISOR_HELM_IMAGE_ARGS[@]}" \
     "${SANDBOX_RUNTIME_HELM_IMAGE_ARGS[@]}" \
     "${helm_extra_args[@]}" \
-    "${helm_post_renderer_args[@]}" \
     --wait --timeout 5m
   HELM_INSTALLED=1
 
@@ -1695,9 +1403,6 @@ else
 
   start_health_portforward || exit 1
   wait_for_shared_supervisors || exit 1
-  if [ "${JAEGER_FIXTURE_DEPLOYED}" = "1" ]; then
-    start_jaeger_portforward || exit 1
-  fi
 
   export OPENSHELL_GATEWAY="${GATEWAY_NAME}"
   export OPENSHELL_E2E_DRIVER="kubernetes"
@@ -1719,12 +1424,6 @@ else
   export OPENSHELL_E2E_KUBE_CHART="${ROOT}/deploy/helm/openshell"
   export OPENSHELL_E2E_KUBECONFIG="${KUBECONFIG:-}"
   export OPENSHELL_PROVISION_TIMEOUT="${OPENSHELL_PROVISION_TIMEOUT:-300}"
-  if [ "${ADDITIONAL_CA_MODE}" = "1" ]; then
-    export OPENSHELL_E2E_ADDITIONAL_CA_HELM_NAMESPACE="${NAMESPACE}"
-    export OPENSHELL_E2E_ADDITIONAL_CA_HELM_RELEASE="${RELEASE_NAME}"
-    export OPENSHELL_E2E_ADDITIONAL_CA_HELM_CHART="${ROOT}/deploy/helm/openshell"
-    export OPENSHELL_E2E_KUBE_GATEWAY_LOCAL_PORT="${LOCAL_PORT:-}"
-  fi
 
   e2e_import_example_provider_profiles \
     "${OPENSHELL_BIN:-${ROOT}/target/debug/openshell}" "${ROOT}" || exit 1

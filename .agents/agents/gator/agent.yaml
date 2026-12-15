@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 id: gator
-payload_version: 29
+payload_version: 30
 display_name: Gator Gate Agent
 description: Validate and monitor OpenShell GitHub issues and pull requests through the gator state machine.
 
@@ -36,6 +36,10 @@ runtime:
     github:
       values: [user, app]
       default: user
+    # Providers reach only ai-openshell/openshell until #6553 step 2.
+    repo:
+      values: [ai-openshell/openshell]
+      default: ai-openshell/openshell
 
 profile_paths:
   - providers

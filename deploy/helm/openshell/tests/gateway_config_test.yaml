@@ -1840,7 +1840,7 @@ tests:
     asserts:
       - equal:
           path: spec.template.spec.terminationGracePeriodSeconds
-          value: 30
+          value: 60
 
   - it: keeps an explicit termination grace period
     template: templates/statefulset.yaml

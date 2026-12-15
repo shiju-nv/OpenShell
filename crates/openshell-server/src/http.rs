@@ -51,6 +51,7 @@ pub fn metrics_router(handle: PrometheusHandle) -> Router {
 #[derive(Clone)]
 struct HealthRouterState {
     health: watch::Receiver<HealthState>,
+    ready: Option<watch::Receiver<bool>>,
 }
 
 /// Per-dependency check entry exposed under `checks` in the JSON payload.
@@ -72,6 +73,8 @@ pub struct DependencyCheck {
 #[derive(Debug, Serialize)]
 pub struct HealthChecks {
     pub database: DependencyCheck,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gateway: Option<DependencyCheck>,
 }
 
 /// Readiness response payload.
@@ -94,12 +97,22 @@ async fn healthz() -> impl IntoResponse {
 
 /// Kubernetes readiness probe — reflects the cached background DB state.
 async fn readyz(State(state): State<Arc<HealthRouterState>>) -> impl IntoResponse {
+    if state.ready.as_ref().is_some_and(|ready| !*ready.borrow()) {
+        let (_, mut response) = render_response(&state.health.borrow());
+        response.status = STATUS_UNHEALTHY;
+        response.checks.gateway = Some(DependencyCheck {
+            status: STATUS_UNHEALTHY,
+            latency_ms: None,
+            error: Some("gateway is not accepting supervisor ownership".to_string()),
+        });
+        return (StatusCode::SERVICE_UNAVAILABLE, response);
+    }
     render_response(&state.health.borrow())
 }
 
 /// Convenience alias of [`readyz`] for monitors that probe `/health`.
 async fn health(State(state): State<Arc<HealthRouterState>>) -> impl IntoResponse {
-    render_response(&state.health.borrow())
+    readyz(State(state)).await
 }
 
 fn render_response(state: &HealthState) -> (StatusCode, Json<HealthResponse>) {
@@ -112,7 +125,10 @@ fn render_response(state: &HealthState) -> (StatusCode, Json<HealthResponse>) {
             STATUS_UNHEALTHY
         },
         version: openshell_core::VERSION,
-        checks: HealthChecks { database },
+        checks: HealthChecks {
+            database,
+            gateway: None,
+        },
     };
     let code = if healthy {
         StatusCode::OK
@@ -167,7 +183,17 @@ pub fn health_router(store: Arc<Store>) -> Router {
 /// Crate-internal: used by [`health_router`] and by tests that drive the
 /// `HealthState` directly without spinning up the polling task.
 pub fn health_router_from_receiver(receiver: watch::Receiver<HealthState>) -> Router {
-    let state = Arc::new(HealthRouterState { health: receiver });
+    health_router_with_readiness(receiver, None)
+}
+
+pub fn health_router_with_readiness(
+    receiver: watch::Receiver<HealthState>,
+    ready: Option<watch::Receiver<bool>>,
+) -> Router {
+    let state = Arc::new(HealthRouterState {
+        health: receiver,
+        ready,
+    });
 
     Router::new()
         .route("/health", get(health))
@@ -435,6 +461,25 @@ mod readiness_tests {
     use http::Request;
     use http_body_util::BodyExt;
     use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn readiness_requires_ownership_admission_but_liveness_does_not() {
+        let (_health, health) = watch::channel(HealthState::Healthy { latency_ms: 1 });
+        let (ready, admission) = watch::channel(false);
+        let router = health_router_with_readiness(health, Some(admission));
+        let (status, body) = get(router.clone(), "/readyz").await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(body["checks"]["database"]["status"], "healthy");
+        assert_eq!(body["checks"]["gateway"]["status"], "unhealthy");
+        assert_eq!(get(router.clone(), "/healthz").await.0, StatusCode::OK);
+        ready.send_replace(true);
+        assert_eq!(get(router.clone(), "/readyz").await.0, StatusCode::OK);
+        ready.send_replace(false);
+        assert_eq!(
+            get(router, "/health").await.0,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+    }
 
     async fn in_memory_store() -> Arc<Store> {
         Arc::new(

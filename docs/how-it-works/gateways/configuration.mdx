@@ -476,6 +476,7 @@ operator_enabled = false # Opt-in: trusted OU=operator grants gateway-wide admin
 [openshell.gateway.audit]
 capture_setting_values = false # Opt-in: record setting values in mutation records.
 capture_exec_command = false # Opt-in: record exec command arguments in mutation records.
+capture_sandbox_labels = [] # Opt-in: record these sandbox label keys as tags of the sandbox.
 
 # OTLP export. Omit this table entirely to disable it.
 [openshell.gateway.otlp]
@@ -909,6 +910,34 @@ On Postgres, each replica opens both pools, so plan for `(database_max_connectio
 
 On SQLite, writers are serialized regardless of pool size, so a larger ceiling buys read concurrency only. A gateway that needs more write throughput wants an external Postgres database (`server.externalDbSecret`), not a larger SQLite pool.
 
+## Supervisor Session Transfers
+
+Idle session rebalancing is enabled by default. Omit
+`[openshell.gateway.supervisor_sessions]` to use these defaults for rebalancing
+and relay draining during planned gateway shutdown:
+
+```toml
+[openshell.gateway.supervisor_sessions]
+rebalance_enabled = true
+rebalance_interval_secs = 10
+drain_timeout_secs = 30
+```
+
+`rebalance_interval_secs` accepts 1–3600 seconds and controls membership
+stabilization and the minimum interval between idle transfers per gateway.
+Shared hosts move as a group, weighted by assigned sandbox count. Busy sessions
+wait for their relays and configuration exchanges to finish. Set
+`rebalance_enabled = false` to retain established placement during scale-out;
+shutdown redirects still run.
+
+`drain_timeout_secs` accepts 0–3600 seconds. It bounds the wait for existing
+relays after control-session shutdown; zero skips that wait. Streams that remain
+open at the deadline must reconnect. The Helm chart omits this table by default;
+set `gatewayConfig."openshell.gateway.supervisor_sessions"` to override the
+binary's defaults. Keep
+`podLifecycle.terminationGracePeriodSeconds` longer than the drain deadline plus
+ownership cleanup. See [gateway rollouts](../../kubernetes/high-availability.mdx#failure-and-rollout-behavior).
+
 ## Shared Supervisor Pool
 
 `[openshell.gateway.supervisor_pool]` tunes the shared supervisor pool used with the Kubernetes driver's `supervisor_topology = "gateway"` or `"node"`. The Helm chart renders this table from `supervisor.*` values and rejects a hand-written one.
@@ -972,12 +1001,14 @@ Allow enough retention and disk space for shipper outages. Graceful shutdown all
 [openshell.gateway.audit]
 capture_setting_values = true
 capture_exec_command = true
+capture_sandbox_labels = ["team", "run"]
 ```
 
 | Field | Default | Behavior |
 |---|---|---|
 | `capture_setting_values` | `false` | Record the value an `UpdateConfig` call sets for a registered setting. |
 | `capture_exec_command` | `false` | Record the first 32 arguments of each exec command. Arguments can contain secrets the caller passes, such as an `Authorization` header. |
+| `capture_sandbox_labels` | `[]` | Record the sandbox labels with these keys as `tags` of the sandbox in gateway records and of `device.container` in supervisor records, so consumers can attribute records after the sandbox is deleted. Names at most 16 valid label keys. Running supervisors keep the keys they started with. Give every gateway replica the same keys. |
 
 Unknown fields are rejected. Restart the gateway after changing this configuration.
 
@@ -2583,7 +2614,21 @@ clients to reach the app port through NetworkPolicy. The driver mounts the Secre
 only in supervisor containers. Restart supervisors after changing certificates.
 Service discovery is experimental and supports only shared supervisors
 (`supervisor_topology = "gateway"`).
-Each supervisor registers its app listener once per host process; later service
+In the shared topology, each supervisor registers its application endpoint through
+its authenticated host session. The gateway uses the advertised runtime IP and
+its configured app port. Both listeners must be reachable on that IP.
+Loopback and link-local addresses are rejected; private network addresses are
+supported.
+Each supervisor process must confirm that it has bound the configured port. That
+confirmation survives control-stream reconnects while the process and port stay
+the same. Without confirmation, the gateway withholds new application installations
+while sandbox management continues. Roll out supervisors after changing the listener port. After a replacement
+binds the new port and reports its installed routes, discovery publishes its new
+endpoint. Traffic can be interrupted during the rollout.
+Registration requires no compute-driver
+endpoint lookup or Kubernetes Pod/Service lookup. Keep supervisor credentials
+outside workloads and restrict ingress access to the intended supervisor network.
+Later service
 installation reports use the gateway's assignment and attachment records without
 looking up each Kubernetes Sandbox resource. The listener is exposed directly
 on the supervisor's Pod IP. Route application traffic to the owning supervisor using the
@@ -2593,7 +2638,7 @@ Existing supervisor processes retain their startup listener configuration until
 restarted.
 If listener registration fails, the supervisor can still manage sandboxes. The
 gateway retries registration while the host is connected; application discovery
-waits for a verified listener endpoint.
+waits for a registered listener endpoint.
 
 When upgrading from per-sandbox endpoint resolution to supervisor endpoint
 registration, recreate existing sandboxes. Restarting gateways or supervisors
@@ -2631,8 +2676,8 @@ to publish the application origin; otherwise CLI URLs retain the gateway path.
 Enabled supervisors report installed service routes on change and reconnect, and
 retry until acknowledged. The gateway checks declarations, ownership, and
 attachment evidence, then uses the supervisor's registered app endpoint. The
-compute driver validates that endpoint during supervisor host registration,
-rather than for each service installation report. Acknowledged routes have no
+gateway registers that endpoint independently of the workload compute driver.
+Acknowledged routes have no
 serving-lease deadline. Reports do not establish application health or external
 ingress readiness, and require no additional reporting port or credentials.
 

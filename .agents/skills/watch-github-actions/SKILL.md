@@ -133,11 +133,19 @@ For Branch Checks `Reviewer Roster` failures, the log lists non-collaborators in
 `REVIEWERS.md`. Remove those entries or arrange repository access before rerunning.
 Lookup errors fail the check rather than treating missing results as eligibility.
 
-For Kubernetes app-listener E2E failures during kind setup, inspect the uploaded
-`results/app-listener/cni-setup/` evidence. It includes node and Calico pod
-descriptions, events, and current/previous container logs. A CNI rollout timeout
-occurs before the listener tests run; use these diagnostics to distinguish image
-pulls, init failures, and readiness failures.
+App-listener E2E uses the testkit suites `drivers/kubernetes/app-listener` and
+`drivers/kubernetes/app-listener-disabled`. Their rows in
+`tests/suites/ci-matrix.yaml` cover dedicated poll/push and shared supervisors,
+including explicitly disabled listeners. Inspect the corresponding
+`e2e-results-drivers-kubernetes-app-listener[-disabled]-ubuntu-k3s-<installer>`
+artifact for nextest results and guest diagnostics.
+
+If no conformance or listener test jobs start, inspect `Select E2E suites` first.
+An `unexpected argument '--kubernetes-driver'` failure means the reusable workflow
+and candidate test runner disagree. Compare the workflow revision in the job's
+`Uses` line with the `source-sha` it checks out. PR workflows can come from the
+prospective merge tree while runner code comes from the branch head; rebase onto
+the current target to align them, then verify the matrix command before rerunning.
 
 For tmachine Kubernetes conformance failures, inspect the `e2e-results-conformance-ubuntu-k3s-*` artifact. Its `diagnostics/` holds the K3s report with Agent Sandbox controller state, leader leases, events, and current and previous controller logs. The k3s installers check reconciliation after guest boot with a temporary scheduling-gated Sandbox probe, so a failed probe fails provisioning before any test runs. Distinguish a failed controller probe from a failed conformance scenario; gateway connectivity and controller Deployment availability do not prove reconciliation works.
 

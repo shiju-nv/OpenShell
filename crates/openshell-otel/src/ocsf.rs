@@ -469,6 +469,7 @@ mod tests {
             origin: EventOrigin::Gateway {
                 name: "test-gateway".to_string(),
             },
+            container_tags: openshell_ocsf::SandboxTags::default(),
         }
     }
 

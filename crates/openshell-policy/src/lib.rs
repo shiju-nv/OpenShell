@@ -523,6 +523,8 @@ pub fn network_endpoint_to_proto(e: NetworkEndpointDef) -> Result<NetworkEndpoin
         allow_encoded_slash: e.allow_encoded_slash,
         websocket_credential_rewrite: e.websocket_credential_rewrite,
         request_body_credential_rewrite: e.request_body_credential_rewrite,
+        forward_request_id: e.forward_request_id,
+        forward_trace_context: e.forward_trace_context,
         allow_uninspected_credentials: e.allow_uninspected_credentials,
         // Provider credential provenance is derived by the
         // gateway and cannot be authored in policy YAML.
@@ -784,6 +786,8 @@ fn endpoint_proto_to_def(e: &NetworkEndpoint) -> Result<NetworkEndpointDef> {
         allow_encoded_slash: e.allow_encoded_slash,
         websocket_credential_rewrite: e.websocket_credential_rewrite,
         request_body_credential_rewrite: e.request_body_credential_rewrite,
+        forward_request_id: e.forward_request_id,
+        forward_trace_context: e.forward_trace_context,
         allow_uninspected_credentials: e.allow_uninspected_credentials,
         persisted_queries: e.persisted_queries.clone(),
         graphql_persisted_queries: e
@@ -1980,6 +1984,16 @@ fn validate_sandbox_policy_with_mcp_presence(
                     .unwrap_or(false),
             };
             let mut l7_errors = validate_l7_endpoint_semantics(&fields);
+            if !ambiguity::is_http_l7_protocol(&ep.protocol) {
+                for (field, enabled) in [
+                    ("forward_request_id", ep.forward_request_id),
+                    ("forward_trace_context", ep.forward_trace_context),
+                ] {
+                    if enabled {
+                        l7_errors.push(format!("{field} requires an inspected HTTP protocol"));
+                    }
+                }
+            }
             l7_errors.extend(validate_endpoint_mode_values(
                 ep.tls,
                 ep.enforcement,
@@ -2153,6 +2167,8 @@ fn endpoint_setting_rejected_fields(
         deny_rules,
         allowed_ips,
         advisor_proposed,
+        forward_request_id,
+        forward_trace_context,
         // Credential settings, which attached providers supply.
         websocket_credential_rewrite,
         request_body_credential_rewrite,
@@ -2206,6 +2222,16 @@ fn endpoint_setting_rejected_fields(
         (
             "advisor_proposed",
             *advisor_proposed,
+            RejectedSettingField::Access,
+        ),
+        (
+            "forward_request_id",
+            *forward_request_id,
+            RejectedSettingField::Access,
+        ),
+        (
+            "forward_trace_context",
+            *forward_trace_context,
             RejectedSettingField::Access,
         ),
         (
@@ -6538,6 +6564,54 @@ network_policies:
         assert_eq!(ep.protocol, "websocket");
         assert!(ep.websocket_credential_rewrite);
         assert!(yaml_out.contains("websocket_credential_rewrite: true"));
+    }
+
+    #[test]
+    fn upstream_correlation_requires_inspection() {
+        for protocol in ["", "tcp"] {
+            for field in ["forward_request_id", "forward_trace_context"] {
+                let policy = parse_sandbox_policy(&format!(
+                    r#"
+version: 1
+network_policies:
+  api:
+    name: api
+    endpoints:
+      - host: example.com
+        port: 443
+        protocol: "{protocol}"
+        {field}: true
+"#
+                ))
+                .unwrap();
+                let errors = validate_sandbox_policy(&policy).unwrap_err();
+                assert!(
+                    errors.iter().any(|error| error.to_string().contains(field)),
+                    "{errors:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn round_trip_upstream_correlation() {
+        let yaml = r"
+version: 1
+network_policies:
+  api:
+    name: api
+    endpoints:
+      - host: example.com
+        port: 443
+        protocol: rest
+        access: full
+        forward_request_id: true
+        forward_trace_context: true
+";
+        let parsed = parse_sandbox_policy(yaml).unwrap();
+        let rendered = serialize_sandbox_policy(&parsed).unwrap();
+        assert!(rendered.contains("forward_request_id: true"));
+        assert!(rendered.contains("forward_trace_context: true"));
     }
 
     #[test]

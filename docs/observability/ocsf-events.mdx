@@ -48,6 +48,8 @@ For gateway-produced records, `device.os.name` and `device.os.type_id` identify 
 
 `metadata.uid` uniquely identifies an event and stays unchanged when that record is serialized again. For supervisor records, use `device.container.uid` to associate the event with its sandbox and `device.container.name` for the sandbox name. These records declare the `container` profile in `metadata.profiles`. Records without a sandbox association omit `device.container`.
 
+When the gateway [captures sandbox labels](/how-it-works/gateways/configuration#gateway-mutation-records), supervisor records carry them as `device.container.tags`, sorted by name. The supervisor learns them when it starts, so a few records it emits before then, such as a startup failure, carry none. `tags` on the container hold only the sandbox's labels.
+
 Docker and Podman supervisor records include `device.container.image.uid`, the immutable workload image ID resolved at launch, and `device.container.image.name` when the requested image reference is available. The UID identifies the workload image, even when a mutable tag later changes. When the driver has not supplied a resolved image UID, including Kubernetes, VM, and shared-supervisor records, events omit `device.container.image` and preserve any known image reference in `unmapped.container_image`.
 
 <Warning>
@@ -388,9 +390,11 @@ The gateway also emits an API Activity event for each call a user or mTLS operat
 
 `resources` names the workspace and the resources the call acted on. An exec's `exec` resource has as its `uid` the `channel_id` from the exec's `command started` line in the gateway's sandbox logs, so you can match the record to the command's log lines.
 
+When the gateway [captures sandbox labels](/how-it-works/gateways/configuration#gateway-mutation-records), a sandbox resource the call found stored carries the captured labels as `tags`, sorted by name, such as `[{"name": "team", "value": "agents"}]`. A record of a call that failed, or that found no stored sandbox, carries none. `tags` on a sandbox resource hold only its labels.
+
 For a direct SSH connection, the `ForwardTcp` event records the sandbox ID and a `forward` resource with the channel ID, `target: "ssh"` and `admission: "gateway_principal"`. The caller authenticates with its gateway credential.
 
-Records never include credentials, tokens, environment variables, or standard input. Setting values and exec command arguments appear only when [enabled](/how-it-works/gateways/configuration#gateway-mutation-records).
+Records never include credentials, tokens, environment variables, or standard input. Setting values, exec command arguments, and sandbox labels appear only when [enabled](/how-it-works/gateways/configuration#gateway-mutation-records).
 
 ## Policy Attribution
 

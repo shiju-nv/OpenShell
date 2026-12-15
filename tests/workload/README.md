@@ -9,8 +9,9 @@ user. Build it with `tasks/scripts/e2e-build-workload.sh`. `testkit::python_imag
 and the `e2e/rust` harness select it, and the tmachine installers load it into
 every environment.
 
-This is not a GPU workload image. Those live in [`e2e/gpu/`](../../e2e/gpu/README.md)
-and `mise run e2e:workloads:build` builds them.
+This is not a GPU workload image. Those live in
+[`tests/suites/features/gpu/`](../suites/features/gpu/README.md) and
+`mise run e2e:workloads:build` builds them.
 
 The venv has `requests` for the `e2e/rust` OTLP relay tests; other probe
 scripts use only the Python standard library. Test policies allow `python3`
