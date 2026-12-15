@@ -59,8 +59,6 @@ the policy. A lost connection alone never restarts a sandbox.
 `openshell sandbox get` shows the latest result and its cause, such as
 `OOMKilled`, as `Last termination`, which remains visible after a restart.
 
-If the gateway's isolation backend changes, an automatic restart or an expired preparation deadline can report `IsolationBackendMismatch` in `openshell sandbox get`. To reuse the sandbox, restore the gateway's original backend selection. After an automatic restart fails, stop the sandbox before starting it again. If preparation timed out, wait for the gateway to finish cleanup before retrying. To keep the new backend, create a new sandbox.
-
 Detached commands have no attachment grace period. When the command exits,
 OpenShell records its terminal phase immediately. For a foreground command,
 the create request declares one expected SSH attachment. OpenShell retains the
