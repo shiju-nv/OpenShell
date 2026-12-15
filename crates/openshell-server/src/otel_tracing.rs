@@ -26,6 +26,7 @@
 
 use openshell_core::jwt::{OtlpTlsMaterial, SecretOtlpHeaders};
 use openshell_core::sandbox_env::OtlpProtocol;
+use openshell_ocsf::{ConfigStateChangeBuilder, SeverityId, StateId, StatusId};
 use openshell_otel::{OcsfOtlp, OtlpExportConfig, OtlpTarget, ServiceName};
 pub use openshell_otel::{SetupError, TraceContextInterceptor, mark_error};
 use opentelemetry::metrics::MeterProvider as _;
@@ -33,7 +34,7 @@ use opentelemetry::metrics::MeterProvider as _;
 use opentelemetry_sdk::Resource;
 use opentelemetry_sdk::metrics::SdkMeterProvider;
 use opentelemetry_sdk::trace::SdkTracerProvider;
-use tracing::Subscriber;
+use tracing::{Subscriber, info, warn};
 use tracing_subscriber::registry::LookupSpan;
 
 use crate::config_file::{OtlpCollectorConfig, OtlpConfig};
@@ -439,8 +440,7 @@ pub fn supervisor_otlp_tls(otlp: Option<&OtlpConfig>) -> SupervisorOtlpTls {
     let Some(otlp) = otlp else {
         return SupervisorOtlpTls::default();
     };
-    let material = |collector: &OtlpCollectorConfig| {
-        let tls = collector.tls();
+    let material = |tls: &openshell_otel::OtlpTls| {
         let pem = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
         (!tls.is_default()).then(|| OtlpTlsMaterial {
             ca_pem: tls.ca_pem().map(pem),
@@ -460,13 +460,12 @@ pub fn supervisor_otlp_tls(otlp: Option<&OtlpConfig>) -> SupervisorOtlpTls {
     let mut materials = Vec::new();
     let mut seen = Vec::new();
     let [traces, ocsf, agent] = lanes.map(|collector| {
-        let collector = collector?;
-        let pem = (collector.tls().ca_pem(), collector.tls().client_identity());
-        if let Some(index) = seen.iter().position(|seen| *seen == pem) {
+        let tls = collector?.tls().current();
+        if let Some(index) = seen.iter().position(|seen| *seen == tls) {
             return Some(index);
         }
-        materials.push(material(collector)?);
-        seen.push(pem);
+        materials.push(material(&tls)?);
+        seen.push(tls);
         Some(materials.len() - 1)
     });
     SupervisorOtlpTls {
@@ -475,6 +474,67 @@ pub fn supervisor_otlp_tls(otlp: Option<&OtlpConfig>) -> SupervisorOtlpTls {
         ocsf,
         agent,
     }
+}
+
+/// Read the TLS files of each collector the gateway dials again every
+/// `tls_reload_interval_seconds` while it runs. Only supervisors dial the
+/// agent collector.
+pub fn reload_collector_tls(otlp: &OtlpConfig) -> Result<(), SetupError> {
+    let collectors = [
+        otlp.metrics.as_ref(),
+        otlp.traces.as_ref().map(|traces| &traces.collector),
+        otlp.ocsf.as_ref().map(|ocsf| &ocsf.collector),
+    ];
+    for collector in collectors.into_iter().flatten() {
+        if let Some(interval) = collector.tls_reload_interval() {
+            let endpoint = collector.endpoint.clone();
+            collector
+                .tls()
+                .reload_every(interval, move |reload| report_tls_reload(&endpoint, reload))?;
+        }
+    }
+    Ok(())
+}
+
+fn report_tls_reload(endpoint: &str, reload: openshell_otel::TlsReload) {
+    let context = crate::gateway_ocsf::context("", "");
+    let event = ConfigStateChangeBuilder::new(&context);
+    let event = match reload {
+        openshell_otel::TlsReload::Applied => {
+            info!(endpoint, "OTLP collector TLS files reloaded");
+            event
+                .severity(SeverityId::Informational)
+                .status(StatusId::Success)
+                .state(StateId::Enabled, "reloaded")
+                .message(format!("OTLP collector {endpoint} TLS files reloaded"))
+        }
+        openshell_otel::TlsReload::Failed(error) => {
+            warn!(
+                endpoint,
+                error = %error,
+                "OTLP collector TLS files could not be reloaded; keeping the last valid settings"
+            );
+            event
+                .severity(SeverityId::Medium)
+                .status(StatusId::Failure)
+                .state(StateId::Enabled, "reload_failed")
+                .message(format!(
+                    "OTLP collector {endpoint} TLS files could not be reloaded; \
+                     keeping the last valid settings: {error}"
+                ))
+        }
+        openshell_otel::TlsReload::Recovered => {
+            info!(endpoint, "OTLP collector TLS files can be reloaded again");
+            event
+                .severity(SeverityId::Informational)
+                .status(StatusId::Success)
+                .state(StateId::Enabled, "reload_recovered")
+                .message(format!(
+                    "OTLP collector {endpoint} TLS files can be reloaded again"
+                ))
+        }
+    };
+    openshell_ocsf::ocsf_emit!(event.build());
 }
 
 /// Build the `tracing` layer that forwards spans to `provider`.
@@ -832,6 +892,60 @@ mod tests {
         }
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn the_gateway_reloads_the_tls_files_of_collectors_it_dials_at_their_interval() {
+        let (old, new) = (
+            openshell_otel_test_support::TestPki::generate(),
+            openshell_otel_test_support::TestPki::generate(),
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let every_minute = std::num::NonZeroU64::new(60).unwrap();
+        let collector = |name: &str, interval: Option<std::num::NonZeroU64>| {
+            let ca = dir.path().join(format!("{name}.crt"));
+            std::fs::write(&ca, &old.ca_pem).unwrap();
+            let collector =
+                OtlpCollectorConfig::new(format!("https://{name}:4317"), OtlpProtocol::Grpc)
+                    .with_tls_files(Some(ca), None, None)
+                    .unwrap();
+            match interval {
+                Some(interval) => collector.with_tls_reload_interval(interval),
+                None => collector,
+            }
+        };
+        let otlp = OtlpConfig {
+            metrics: Some(collector("metrics", Some(every_minute))),
+            service_name: None,
+            traces: Some(OtlpTracesConfig {
+                collector: collector("traces", None),
+            }),
+            ocsf: Some(OcsfOtlpConfig {
+                collector: collector("ocsf", Some(every_minute)),
+                schema_version: None,
+            }),
+            agent: Some(AgentOtlpConfig {
+                collector: collector("agent", Some(every_minute)),
+            }),
+        };
+        let held = [
+            otlp.metrics.as_ref().unwrap(),
+            &otlp.traces.as_ref().unwrap().collector,
+            &otlp.ocsf.as_ref().unwrap().collector,
+            &otlp.agent.as_ref().unwrap().collector,
+        ]
+        .map(|collector| collector.tls().clone());
+
+        reload_collector_tls(&otlp).unwrap();
+        for name in ["metrics", "traces", "ocsf", "agent"] {
+            std::fs::write(dir.path().join(format!("{name}.crt")), &new.ca_pem).unwrap();
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(61)).await;
+
+        let reloaded = held.map(|tls| tls.current().ca_pem() == Some(new.ca_pem.as_bytes()));
+        // Only supervisors dial the agent collector, with the files they
+        // were launched with.
+        assert_eq!(reloaded, [true, false, true, false]);
+    }
+
     fn build_test_resource(cfg: &OtlpConfig) -> Resource {
         build_resource(cfg, GatewayResourceAttributes::default())
     }
@@ -944,7 +1058,7 @@ mod tests {
         .unwrap();
         let ca_only = openshell_otel::OtlpTls::from_pem(Some(pki.ca_pem.as_bytes()), None).unwrap();
         let mut otlp = with_traces_endpoint("https://traces:4317");
-        otlp.traces.as_mut().unwrap().collector.tls = mutual;
+        otlp.traces.as_mut().unwrap().collector.tls = mutual.into();
         otlp.agent = Some(AgentOtlpConfig {
             collector: OtlpCollectorConfig::new("https://agents:4318", OtlpProtocol::Grpc)
                 .with_tls(ca_only),
@@ -966,6 +1080,65 @@ mod tests {
         assert!(agent.client.is_none());
         assert!(tls.ocsf.is_none(), "the platform roots need no material");
         assert!(supervisor_otlp_tls(None).materials.is_empty());
+    }
+
+    #[test]
+    fn each_collector_tls_reload_outcome_is_an_ocsf_config_change() {
+        let capture = openshell_ocsf::test_support::OcsfCapture::default();
+        {
+            let _guard = capture.install();
+            for reload in [
+                openshell_otel::TlsReload::Applied,
+                openshell_otel::TlsReload::Failed(openshell_otel::TlsFileError::KeyMismatch {
+                    cert: "client.pem".into(),
+                    key: "client-key.pem".into(),
+                }),
+                openshell_otel::TlsReload::Recovered,
+            ] {
+                report_tls_reload("https://traces:4317", reload);
+            }
+        }
+
+        let seen: Vec<_> = capture
+            .json_events()
+            .into_iter()
+            .map(|event| {
+                (
+                    event["class_uid"].as_u64(),
+                    event["severity_id"].as_u64(),
+                    event["status_id"].as_u64(),
+                    event["message"].as_str().map(str::to_owned),
+                )
+            })
+            .collect();
+        let message = |text: &str| Some(text.to_owned());
+        assert_eq!(
+            seen,
+            [
+                (
+                    Some(5019),
+                    Some(1),
+                    Some(1),
+                    message("OTLP collector https://traces:4317 TLS files reloaded"),
+                ),
+                (
+                    Some(5019),
+                    Some(3),
+                    Some(2),
+                    message(
+                        "OTLP collector https://traces:4317 TLS files could not be reloaded; \
+                         keeping the last valid settings: key_file client-key.pem does not \
+                         match cert_file client.pem"
+                    ),
+                ),
+                (
+                    Some(5019),
+                    Some(1),
+                    Some(1),
+                    message("OTLP collector https://traces:4317 TLS files can be reloaded again"),
+                ),
+            ]
+        );
     }
 
     #[test]

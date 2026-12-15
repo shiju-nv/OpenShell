@@ -9,7 +9,9 @@ use std::fmt::Write as _;
 use futures::TryStreamExt as _;
 use sqlx::Row as _;
 
-use super::{ObjectRecord, PersistenceResult, PostgresStore, SqliteStore, Store, map_db_error};
+use super::{
+    ObjectRecord, PersistenceResult, PostgresStore, SqliteStore, Store, map_db_error, metrics,
+};
 
 #[cfg(test)]
 mod tests;
@@ -241,10 +243,17 @@ impl Store {
         types: &[&str],
         max_bytes: usize,
     ) -> PersistenceResult<Vec<ObjectVersion>> {
-        match self {
-            Self::Postgres(s) => s.object_versions(workspace, types, max_bytes).await,
-            Self::Sqlite(s) => s.object_versions(workspace, types, max_bytes).await,
+        if types.is_empty() {
+            return Ok(Vec::new());
         }
+        let object_type = metrics::batch_object_label(types.iter().copied());
+        metrics::observe(self.backend_name(), "object_versions", object_type, async {
+            match self {
+                Self::Postgres(s) => s.object_versions(workspace, types, max_bytes).await,
+                Self::Sqlite(s) => s.object_versions(workspace, types, max_bytes).await,
+            }
+        })
+        .await
     }
 
     pub(crate) async fn named_object_versions(
@@ -252,10 +261,23 @@ impl Store {
         names: &[(&str, String)],
         max_bytes: usize,
     ) -> PersistenceResult<Vec<ObjectVersion>> {
-        match self {
-            Self::Postgres(s) => s.named_object_versions(names, max_bytes).await,
-            Self::Sqlite(s) => s.named_object_versions(names, max_bytes).await,
+        if names.is_empty() {
+            return Ok(Vec::new());
         }
+        let object_type =
+            metrics::batch_object_label(names.iter().map(|(object_type, _)| *object_type));
+        metrics::observe(
+            self.backend_name(),
+            "named_object_versions",
+            object_type,
+            async {
+                match self {
+                    Self::Postgres(s) => s.named_object_versions(names, max_bytes).await,
+                    Self::Sqlite(s) => s.named_object_versions(names, max_bytes).await,
+                }
+            },
+        )
+        .await
     }
 
     pub(crate) async fn object_records(
@@ -263,10 +285,16 @@ impl Store {
         ids: &[&str],
         max_bytes: usize,
     ) -> PersistenceResult<HashMap<String, ObjectRecord>> {
-        match self {
-            Self::Postgres(s) => s.object_records(ids, max_bytes).await,
-            Self::Sqlite(s) => s.object_records(ids, max_bytes).await,
+        if ids.is_empty() {
+            return Ok(HashMap::new());
         }
+        metrics::observe(self.backend_name(), "object_records", "mixed", async {
+            match self {
+                Self::Postgres(s) => s.object_records(ids, max_bytes).await,
+                Self::Sqlite(s) => s.object_records(ids, max_bytes).await,
+            }
+        })
+        .await
     }
 }
 

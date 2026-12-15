@@ -25,6 +25,21 @@ The gateway-facing token keeps its ordinary logical identity claims, with a new
 lineage that revokes the proposed launch's token. A fresh start clears the prepared
 identity and resumes the ordinary session derivation.
 
+## Gateway session transfers
+
+`supervisor_spread` uses durable member placement and capacity charges to pace
+idle shared-host transfers after gateway membership stabilizes. Hosts keep their
+physical supervisor and sandbox ownership terms. Dedicated sessions instead
+follow the gateway ring. Both paths use the session registry's idle handoff
+barrier, which fences relay/configuration admission before queuing redirects.
+Session cleanup retains the old owner record while the replacement publishes.
+
+`supervisor_drain` tracks relay setup and both transport halves with one shared
+lease, including relays opened through another gateway. Moving a control session
+does not cancel those transports. Gateway shutdown closes ownership admission,
+leaves placement, hands off control sessions, then waits for relay leases within
+the configured deadline before ending the runtime.
+
 ## Shared supervisor pool
 
 The `SharedSupervision` the gateway hands a compute driver that asks for it
@@ -415,15 +430,69 @@ Supervisors send complete installed-route snapshots on their authenticated sandb
 session when the attachment/configuration changes and after reconnecting. They
 retry an unacknowledged report; acknowledged installations need no periodic
 renewal. The gateway checks declarations, configuration-instance and runtime
-identity, current session ownership, and the trusted driver-resolved app endpoint
+identity, current session ownership, and the registered app endpoint
 under the sandbox mutation guard before acknowledging durable acceptance.
 
-The private `ComputeDriverAppEndpoints.ResolveSupervisorAppEndpoint` extension
-resolves application endpoints separately from ordinary `GetSandbox` observation.
-Unsupported drivers return `UNIMPLEMENTED`; an absent endpoint prevents a new
-installation. In-process factories register the extension with
-`ComputeDriverBuildContext::register_app_endpoints`; standalone drivers register
-it on their existing endpoint. Supervisors cannot supply backend addresses.
+The gateway registers supervisor application endpoints through the authenticated
+host assignment stream in the shared topology. It derives the endpoint from the IP
+in the host's advertised runtime address and its configured application-listener
+port. Runtime and
+application listeners must share a reachable IP. The host confirms its bound app
+port in its hello. The gateway persists that confirmation with the member's process
+identity and listener endpoint. Reconnects of the same process reuse confirmation
+for the same configured port, without matching control-connection timestamps.
+Changing the process or port requires a new confirmation; assignment delivery
+continues while confirmation is unavailable. Acknowledged
+installations survive control-stream interruptions. Loopback and link-local backend
+IPs, including IPv4-mapped IPv6 forms, are rejected. Supervisor credentials authorize
+this address claim; no compute-driver RPC or Kubernetes Pod/Service lookup is
+involved. Keep supervisor credentials outside workloads and restrict connectivity
+to the intended supervisor network.
+
+The gateway persists the address with the member's process identity and reuses it
+on reconnects from that process. A process cannot change its runtime address.
+Replacement processes register again. Expired membership records retain their
+registration while assignments still charge that member; unused records remain
+eligible for normal pool cleanup.
+
+The gateway resolves the assignment from the authenticated sandbox's immutable
+ID and runtime generation. A durable `supervisor_application_assignment` lookup
+is published and withdrawn atomically with the assignment, including warm
+activation. Installation reports contain installed configuration without an
+assignment handle. The gateway joins the derived assignment, its ownership term,
+the host's acknowledged attachment, and the registered listener. Workload compute
+drivers do not participate in supervisor application endpoint registration.
+
+```mermaid
+flowchart TB
+    subgraph Control[Control plane]
+        Host[Shared supervisor host]
+        Gateway[Gateway]
+        Store[(Gateway DB: registrations, generation-scoped assignments and installations)]
+        Consumer[Discovery consumer]
+        Host -->|Authenticated host attach, runtime IP and installation reports| Gateway
+        Gateway -->|Desired assignments and service configuration| Host
+        Gateway <-->|Resolve sandbox ID and generation and validate attachment evidence| Store
+        Gateway -->|ServiceDiscovery snapshots and watch| Consumer
+    end
+    subgraph Data[Data plane]
+        Client[Application client]
+        Proxy[Ingress proxy]
+        Listener[Supervisor app listener]
+        Service[Sandbox service]
+        Client -->|Application HTTPS| Proxy
+        Proxy -->|TLS with service hostname as SNI| Listener
+        Listener -->|Sandbox Protocol loopback connector| Service
+    end
+    Consumer -.->|Configure hostname to registered listener mapping| Proxy
+    Host -.->|Same supervisor process| Listener
+```
+
+Discovery can rebuild its materialized view from persisted installation and
+assignment evidence. Direct Kubernetes resource deletion continues through the
+driver's normal lifecycle reconciliation; it does not independently revoke a
+supervisor's routes. A full supervisor snapshot resync after lost installation
+evidence is not implemented by endpoint registration.
 
 Records use the generic `service-installation:` key without changing sandbox
 protobufs. Their lifetime follows the sandbox attachment and ownership generation,
@@ -450,6 +519,11 @@ workspace locally and through authenticated peer notifications, even when the
 request disconnects while its lifecycle worker completes.
 
 These records establish neither application health nor external ingress readiness.
+
+PostgreSQL indexes sandbox-label selectors by object type, workspace, sandbox
+name and pagination order. The explicit sandbox-key predicate lets prepared
+configuration queries select matching endpoints without scanning all service
+declarations in the workspace.
 
 ## Workspace service discovery
 

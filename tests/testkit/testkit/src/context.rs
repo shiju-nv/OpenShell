@@ -171,13 +171,8 @@ impl Context {
         &self.handles.client
     }
 
-    /// The SDK client for the whole gateway, not scoped to a workspace.
-    pub(crate) fn gateway_client(&self) -> &OpenShellClient {
-        &self.handles.grpc.client
-    }
-
-    pub(crate) fn cleanup_list(&self) -> &Cleanup {
-        &self.handles.cleanup
+    pub(crate) fn handles(&self) -> &Handles {
+        &self.handles
     }
 
     /// A resource name unique to this run: `test-<run-id>-<suffix>`.
@@ -196,17 +191,7 @@ impl Context {
     /// [`MAX_SANDBOX_NAME_LEN`].
     #[track_caller]
     pub fn sandbox(&self, suffix: &str) -> SandboxBuilder {
-        SandboxBuilder {
-            handles: self.handles.clone(),
-            policy: None,
-            driver_config: None,
-            log_level: None,
-            spec: SandboxSpec {
-                name: Some(self.sandbox_name(suffix)),
-                ..SandboxSpec::default()
-            },
-            keep: false,
-        }
+        SandboxBuilder::new(self.handles.clone(), self.sandbox_name(suffix))
     }
 
     /// Start describing a sandbox named `cx.name(suffix)` from
@@ -378,27 +363,23 @@ fn agree(configured: &str, reported: &str) -> bool {
 
 /// Register the cleanup hook that deletes sandbox `name`, unless it is
 /// already tracked.
-pub(crate) fn track_sandbox(cleanup: &Cleanup, client: &WorkspaceScopedClient, name: &str) {
+fn track_sandbox(cleanup: &Cleanup, client: &WorkspaceScopedClient, key: Key, name: &str) {
     let client = client.clone();
     let owned = name.to_string();
     // The timeout wraps the whole hook, not just the wait, so a gateway that
     // never answers the delete cannot hang cleanup.
-    cleanup.push_keyed(
-        Key::Sandbox(name.to_string()),
-        format!("delete sandbox {name}"),
-        async move || {
-            client
-                .delete_sandbox(
-                    &owned,
-                    DeleteOptions {
-                        allow_missing: true,
-                    },
-                )
-                .await?;
-            client.wait_deleted(&owned, CLEANUP_TIMEOUT, None).await?;
-            Ok(())
-        },
-    );
+    cleanup.push_keyed(key, format!("delete sandbox {name}"), async move || {
+        client
+            .delete_sandbox(
+                &owned,
+                DeleteOptions {
+                    allow_missing: true,
+                },
+            )
+            .await?;
+        client.wait_deleted(&owned, CLEANUP_TIMEOUT, None).await?;
+        Ok(())
+    });
 }
 
 /// The generated gRPC client, for public API the SDK does not wrap yet.
@@ -431,6 +412,27 @@ pub(crate) struct Handles {
 }
 
 impl Handles {
+    /// The same handles, acting in `workspace` instead.
+    pub(crate) fn in_workspace(&self, workspace: &str) -> Self {
+        Self {
+            client: self.grpc.client.workspace(workspace),
+            grpc: Grpc {
+                client: self.grpc.client.clone(),
+                workspace: workspace.to_string(),
+            },
+            cli: self.cli.clone().in_workspace(workspace),
+            cleanup: self.cleanup.clone(),
+        }
+    }
+
+    pub(crate) fn gateway_client(&self) -> &OpenShellClient {
+        &self.grpc.client
+    }
+
+    pub(crate) fn cleanup(&self) -> &Cleanup {
+        &self.cleanup
+    }
+
     pub(crate) fn cli(&self) -> &Cli {
         &self.cli
     }
@@ -440,7 +442,16 @@ impl Handles {
     }
 
     pub(crate) fn track(&self, name: &str) {
-        track_sandbox(&self.cleanup, &self.client, name);
+        track_sandbox(&self.cleanup, &self.client, self.sandbox_key(name), name);
+    }
+
+    /// The cleanup key of sandbox `name`. Sandboxes in different workspaces
+    /// may share a name.
+    fn sandbox_key(&self, name: &str) -> Key {
+        Key::Sandbox {
+            workspace: self.grpc.workspace.clone(),
+            name: name.to_string(),
+        }
     }
 
     pub(crate) async fn adopt(&self, name: &str) -> Result<Sandbox> {
@@ -470,6 +481,20 @@ pub struct SandboxBuilder {
 }
 
 impl SandboxBuilder {
+    pub(crate) fn new(handles: Handles, name: String) -> Self {
+        Self {
+            handles,
+            policy: None,
+            driver_config: None,
+            log_level: None,
+            spec: SandboxSpec {
+                name: Some(name),
+                ..SandboxSpec::default()
+            },
+            keep: false,
+        }
+    }
+
     /// Name the sandbox `name` instead of `cx.name(suffix)`, for a sandbox a
     /// later test finds by name.
     ///
@@ -1130,7 +1155,7 @@ impl Sandbox {
             .context(format!("wait for sandbox {} to be deleted", self.name))?;
         self.handles
             .cleanup
-            .remove(&Key::Sandbox(self.name.clone()));
+            .remove(&self.handles.sandbox_key(&self.name));
         Ok(())
     }
 }
@@ -1158,7 +1183,7 @@ pub const MAX_SANDBOX_NAME_LEN: usize = 19;
 /// Panic, at the test's call, on a sandbox name the gateway would reject, so
 /// the test fails with this message instead of the gateway's.
 #[track_caller]
-fn check_sandbox_name(name: &str) {
+pub(crate) fn check_sandbox_name(name: &str) {
     assert!(
         name.len() <= MAX_SANDBOX_NAME_LEN,
         "sandbox name {name:?} has {} characters; the gateway allows {MAX_SANDBOX_NAME_LEN}, so a suffix after `test-<run-id>-` can have at most 5",

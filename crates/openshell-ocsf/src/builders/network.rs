@@ -268,12 +268,14 @@ impl NetworkActivityBuilder<'_, HasNetworkEndpoint> {
         self.ctx
             .apply_common_fields(&mut base, self.status, self.message);
 
+        let mut actor = self.actor;
+        self.ctx.attribute_actor(&mut actor);
         OcsfEvent::NetworkActivity(NetworkActivityEvent {
             base,
             src_endpoint: self.src_endpoint,
             dst_endpoint: self.dst_endpoint,
             proxy_endpoint: Some(self.ctx.proxy_endpoint()),
-            actor: self.actor,
+            actor,
             firewall_rule: self.firewall_rule,
             connection_info: self.connection_info,
             action: self.action,

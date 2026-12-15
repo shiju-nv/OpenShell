@@ -234,6 +234,13 @@ Add `network_middlewares` only when the user asks to inspect, transform, redact,
 - Match the narrowest destination hosts possible with `endpoints.include`; use `exclude` when a broad selector has trusted exceptions.
 - Do not select fail-closed middleware for `tls: skip` endpoints because the supervisor cannot inspect that traffic.
 
+### Upstream request correlation
+
+When the user wants to correlate an inspected upstream with OpenShell events,
+set `forward_request_id: true` for OCSF correlation or `forward_trace_context: true`
+for distributed tracing on the requested endpoint. Leave both off by default.
+Check the published policy schema for support in the installed version.
+
 ### Mapping Paths to Glob Patterns (when building explicit rules)
 
 Only needed for the **Moderate** and **Full** tiers. Translate API path parameters to glob patterns:

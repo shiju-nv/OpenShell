@@ -4,6 +4,8 @@
 //! Bounded, full-replacement workspace views of accepted app installations.
 
 #[cfg(test)]
+mod attachment_authority_tests;
+#[cfg(test)]
 mod freshness_tests;
 mod index;
 
@@ -1029,11 +1031,12 @@ mod tests {
             crate::supervisor_owner::OWNER_TTL,
         );
         let reconnected = owners
-            .publish(
+            .publish_term(
                 "sandbox",
                 "replacement",
                 "instance",
                 2,
+                owner.auth_epoch,
                 "other-replica",
                 "local://other",
             )
@@ -1043,11 +1046,12 @@ mod tests {
         assert_eq!(snapshot(&replica, "default").await.unwrap().routes.len(), 1);
         owners.release_if_current(&reconnected).await.unwrap();
         owners
-            .publish(
+            .publish_term(
                 "sandbox",
                 "new-process-session",
                 "new-process",
                 3,
+                owner.auth_epoch,
                 "other-replica",
                 "local://other",
             )
@@ -2424,7 +2428,12 @@ mod tests {
         let meta = sandbox.metadata.as_mut().unwrap();
         meta.id = "sandbox-b".into();
         meta.workspace = "team-b".into();
+        meta.annotations
+            .remove(crate::supervisor_owner::SUPERVISOR_INSTANCE_ANNOTATION);
+        let identity = crate::auth::sandbox_session::PersistedSandboxIdentity::new().unwrap();
+        identity.write(&mut meta.annotations);
         state.store.put_message(&sandbox).await.unwrap();
+        crate::grpc::service_advertisement::test_support::shared_assignment(&state, &sandbox).await;
         let mut endpoint = state
             .store
             .get_message::<ServiceEndpoint>("endpoint")
@@ -2440,11 +2449,12 @@ mod tests {
             state.store.clone(),
             crate::supervisor_owner::OWNER_TTL,
         )
-        .publish(
+        .publish_term(
             "sandbox-b",
             "session-b",
             "instance-b",
             1,
+            Some(identity.auth_epoch),
             "replica",
             "local://replica",
         )

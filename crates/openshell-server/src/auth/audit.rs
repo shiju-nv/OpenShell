@@ -10,9 +10,10 @@
 use openshell_ocsf::{
     ActionId, ActivityId, ApiActivityBuilder, AuthProtocolId, AuthenticationBuilder, ConfidenceId,
     DetectionFindingBuilder, DispositionId, Endpoint, EventContext, FindingInfo, HttpMethod,
-    HttpRequest, ResourceDetails, Service, SeverityId, StatusId, Url, User, UserTypeId, ocsf_emit,
+    HttpRequest, KeyValue, ResourceDetails, Service, SeverityId, StatusId, Url, User, UserTypeId,
+    ocsf_emit,
 };
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -384,6 +385,8 @@ struct RequestContext {
     /// Set once a handler has emitted the request's authorization denial.
     denied: Arc<AtomicBool>,
     mutation: Arc<Mutex<Mutation>>,
+    /// Keys of the sandbox labels its records capture.
+    captured_labels: Arc<[String]>,
 }
 
 impl RequestContext {
@@ -393,6 +396,7 @@ impl RequestContext {
             origin,
             denied: Arc::default(),
             mutation: Arc::default(),
+            captured_labels: Arc::default(),
         }
     }
 }
@@ -432,6 +436,14 @@ pub fn record_outcome(outcome: Outcome) {
     let _ = REQUEST.try_with(|request| lock(&request.mutation).outcome = Some(outcome));
 }
 
+/// Tags for the sandbox `labels` the current request's records capture.
+pub fn sandbox_tags(labels: &HashMap<String, String>) -> Option<Vec<KeyValue>> {
+    REQUEST
+        .try_with(|request| crate::gateway_ocsf::sandbox_tags(&request.captured_labels, labels))
+        .ok()
+        .flatten()
+}
+
 /// A resource of `type_label` named by the caller, bounded in length.
 pub fn requested(type_label: &str, name: &str) -> ResourceDetails {
     ResourceDetails::named(type_label, bounded(name))
@@ -461,6 +473,7 @@ pub async fn with_audited_request<E, F>(
     path: String,
     origin: RequestOrigin,
     principal: &Principal,
+    captured_labels: Arc<[String]>,
     handler: F,
 ) -> Result<http::Response<tonic::body::Body>, E>
 where
@@ -471,7 +484,10 @@ where
     if !audited {
         return with_request(path, origin, handler).await;
     }
-    let request = RequestContext::new(path, origin);
+    let request = RequestContext {
+        captured_labels,
+        ..RequestContext::new(path, origin)
+    };
     let pending = PendingMutation {
         request: request.clone(),
         principal: principal.clone(),
@@ -913,8 +929,8 @@ fn bounded_data(data: serde_json::Value) -> serde_json::Value {
     }
 }
 
-/// At most [`MAX_RECORDED_RESOURCES`] of `resources`, every field bounded,
-/// and how many were left out.
+/// At most [`MAX_RECORDED_RESOURCES`] of `resources`, every field but the
+/// already bounded tags bounded, and how many were left out.
 fn limited_resources(mut resources: Vec<ResourceDetails>) -> (Vec<ResourceDetails>, usize) {
     let omitted = resources.len().saturating_sub(MAX_RECORDED_RESOURCES);
     if omitted > 0 {
@@ -927,6 +943,7 @@ fn limited_resources(mut resources: Vec<ResourceDetails>) -> (Vec<ResourceDetail
             uid: resource.uid.as_deref().map(bounded),
             type_label: resource.type_label,
             data: resource.data.map(bounded_data),
+            tags: resource.tags,
         })
         .collect();
     (resources, omitted)

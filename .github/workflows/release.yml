@@ -157,7 +157,6 @@ jobs:
       make-latest: ${{ needs.promote.outputs.make-latest == 'true' }}
     secrets:
       BUF_TOKEN: ${{ secrets.BUF_TOKEN }}
-      SNAPCRAFT_STORE_CREDENTIALS: ${{ secrets.SNAPCRAFT_STORE_CREDENTIALS }}
 
   publish-fern-docs:
     name: Sync and Publish Fern Docs

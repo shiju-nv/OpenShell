@@ -13,7 +13,7 @@ set -euo pipefail
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 suites="${root}/tests/suites"
 conformance="${suites}/conformance/Cargo.toml"
-manifests=("${suites}/features/Cargo.toml" "${suites}"/drivers/*/Cargo.toml)
+manifests=("${suites}/features/Cargo.toml" "${suites}"/drivers/*/Cargo.toml "${suites}/destructive/Cargo.toml")
 work="$(mktemp -d)"
 trap 'rm -rf "${work}"' EXIT
 

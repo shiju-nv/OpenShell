@@ -2,10 +2,11 @@
 
 //! A disruption keeps each sandbox's running or stopped intent.
 //!
-//! Every disruption restarts the gateway, and a gateway that shuts down stops
-//! the sandboxes it runs. When it comes back, it starts the running sandbox
-//! again, so that sandbox's processes start after `seed`, with the same SSH
-//! host key. It leaves the stopped sandbox stopped.
+//! Every disruption restarts the gateway. On a local driver, a gateway that
+//! shuts down stops the sandboxes it runs, and when it comes back it starts
+//! the running sandbox again with a new PID 1 and the same SSH host key. On
+//! Kubernetes, sandbox pods don't depend on the gateway's pod, so the running
+//! sandbox keeps its PID 1. Either way the stopped sandbox stays stopped.
 
 use testkit::sdk::{SandboxPhase, SandboxRef};
 use testkit::{Context, ResultExt as _};
@@ -13,16 +14,11 @@ use testkit::{Context, ResultExt as _};
 use crate::probe::Probe;
 use crate::scenario::{name, sandbox};
 
-/// The time `seed` ran, in seconds since the epoch on the sandbox's clock,
-/// and the sandbox's SSH host key fingerprint, one per line.
+/// The seed SSH host key fingerprint, kernel boot ID, and PID 1 stat line.
 const MARKER: &str = "/sandbox/.continuity-intent";
-/// How much later than `seed` the restarted sandbox's first process must
-/// have started. Both times are whole seconds, and the kernel's boot time,
-/// from which the start time is computed, can move by a second when the
-/// clock is adjusted. A restart takes longer than this.
-const RESTART_MARGIN_SECS: u64 = 2;
+const READ_PROCESS_IDENTITY: &str = "cat /proc/sys/kernel/random/boot_id /proc/1/stat";
 
-/// Creates a running sandbox that records when `seed` ran and its host key,
+/// Creates a running sandbox that records its PID 1 identity and host key,
 /// and a sandbox that is stopped.
 #[testkit::test]
 async fn seed(cx: &mut Context) -> testkit::Result {
@@ -30,23 +26,19 @@ async fn seed(cx: &mut Context) -> testkit::Result {
 
     let running = sandbox(cx, "run")?.create_ready().await?;
     let fingerprint = host_key(&running.get().await?)?;
+    let script =
+        format!("{{ printf '%s\\n' \"$1\" && {READ_PROCESS_IDENTITY}; }} > \"$2\" && sync");
     running
-        .exec([
-            "sh",
-            "-c",
-            "printf '%s\\n%s\\n' \"$(date +%s)\" \"$1\" > \"$2\" && sync",
-            "sh",
-            &fingerprint,
-            MARKER,
-        ])
+        .exec(["sh", "-c", &script, "sh", &fingerprint, MARKER])
         .await?
         .success()
-        .context("record the seed time and host key")?;
+        .context("record the seed process identity and host key")?;
     Ok(())
 }
 
-/// The running sandbox's processes started after `seed`, it kept its host
-/// key, and the stopped sandbox is still stopped.
+/// The running sandbox has a new PID 1, except on Kubernetes where it keeps
+/// the same one. It kept its host key, and the stopped sandbox is still
+/// stopped.
 #[testkit::test]
 async fn verify(cx: &mut Context) -> testkit::Result {
     // Adopting tracks the sandboxes, so cleanup deletes them after this test.
@@ -60,22 +52,22 @@ async fn verify(cx: &mut Context) -> testkit::Result {
         .context("find the stopped sandbox")?;
     let ready = running.wait_ready().await?;
 
-    // The marker, the kernel's boot time, the clock tick rate, and the stat
-    // line of the sandbox's first process.
-    let script = format!(
-        "cat '{MARKER}' && grep '^btime ' /proc/stat \
-         && (getconf CLK_TCK 2>/dev/null || echo 100) && cat /proc/1/stat"
-    );
+    let script = format!("cat '{MARKER}' && {READ_PROCESS_IDENTITY}");
     let probe = running.exec(["sh", "-c", &script]).await?.success()?;
     let observed =
         Probe::parse(&probe.stdout).context(format!("read the probe output {:?}", probe.stdout))?;
+    let driver = cx.compute_driver().await?;
+    // Sandbox pods outlive the gateway pod, so only the other drivers restart.
+    let expect_restart = driver != "kubernetes";
     testkit::ensure!(
-        observed.started >= observed.seeded + RESTART_MARGIN_SECS,
-        "sandbox {} has run since {}, within {RESTART_MARGIN_SECS}s of seed recording {}: the \
-         disruption didn't restart it",
+        observed.restarted() == expect_restart,
+        "sandbox {} PID 1 {} across the disruption on the {driver} driver: {observed:?}",
         running.name(),
-        observed.started,
-        observed.seeded
+        if expect_restart {
+            "did not restart"
+        } else {
+            "restarted"
+        }
     );
     let fingerprint = host_key(&ready)?;
     testkit::ensure!(
@@ -91,7 +83,7 @@ async fn verify(cx: &mut Context) -> testkit::Result {
         .await
         .context("the sandbox stopped before the disruption")?;
 
-    if cx.compute_driver().await? == "vm" {
+    if driver == "vm" {
         vm_support::ensure_token_live(&vm_support::StateDir::from_env()?, running.name())?;
     }
     Ok(())

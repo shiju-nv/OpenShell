@@ -117,6 +117,22 @@ struct Args {
     #[arg(long, required_if_eq("mode", "shared"))]
     token_file: Option<PathBuf>,
 
+    /// File holding this Pod's projected `ServiceAccount` token, audience
+    /// `openshell-supervisor`, sent beside the supervisor token. Re-read on
+    /// every connection attempt.
+    #[arg(long, env = "OPENSHELL_SUPERVISOR_IDENTITY_TOKEN_FILE")]
+    identity_token_file: Option<PathBuf>,
+
+    /// Serve only this node's sandboxes, as one supervisor per node: the
+    /// pool member ID must be the node name, and the supervisor doesn't leave
+    /// the pool on shutdown, since no other member may take its instances.
+    #[arg(
+        long,
+        env = "OPENSHELL_SUPERVISOR_NODE",
+        requires = "identity_token_file"
+    )]
+    node_supervisor: bool,
+
     /// Listener for routed runtime-initiated Sandbox Protocol connections.
     #[arg(long, required_if_eq("mode", "shared"))]
     runtime_listen: Option<std::net::SocketAddr>,
@@ -622,6 +638,8 @@ fn main() -> Result<()> {
     if args.gateway_endpoint.is_some()
         || args.address.is_some()
         || args.token_file.is_some()
+        || args.identity_token_file.is_some()
+        || args.node_supervisor
         || (args.runtime_listen.is_some() && args.warm_prepared_file.is_none())
         || args.session_root.is_some()
     {
@@ -1057,7 +1075,8 @@ fn target(
             .tls
             .map(OtlpTlsMaterial::otlp_tls)
             .transpose()?
-            .unwrap_or_default(),
+            .unwrap_or_default()
+            .into(),
     };
     Ok(openshell_otel::OtlpTarget::new(config)?.with_transport(&transport))
 }
@@ -1253,6 +1272,20 @@ mod tests {
         );
         assert_eq!(supervisor_exit(Ok(0)).unwrap(), 0);
         assert_eq!(supervisor_exit(Ok(143)).unwrap(), 143);
+    }
+
+    #[test]
+    fn node_supervisors_require_an_identity_token_file() {
+        assert!(Args::try_parse_from(["openshell-supervisor", "--node-supervisor"]).is_err());
+        assert!(
+            Args::try_parse_from([
+                "openshell-supervisor",
+                "--node-supervisor",
+                "--identity-token-file",
+                "/var/run/identity/token",
+            ])
+            .is_ok()
+        );
     }
 
     #[test]

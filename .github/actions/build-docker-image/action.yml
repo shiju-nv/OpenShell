@@ -11,9 +11,6 @@ inputs:
   binary:
     description: Binary staged in the Docker build context
     required: true
-  extra-pattern:
-    description: Glob of further binary artifact names staged in the Docker build context, without the architecture and target suffix
-    default: ""
   target-suffix:
     description: Binary artifact target suffix
     required: true
@@ -50,22 +47,6 @@ runs:
       uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
       with:
         name: ${{ inputs.binary }}-aarch64-${{ inputs.target-suffix }}
-        path: artifact/arm64
-
-    - name: Download amd64 ${{ inputs.extra-pattern }}
-      if: inputs.extra-pattern != ''
-      uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
-      with:
-        pattern: ${{ inputs.extra-pattern }}-x86_64-${{ inputs.target-suffix }}
-        merge-multiple: true
-        path: artifact/amd64
-
-    - name: Download arm64 ${{ inputs.extra-pattern }}
-      if: inputs.extra-pattern != ''
-      uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
-      with:
-        pattern: ${{ inputs.extra-pattern }}-aarch64-${{ inputs.target-suffix }}
-        merge-multiple: true
         path: artifact/arm64
 
     - name: Stage binaries

@@ -36,6 +36,19 @@ def objects(value):
 
 
 class MixinTest(unittest.TestCase):
+    def test_database_panels_use_gateway_scope_and_bounded_dimensions(self):
+        health = self.default["grafanaDashboards"]["openshell-operational-health.json"]
+        panels = [p for p in health["panels"] if 40 <= p["id"] <= 45]
+        self.assertEqual(len(panels), 6)
+        expressions = [t["expr"] for p in panels for t in p["targets"]]
+        for expression in expressions:
+            self.assertIn("openshell_server_database_", expression)
+            self.assertIn('${instance:regex}', expression)
+            self.assertIn('${cluster:regex}', expression)
+        self.assertIn("max by (backend)", expressions[0])
+        self.assertTrue(any("operation_duration_seconds_bucket" in e for e in expressions))
+        self.assertTrue(any("pool_acquire_duration_seconds_bucket" in e for e in expressions))
+
     @classmethod
     def setUpClass(cls):
         cls.default = evaluate('import "mixin.libsonnet"')

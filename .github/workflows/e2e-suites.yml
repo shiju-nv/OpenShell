@@ -9,8 +9,8 @@
 # the rows run what the caller built once for the run instead: conformance
 # rows the static `openshell-conformance`, the other rows their family's test
 # bundle. The `family` input selects the rows of one family, including the
-# workspaces under it (drivers selects drivers/docker and drivers/podman);
-# leave it empty to run every row.
+# workspaces under it (drivers selects drivers/kubernetes); leave it empty to run
+# every row.
 
 name: E2E Suites
 
@@ -23,7 +23,7 @@ on:
         type: boolean
         default: true
       family:
-        description: Run only the rows of this family and the workspaces under it (for example conformance or drivers); empty runs every row
+        description: Run only the rows of this family and the workspaces under it (for example conformance or features); empty runs every row
         required: false
         type: string
         default: ""
@@ -35,18 +35,13 @@ on:
         description: Immutable ID of the prepared integration inputs artifact
         required: true
         type: string
-      external-drivers:
-        description: Also run the rows that run a compute driver as an external service, which need the integration inputs prepared with external-drivers
-        required: false
-        type: boolean
-        default: false
-      upgrade-source:
-        description: Also run the rows that upgrade from a released package; each downloads the latest release as its baseline
-        required: false
-        type: boolean
-        default: false
       prebuilt:
         description: Run the rows with this run's prebuilt tests instead of building them in every job; conformance rows take the openshell-conformance-x86_64-unknown-linux-musl artifact, other rows their family's openshell-e2e-bundle-<family>-x86_64-unknown-linux-musl artifact
+        required: false
+        type: boolean
+        default: false
+      kubernetes-driver:
+        description: Also run the rows whose installer runs the standalone Kubernetes compute driver, which need the integration inputs prepared with kubernetes-driver
         required: false
         type: boolean
         default: false
@@ -76,7 +71,6 @@ jobs:
     timeout-minutes: 30
     outputs:
       matrix: ${{ steps.rows.outputs.matrix }}
-      upgrade_source_tag: ${{ steps.baseline.outputs.tag }}
     steps:
       # The matrix of the revision under test, which the suites job runs.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -92,19 +86,15 @@ jobs:
         id: rows
         env:
           FAMILY: ${{ inputs.family }}
-          EXTERNAL_DRIVERS: ${{ inputs.external-drivers }}
-          UPGRADE_SOURCE: ${{ inputs.upgrade-source }}
+          KUBERNETES_DRIVER: ${{ inputs.kubernetes-driver }}
         run: |
           set -euo pipefail
           selection=()
           if [ -n "${FAMILY}" ]; then
             selection+=(--family "${FAMILY}")
           fi
-          if [ "${EXTERNAL_DRIVERS}" = "true" ]; then
-            selection+=(--external-drivers)
-          fi
-          if [ "${UPGRADE_SOURCE}" = "true" ]; then
-            selection+=(--upgrade-source)
+          if [ "${KUBERNETES_DRIVER}" = true ]; then
+            selection+=(--kubernetes-driver)
           fi
           # openshell-test-matrix is the runner without the VM tools, which
           # listing rows doesn't need. Retry dependency preparation, then list
@@ -114,20 +104,6 @@ jobs:
             --file tests/suites/ci-matrix.yaml "${selection[@]}")
           echo "$matrix"
           echo "matrix=${matrix}" >> "$GITHUB_OUTPUT"
-
-      # Resolve the latest release once, so every upgrade row tests against the
-      # same baseline. A failure leaves the tag empty and fails only the upgrade
-      # rows, instead of every row.
-      - name: Resolve the upgrade baseline
-        id: baseline
-        if: inputs.upgrade-source
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          tag=$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName --jq .tagName || true)
-          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
-          # The latest release moves, so the run must say which one it used.
-          echo "Upgrade baseline for this run: \`${tag:-none found}\`" >> "$GITHUB_STEP_SUMMARY"
 
   suites:
     name: E2E suites (${{ matrix.suite }}, ${{ matrix.environment }}, ${{ matrix.installer }})
@@ -194,16 +170,6 @@ jobs:
         with:
           artifact-ids: ${{ inputs['integration-inputs-artifact-id'] }}
           path: artifacts
-
-      # The baseline of an upgrade row. It is prepared here, not in the shared
-      # input preparation, so a failure to fetch it affects only this row.
-      - name: Prepare the upgrade baseline
-        if: matrix.upgrade_package
-        uses: ./.github/actions/prepare-upgrade-source
-        with:
-          tag: ${{ needs.select.outputs.upgrade_source_tag }}
-          package: ${{ matrix.upgrade_package }}
-          github-token: ${{ github.token }}
 
       # The program and the bundles are built once per run (see
       # build-conformance and build-e2e-bundles in branch-e2e.yml), so the rows

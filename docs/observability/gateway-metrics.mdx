@@ -268,7 +268,24 @@ on the [shared supervisor](/observability/supervisor-metrics#metric-catalog).
 
 ## Request and Readiness Metrics
 
-The gateway also records every API request and its background database check:
+The gateway also records API requests, logical persistence operations and its
+background database check. Database operation labels use fixed method names and
+an allowlist of object types; unknown types and empty atomic batches become
+`other`. Atomic batches with one object type retain that type's label; batches
+across object types and reads of arbitrary IDs use `mixed`. IDs, workspaces, SQL
+text and parameters are not metric labels. Operation outcomes are `success`, `conflict`, `unique_violation`,
+`unavailable`, `lock_timeout`, `error` and `cancelled`. A missing object is a
+successful read. Pool outcomes are `success`, `timeout`, `closed`, `error` and
+`cancelled`. Cancellation means the caller dropped the operation; it does not
+prove that a database transaction rolled back. Pool timing is currently available
+for PostgreSQL; operation timing covers both PostgreSQL and SQLite. These metrics
+use the same Prometheus and OTLP exports as the other gateway metrics.
+Object read/write counts apply once per backend-facing store call, including keyset pages,
+object-view queries, image-state operations, policy revisions and draft chunks. Typed helpers and scan helpers
+inherit these observations; a scan that fetches several pages records each page.
+Read or delete batches with empty inputs that issue no query do not emit counts or latency samples.
+Connectivity probes and mutation-lock acquisition retain their dedicated
+readiness and lock metrics.
 
 | Metric | Type | Labels | Description |
 |---|---|---|---|
@@ -276,6 +293,11 @@ The gateway also records every API request and its background database check:
 | `openshell_server_grpc_request_duration_seconds` | Summary | `method`, `code` | Time until the response headers are sent. For streaming RPCs this covers setup only. |
 | `openshell_server_http_requests_total` | Counter | `path`, `status` | HTTP requests on the API port. `path` is `/_ws_tunnel`, `/auth`, or `unknown`. |
 | `openshell_server_http_request_duration_seconds` | Summary | `path`, `status` | Duration of those HTTP requests. |
+| `openshell_server_database_info` | Gauge | `backend` | `1` for the configured backend (`postgres` or `sqlite`), initialized before workload activity. This is not a health signal. |
+| `openshell_server_database_operations_total` | Counter | `backend`, `operation`, `object_type`, `outcome` | Logical persistence calls, including cancelled calls. A call can execute multiple SQL statements or transactions. |
+| `openshell_server_database_operation_duration_seconds` | Histogram | `backend`, `operation`, `object_type`, `outcome` | End-to-end persistence latency, including connection checkout, SQL execution and decoding. |
+| `openshell_server_database_pool_acquires_total` | Counter | `pool`, `outcome` | PostgreSQL connection checkout attempts. `pool` is `data` or `mutation_lock`. |
+| `openshell_server_database_pool_acquire_duration_seconds` | Histogram | `pool`, `outcome` | PostgreSQL checkout latency, including opening connections and refreshing credentials when needed. |
 | `openshell_server_readiness_database_healthy` | Gauge | None | `1` when the last background database check succeeded, otherwise `0`. |
 | `openshell_server_readiness_database_probe_duration_seconds` | Summary | `outcome` | Duration of the background database check. `outcome` is `success`, `db_error`, or `timeout`. |
 

@@ -88,6 +88,115 @@ async fn postgres_object_stamps_are_batched_and_scoped() {
     schema.drop_schema().await;
 }
 
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database in OPENSHELL_TEST_POSTGRES_URL; run mise run test:rust:postgres"]
+async fn postgres_sandbox_service_selector_uses_label_index() {
+    use sqlx::Connection;
+
+    let schema = super::test_postgres::TestSchema::create("service_labels").await;
+    let store = schema.connect_store().await;
+    let mut connection = sqlx::PgConnection::connect(schema.url()).await.unwrap();
+    // Two endpoints per sandbox, with the same sandbox names in both workspaces.
+    sqlx::query(
+        r"
+INSERT INTO objects (object_type, id, name, workspace, payload, created_at_ms, updated_at_ms, labels)
+SELECT 'service_endpoint', 'endpoint-' || i, 'endpoint-' || i,
+       CASE WHEN i % 2 = 0 THEN 'team-a' ELSE 'team-b' END,
+       decode(repeat('ab', 256), 'hex'), i, i,
+       jsonb_build_object('sandbox', 'sandbox-' || (i / 4))
+FROM generate_series(0, 7999) AS i
+",
+    )
+    .execute(&mut connection)
+    .await
+    .unwrap();
+    sqlx::query("VACUUM ANALYZE objects")
+        .execute(&mut connection)
+        .await
+        .unwrap();
+
+    let query = ObjectListQuery::WorkspaceSelector {
+        workspace: "team-a",
+        label_selector: "sandbox=sandbox-1000",
+    };
+    let first = store
+        .list_object_page("service_endpoint", query, None, 1)
+        .await
+        .unwrap();
+    assert_eq!(first.records.len(), 1);
+    assert_eq!(first.records[0].id, "endpoint-4000");
+    let second = store
+        .list_object_page(
+            "service_endpoint",
+            query,
+            Some(first.next_cursor.as_ref().unwrap()),
+            1,
+        )
+        .await
+        .unwrap();
+    assert_eq!(second.records.len(), 1);
+    assert_eq!(second.records[0].id, "endpoint-4002");
+    assert!(second.next_cursor.is_none());
+    let additional_filter = store
+        .list_object_page(
+            "service_endpoint",
+            ObjectListQuery::WorkspaceSelector {
+                workspace: "team-a",
+                label_selector: "sandbox=sandbox-1000,other=absent",
+            },
+            None,
+            10,
+        )
+        .await
+        .unwrap();
+    assert!(additional_filter.records.is_empty());
+
+    // SQLx reuses prepared statements: the index must work for generic plans,
+    // where the object type and JSON selector are parameters rather than constants.
+    sqlx::query("SET plan_cache_mode = force_generic_plan")
+        .execute(&mut connection)
+        .await
+        .unwrap();
+    let builder =
+        super::postgres::PostgresStore::object_page_query("service_endpoint", query, None, 1025)
+            .unwrap();
+    // The SQL comes only from the production builder; values remain parameters.
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "PREPARE sandbox_services AS {}",
+        builder.sql().as_str()
+    )))
+    .execute(&mut connection)
+    .await
+    .unwrap();
+    let plan: serde_json::Value = sqlx::query_scalar(
+        r#"EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON)
+EXECUTE sandbox_services('service_endpoint', 'team-a', 'sandbox-1000', '{"sandbox":"sandbox-1000"}', 1025)"#,
+    )
+    .fetch_one(&mut connection)
+    .await
+    .unwrap();
+    let root = &plan[0]["Plan"];
+    assert_eq!(root["Actual Rows"], 2);
+    let mut nodes = vec![root];
+    let mut indexed = false;
+    while let Some(node) = nodes.pop() {
+        indexed |= node["Index Name"] == "objects_sandbox_page_idx";
+        if let Some(children) = node["Plans"].as_array() {
+            nodes.extend(children);
+        }
+    }
+    assert!(indexed, "sandbox selector must use the label index: {plan}");
+    assert!(
+        root["Shared Hit Blocks"].as_u64().unwrap() + root["Shared Read Blocks"].as_u64().unwrap()
+            < 128,
+        "fetching two endpoints must not scan the workspace: {plan}"
+    );
+
+    connection.close().await.unwrap();
+    store.close().await;
+    schema.drop_schema().await;
+}
+
 /// A failed store call must be visible as a failure in the trace, not as a
 /// span that merely happened to return nothing.
 #[tokio::test]

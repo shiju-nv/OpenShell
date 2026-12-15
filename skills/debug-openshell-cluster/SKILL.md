@@ -51,6 +51,17 @@ Use `openshell --help` and nested `--help` output as the authority for the insta
 
 ## Workflow
 
+For gateway rollout skew, compare per-pod supervisor session and host counts.
+Idle sessions rebalance gradually after scale-out. Gateway Deployments default
+to one surge pod, zero unavailable pods, and ten seconds of stable readiness;
+check `workload.rollout` overrides and spare scheduling/database capacity.
+Shutdown transfers control ownership, then drains existing relays for up to
+`gatewayConfig."openshell.gateway.supervisor_sessions".drain_timeout_secs`
+(default 30). The chart's default pod termination grace is 60 seconds. Streams
+still open at the deadline must reconnect. StatefulSet updates do not surge.
+The chart omits the supervisor-session table unless values explicitly override
+it; supported gateway binaries supply the rebalancing and drain defaults.
+
 Run diagnostics in order and stop once the root cause is clear.
 
 ### Step 1: Check CLI Reachability
@@ -373,9 +384,7 @@ Common findings:
   explicitly to use the bridge network. Bridge mode uses `host.docker.internal`
   for the Desktop host and requires a bridge-reachable listener on native Linux. Explicit
   `grpc_endpoint` values must be reachable in the selected mode, including any
-  remapped published port, with matching TLS certificate names. The local
-  `gateway:docker` task discovers its endpoint unless `OPENSHELL_GRPC_ENDPOINT`
-  supplies an override. The OTLP collector endpoint must also be reachable
+  remapped published port, with matching TLS certificate names. The OTLP collector endpoint must also be reachable
   from the supervisor's selected network. Mode selection does not bypass
   Landlock/seccomp qualification. Bridge mode and `host.docker.internal`
   gateway endpoints discover Docker's host address once at driver startup.
@@ -444,7 +453,12 @@ compute stop alone does not confirm that session cleanup finished.
 
 For a sandbox with `--restart-policy on-failure` or `always`, inspect
 `openshell sandbox get <name>` for the policy, exit code, restart count, and
-next restart time. `Starting` can mean the gateway is waiting for backoff or
+next restart time. `Last termination` keeps the latest result, such as an
+`OOMKilled` workload container, after a restart. On Kubernetes, `Error` with
+`PodFailed` resolves 30 seconds after the supervisor disconnects when
+Kubernetes reported that the agent container stopped; gateway logs show
+`Sandbox runtime terminated without a main-process result`.
+`Starting` can mean the gateway is waiting for backoff or
 for a replacement supervisor. Check gateway logs for stop or start errors if
 the deadline passes without a transition to `Ready`. Docker, Podman,
 Kubernetes, and VM native restart policies remain disabled; the gateway owns
@@ -1571,6 +1585,24 @@ kubectl -n <sandbox-namespace> logs -l openshell.ai/sandbox-id=<sandbox-id>,open
   --tail=200 | grep -E 'sandbox-supervisor-|Supervisor takeover'
 ```
 
+With `supervisor_topology = "node"`, `<release>-supervisor` is a DaemonSet
+and each Pod's member ID is its node name; see the
+[per-node supervisor guide](https://docs.nvidia.com/openshell/latest/kubernetes/high-availability#run-one-supervisor-per-node).
+A supervisor OOM-killed on a dense node needs larger `supervisor.resources`.
+The Sandbox's `openshell.ai/sandbox-runtime-node` annotation
+records its node. Until the workload Pod is scheduled, the runtime logs
+`Runtime-initiated control cannot reach the supervisor; retrying`. Shared
+supervisors in either topology reconnect about every 8 minutes, when their
+Pod identity token rotates; a repeated `gateway accepted the supervisor host` is expected.
+
+```bash
+kubectl -n openshell get daemonset,pod -l app.kubernetes.io/component=supervisor -o wide
+kubectl get sandboxes.agents.x-k8s.io -A \
+  -o custom-columns=NAME:.metadata.name,NODE:'.metadata.annotations.openshell\.ai/sandbox-runtime-node'
+kubectl -n openshell logs daemonset/<release>-supervisor --prefix --tail=200 \
+  | grep -E 'gateway accepted the supervisor host|could not open the supervisor host stream|gateway assignment stream failed'
+```
+
 Each sandbox instance runs on one member, and a live owner keeps it. A
 member's console log names an instance by its route (the Sandbox's
 `openshell.ai/sandbox-runtime-supervisor-session` annotation) at the end of
@@ -1814,7 +1846,7 @@ credential failures.
 | Docker GPU sandbox fails before startup | NVIDIA CDI specs are missing or Docker has not discovered them | `docker info --format '{{json .DiscoveredDevices}}'`, `/etc/cdi`, `/var/run/cdi`, `nvidia-cdi-refresh.service` |
 | Kubernetes gateway pod pending | PVC unbound, taint, selector, or insufficient resources | `kubectl -n openshell describe pod <pod>`; if the gateway PVC is unbound because the cluster has no default `StorageClass`, set `server.dataStorageClass` to a valid one, and size the claim with `server.dataStorageSize` |
 | `helm upgrade` fails on a forbidden update to the gateway StatefulSet after changing `server.dataStorageSize` or `server.dataStorageClass` | `volumeClaimTemplates` is immutable on an existing StatefulSet | `kubectl -n openshell delete statefulset openshell --cascade=orphan`, then re-upgrade; the orphaned PVC keeps its original size and class, so grow it with in-place PVC expansion or copy the data to a new claim |
-| Kubernetes sandbox pod stuck pending, workspace PVC unbound | Cluster has no default `StorageClass` and OpenShell does not set `storageClassName` on the workspace PVC (clusters with a default `StorageClass` bind fine without it) | `kubectl -n openshell describe pvc`; set `server.workspaceStorageClass` (gateway config `workspace_storage_class`) to a valid `StorageClass` |
+| Kubernetes sandbox pod stuck pending, workspace PVC unbound | Cluster has no default `StorageClass` and OpenShell does not set `storageClassName` on the workspace PVC (clusters with a default `StorageClass` bind fine without it) | `kubectl -n openshell describe pvc`; set `server.workspaceStorageClass` (gateway config `workspace_storage_class`) to a valid `StorageClass`, or set gateway config `workspace_volume = "empty_dir"` if `/sandbox` need not survive stop and start |
 | Kubernetes gateway pod crash loops | Missing secret, bad DB URL, bad TLS config | `kubectl -n openshell logs deployment/openshell -c openshell-gateway` or `kubectl -n openshell logs statefulset/openshell -c openshell-gateway` |
 | Mutating RPCs return `UNAVAILABLE` with "timed out waiting for a concurrent mutation" | Advisory-lock contention, a full lock pool on one replica (4 connections unless `database_lock_max_connections` is set), a slow PostgreSQL, or older gateways still running during an upgrade | `openshell_server_mutation_lock_timeouts_total`, `openshell_server_mutation_lock_connections_in_use` against its capacity, the `detail` field of `mutation lock acquisition timed out` in gateway logs, `mutation lock held longer than the lock wait timeout` warnings and `openshell_server_mutation_lock_hold_seconds`, the `pg_locks` query in Step 6 |
 | RPCs fail after about 5 seconds with `UNAVAILABLE` `DATABASE_UNAVAILABLE` or "database unavailable: pool timed out" | PostgreSQL unreachable or not answering, or every data-pool connection busy | `database health check` warnings and `/readyz` on the gateway, PostgreSQL logs, `database_max_connections` and the connection sizing in the High Availability guide |
@@ -1828,9 +1860,12 @@ credential failures.
 | OpenShift gateway pod fails to start with an SCC/`runAsUser` error (e.g. `unable to validate against any security context constraint`) | Chart's default `podSecurityContext`/`securityContext` hardcodes `runAsUser`/`fsGroup`, which the restricted-v2 SCC rejects; it must instead inject the namespace-assigned UID/GID range | `oc -n openshell describe pod <pod>`; deploy with `podSecurityContext: null` and clear `securityContext.runAsUser` (see `deploy/helm/openshell/ci/values-openshift-scc.yaml`) |
 | OpenShift `<release>-supervisor` Deployment never creates pods after setting `supervisor_topology = "gateway"` (SCC `runAsUser`/`fsGroup` not in the namespace range) | `supervisor.podSecurityContext` defaults `runAsUser`, `runAsGroup`, and `fsGroup` to 65534, outside the namespace's assigned UID/GID ranges | `kubectl -n openshell get events --field-selector reason=FailedCreate`; compare with the `openshift.io/sa.scc.*` annotations from `oc describe ns openshell`; set `supervisor.podSecurityContext.runAsUser`, `.runAsGroup`, and `.fsGroup` to `null`, as `deploy/helm/openshell/ci/values-openshift-scc.yaml` does, and keep `runAsNonRoot` and `seccompProfile` |
 | Shared sandboxes stay `Starting` or report `unavailable` readiness with `supervisor_topology = "gateway"`, gateway logs say no shared supervisor host is connected | The `<release>-supervisor` Pod cannot reach or authenticate to the gateway: wrong `OPENSHELL_TLS_CA`, the `<release>-supervisor-token` Secret is missing or still empty (gateway logs `wrote the supervisor token Secret` once it has delivered a token; `no usable supervisor token` in the supervisor means it has not; right after a fresh install the kubelet can take about 90 seconds to project the written token into the already-ready Pod, so launches can be refused for no live pool member until the supervisor logs `gateway accepted the supervisor host`), or the gateway was deployed without TLS or without the sandbox-JWT signing key | `kubectl -n openshell logs deployment/<release>-supervisor` for `gateway accepted the supervisor host` or a refusal (a refusal or startup failure naming `OPENSHELL_SUPERVISOR_POOL_MEMBER_ID` or `_ADVERTISE_IP` means the Pod lacks its member identity; the chart sets them from the Pod name and IP); gateway logs for `supervisor host attached`, `wrote the supervisor token Secret`, or `failed to write the supervisor token Secret`; `kubectl -n openshell get secret <release>-supervisor-token -o jsonpath='{.metadata.annotations}'` shows the token expiry; the gateway refuses to start the topology without TLS or `gateway_jwt` |
+| A node supervisor logs `could not open the supervisor host stream` with `is not the node its identity token proves` (`supervisor_topology = "node"`) | The Pod's `OPENSHELL_SUPERVISOR_POOL_MEMBER_ID` is not its `spec.nodeName` | `kubectl -n openshell get pod <pod> -o jsonpath='{.spec.nodeName}'` and the Pod's `OPENSHELL_SUPERVISOR_POOL_MEMBER_ID` env |
+| Create fails with `SandboxRuntimeLaunchFailed: <cause>` and the sandbox is deleted within 30 seconds, or a restart ends stopped (`supervisor_topology = "node"`). Gateway logs show `sandbox-runtime launch on the scheduled node failed; rolling back` (for example with `the shared supervisor "<node>" is not attached or has no room` when the node's supervisor is full), or, once `runtime_bootstrap_grace_seconds` passes, `the stale bootstrap will be rolled back` with `the workload Pod was not scheduled within <N>s` or `no supervisor attached on node <node> within <N>s`, and then `rolled back stale fail-closed sandbox-runtime bootstrap` (create) or `suspending stale sandbox-runtime restart bootstrap` (restart); until then the sandbox stays provisioning | The workload Pod stayed Pending, or the scheduler bound it to a node whose supervisor is missing, never attached, or full: a node taint (such as `nvidia.com/gpu` on GPU nodes) that sandbox tolerations cover and `supervisor.tolerations` doesn't, a node outside `supervisor.nodeSelector`, or a supervisor still rolling out | `kubectl -n <sandbox-namespace> describe pod <workload>` for scheduling events; `kubectl describe node <node>` for its taints; `kubectl -n openshell get pod -l app.kubernetes.io/component=supervisor -o wide` for a Running supervisor on that node; its log for `gateway accepted the supervisor host` |
 | Shared sandbox workloads terminate after a supervisor Pod or node failure (`sandbox-supervisor-recovery-expired`) | One supervisor replica (no member to fail over to), no live pool member took over, or the recovery timeout is shorter than detection plus takeover | `supervisor.replicas` and the `<release>-supervisor` PodDisruptionBudget; gateway `taking over a shared sandbox instance` logs; workload Pod `sandbox-supervisor-*` findings; `supervisor.recoveryTimeoutSeconds`. See "Shared supervisor high availability" in Step 6 |
 | Shared-sandbox grants fail with `code=unavailable stage=workload_identity` | The gateway cannot reach the SPIFFE Broker endpoint or obtain credentials from its CSI Workload API socket | Gateway logs for `dynamic token grant failed`; check Broker endpoint connectivity, the gateway's Workload API CSI mount and agent health |
 | Shared-sandbox grants fail with `code=workload_identity_rejected stage=workload_identity` | Broker mTLS verification fails, an agent has no Sandbox UID registration, or the gateway lacks `impersonate-via-spire` authorization | Check trust, the exact or prefix peer policy, and Sandbox registrations on the gateway's node-local agent or the configured endpoint's agents. Verify the gateway SPIFFE identity's namespace-scoped authorization. Use a node alias to cover eligible agents |
+| A shared supervisor logs `could not open the supervisor host stream` with `supervisor identity token is required`, `supervisor identity token is invalid`, `has no supervisor ServiceAccount`, or a `supervisor identity:` credential refusal, or logs `no usable identity token` | Its projected token is missing or for an audience other than `openshell-supervisor`, it runs as a ServiceAccount other than `shared_supervisor.service_account_name`, or the gateway config omits that account | `kubectl -n openshell get pod <pod> -o jsonpath='{.spec.serviceAccountName}'`; check the `identity` projected volume and `--identity-token-file` argument; the gateway needs `create` on `tokenreviews` and `get` on Pods in the release namespace |
 | OpenShift sandbox pod fails to start (`unable to validate against any security context constraint`) | An explicit sandbox UID/GID override or custom security context conflicts with the namespace's SCC range | Inspect pod events and the namespace's `openshift.io/sa.scc.uid-range` and `openshift.io/sa.scc.supplemental-groups` annotations; remove incompatible `sandbox_uid` / `sandbox_gid` overrides so the driver uses the namespace-assigned identity. Current sandbox pods use `restricted-v2` without a privileged SCC grant; see the [OpenShift guide](https://docs.nvidia.com/openshell/latest/kubernetes/openshift) and [RFC 0012](https://github.com/ai-openshell/openshell/blob/main/rfc/0012-isolation-backend/README.md#motivation). |
 | OpenShift self-hosted Vault/OpenBao credential store pod never schedules (waits time out with `no matching resources found`) | The store's Helm chart pins `runAsUser`/`fsGroup`/seccomp, which restricted-v2 rejects, so the StatefulSet controller never creates the pod | Deploy the store's chart in its OpenShift mode (`--set global.openshift=true` for the OpenBao/Vault chart) so the namespace SCC assigns a compliant security context — no manual SCC grant needed |
 | Vault credential driver returns HTTP 403 / `Vault Kubernetes auth denied the configured role` on provider create | Vault's `auth/kubernetes` method or the gateway login role is not provisioned, or the role is not bound to the gateway service account and namespace | In Vault: `bao auth enable kubernetes` and `bao write auth/kubernetes/config kubernetes_host=... kubernetes_ca_cert=@...`; ensure the login role's `bound_service_account_names`/`bound_service_account_namespaces` match the gateway SA and namespace and its policy grants the credential paths |
@@ -1854,6 +1889,7 @@ credential failures.
 | Gateway API resources fail with `the server could not find the requested resource` | Optional Gateway API resources were applied without Gateway API CRDs | Install the standard Gateway API CRDs and selected controller, then enable `grpcRoute` before applying the optional ingress resources |
 | A custom GatewayClass does not program the chart-created Gateway, or its proxy Service conflicts with the OpenShell Service | The selected controller is unavailable, or the default `grpcRoute.gateway.name` reuses the OpenShell Service name | Check `kubectl get gatewayclass,gateway,grpcroute -A`; set a distinct Gateway name such as `<fullname>-ingress`. For an existing Gateway, set `gateway.create=false` plus `gateway.name`, `gateway.namespace`, and optional `gateway.sectionName` |
 | HTTPS ingress (`grpcRoute.gateway.listener.protocol=HTTPS`) connection resets or TLS handshake hangs | Envoy terminates TLS but the gateway pod still expects TLS, so the plaintext backend hop fails | Set `server.disableTls=true` so Envoy forwards plaintext to the pod; verify the listener `certificateRefs` Secret exists in the release namespace and `openshell status` over `https://<host>` |
+| `openshell status` reports `Connected (HTTP)` with `invalid compression flag: 123`, and the GRPCRoute shows `ResolvedRefs=False` about an unsupported `appProtocol` | The Gateway API implementation (for example Traefik) rejects the default `appProtocol: grpc` on the gateway Service port, so it does not program the route | `kubectl -n openshell get grpcroute -o yaml`; set `service.appProtocol=kubernetes.io/h2c` with `server.disableTls=true`, or `https` when the pod serves TLS |
 | With `grpcRoute.replicaRouting.enabled=true`, sandbox SSH, forward, or exec still relay through a peer replica | A `<release>-replica-<i>` Service has no endpoint, so Envoy returns `Unavailable` and the CLI retries unrouted | `kubectl -n openshell get endpoints <release>-replica-0 <release>-replica-1`; confirm `workload.kind=statefulset` and the GRPCRoute status is `Accepted`/`ResolvedRefs` |
 | HTTPS ingress returns `Unauthenticated` after connecting | TLS terminates at Envoy, so the gateway never sees a client cert; no OIDC issuer is configured for identity | Configure `server.oidc.issuer` and register with `openshell gateway add https://<host> --oidc-issuer <url>`, or set `server.auth.allowUnauthenticatedUsers=true` for a trusted-proxy/dev cluster |
 | External server `Certificate` never becomes Ready with `certManager.serverIssuerRef` set | ACME issuer rejected internal-only SANs, a loopback IP, or a `commonName` absent from the SANs | `kubectl -n openshell describe certificate openshell-server-external`; confirm `certManager.serverDnsNames` lists only real, externally-resolvable hostnames |
@@ -1936,9 +1972,10 @@ change and reconnect and retried until acknowledged. `service installation
 acceptance timed out; supervisor will retry` does not expire an earlier accepted
 attachment. Unacknowledged reports retry with exponential backoff from two to
 30 seconds; a changed installation is sent immediately and resets the backoff.
-Endpoint resolution still comes from the trusted compute driver;
-new acceptance checks live member authority, current session and declarations.
-No application backend address is accepted from the supervisor.
+The authenticated shared host registers its runtime IP; the gateway supplies the
+configured application-listener port. New acceptance checks live member authority,
+current session and declarations. Workload compute drivers do not resolve shared
+supervisor application endpoints.
 
 `Configuration gateway connection failed; retrying` retains the configuration
 receiver while reconnecting, with ten-second attempts and backoff capped at four
@@ -1947,6 +1984,15 @@ error; the last installed route set remains until explicit invalidation or
 attachment shutdown.
 
 Both discovery RPCs return `FAILED_PRECONDITION` while the app listener is disabled.
+
+Experimental service discovery supports only shared supervisors
+(`supervisor_topology = "gateway"`); dedicated-topology discovery is unsupported.
+When upgrading from per-sandbox endpoint resolution, recreate existing sandboxes:
+restarting gateways or supervisors does not add the required assignment lookups.
+During an HA rolling upgrade, sandboxes created by old gateway replicas also lack
+those lookups. Finish upgrading every gateway replica, then recreate affected
+sandboxes before diagnosing missing routes as listener-registration failures.
+
 Use `openshell.v1.ServiceDiscovery` with `sandbox:read` and an explicit workspace
 or reader grant. Successful responses are complete replacements. Remove absent
 routes, preserve the hostname as TLS SNI/HTTP authority, and choose cache retention
@@ -1960,6 +2006,30 @@ records referenced by its installations. An edit to one service does not
 withdraw unrelated services. For shared pools, check assignment generation,
 owner epoch and the acknowledged ready report against the returned Pod IP/app
 port. A missing member/session heartbeat alone does not withdraw the location.
+In the shared topology, hosts register supervisor application endpoints through
+their authenticated assignment stream. The gateway combines the IP in
+`PoolMember.runtime_address` with its configured application-listener port. Both listeners must be reachable
+on that IP. The host hello must confirm the configured bound app port. During
+a port change, old or unconfirmed supervisors keep managing sandboxes but do
+not register new application routes; check the supervisor rollout and
+`OPENSHELL_APP_LISTEN_ADDRESS`. Loopback and link-local addresses, including
+IPv4-mapped IPv6 forms, cannot be application backends; advertise a reachable
+private or public supervisor IP. There is no endpoint-resolution RPC to the workload compute driver
+and no Kubernetes Pod/Service lookup for listener registration. Supervisor
+credentials authorize the address claim; keep them outside workloads and restrict
+ingress connectivity to the intended supervisor network.
+Reconnects of the same process reuse its persisted registration and reject a
+changed runtime address. Replacement processes register again. Installation
+reports validate against gateway assignment and attachment records. New admission
+requires the member process's persisted bound-port confirmation. Reconnects reuse
+that confirmation for the same process and configured port; connection timestamps
+need not match. Existing acknowledged routes survive control-stream interruptions.
+After a port-changing supervisor rollout, verify that discovery publishes the new
+port once the replacement registers and reports ready.
+The gateway selects the assignment through a durable lookup by immutable sandbox ID and runtime
+generation; the supervisor report supplies no assignment handle. For missing
+application discovery, check the advertised runtime IP, configured listener port,
+listener TLS configuration, NetworkPolicy, and current assignment/attachment.
 A confirmed takeover fences previous-owner boundary connections; sockets are not
 migrated. Verify unchanged workload identity and successful reconnection.
 

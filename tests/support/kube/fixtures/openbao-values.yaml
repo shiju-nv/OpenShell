@@ -1,0 +1,56 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Tests boot a disk cached after setup, which restarts OpenBao. A development
+# server would lose its data and regenerate its CA, so this one keeps its data
+# on the node, unseals itself with a static key and serves a certificate the
+# installer generated. The installer creates the openbao-tls and openbao-seal
+# Secrets and the data directory.
+
+global:
+  tlsDisable: false
+
+injector:
+  enabled: false
+
+server:
+  standalone:
+    enabled: true
+    config: |
+      listener "tcp" {
+        address = "[::]:8200"
+        cluster_address = "[::]:8201"
+        tls_cert_file = "/openbao/tls/tls.crt"
+        tls_key_file = "/openbao/tls/tls.key"
+      }
+      storage "file" {
+        path = "/openbao/data"
+      }
+      seal "static" {
+        current_key_id = "e2e"
+        current_key = "file:///openbao/seal/key"
+      }
+  dataStorage:
+    enabled: false
+  extraEnvironmentVars:
+    BAO_CACERT: /openbao/tls/ca.crt
+  volumes:
+    - name: storage
+      hostPath:
+        path: /var/lib/openshell/openbao
+        type: Directory
+    - name: tls
+      secret:
+        secretName: openbao-tls
+    - name: seal
+      secret:
+        secretName: openbao-seal
+  volumeMounts:
+    - name: storage
+      mountPath: /openbao/data
+    - name: tls
+      mountPath: /openbao/tls
+      readOnly: true
+    - name: seal
+      mountPath: /openbao/seal
+      readOnly: true

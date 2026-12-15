@@ -15,6 +15,8 @@ use crate::metrics::Timer;
 #[cfg(test)]
 use crate::metrics::{Scope, Stage};
 
+const TRACEPARENT: &str = "traceparent";
+pub(super) const TRACE_CONTEXT_HEADERS: [&str; 2] = [TRACEPARENT, "tracestate"];
 const MAX_TRACEPARENT_BYTES: usize = 256;
 
 #[derive(Debug)]
@@ -210,7 +212,7 @@ fn workload_link(raw_request: &[u8]) -> Option<SpanContext> {
         let Some(colon) = line.iter().position(|byte| *byte == b':') else {
             continue;
         };
-        if !line[..colon].eq_ignore_ascii_case(b"traceparent") {
+        if !line[..colon].eq_ignore_ascii_case(TRACEPARENT.as_bytes()) {
             continue;
         }
         if value.is_some() {
@@ -232,11 +234,11 @@ struct OnlyTraceparent<'a>(&'a str);
 
 impl Extractor for OnlyTraceparent<'_> {
     fn get(&self, key: &str) -> Option<&str> {
-        (key == "traceparent").then_some(self.0)
+        (key == TRACEPARENT).then_some(self.0)
     }
 
     fn keys(&self) -> Vec<&str> {
-        vec!["traceparent"]
+        vec![TRACEPARENT]
     }
 }
 

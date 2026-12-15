@@ -5,8 +5,8 @@
 //! The VM driver keeps each sandbox's request under
 //! `<state_dir>/sandboxes/<id>/sandbox.pb`. The environment names the state
 //! directory in `OPENSHELL_TEST_VM_STATE_DIR`, and the test must run as the
-//! user that owns it. `e2e/rust/e2e-vm.sh` sets it. A missing variable fails
-//! the test; it never skips it.
+//! user that owns it. An environment that runs the VM driver sets it. A
+//! missing variable fails the test; it never skips it.
 
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};

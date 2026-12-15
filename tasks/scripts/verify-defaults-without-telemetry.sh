@@ -24,7 +24,6 @@ set -euo pipefail
 CRATES=(
   openshell-gateway
   openshell-supervisor
-  openshell-driver-vm
 )
 
 if ! command -v jq >/dev/null 2>&1; then
@@ -67,9 +66,8 @@ for crate in "${CRATES[@]}"; do
 done
 
 # Additive misuse must be a hard error. Match on the `compile_error!` text
-# rather than a nonzero exit code: openshell-driver-vm does not build on every
-# host, and a check that failed for an unrelated reason would make this guard
-# silently vacuous.
+# rather than a nonzero exit code: a check that failed for an unrelated reason
+# would make this guard silently vacuous.
 for crate in "${CRATES[@]}"; do
   output=$(cargo check -p "$crate" --features defaults-without-telemetry 2>&1 || true)
 

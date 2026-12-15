@@ -13,11 +13,12 @@ use tower_mcp_types::{
     inspection::{
         JsonRpcEnvelope, JsonRpcPayload, McpCallKind, McpDirection, McpInspection,
         McpInspectionError, McpInspectionErrorKind, McpInspector,
-        McpMethodClassification as TowerMcpMethodClassification,
+        McpMethodClassification as TowerMcpMethodClassification, McpMethodInspection,
     },
     protocol::{InitializeParams, JSONRPC_VERSION, McpRequest, RequestMeta, validate_meta_object},
 };
 
+use crate::l7::json_keys::{json_fields, reject_aliases};
 use crate::l7::provider::L7Request;
 use crate::metrics::Timer;
 
@@ -232,6 +233,12 @@ pub fn parse_jsonrpc_body_with_options(
         Ok(value) => value,
         Err(error) => return JsonRpcRequestInfo::rejected(false, error),
     };
+    if let Err(canonical) = validate_protocol_keys(&value, inspection_options.mode) {
+        return JsonRpcRequestInfo::rejected(
+            value.is_array(),
+            JsonRpcInspectionError::invalid_message(protocol_alias_error(canonical)),
+        );
+    }
 
     if inspection_options.mode == JsonRpcInspectionMode::Mcp {
         return parse_mcp_payload(&value, inspection_options);
@@ -293,6 +300,95 @@ pub fn parse_jsonrpc_body_with_options(
         Err(error) => {
             JsonRpcRequestInfo::rejected(false, JsonRpcInspectionError::invalid_message(error))
         }
+    }
+}
+
+const MCP_REVISION_META_KEY: &str = "io.modelcontextprotocol/protocolVersion";
+const JSONRPC_ENVELOPE_FIELDS: &[&str] = &["jsonrpc", "id", "method", "params", "result", "error"];
+const MCP_REQUEST_META_FIELDS: &[&str] = &[
+    "progressToken",
+    MCP_REVISION_META_KEY,
+    "io.modelcontextprotocol/clientInfo",
+    "io.modelcontextprotocol/clientCapabilities",
+    "io.modelcontextprotocol/logLevel",
+];
+
+fn jsonrpc_messages(value: &serde_json::Value) -> &[serde_json::Value] {
+    match value {
+        serde_json::Value::Array(messages) => messages,
+        message => std::slice::from_ref(message),
+    }
+}
+
+fn declared_mcp_revision(message: &serde_json::Value) -> Option<&serde_json::Value> {
+    message.pointer("/params/_meta")?.get(MCP_REVISION_META_KEY)
+}
+
+fn validate_protocol_keys(
+    value: &serde_json::Value,
+    mode: JsonRpcInspectionMode,
+) -> std::result::Result<(), &'static str> {
+    for object in jsonrpc_messages(value)
+        .iter()
+        .filter_map(serde_json::Value::as_object)
+    {
+        reject_aliases(object, JSONRPC_ENVELOPE_FIELDS)?;
+        if mode == JsonRpcInspectionMode::Mcp
+            && let Some(method) = object.get("method").and_then(serde_json::Value::as_str)
+            && let Some(params) = object.get("params").and_then(serde_json::Value::as_object)
+        {
+            if method == "initialize" {
+                reject_aliases(params, &["protocolVersion", "capabilities", "clientInfo"])?;
+            } else if let Some(field) = mcp_named_param(method) {
+                reject_aliases(params, &[field])?;
+            }
+            // Notification metadata depends on Tower's classification of the method below.
+            if object.contains_key("id") {
+                validate_standard_metadata_keys(params)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn protocol_alias_error(canonical: &str) -> String {
+    format!("noncanonical alias for protocol field {canonical:?}")
+}
+
+fn validate_standard_metadata_keys(
+    params: &serde_json::Map<String, serde_json::Value>,
+) -> std::result::Result<(), &'static str> {
+    let [meta] = json_fields(params, ["_meta"])?;
+    if let Some(meta) = meta.and_then(serde_json::Value::as_object) {
+        reject_aliases(meta, MCP_REQUEST_META_FIELDS)?;
+    }
+    Ok(())
+}
+
+/// Extension notifications have no request metadata contract, but an explicit
+/// revision must still agree with the transport. Keep its whole path unambiguous.
+fn validate_extension_notification_metadata_keys(
+    params: &serde_json::Map<String, serde_json::Value>,
+) -> std::result::Result<(), &'static str> {
+    for (key, value) in params {
+        if key.eq_ignore_ascii_case("_meta")
+            && let Some(meta) = value.as_object()
+        {
+            let [revision] = json_fields(meta, [MCP_REVISION_META_KEY])?;
+            if revision.is_some() {
+                return reject_aliases(params, &["_meta"]);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Policy and HTTP metadata must use the same field as the typed Tower request.
+fn mcp_named_param(method: &str) -> Option<&'static str> {
+    match method {
+        "tools/call" | "prompts/get" => Some("name"),
+        "resources/read" => Some("uri"),
+        _ => None,
     }
 }
 
@@ -549,10 +645,7 @@ fn parse_mcp_payload(
     // this exemption, even if the transport has not selected a profile yet.
     if payload_contains_method(&payload, "initialize")
         && inspection_options.mcp_revision != Some(McpProtocolVersion::V2026_07_28)
-        && value
-            .pointer("/params/_meta/io.modelcontextprotocol~1protocolVersion")
-            .and_then(serde_json::Value::as_str)
-            != Some("2026-07-28")
+        && declared_mcp_revision(value).and_then(serde_json::Value::as_str) != Some("2026-07-28")
     {
         return parse_mcp_initialize(payload);
     }
@@ -577,11 +670,7 @@ fn parse_mcp_payload(
 
     let mut calls = Vec::with_capacity(inspection.methods().len());
     for method in inspection.methods() {
-        let named_request = match mcp_named_request_for_inspected_method(
-            inspection.payload(),
-            method.method(),
-            method.batch_index(),
-        ) {
+        let named_request = match inspect_mcp_method_envelope(inspection.payload(), method) {
             Ok(request) => request,
             Err(error) => {
                 return JsonRpcRequestInfo::rejected(
@@ -668,12 +757,8 @@ fn inspect_mcp_request_metadata(
 ) -> std::result::Result<Option<McpHttpRequestMetadata>, JsonRpcInspectionError> {
     // A legacy header or missing-header fallback cannot reinterpret a body
     // that explicitly declares a different per-request protocol revision.
-    let messages = value
-        .as_array()
-        .map_or_else(|| std::slice::from_ref(value), Vec::as_slice);
-    for message in messages {
-        if let Some(declared) =
-            message.pointer("/params/_meta/io.modelcontextprotocol~1protocolVersion")
+    for message in jsonrpc_messages(value) {
+        if let Some(declared) = declared_mcp_revision(message)
             && declared.as_str() != Some(revision.as_str())
         {
             return Err(JsonRpcInspectionError::mcp_profile_violation(
@@ -865,18 +950,13 @@ fn payload_has_response(payload: &JsonRpcPayload) -> bool {
     })
 }
 
-// The inspector retains untyped envelopes. Decode name-bearing requests with
-// Tower so policy and HTTP metadata share its parameter schemas.
-fn mcp_named_request_for_inspected_method(
+// Tower retains the original params when it assigns the method's classification.
+fn inspect_mcp_method_envelope(
     payload: &JsonRpcPayload,
-    method: &str,
-    batch_index: Option<usize>,
+    method: &McpMethodInspection,
 ) -> std::result::Result<Option<McpRequest>, String> {
-    if !matches!(method, "tools/call" | "prompts/get" | "resources/read") {
-        return Ok(None);
-    }
-
-    let envelope = batch_index
+    let envelope = method
+        .batch_index()
         .map_or_else(
             || payload.as_single(),
             |index| {
@@ -886,11 +966,29 @@ fn mcp_named_request_for_inspected_method(
             },
         )
         .ok_or_else(|| "inspected MCP method is missing its JSON-RPC envelope".to_string())?;
+    if let JsonRpcEnvelope::Notification(notification) = envelope
+        && let Some(params) = notification
+            .params
+            .as_ref()
+            .and_then(serde_json::Value::as_object)
+    {
+        if method.classification() == TowerMcpMethodClassification::Extension {
+            validate_extension_notification_metadata_keys(params)
+        } else {
+            validate_standard_metadata_keys(params)
+        }
+        .map_err(protocol_alias_error)?;
+    }
+
+    let name = method.method();
+    if mcp_named_param(name).is_none() {
+        return Ok(None);
+    }
     let JsonRpcEnvelope::Request(request) = envelope else {
-        return Err(format!("MCP `{method}` must be a request with an id"));
+        return Err(format!("MCP `{name}` must be a request with an id"));
     };
     let request = McpRequest::from_jsonrpc(request)
-        .map_err(|error| format!("invalid MCP `{method}` params: {error}"))?;
+        .map_err(|error| format!("invalid MCP `{name}` params: {error}"))?;
     Ok(Some(request))
 }
 
@@ -953,6 +1051,171 @@ mod tests {
 
     fn mcp_options(revision: McpProtocolVersion) -> JsonRpcInspectionOptions {
         JsonRpcInspectionOptions::mcp_selected(revision, true)
+    }
+
+    fn assert_protocol_alias_rejected(body: &str, options: JsonRpcInspectionOptions) {
+        let info = parse_jsonrpc_body_with_options(body.as_bytes(), options);
+        let error = info.error.expect("alias must be rejected");
+        assert!(
+            error.detail().starts_with("noncanonical alias"),
+            "{body}: {error:?}"
+        );
+        assert!(info.calls.is_empty(), "partial calls for {body}");
+    }
+
+    fn notification(method: &str, params: &str) -> String {
+        format!(r#"{{"jsonrpc":"2.0","method":"{method}","params":{params}}}"#)
+    }
+
+    #[test]
+    fn ghsa_l7_jsonrpc_rejects_envelope_aliases() {
+        let bodies = [
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","METHOD":"tools/call","params":{"name":"blocked"}}"#,
+            r#"{"jsonrpc":"2.0","id":1,"METHOD":"tools/call","method":"tools/list","params":{"name":"blocked"}}"#,
+            r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"dummy"},"Method":"tools/call","params":{"name":"blocked"}}"#,
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","\u004dethod":"tools/call"}"#,
+            r#"{"jsonrpc":"2.0","jſonrpc":"2.0","id":1,"method":"tools/list"}"#,
+            r#"{"jsonrpc":"2.0","ID":1,"method":"tools/list"}"#,
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","paramſ":{}}"#,
+            r#"{"jsonrpc":"2.0","id":1,"result":{},"Result":{}}"#,
+            r#"{"jsonrpc":"2.0","id":1,"result":{},"Error":{"code":-32000,"message":"dummy"}}"#,
+        ];
+        for options in [
+            JsonRpcInspectionMode::JsonRpc.into(),
+            mcp_options(McpProtocolVersion::V2025_11_25),
+        ] {
+            for body in bodies {
+                assert_protocol_alias_rejected(body, options);
+            }
+        }
+
+        let generic = parse_jsonrpc_body(
+            br#"{"jsonrpc":"2.0","id":1,"method":"custom","params":{"name":"one","NAME":"two","_Meta":{}}}"#,
+            JsonRpcInspectionMode::JsonRpc,
+        );
+        assert_eq!(generic.error, None);
+    }
+
+    #[test]
+    fn ghsa_l7_mcp_checks_protocol_params_and_preserves_opaque_arguments() {
+        let options = mcp_options(McpProtocolVersion::V2025_11_25);
+        let check = |method: &str, params: &str| {
+            let body =
+                format!(r#"{{"jsonrpc":"2.0","id":1,"method":"{method}","params":{params}}}"#);
+            assert_protocol_alias_rejected(&body, options);
+        };
+        for params in [
+            r#"{"name":"echo","NAME":"blocked","arguments":{}}"#,
+            r#"{"NAME":"blocked","name":"echo","arguments":{}}"#,
+            r#"{"NAME":"blocked","arguments":{}}"#,
+            r#"{"name":"echo","\u004eame":"blocked","arguments":{}}"#,
+        ] {
+            check("tools/call", params);
+        }
+        check("prompts/get", r#"{"name":"allowed","Name":"blocked"}"#);
+        check(
+            "resources/read",
+            r#"{"uri":"test://allowed","URI":"test://blocked"}"#,
+        );
+        for params in [
+            r#"{"_Meta":{}}"#,
+            r#"{"_meta":{"progressTo\u212aen":"token"}}"#,
+            r#"{"_meta":{"io.modelcontextprotocol/ProtocolVersion":"2026-07-28"}}"#,
+            r#"{"_meta":{"io.modelcontextprotocol/ClientCapabilities":{}}}"#,
+        ] {
+            check("tools/list", params);
+        }
+        check(
+            "initialize",
+            r#"{"protocolVersion":"2025-11-25","ProtocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"test","version":"1"}}"#,
+        );
+
+        let opaque = r#"{"jsonrpc":"2.0","id":1,"\u006dethod":"tools/call","params":{"\u006eame":"echo","arguments":{"name":"one","NAME":"two","Method":"data","paramſ":{},"progressTo\u212aen":1,"nested":{"Query":"data"}}}}"#;
+        let info = parse_jsonrpc_body_with_options(opaque.as_bytes(), options);
+        assert_eq!(info.error, None);
+        assert_eq!(info.calls.len(), 1);
+        assert_eq!(info.calls[0].method, "tools/call");
+        assert_eq!(info.calls[0].tool.as_deref(), Some("echo"));
+    }
+
+    #[test]
+    fn mcp_extension_notification_keeps_application_metadata_but_checks_the_revision() {
+        let options = mcp_options(McpProtocolVersion::V2026_07_28);
+        let inspect = |params| {
+            parse_jsonrpc_body_with_options(
+                notification("vendor/notice", params).as_bytes(),
+                options,
+            )
+        };
+        for params in [
+            r#"{"_meta":{"ProgressToken":1,"com.example/ProgressToken":2}}"#,
+            r#"{"_META":{"ClientTag":"app"}}"#,
+            r#"{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","ProgressToken":1}}"#,
+        ] {
+            let info = inspect(params);
+            assert!(info.error.is_none(), "{params}: {info:?}");
+            assert!(info.calls[0].is_notification);
+            assert_eq!(
+                info.calls[0].mcp_classification,
+                Some(McpMethodClassification::Extension)
+            );
+        }
+        for params in [
+            r#"{"_META":{"io.modelcontextprotocol/protocolVersion":"2025-11-25"}}"#,
+            r#"{"_meta":{"io.modelcontextprotocol/ProtocolVersion":"2025-11-25"}}"#,
+            r#"{"_META":{"io.modelcontextprotocol/ProtocolVersion":"2025-11-25"}}"#,
+            r#"{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28"},"_META":null}"#,
+            r#"{"_meta":{"io.modelcontextprotocol/protocolVersion":"2025-11-25"}}"#,
+        ] {
+            let info = inspect(params);
+            assert!(
+                info.error.is_some(),
+                "accepted revision declaration: {params}"
+            );
+            assert!(info.calls.is_empty());
+        }
+    }
+
+    #[test]
+    fn mcp_core_notification_keeps_typed_metadata_validation() {
+        let options = mcp_options(McpProtocolVersion::V2025_11_25);
+        for (params, allowed) in [
+            (r#"{"requestId":1,"_meta":{"ClientTag":"app"}}"#, true),
+            (r#"{"requestId":1,"_meta":42}"#, false),
+            (r#"{"requestId":1,"_META":42}"#, false),
+            (r#"{"requestId":1,"_META":{"ClientTag":"app"}}"#, false),
+        ] {
+            let body = notification("notifications/cancelled", params);
+            let info = parse_jsonrpc_body_with_options(body.as_bytes(), options);
+            assert_eq!(info.error.is_none(), allowed, "{body}: {:?}", info.error);
+        }
+    }
+
+    #[test]
+    fn ghsa_l7_mcp_alias_rules_follow_each_batch_member() {
+        let call = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"echo"}}"#;
+        let aliased_call = r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"echo","NAME":"blocked"}}"#;
+        let notice = notification("vendor/notice", r#"{"_meta":{"ProgressToken":1}}"#);
+        let cancel = notification("notifications/cancelled", r#"{"requestId":1,"_meta":{}}"#);
+        let aliased_cancel =
+            notification("notifications/cancelled", r#"{"requestId":1,"_META":{}}"#);
+        let options = mcp_options(McpProtocolVersion::V2025_03_26);
+        for (first, second, allowed) in [
+            (call, call, true),
+            (call, aliased_call, false),
+            (notice.as_str(), cancel.as_str(), true),
+            (notice.as_str(), aliased_cancel.as_str(), false),
+        ] {
+            for body in [format!("[{first},{second}]"), format!("[{second},{first}]")] {
+                if allowed {
+                    let info = parse_jsonrpc_body_with_options(body.as_bytes(), options);
+                    assert_eq!(info.error, None, "{body}");
+                    assert_eq!(info.calls.len(), 2, "{body}");
+                } else {
+                    assert_protocol_alias_rejected(&body, options);
+                }
+            }
+        }
     }
 
     #[test]

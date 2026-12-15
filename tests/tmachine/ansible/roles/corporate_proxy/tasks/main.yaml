@@ -1,15 +1,11 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-# Run a corporate proxy in the guest and point the gateway's driver at it.
-# The proxy (files/corporate-proxy.py) serves TLS, requires Basic auth and
-# intercepts the TLS in every tunnel, all with one CA of its own.
+# Run a corporate proxy in the guest. The proxy (files/corporate-proxy.py)
+# serves TLS, requires Basic auth and intercepts the TLS in every tunnel, all
+# with one CA of its own. The playbook that applies the role points the
+# gateway's driver at it.
 ---
-- name: Require the environment's compute driver
-  ansible.builtin.assert:
-    that: [environment_driver is defined]
-    fail_msg: environment_driver names the gateway driver and comes from the environment's base in config.nix
-
 - name: Install OpenSSL and Python
   become: true
   ansible.builtin.package:
@@ -162,18 +158,3 @@
     - name: Report why the corporate proxy did not start
       ansible.builtin.fail:
         msg: "{{ corporate_proxy_service }} did not start:\n{{ corporate_proxy_diagnostics.stdout }}\n{{ corporate_proxy_diagnostics.stderr }}"
-
-# Basic credentials go over the proxy's TLS listener, so the gateway needs no
-# proxy_auth_allow_insecure. The CA covers the listener and the re-signed
-# tunnels, for both the supervisor and the workload.
-- name: Point the gateway's driver at the corporate proxy
-  ansible.builtin.include_role:
-    name: gateway_overrides
-  vars:
-    gateway_overrides_name: corporate-proxy
-    gateway_overrides_content: |
-      [openshell.drivers.{{ environment_driver }}]
-      https_proxy = "https://{{ corporate_proxy_host }}:{{ corporate_proxy_port }}"
-      proxy_auth_file = "{{ corporate_proxy_config_dir }}/auth"
-      proxy_ca_bundle = "{{ corporate_proxy_config_dir }}/ca.pem"
-      no_proxy = "{{ corporate_proxy_host }}:{{ corporate_proxy_bypass_port }}"

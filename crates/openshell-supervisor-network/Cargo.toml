@@ -41,6 +41,7 @@ hickory-proto = "0.26.1"
 ipnet = "2"
 metrics = { workspace = true }
 miette = { workspace = true }
+mime = "0.3.18"
 opentelemetry = { workspace = true }
 opentelemetry_sdk = { workspace = true }
 prost-types = { workspace = true }

@@ -226,6 +226,8 @@ impl HttpActivityBuilder<'_, HasHttpContext> {
         self.ctx
             .apply_common_fields(&mut base, self.status, self.message);
 
+        let mut actor = self.actor;
+        self.ctx.attribute_actor(&mut actor);
         OcsfEvent::HttpActivity(HttpActivityEvent {
             base,
             http_request: self.http_request,
@@ -233,7 +235,7 @@ impl HttpActivityBuilder<'_, HasHttpContext> {
             src_endpoint: self.src_endpoint,
             dst_endpoint: self.dst_endpoint,
             proxy_endpoint: Some(self.ctx.proxy_endpoint()),
-            actor: self.actor,
+            actor,
             firewall_rule: self.firewall_rule,
             action: self.action,
             disposition: self.disposition,

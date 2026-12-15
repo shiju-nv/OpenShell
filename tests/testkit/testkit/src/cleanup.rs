@@ -23,8 +23,8 @@ type HookFn = Box<dyn FnOnce() -> BoxFuture<'static, Result> + Send>;
 /// collide.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Key {
-    /// The hook that deletes the sandbox with this name.
-    Sandbox(String),
+    /// The hook that deletes the sandbox with this name in this workspace.
+    Sandbox { workspace: String, name: String },
 }
 
 struct Hook {
@@ -138,7 +138,10 @@ mod tests {
     use super::{Cleanup, Key};
 
     fn sandbox(name: &str) -> Key {
-        Key::Sandbox(name.to_string())
+        Key::Sandbox {
+            workspace: "ws".to_string(),
+            name: name.to_string(),
+        }
     }
     use crate::error::Error;
 

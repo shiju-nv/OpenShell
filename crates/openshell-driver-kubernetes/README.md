@@ -353,22 +353,17 @@ before upgrading. New gateways store launch decisions under
 `internal.openshell.ai/warm-claim-intent` and treat the earlier annotation as
 caller metadata. Legacy Secret-backed claims require the gateway that wrote them.
 
-The focused gateway-backed claim E2E uses fresh branch images and checks physical
-Pod reuse, gateway restart recovery before and after claiming, refill, exec,
-stop/start with a new identity, and draining without workspace Secret reads:
+The destructive `kubernetes-warm-pool` suite checks physical Pod reuse, gateway
+restart recovery before and after claiming, refill, exec, stop/start with a new
+identity, and draining without workspace Secret reads. The
+`k3s-warm-pool-shared-supervisor` installer runs it with shared supervisors and
+`k3s-warm-pool` with dedicated ones:
 
 ```shell
-OPENSHELL_E2E_KUBE_TLS=1 \
-OPENSHELL_E2E_KUBE_EXTRA_VALUES=deploy/helm/openshell/ci/values-supervisor.yaml:deploy/helm/openshell/ci/values-tls-port-forward.yaml:e2e/kubernetes/values-warm-pool.yaml \
-e2e/with-kube-gateway.sh cargo test --manifest-path e2e/rust/Cargo.toml \
-  --features e2e-kubernetes-shared-supervisor --test kubernetes_warm_pool -- --ignored --nocapture
+nix run .#openshell-test-runner -- run --matrix tests/suites/ci-matrix.yaml \
+  --suite destructive/kubernetes-warm-pool \
+  --environment ubuntu-k3s --installer k3s-warm-pool-shared-supervisor
 ```
-
-Add `ci/values-workspace-managed.yaml` to the values list to exercise managed
-namespaces and generation image-pull copies. For operator workspaces, add
-`ci/values-workspace-operator.yaml` and set `OPENSHELL_E2E_WARM_OPERATOR=1`; the
-test installs the workspace chart in the test cluster's default namespace.
-Omit `ci/values-supervisor.yaml` to test dedicated supervisors.
 
 The Kubernetes API integration test exercises real Sandbox CRD defaulting, Pod
 creation, Secret ownership, gate release, journal recovery and conditional
@@ -385,12 +380,20 @@ e2e/with-kube-gateway.sh cargo test -p openshell-driver-kubernetes --lib \
 
 ### Shared supervisor topology
 
+The gateway registers supervisor application endpoints through the authenticated
+host session in the shared topology. It combines the host's advertised runtime
+IP with its configured application-listener port and binds it to the host process.
+The Kubernetes compute driver does not resolve application endpoints or perform
+Pod/Service lookups for registration. Assignment ownership and attachment reports
+continue to control which services each supervisor can advertise.
+
 With `supervisor_topology = "gateway"`, each new runtime
 generation becomes a sandbox instance on one supervisor process that Helm
 deploys in the gateway namespace, instead of a supervisor Pod and boundary
 Service of its own. A sandbox instance is one running generation of a stable
 Sandbox resource. The generation's placement is recorded on the Sandbox
-resource (`openshell.ai/sandbox-runtime-supervisor-topology: gateway` and the
+resource (`openshell.ai/sandbox-runtime-supervisor-topology: gateway`, or
+`node` in the node topology, and the
 instance route in `openshell.ai/sandbox-runtime-supervisor-session`, whose key
 keeps its established name) when the generation starts. Every later lifecycle decision reads the record, so changing the setting
 never reinterprets a running generation, and an unknown or incomplete record
@@ -418,6 +421,15 @@ fails closed.
   `shared_supervisor.token_secret_name` Secret in `service_namespace`, which
   the supervisor Pod mounts, and names a missing Secret or a denied patch in
   the retried error.
+- **Pod identity.** The driver registers
+  `shared_supervisor.service_account_name`, the ServiceAccount the supervisor
+  Pods run as, with the controller (`require_host_identity`). A projected
+  ServiceAccount token sent with a supervisor token must resolve to a live Pod
+  of that account. With `shared_supervisor.require_identity_token`, a
+  supervisor token without one is refused, so a copy of the token Secret alone
+  admits no caller. The gateway topology may omit the account, which validation
+  refuses with the node topology or `require_identity_token`; the gateway then
+  accepts the supervisor token alone and refuses a projected token.
 - **Create and start.** The driver creates a per-sandbox egress allowance
   `os-shared-control-<id>` from the workload Pod to the Pods the shared
   supervisor's Service selects, on the runtime port, binds its UID and
@@ -455,9 +467,9 @@ fails closed.
 - **Isolation.** The supervisor token is a profile of its own, separate from
   every instance's credentials; the gateway refuses it on every other RPC and
   refuses every other identity on the assignment stream, and ends a stream
-  when the token that opened it expires. Sandboxes cannot reach the stream,
-  and the routing preface only selects which generation-pinned TLS identity
-  the supervisor demands.
+  when the token or the Pod identity token that opened it expires. Sandboxes
+  cannot reach the stream, and the routing preface only selects which
+  generation-pinned TLS identity the supervisor demands.
 - **Workload identity.** The gateway owns SPIFFE Broker API identity acquisition and provider-token
   exchange when `openshell.gateway.spiffe_broker` is configured.
   Shared supervisors receive final access tokens through their authenticated
@@ -476,6 +488,41 @@ any of them.
 When the setting is removed, reconciliation suspends shared generations, and a
 restart creates the dedicated generation's boundary Service the shared one never
 had.
+
+#### Node topology
+
+`supervisor_topology = "node"` runs the same shared pool with one supervisor
+per node, and pins each generation to the supervisor on its workload's node.
+The driver binds pool members to nodes (`bind_members_to_nodes`): the gateway
+accepts a supervisor only when the Pod its identity token resolves to is
+scheduled on the node it claims as its pool member ID.
+
+- **Placement.** Each generation's workload Pod requires Pod affinity, on
+  `kubernetes.io/hostname`, to a Pod the supervisor Service selects in
+  `service_namespace`, so the scheduler only picks nodes running a supervisor;
+  a restart outside this topology clears it. The driver removes the
+  scheduling gate and returns from create or restart before it assigns the
+  instance. The bootstrap task watches
+  the workload Pod, waits for the supervisor of the node in its `spec.nodeName`
+  to join the pool, and launches there. A Pod that is deleted or replaced, or a
+  node supervisor that refuses the instance, rolls the bootstrap back. So does
+  a Pod that isn't scheduled, or a node supervisor that doesn't join, within
+  `runtime_bootstrap_grace_seconds`. A failed create first records its cause
+  in `openshell.ai/sandbox-runtime-launch-failure`, reported as a terminal
+  `Ready=False` (`SandboxRuntimeLaunchFailed`), and the reaper of any replica
+  deletes it once `openshell.ai/sandbox-runtime-launch-failed-at-ms` is 30
+  seconds old. Each launch write re-checks that the
+  Sandbox still awaits this launch and has no recorded failure, so a stop,
+  delete, failure, or newer attempt served by another gateway replica wins.
+  The Sandbox's `openshell.ai/sandbox-runtime-node` annotation records the
+  pinned node. The bootstrap Secret exists before the gate is removed; until the
+  launch places the route, the supervisor refuses the runtime's dials and the
+  workload does not start.
+- **Recovery and takeover.** Recovery reads the node annotation and skips a
+  node-topology generation that lacks one. Placement, takeover, and recovery
+  of a pinned instance only consider its own member, so a lost node
+  supervisor's instances wait for it to return. A restart clears the
+  annotation, and the new generation records its own node.
 
 ## Sandbox Resource
 
@@ -496,9 +543,9 @@ errors, avoiding a gateway-side watch restart and its associated watch gap.
 
 ## Workspace Persistence
 
-Sandbox pods use a PVC-backed `/sandbox` workspace. An init container seeds the
-PVC from the image's original `/sandbox` contents on first start and writes a
-sentinel so subsequent starts skip the copy.
+Sandbox pods use a PVC-backed `/sandbox` workspace by default. An init
+container seeds the PVC from the image's original `/sandbox` contents on first
+start and writes a sentinel so subsequent starts skip the copy.
 
 This is a stopgap persistence model. It preserves user files across pod
 rescheduling but duplicates the base workspace and does not automatically apply
@@ -552,6 +599,33 @@ runtime via `OPENSHELL_K8S_WORKSPACE_DEFAULT_STORAGE_SIZE` and
 `OPENSHELL_K8S_WORKSPACE_STORAGE_CLASS`. Both apply only to the workspace PVC
 that OpenShell provisions automatically; they have no effect when a `driver_config`
 mount attaches an existing PVC under `/sandbox`, which skips the default PVC.
+
+Set `workspace_volume = "empty_dir"` (standalone driver:
+`OPENSHELL_K8S_WORKSPACE_VOLUME`) to back `/sandbox` with an `emptyDir` capped
+at `workspace_default_storage_size` instead of a PVC, for clusters without
+dynamic provisioning. The Sandbox CR then carries no `volumeClaimTemplates`,
+kubelet reclaims the workspace with the pod, and the init container re-seeds
+`/sandbox` on every start, so stop and start or any other pod replacement
+resets it. `workspace_storage_class` does not apply in this mode.
+
+`workspace_max_storage_size` (standalone driver:
+`OPENSHELL_K8S_WORKSPACE_MAX_STORAGE_SIZE`) bounds a per-sandbox workspace size
+so one sandbox cannot claim an unbounded `emptyDir` and starve the node. Unset,
+it is `10Gi`, raised to `workspace_default_storage_size` when that is larger, so
+existing gateways with a larger default keep starting. When set explicitly,
+startup validation rejects a default above it.
+
+`workspace_request_ephemeral_storage = true` (standalone driver:
+`OPENSHELL_K8S_WORKSPACE_REQUEST_EPHEMERAL_STORAGE=true`) also sets the agent
+container's `ephemeral-storage` request to the `empty_dir` size, so the
+scheduler reserves that local disk. An explicit per-sandbox request wins. It is
+off by default because an `ephemeral-storage` `ResourceQuota` or `LimitRange`
+may then reject the pod.
+
+On gateways with
+`allow_driver_config = true`, a sandbox overrides the gateway default through
+`driver_config.kubernetes.workspace_volume` and `workspace_storage_size`; a
+requested size above the maximum is rejected.
 
 ## Credentials, TLS, and Relay
 

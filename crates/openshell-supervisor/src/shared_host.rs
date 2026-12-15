@@ -1177,9 +1177,32 @@ pub struct GatewayLink {
     pub token_file: PathBuf,
     /// Sizes the stream's message bounds; the host's limits.
     pub limits: PoolLimits,
+    /// File holding this Pod's projected `ServiceAccount` token, which proves
+    /// to the gateway that the supervisor token's holder is a supervisor Pod.
+    /// Re-read on every connection attempt, as the kubelet rotates it.
+    pub identity_token_file: Option<PathBuf>,
 }
 
 impl GatewayLink {
+    fn read_identity_token(&self) -> Result<Option<tonic::metadata::AsciiMetadataValue>> {
+        use miette::{IntoDiagnostic as _, WrapErr as _};
+
+        let Some(path) = &self.identity_token_file else {
+            return Ok(None);
+        };
+        let contents = std::fs::read_to_string(path)
+            .into_diagnostic()
+            .wrap_err_with(|| format!("read identity token {}", path.display()))?;
+        let token = contents.trim();
+        if token.is_empty() {
+            return Err(miette::miette!("the identity token file is empty"));
+        }
+        token
+            .parse()
+            .map(Some)
+            .map_err(|_| miette::miette!("the identity token is not a valid header value"))
+    }
+
     /// Read the current supervisor token. A missing, empty, malformed, or
     /// already expired token is an error; the gateway keeps the file fresh,
     /// so the caller retries later.
@@ -1279,6 +1302,9 @@ impl GatewayConnector for GatewayLink {
             let token = self
                 .read_token()
                 .map_err(|error| format!("no usable supervisor token: {error}"))?;
+            let identity_token = self
+                .read_identity_token()
+                .map_err(|error| format!("no usable identity token: {error}"))?;
             let connect = openshell_core::grpc_client::connect_gateway_channel(endpoint);
             let channel = tokio::time::timeout_at(deadline, connect)
                 .await
@@ -1287,7 +1313,15 @@ impl GatewayConnector for GatewayLink {
             let mut client = SupervisorHostClient::with_interceptor(channel, token.interceptor())
                 .max_decoding_message_size(self.limits.max_gateway_message_bytes())
                 .max_encoding_message_size(self.limits.max_host_message_bytes());
-            let attach = client.attach(tokio_stream::wrappers::ReceiverStream::new(outbound));
+            let mut request =
+                tonic::Request::new(tokio_stream::wrappers::ReceiverStream::new(outbound));
+            if let Some(identity_token) = identity_token {
+                request.metadata_mut().insert(
+                    openshell_supervisor_control::HOST_IDENTITY_TOKEN_HEADER,
+                    identity_token,
+                );
+            }
+            let attach = client.attach(request);
             let response = tokio::time::timeout_at(deadline, attach)
                 .await
                 .map_err(|_| {
@@ -1339,6 +1373,10 @@ async fn attach_with(
     loop {
         connection_epoch += 1;
         let hello = HostHello {
+            app_listener_port: host
+                .app_listener
+                .as_ref()
+                .map_or(0, |listener| u32::from(listener.bound_port())),
             instance_id: instance_id.clone(),
             connection_epoch,
             member: Some(PoolMember {
@@ -1370,7 +1408,10 @@ async fn attach_with(
                     hops = 0;
                 }
                 hops += 1;
-                stay = false;
+                // An established gateway has selected a handoff destination
+                // using fleet load. Do not let the target's older placement
+                // snapshot bounce us elsewhere and move child sessions twice.
+                stay = accepted;
                 redial = Some(peer_endpoint);
                 continue;
             }
@@ -1693,7 +1734,7 @@ async fn run_stream(
     let mut inbound = match opened {
         Ok(inbound) => inbound,
         Err(error) => {
-            tracing::warn!(%error, "could not open the supervisor host stream");
+            tracing::warn!("could not open the supervisor host stream: {error}");
             return lost(false);
         }
     };
@@ -1722,7 +1763,7 @@ async fn run_stream(
                 let payload = match message {
                     Some(Ok(message)) => message.payload,
                     Some(Err(status)) => {
-                        tracing::warn!(%status, "gateway assignment stream failed");
+                        tracing::warn!("gateway assignment stream failed: {status}");
                         break lost(accepted);
                     }
                     None => break lost(accepted),
@@ -2895,7 +2936,7 @@ mod tests {
         let mut third = streams.recv().await.unwrap();
         assert_eq!(third.endpoint.as_deref(), Some("https://gw-c:8443"));
         assert_eq!(third.at, handed_off);
-        assert!(accepts_redirect(third.outbound.recv().await));
+        assert!(!accepts_redirect(third.outbound.recv().await));
     }
 
     /// A replica that keeps writing but stops reading fills the host's

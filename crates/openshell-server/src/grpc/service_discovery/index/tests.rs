@@ -33,7 +33,7 @@ async fn workspace_indexes_retain_only_referenced_authority() {
             .len(),
         1
     );
-    assert_eq!(populated.authority.records.len(), 1);
+    assert_eq!(populated.authority.records.len(), 4);
     assert!(
         populated
             .authority
@@ -390,6 +390,10 @@ async fn second_sandbox(state: &Arc<ServerState>) {
     let meta = sandbox.metadata.as_mut().unwrap();
     meta.id = "second".into();
     meta.name = "other".into();
+    meta.annotations
+        .remove(crate::supervisor_owner::SUPERVISOR_INSTANCE_ANNOTATION);
+    let identity = crate::auth::sandbox_session::PersistedSandboxIdentity::new().unwrap();
+    identity.write(&mut meta.annotations);
     state.store.put_message(&sandbox).await.unwrap();
     let mut endpoint = state
         .store
@@ -405,16 +409,18 @@ async fn second_sandbox(state: &Arc<ServerState>) {
     endpoint.sandbox = "other".into();
     state.store.put_message(&endpoint).await.unwrap();
     let owner = SupervisorOwnerIndex::new(state.store.clone(), OWNER_TTL)
-        .publish(
+        .publish_term(
             "second",
             "second-session",
             "second-instance",
             1,
+            Some(identity.auth_epoch),
             "replica",
             "local://replica",
         )
         .await
         .unwrap();
+    crate::grpc::service_advertisement::test_support::shared_assignment(state, &sandbox).await;
     let config = crate::grpc::policy::build_sandbox_config_snapshot(state, &sandbox)
         .await
         .unwrap();
@@ -539,29 +545,22 @@ async fn a_declaration_label_change_invalidates_its_previous_sandbox() {
 }
 
 #[tokio::test]
-async fn a_newly_accepted_driver_endpoint_replaces_the_cached_address() {
+async fn compute_driver_changes_do_not_replace_a_registered_process_address() {
     let (mut state, owner, mut report) = installed_fixture().await;
     accept(&state, &owner, &report).await.unwrap();
     let first = snapshot(&state, "default").await.unwrap();
-    let driver = Arc::new(crate::compute::NoopTestDriver::with_app_endpoint(
-        openshell_core::proto::compute::v1::SupervisorAppEndpoint {
-            host: "10.0.0.99".into(),
-            port: 9443,
-            runtime_identity: "runtime-a".into(),
-            ..Default::default()
-        },
-    ));
     let inner = Arc::get_mut(&mut state).unwrap();
-    inner.compute = inner
-        .compute
-        .clone()
-        .with_app_endpoint_resolver(Some(driver));
+    inner.compute = crate::compute::new_test_runtime_with_driver(
+        inner.store.clone(),
+        "different-driver",
+        Arc::new(crate::compute::NoopTestDriver::default()),
+    );
     report.lease_sequence += 1;
     accept(&state, &owner, &report).await.unwrap();
     let next = snapshot(&state, "default").await.unwrap();
     assert_eq!(next.routes.len(), 1);
-    assert_eq!(next.routes[0].endpoint.as_ref().unwrap().host, "10.0.0.99");
-    assert_ne!(
+    assert_eq!(next.routes[0].endpoint.as_ref().unwrap().host, "10.0.0.7");
+    assert_eq!(
         next.routes[0].installation_version,
         first.routes[0].installation_version
     );
@@ -644,6 +643,11 @@ async fn postgres_replicas_hydrate_and_track_remote_renewal_and_configuration_ch
         "sandbox",
         "service_endpoint",
         "supervisor_session_owner",
+        "supervisor_pool_member",
+        "supervisor_instance_assignment",
+        "supervisor_instance_owner",
+        "supervisor_instance_report",
+        "supervisor_application_assignment",
         "provider_profile",
         OBJECT_TYPE,
     ] {

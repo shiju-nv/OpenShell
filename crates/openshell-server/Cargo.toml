@@ -141,6 +141,7 @@ protoc-bin-vendored = { workspace = true }
 windows = { workspace = true, features = ["Win32_Security_Authorization", "Win32_System_Threading"] }
 
 [dev-dependencies]
+openshell-sdk = { path = "../openshell-sdk" }
 openshell-credential-issuer = { path = "../openshell-credential-issuer", features = ["test-support"] }
 tracing-core = "0.1"
 rustls-pki-types = "1.9"

@@ -5,13 +5,12 @@
 # `openshell-test-runner run --matrix` runs a suite the way CI does:
 #
 #   nix run .#openshell-test-runner -- run --matrix tests/suites/ci-matrix.yaml \
-#     --suite features/cdi --environment ubuntu-docker-rootful-cdi --installer deb
+#     --suite drivers/kubernetes/runtime --environment ubuntu-k3s --installer k3s
 #
 # - installers: every installer a row uses, `{}` when it has no settings.
-#   `external_driver: true` runs the compute driver as an external service,
-#   and `upgrade_package: deb` upgrades from the latest released deb. Rows
-#   with either need inputs not every caller builds, so they run only when
-#   the caller asks for them.
+#   `kubernetes_driver: true` runs the standalone Kubernetes compute driver,
+#   whose binary not every caller builds, so its rows run only when the
+#   caller asks for them (`--kubernetes-driver`).
 # - suites: what a row runs, as `run` flags: `family` (a Cargo workspace under
 #   tests/suites/), and optionally `package`, `disruption`, `test_threads` and
 #   `test_timeout`. The name is the suite's part of the check name.
@@ -24,26 +23,66 @@
 # picks the machine CI runs on.
 
 installers:
-  deb:                        {}
-  deb-external-docker-driver: { external_driver: true }
-  deb-upgrade-source:         { upgrade_package: deb }
-  rpm:                        {}
-  rpm-upgrade-source:         { upgrade_package: rpm }
+  binaries:                   {}
   k3s:                        {}
+  k3s-additional-ca:          {}
+  k3s-corporate-proxy:        {}
+  k3s-agent-sandbox-v1:       {}
+  k3s-agent-sandbox-v1alpha1: {}
+  k3s-app-listener:           {}
+  k3s-app-listener-disabled:  {}
+  k3s-app-listener-disabled-shared: {}
+  k3s-app-listener-push:      {}
+  k3s-app-listener-shared:    {}
+  k3s-credentials-secrets:    {}
+  k3s-credentials-vault:      {}
+  k3s-external-driver:        { kubernetes_driver: true }
   k3s-ha:                     {}
+  k3s-otlp:                   {}
+  k3s-shared-supervisor:      {}
+  k3s-shared-supervisor-ha:   {}
+  k3s-shared-supervisor-node: {}
+  k3s-shared-supervisor-scaling: {}
+  k3s-spire:                  {}
+  k3s-spire-node-local:       {}
+  k3s-warm-pool:              {}
+  k3s-warm-pool-shared-supervisor: {}
+  k3s-session-migration:      {}
+  k3s-workspace-empty-dir:    {}
+  k3s-workspace-managed:      {}
+  k3s-workspace-operator:     {}
 
 suites:
   conformance:                        { family: conformance, test_threads: 4 }
   continuity/gateway-restart:         { family: continuity, disruption: gateway-restart }
-  continuity/upgrade:                 { family: continuity, disruption: upgrade }
-  drivers/docker:                     { family: drivers/docker }
-  drivers/podman:                     { family: drivers/podman }
+  destructive/global-settings:        { family: destructive, package: global-settings, test_threads: 1 }
+  destructive/kubernetes-ha:          { family: destructive, package: kubernetes-ha, test_threads: 1, test_timeout: 300 }
+  destructive/kubernetes-shared-supervisor: { family: destructive, package: kubernetes-shared-supervisor, test_threads: 1, test_timeout: 300 }
+  destructive/kubernetes-shared-supervisor-node: { family: destructive, package: kubernetes-shared-supervisor-node, test_threads: 1, test_timeout: 720 }
+  destructive/kubernetes-shared-supervisor-scaling: { family: destructive, package: kubernetes-shared-supervisor-scaling, test_threads: 1, test_timeout: 300 }
+  destructive/kubernetes-spire:       { family: destructive, package: kubernetes-spire, test_threads: 1, test_timeout: 300 }
+  destructive/kubernetes-spire-node-local: { family: destructive, package: kubernetes-spire-node-local, test_threads: 1, test_timeout: 300 }
+  destructive/kubernetes-warm-pool:   { family: destructive, package: kubernetes-warm-pool, test_threads: 1, test_timeout: 300 }
+  drivers/kubernetes/additional-ca:   { family: drivers/kubernetes, package: additional-ca }
+  drivers/kubernetes/app-listener:    { family: drivers/kubernetes, package: app-listener, test_threads: 1, test_timeout: 420 }
+  drivers/kubernetes/app-listener-disabled: { family: drivers/kubernetes, package: app-listener-disabled, test_timeout: 300 }
+  drivers/kubernetes/credential-drivers: { family: drivers/kubernetes, package: credential-drivers }
+  drivers/kubernetes/runtime:         { family: drivers/kubernetes, package: runtime, test_timeout: 300 }
+  drivers/kubernetes/shared-supervisor: { family: drivers/kubernetes, package: shared-supervisor, test_timeout: 300 }
+  drivers/kubernetes/spire:           { family: drivers/kubernetes, package: spire, test_timeout: 300 }
+  drivers/kubernetes/trace-export:    { family: drivers/kubernetes, package: trace-export }
+  drivers/kubernetes/workspace-empty-dir: { family: drivers/kubernetes, package: workspace-empty-dir }
+  drivers/kubernetes/workspace-managed: { family: drivers/kubernetes, package: workspace-managed }
+  drivers/kubernetes/workspace-operator: { family: drivers/kubernetes, package: workspace-operator }
   features/additional-ca:             { family: features, package: additional-ca }
   features/cdi:                       { family: features, package: cdi }
   features/connect-ssh-supervision:   { family: features, package: connect-ssh-supervision }
   features/corporate-proxy:           { family: features, package: corporate-proxy }
   features/driver-config:             { family: features, package: driver-config }
   features/gateway-mtls:              { family: features, package: gateway-mtls }
+  features/gateway-session-migration: { family: features, package: gateway-session-migration, test_threads: 1, test_timeout: 900 }
+  # No rows until a GPU environment exists (#6565).
+  features/gpu:                       { family: features, package: gpu, test_timeout: 1200 }
   features/host-gateway:              { family: features, package: host-gateway }
   features/keycloak-provider-refresh: { family: features, package: keycloak-provider-refresh }
   features/middleware-http-hooks:     { family: features, package: middleware-http-hooks }
@@ -53,6 +92,8 @@ suites:
   features/otlp-relay:                { family: features, package: otlp-relay }
   features/otlp-relay-inactive:       { family: features, package: otlp-relay-inactive }
   features/policy-dns-ipv6:           { family: features, package: policy-dns-ipv6 }
+  features/provider-refresh:          { family: features, package: provider-refresh }
+  features/provider-rotation:         { family: features, package: provider-rotation }
   features/provider-token-exchange:   { family: features, package: provider-token-exchange }
   features/resource-limits:           { family: features, package: resource-limits }
   features/routable-host-ip:          { family: features, package: routable-host-ip }
@@ -60,75 +101,55 @@ suites:
   features/transparent-tcp:           { family: features, package: transparent-tcp }
 
 rows:
-  # Docker.
-  - { suite: conformance,                        environment: ubuntu-docker-rootful,                       installer: deb }
-  - { suite: continuity/gateway-restart,         environment: ubuntu-docker-rootful,                       installer: deb }
-  - { suite: drivers/docker,                     environment: ubuntu-docker-rootful,                       installer: deb }
-  - { suite: features/connect-ssh-supervision,   environment: ubuntu-docker-rootful,                       installer: deb }
-  - { suite: features/gateway-mtls,              environment: ubuntu-docker-rootful,                       installer: deb }
-  - { suite: features/host-gateway,              environment: ubuntu-docker-rootful,                       installer: deb }
-  - { suite: features/oci-image,                 environment: ubuntu-docker-rootful,                       installer: deb }
-  - { suite: features/ocsf,                      environment: ubuntu-docker-rootful,                       installer: deb }
-  - { suite: features/otlp-relay-inactive,       environment: ubuntu-docker-rootful,                       installer: deb }
-  - { suite: features/resource-limits,           environment: ubuntu-docker-rootful,                       installer: deb }
-  - { suite: features/routable-host-ip,          environment: ubuntu-docker-rootful,                       installer: deb }
-  - { suite: features/service-exposure,          environment: ubuntu-docker-rootful,                       installer: deb }
-  - { suite: features/transparent-tcp,           environment: ubuntu-docker-rootful,                       installer: deb }
-  - { suite: conformance,                        environment: ubuntu-docker-rootful,                       installer: deb-external-docker-driver }
-  - { suite: continuity/upgrade,                 environment: ubuntu-docker-rootful,                       installer: deb-upgrade-source }
-  - { suite: features/additional-ca,             environment: ubuntu-docker-rootful-additional-ca,         installer: deb }
-  - { suite: features/cdi,                       environment: ubuntu-docker-rootful-cdi,                   installer: deb }
-  - { suite: conformance,                        environment: ubuntu-docker-rootful-config-push,           installer: deb }
-  - { suite: features/corporate-proxy,           environment: ubuntu-docker-rootful-corporate-proxy,       installer: deb }
-  - { suite: features/driver-config,             environment: ubuntu-docker-rootful-driver-config,         installer: deb }
-  - { suite: features/keycloak-provider-refresh, environment: ubuntu-docker-rootful-keycloak,              installer: deb }
-  - { suite: features/middleware-http-hooks,     environment: ubuntu-docker-rootful-middleware-http-hooks, installer: deb }
-  - { suite: features/oidc-auth,                 environment: ubuntu-docker-rootful-oidc,                  installer: deb }
-  # Podman.
-  - { suite: conformance,                        environment: fedora-podman-rootful,                       installer: rpm }
-  - { suite: continuity/gateway-restart,         environment: fedora-podman-rootful,                       installer: rpm }
-  - { suite: features/host-gateway,              environment: fedora-podman-rootful,                       installer: rpm }
-  - { suite: features/oci-image,                 environment: fedora-podman-rootful,                       installer: rpm }
-  - { suite: features/ocsf,                      environment: fedora-podman-rootful,                       installer: rpm }
-  - { suite: features/resource-limits,           environment: fedora-podman-rootful,                       installer: rpm }
-  - { suite: features/routable-host-ip,          environment: fedora-podman-rootful,                       installer: rpm }
-  - { suite: features/service-exposure,          environment: fedora-podman-rootful,                       installer: rpm }
-  - { suite: features/transparent-tcp,           environment: fedora-podman-rootful,                       installer: rpm }
-  - { suite: continuity/upgrade,                 environment: fedora-podman-rootful,                       installer: rpm-upgrade-source }
-  - { suite: features/additional-ca,             environment: fedora-podman-rootful-additional-ca,         installer: rpm }
-  - { suite: features/cdi,                       environment: fedora-podman-rootful-cdi,                   installer: rpm }
-  - { suite: features/corporate-proxy,           environment: fedora-podman-rootful-corporate-proxy,       installer: rpm }
-  - { suite: features/driver-config,             environment: fedora-podman-rootful-driver-config,         installer: rpm }
-  - { suite: features/keycloak-provider-refresh, environment: fedora-podman-rootful-keycloak,              installer: rpm }
-  - { suite: drivers/podman,                     environment: fedora-podman-rootful-userns-auto,           installer: rpm }
-  - { suite: drivers/podman,                     environment: fedora-podman-rootful-userns-default,        installer: rpm }
-  - { suite: drivers/podman,                     environment: fedora-podman-rootful-userns-keep-id,        installer: rpm }
-  - { suite: drivers/podman,                     environment: fedora-podman-rootful-userns-private,        installer: rpm }
-  - { suite: conformance,                        environment: fedora-podman-rootless,                      installer: rpm }
-  - { suite: features/host-gateway,              environment: fedora-podman-rootless,                      installer: rpm }
-  - { suite: features/oci-image,                 environment: fedora-podman-rootless,                      installer: rpm }
-  - { suite: features/ocsf,                      environment: fedora-podman-rootless,                      installer: rpm }
-  - { suite: features/resource-limits,           environment: fedora-podman-rootless,                      installer: rpm }
-  - { suite: features/service-exposure,          environment: fedora-podman-rootless,                      installer: rpm }
-  - { suite: features/transparent-tcp,           environment: fedora-podman-rootless,                      installer: rpm }
-  - { suite: continuity/upgrade,                 environment: fedora-podman-rootless,                      installer: rpm-upgrade-source }
-  - { suite: features/additional-ca,             environment: fedora-podman-rootless-additional-ca,        installer: rpm }
-  - { suite: features/cdi,                       environment: fedora-podman-rootless-cdi,                  installer: rpm }
-  - { suite: features/corporate-proxy,           environment: fedora-podman-rootless-corporate-proxy,      installer: rpm }
-  - { suite: features/driver-config,             environment: fedora-podman-rootless-driver-config,        installer: rpm }
-  - { suite: features/keycloak-provider-refresh, environment: fedora-podman-rootless-keycloak,             installer: rpm }
-  - { suite: features/otlp-relay,                environment: fedora-podman-rootless-otlp,                 installer: rpm }
-  - { suite: features/provider-token-exchange,   environment: fedora-podman-rootless-spiffe,               installer: rpm }
-  - { suite: drivers/podman,                     environment: fedora-podman-rootless-userns-auto,          installer: rpm }
-  - { suite: drivers/podman,                     environment: fedora-podman-rootless-userns-default,       installer: rpm }
-  - { suite: drivers/podman,                     environment: fedora-podman-rootless-userns-keep-id,       installer: rpm }
-  - { suite: drivers/podman,                     environment: fedora-podman-rootless-userns-private,       installer: rpm }
   # Kubernetes (k3s).
   - { suite: conformance,                        environment: ubuntu-k3s,                                  installer: k3s }
+  - { suite: continuity/gateway-restart,         environment: ubuntu-k3s,                                  installer: k3s }
+  - { suite: destructive/global-settings,        environment: ubuntu-k3s,                                  installer: k3s }
+  - { suite: drivers/kubernetes/runtime,         environment: ubuntu-k3s,                                  installer: k3s }
   - { suite: features/host-gateway,              environment: ubuntu-k3s,                                  installer: k3s }
+  - { suite: features/resource-limits,           environment: ubuntu-k3s,                                  installer: k3s }
   - { suite: features/routable-host-ip,          environment: ubuntu-k3s,                                  installer: k3s }
+  - { suite: drivers/kubernetes/additional-ca,   environment: ubuntu-k3s,                                  installer: k3s-additional-ca }
+  - { suite: features/additional-ca,             environment: ubuntu-k3s,                                  installer: k3s-additional-ca }
+  - { suite: features/corporate-proxy,           environment: ubuntu-k3s,                                  installer: k3s-corporate-proxy }
+  # Agent Sandbox v0.5.0 is the baseline; these rows cover the newest v1
+  # release and the driver's v1alpha1 fallback (v0.4.6).
+  - { suite: conformance,                        environment: ubuntu-k3s,                                  installer: k3s-agent-sandbox-v1 }
+  - { suite: drivers/kubernetes/runtime,         environment: ubuntu-k3s,                                  installer: k3s-agent-sandbox-v1 }
+  - { suite: conformance,                        environment: ubuntu-k3s,                                  installer: k3s-agent-sandbox-v1alpha1 }
+  - { suite: drivers/kubernetes/runtime,         environment: ubuntu-k3s,                                  installer: k3s-agent-sandbox-v1alpha1 }
+  - { suite: drivers/kubernetes/app-listener,    environment: ubuntu-k3s,                                  installer: k3s-app-listener }
+  - { suite: drivers/kubernetes/app-listener-disabled, environment: ubuntu-k3s,                            installer: k3s-app-listener-disabled }
+  - { suite: drivers/kubernetes/app-listener-disabled, environment: ubuntu-k3s,                            installer: k3s-app-listener-disabled-shared }
+  - { suite: drivers/kubernetes/app-listener,    environment: ubuntu-k3s,                                  installer: k3s-app-listener-push }
+  - { suite: drivers/kubernetes/app-listener,    environment: ubuntu-k3s,                                  installer: k3s-app-listener-shared }
+  - { suite: drivers/kubernetes/credential-drivers, environment: ubuntu-k3s,                               installer: k3s-credentials-secrets }
+  - { suite: drivers/kubernetes/credential-drivers, environment: ubuntu-k3s,                               installer: k3s-credentials-vault }
+  - { suite: conformance,                        environment: ubuntu-k3s,                                  installer: k3s-external-driver }
   - { suite: conformance,                        environment: ubuntu-k3s,                                  installer: k3s-ha }
+  - { suite: continuity/gateway-restart,         environment: ubuntu-k3s,                                  installer: k3s-ha }
+  - { suite: destructive/kubernetes-ha,          environment: ubuntu-k3s,                                  installer: k3s-ha }
+  - { suite: drivers/kubernetes/runtime,         environment: ubuntu-k3s,                                  installer: k3s-ha }
   - { suite: features/host-gateway,              environment: ubuntu-k3s,                                  installer: k3s-ha }
   - { suite: features/routable-host-ip,          environment: ubuntu-k3s,                                  installer: k3s-ha }
+  - { suite: drivers/kubernetes/trace-export,    environment: ubuntu-k3s,                                  installer: k3s-otlp }
+  - { suite: drivers/kubernetes/shared-supervisor, environment: ubuntu-k3s,                                installer: k3s-shared-supervisor }
+  - { suite: destructive/kubernetes-shared-supervisor, environment: ubuntu-k3s,                            installer: k3s-shared-supervisor-ha }
+  # The k3s-shared-supervisor-node, k3s-spire-node-local, k3s-warm-pool and
+  # k3s-warm-pool-shared-supervisor rows run no tests until #6249 (several
+  # nodes), #6324 and #6502 are fixed, because unsupported.yaml skips their
+  # tests. They stay so each installer still has to come up, and fixing an
+  # issue only means dropping its skips.
+  - { suite: destructive/kubernetes-shared-supervisor-node, environment: ubuntu-k3s,                       installer: k3s-shared-supervisor-node }
+  - { suite: destructive/kubernetes-shared-supervisor-scaling, environment: ubuntu-k3s,                    installer: k3s-shared-supervisor-scaling }
+  - { suite: destructive/kubernetes-spire,       environment: ubuntu-k3s,                                  installer: k3s-spire }
+  - { suite: drivers/kubernetes/spire,           environment: ubuntu-k3s,                                  installer: k3s-spire }
+  - { suite: destructive/kubernetes-spire-node-local, environment: ubuntu-k3s,                             installer: k3s-spire-node-local }
+  - { suite: destructive/kubernetes-warm-pool,   environment: ubuntu-k3s,                                  installer: k3s-warm-pool }
+  - { suite: destructive/kubernetes-warm-pool,   environment: ubuntu-k3s,                                  installer: k3s-warm-pool-shared-supervisor }
+  - { suite: features/gateway-session-migration, environment: ubuntu-k3s,                                  installer: k3s-session-migration }
+  - { suite: drivers/kubernetes/workspace-empty-dir, environment: ubuntu-k3s,                              installer: k3s-workspace-empty-dir }
+  - { suite: drivers/kubernetes/workspace-managed, environment: ubuntu-k3s,                                installer: k3s-workspace-managed }
+  - { suite: drivers/kubernetes/workspace-operator, environment: ubuntu-k3s,                               installer: k3s-workspace-operator }
   - { suite: conformance,                        environment: ubuntu-k3s-ipv6,                             installer: k3s-ha }
   - { suite: features/policy-dns-ipv6,           environment: ubuntu-k3s-ipv6,                             installer: k3s-ha }

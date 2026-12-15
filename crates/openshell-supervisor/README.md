@@ -194,7 +194,11 @@ control listener: it dials the gateway and receives its assignments from it.
   expired token as a reason to retry later, and the gateway ends a stream
   when the token that opened it expires, so the host reconnects with the
   renewed one. The host never acts with any other identity and has no
-  Kubernetes identity. The stream starts with a hello carrying a per-process
+  Kubernetes API access. With `--identity-token-file`, the host also sends
+  its Pod's projected `ServiceAccount` token, which the gateway verifies and
+  which ends the stream when it expires. `--node-supervisor` requires it: the
+  host serves only its node's sandboxes, as the member named after the node.
+  The stream starts with a hello carrying a per-process
   instance id and a connection epoch; the gateway supersedes an older stream
   of the same process and refuses a delayed older connection.
 - **Assignments.** The gateway owns the desired set and sends it as complete

@@ -142,7 +142,7 @@ mod lifecycle_reconciliation {
             watch_client: client,
             sandbox_api_version: Arc::new(OnceCell::new()),
             lifecycle_gates: Arc::default(),
-            app_endpoint_index: crate::app_endpoint_index::AppEndpointIndex::default(),
+
             config: KubernetesComputeConfig::default(),
             network_trust_bundle: None,
             operator_allowlist: None,

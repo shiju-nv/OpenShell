@@ -1,8 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-# Conformance, continuity, features and drivers tests an environment can't pass
-# yet.
+# Conformance, continuity, features, drivers and destructive tests an
+# environment can't pass yet.
 # CI turns the entries for each environment into OPENSHELL_TEST_UNSUPPORTED.
 #
 # Each entry is one issue and the environments it breaks the test in:
@@ -11,7 +11,7 @@
 #     issue: https://github.com/ai-openshell/openshell/issues/<n>
 #     environments:
 #       - ubuntu-k3s/k3s-ha   # a tmachine row: <environment>/<installer>
-#       - vm                  # a host lane: docker, podman, kubernetes or vm
+#       - kubernetes          # a host lane: kubernetes
 #
 # Add an entry when a migration finds a bug, and delete it in the PR that fixes
 # the bug. A test can appear more than once with different issues, but not twice
@@ -35,27 +35,41 @@
     - ubuntu-k3s/k3s-ha
     - ubuntu-k3s-ipv6/k3s-ha
 
-# The VM driver can't recover the preserved overlay disk on restart.
-- test: conformance::lifecycle::on_failure_policy_restarts_main_and_keeps_workspace
-  issue: https://github.com/ai-openshell/openshell/issues/5507
+# Moving the gateway between nodes needs a cluster with two nodes or more, and
+# the tmachine k3s environments run one.
+- test: kubernetes_spire_node_local::node_local_broker_follows_the_gateway_across_nodes
+  issue: https://github.com/ai-openshell/openshell/issues/6249
   environments:
-    - vm
+    - ubuntu-k3s/k3s-spire-node-local
 
-# Cleanup deletes the stopped sandbox while the restarted gateway is still in
-# its startup sweep, before it watches driver events, so the delete never
-# completes (#6242).
-- test: continuity::sandbox_intent::verify
-  issue: https://github.com/ai-openshell/openshell/issues/6242
+# One supervisor per node needs two nodes or more to show that each sandbox
+# stays on its own node's supervisor.
+- test: kubernetes_shared_supervisor_node::each_workload_is_served_by_its_own_nodes_supervisor
+  issue: https://github.com/ai-openshell/openshell/issues/6249
   environments:
-    - fedora-podman-rootless/rpm-upgrade-source
+    - ubuntu-k3s/k3s-shared-supervisor-node
+- test: kubernetes_shared_supervisor_node::a_supervisor_claiming_another_nodes_member_id_is_refused
+  issue: https://github.com/ai-openshell/openshell/issues/6249
+  environments:
+    - ubuntu-k3s/k3s-shared-supervisor-node
 
-# Rootless Podman can't relabel the root-owned proxy CA that the driver
-# bind-mounts, so sandbox creation fails (#5795).
-- test: corporate_proxy::approved_egress_uses_authenticated_proxy
-  issue: https://github.com/ai-openshell/openshell/issues/5795
+# A direct SSH relay cut off by a gateway Pod roll is treated as a refusal, so
+# sandbox download stops instead of retrying.
+- test: kubernetes_ha::sandbox_file_sync_survives_gateway_pod_rolls
+  issue: https://github.com/ai-openshell/openshell/issues/6306
   environments:
-    - fedora-podman-rootless-corporate-proxy/rpm
-- test: corporate_proxy::intercepting_proxy_ca_is_trusted_by_supervisor_and_workload
-  issue: https://github.com/ai-openshell/openshell/issues/5795
+    - ubuntu-k3s/k3s-ha
+
+# A warm supervisor treats a registration stream cut off by a restarting
+# gateway as a refusal and exits, so the spare does not survive the restart.
+- test: kubernetes_warm_pool::claims_existing_pod_refills_pool_and_restarts_with_fresh_identity
+  issue: https://github.com/ai-openshell/openshell/issues/6324
   environments:
-    - fedora-podman-rootless-corporate-proxy/rpm
+    - ubuntu-k3s/k3s-warm-pool
+
+# With a shared supervisor, a create right after a gateway restart can
+# cold-start instead of claiming the ready spare.
+- test: kubernetes_warm_pool::claims_existing_pod_refills_pool_and_restarts_with_fresh_identity
+  issue: https://github.com/ai-openshell/openshell/issues/6502
+  environments:
+    - ubuntu-k3s/k3s-warm-pool-shared-supervisor

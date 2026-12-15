@@ -349,7 +349,7 @@ mod tests {
                             headers: openshell_otel::parse_otlp_headers(
                                 "authorization=Bearer%20metrics",
                             ),
-                            tls: tls.clone(),
+                            tls: tls.clone().into(),
                         },
                         gateway_name: None,
                         instance_id: "test-member",

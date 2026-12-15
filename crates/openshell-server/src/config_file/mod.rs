@@ -23,6 +23,7 @@ use std::collections::BTreeMap;
 use std::fs::OpenOptions;
 use std::io::Read as _;
 use std::net::SocketAddr;
+use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 
 use base64::Engine as _;
@@ -264,6 +265,9 @@ pub struct GatewayFileSection {
     /// Tuning of the shared supervisor pool.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub supervisor_pool: Option<SupervisorPoolConfig>,
+    /// Idle session rebalancing and graceful gateway shutdown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supervisor_sessions: Option<crate::supervisor_drain::SupervisorSessionsConfig>,
 
     // ── Disallowed-in-file fields ────────────────────────────────────────
     //
@@ -575,9 +579,14 @@ pub struct OtlpCollectorConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     key_file: Option<PathBuf>,
 
-    /// TLS settings read from the files above when the config is loaded.
+    /// How often `ca_file`, `cert_file`, and `key_file` are read again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tls_reload_interval_seconds: Option<NonZeroU64>,
+
+    /// TLS settings read from the files above, reloaded every
+    /// `tls_reload_interval_seconds` once the gateway starts reloading.
     #[serde(skip)]
-    pub(crate) tls: openshell_otel::OtlpTls,
+    pub(crate) tls: openshell_otel::ReloadableTls,
 }
 
 /// Headers the exporters set themselves, or that HTTP/2 forbids.
@@ -818,8 +827,14 @@ impl std::fmt::Debug for OtlpHeaders {
 }
 
 impl OtlpCollectorConfig {
+    /// How often the TLS files are read again, when they are.
+    pub fn tls_reload_interval(&self) -> Option<std::time::Duration> {
+        self.tls_reload_interval_seconds
+            .map(|seconds| std::time::Duration::from_secs(seconds.get()))
+    }
+
     /// The TLS settings read from `ca_file`, `cert_file`, and `key_file`.
-    pub fn tls(&self) -> &openshell_otel::OtlpTls {
+    pub fn tls(&self) -> &openshell_otel::ReloadableTls {
         &self.tls
     }
 
@@ -830,8 +845,14 @@ impl OtlpCollectorConfig {
     }
 
     #[cfg(test)]
-    pub(crate) fn with_tls(mut self, tls: openshell_otel::OtlpTls) -> Self {
-        self.tls = tls;
+    pub(crate) fn with_tls_reload_interval(mut self, seconds: NonZeroU64) -> Self {
+        self.tls_reload_interval_seconds = Some(seconds);
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_tls(mut self, tls: impl Into<openshell_otel::ReloadableTls>) -> Self {
+        self.tls = tls.into();
         self
     }
 
@@ -878,13 +899,15 @@ impl OtlpCollectorConfig {
                 "{table} sets TLS files, which need an https:// endpoint"
             ));
         }
-        self.tls = openshell_otel::OtlpTls::from_files(
-            ca_file.as_deref(),
-            cert_file.as_deref(),
-            key_file.as_deref(),
-        )
-        .map_err(|error| format!("{table}: {error}"))?;
-        (self.ca_file, self.cert_file, self.key_file) = (ca_file, cert_file, key_file);
+        let files = openshell_otel::TlsFiles {
+            ca_file,
+            cert_file,
+            key_file,
+        };
+        self.tls = openshell_otel::ReloadableTls::from_files(files.clone())
+            .map_err(|error| format!("{table}: {error}"))?;
+        (self.ca_file, self.cert_file, self.key_file) =
+            (files.ca_file, files.cert_file, files.key_file);
         Ok(self)
     }
 
@@ -898,7 +921,8 @@ impl OtlpCollectorConfig {
             ca_file: None,
             cert_file: None,
             key_file: None,
-            tls: openshell_otel::OtlpTls::default(),
+            tls_reload_interval_seconds: None,
+            tls: openshell_otel::ReloadableTls::default(),
         }
     }
 
@@ -962,6 +986,8 @@ struct RawOtlpConfig {
     #[serde(default)]
     key_file: Option<PathBuf>,
     #[serde(default)]
+    tls_reload_interval_seconds: Option<u64>,
+    #[serde(default)]
     service_name: Option<String>,
     #[serde(default)]
     traces: Option<RawOtlpTraces>,
@@ -990,6 +1016,8 @@ struct RawAgentOtlp {
     cert_file: Option<PathBuf>,
     #[serde(default)]
     key_file: Option<PathBuf>,
+    #[serde(default)]
+    tls_reload_interval_seconds: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -1011,6 +1039,8 @@ struct RawOtlpMetrics {
     cert_file: Option<PathBuf>,
     #[serde(default)]
     key_file: Option<PathBuf>,
+    #[serde(default)]
+    tls_reload_interval_seconds: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -1030,6 +1060,8 @@ struct RawOtlpTraces {
     cert_file: Option<PathBuf>,
     #[serde(default)]
     key_file: Option<PathBuf>,
+    #[serde(default)]
+    tls_reload_interval_seconds: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -1052,6 +1084,8 @@ struct RawOcsfOtlp {
     #[serde(default)]
     key_file: Option<PathBuf>,
     #[serde(default)]
+    tls_reload_interval_seconds: Option<u64>,
+    #[serde(default)]
     schema_version: Option<String>,
 }
 
@@ -1070,6 +1104,7 @@ struct RawCollector {
     ca_file: Option<PathBuf>,
     cert_file: Option<PathBuf>,
     key_file: Option<PathBuf>,
+    tls_reload_interval_seconds: Option<u64>,
 }
 
 macro_rules! raw_collector {
@@ -1082,6 +1117,7 @@ macro_rules! raw_collector {
             ca_file: $raw.ca_file,
             cert_file: $raw.cert_file,
             key_file: $raw.key_file,
+            tls_reload_interval_seconds: $raw.tls_reload_interval_seconds,
         }
     };
 }
@@ -1096,6 +1132,10 @@ impl RawCollector {
             ("ca_file", self.ca_file.is_some()),
             ("cert_file", self.cert_file.is_some()),
             ("key_file", self.key_file.is_some()),
+            (
+                "tls_reload_interval_seconds",
+                self.tls_reload_interval_seconds.is_some(),
+            ),
         ]
         .into_iter()
         .find_map(|(key, set)| set.then_some(key))
@@ -1124,8 +1164,26 @@ impl RawCollector {
                 "{table} endpoint has a query string, which OTLP export does not send; set collector parameters with headers"
             ));
         }
+        openshell_otel::validated_endpoint(&endpoint)
+            .map_err(|error| format!("{table}: {error}"))?;
         let mut collector = OtlpCollectorConfig::new(endpoint, self.protocol.unwrap_or_default());
         collector = collector.read_tls_files(table, self.ca_file, self.cert_file, self.key_file)?;
+        if self.tls_reload_interval_seconds.is_some()
+            && collector.ca_file.is_none()
+            && collector.cert_file.is_none()
+        {
+            return Err(format!(
+                "{table} sets tls_reload_interval_seconds without ca_file, cert_file, or key_file"
+            ));
+        }
+        collector.tls_reload_interval_seconds = self
+            .tls_reload_interval_seconds
+            .map(|seconds| {
+                NonZeroU64::new(seconds).ok_or_else(|| {
+                    format!("{table} tls_reload_interval_seconds must be greater than zero")
+                })
+            })
+            .transpose()?;
         collector.headers =
             OtlpHeaders::resolve(table, self.headers, self.headers_file.as_deref())?;
         collector.headers_file = self.headers_file;
@@ -1688,6 +1746,20 @@ fn validate_loaded(file: ConfigFile) -> Result<ConfigFile, ConfigFileError> {
 /// Per-field rules. [`validate_loaded`] adds the rules that relate fields, such
 /// as resolving a driver's isolation backend against registrations.
 fn validate_shape(file: &ConfigFile) -> Result<(), ConfigFileError> {
+    if let Some(sessions) = file.openshell.gateway.supervisor_sessions {
+        if !(1..=3600).contains(&sessions.rebalance_interval_secs) {
+            return Err(ConfigFileError::InvalidValue {
+                field: "openshell.gateway.supervisor_sessions.rebalance_interval_secs",
+                message: "must be between 1 and 3600 seconds",
+            });
+        }
+        if sessions.drain_timeout_secs > 3600 {
+            return Err(ConfigFileError::InvalidValue {
+                field: "openshell.gateway.supervisor_sessions.drain_timeout_secs",
+                message: "must be between 0 and 3600 seconds",
+            });
+        }
+    }
     if file.openshell.gateway.database_url.is_some() {
         return Err(ConfigFileError::SecretInFile {
             field: "database_url",
@@ -1753,6 +1825,24 @@ fn validate_shape(file: &ConfigFile) -> Result<(), ConfigFileError> {
             ),
         };
         return Err(ConfigFileError::InvalidValue { field, message });
+    }
+    if let Some(audit) = &file.openshell.gateway.audit {
+        let keys = &audit.capture_sandbox_labels;
+        if keys.len() > openshell_core::config::MAX_CAPTURED_SANDBOX_LABELS {
+            return Err(ConfigFileError::InvalidValue {
+                field: "openshell.gateway.audit.capture_sandbox_labels",
+                message: "must name at most 16 label keys",
+            });
+        }
+        if keys
+            .iter()
+            .any(|key| crate::grpc::validation::validate_label_key(key).is_err())
+        {
+            return Err(ConfigFileError::InvalidValue {
+                field: "openshell.gateway.audit.capture_sandbox_labels",
+                message: "must name valid sandbox label keys",
+            });
+        }
     }
     if let Some((name, _)) = file
         .openshell
@@ -2250,14 +2340,32 @@ service_name = "openshell-gateway-dev"
     #[test]
     fn gateway_audit_capture_is_opt_in() {
         let tmp = write_tmp(
-            "[openshell.gateway.audit]\ncapture_setting_values = true\ncapture_exec_command = true\n",
+            "[openshell.gateway.audit]\ncapture_setting_values = true\ncapture_exec_command = true\n\
+             capture_sandbox_labels = ['team', 'example.com/run']\n",
         );
         let audit = load(tmp.path()).unwrap().openshell.gateway.audit.unwrap();
         assert!(audit.capture_setting_values);
         assert!(audit.capture_exec_command);
+        assert_eq!(audit.capture_sandbox_labels, ["team", "example.com/run"]);
         let defaults = GatewayAuditConfig::default();
         assert!(!defaults.capture_setting_values);
         assert!(!defaults.capture_exec_command);
+        assert!(defaults.capture_sandbox_labels.is_empty());
+    }
+
+    #[test]
+    fn gateway_rejects_unbounded_or_invalid_label_capture() {
+        let keys: Vec<String> = (0..17).map(|n| format!("'key{n}'")).collect();
+        for value in [format!("[{}]", keys.join(", ")), "['Team ']".to_string()] {
+            let tmp = write_tmp(&format!(
+                "[openshell.gateway.audit]\ncapture_sandbox_labels = {value}\n"
+            ));
+            let error = load(tmp.path()).unwrap_err().to_string();
+            assert!(
+                error.contains("openshell.gateway.audit.capture_sandbox_labels"),
+                "{error}"
+            );
+        }
     }
 
     #[test]
@@ -2593,9 +2701,17 @@ service_name = "openshell-gateway-dev"
                 "[openshell.gateway.otlp]\nendpoint = 'http://shared:4317/?api_key=secret'\n",
                 "otlp endpoint has a query string",
             ),
+            (
+                "[openshell.gateway.otlp.traces]\nendpoint = 'https://user:secret@traces:4317'\n",
+                "otlp.traces: OTLP endpoint has a user name or password",
+            ),
+            (
+                "[openshell.gateway.otlp]\nendpoint = 'collector:4317'\n",
+                "otlp: OTLP endpoint \"collector:4317\" needs an http:// or https:// scheme",
+            ),
         ] {
             let tmp = write_tmp(table);
-            let error = load(tmp.path()).expect_err("a query string is not supported");
+            let error = load(tmp.path()).expect_err("the endpoint is not supported");
             let message = format!("{error:#}");
             assert!(message.contains(expected), "{table}: {message}");
             assert!(!message.contains("secret"), "{table}: {message}");
@@ -2929,17 +3045,67 @@ service_name = "openshell-gateway-dev"
         )
         .unwrap();
         let ca_only = openshell_otel::OtlpTls::from_pem(Some(pki.ca_pem.as_bytes()), None).unwrap();
-        assert_eq!(otlp.traces.unwrap().collector.tls, mutual);
+        assert_eq!(*otlp.traces.unwrap().collector.tls.current(), mutual);
         assert_eq!(
-            otlp.ocsf.unwrap().collector.tls,
+            *otlp.ocsf.unwrap().collector.tls.current(),
             mutual,
             "inherits the shared collector"
         );
         assert_eq!(
-            otlp.agent.unwrap().collector.tls,
+            *otlp.agent.unwrap().collector.tls.current(),
             ca_only,
             "inherits nothing"
         );
+    }
+
+    #[test]
+    fn otlp_reload_interval_belongs_to_the_collector_that_sets_it() {
+        let (_pki, dir) = pki_files();
+        let path = |name: &str| dir.path().join(name).display().to_string();
+        let otlp = otlp(&format!(
+            "[openshell.gateway.otlp]\nendpoint = 'https://shared:4317'\n\
+             ca_file = '{ca}'\ntls_reload_interval_seconds = 3600\n\n\
+             [openshell.gateway.otlp.ocsf]\nenabled = true\n\n\
+             [openshell.gateway.otlp.agent]\nenabled = true\nendpoint = 'https://agents:4318'\n\
+             ca_file = '{ca}'\n",
+            ca = path("ca.pem"),
+        ));
+        let hour = Some(std::time::Duration::from_hours(1));
+        assert_eq!(otlp.traces.unwrap().collector.tls_reload_interval(), hour);
+        assert_eq!(
+            otlp.ocsf.unwrap().collector.tls_reload_interval(),
+            hour,
+            "inherits the shared collector"
+        );
+        assert_eq!(
+            otlp.agent.unwrap().collector.tls_reload_interval(),
+            None,
+            "inherits nothing"
+        );
+
+        for (table, problem) in [
+            (
+                format!(
+                    "endpoint = 'https://shared:4317'\nca_file = '{}'\ntls_reload_interval_seconds = 0",
+                    path("ca.pem")
+                ),
+                "otlp tls_reload_interval_seconds must be greater than zero",
+            ),
+            (
+                "endpoint = 'https://shared:4317'\ntls_reload_interval_seconds = 60".to_string(),
+                "otlp sets tls_reload_interval_seconds without ca_file, cert_file, or key_file",
+            ),
+            (
+                "endpoint = 'https://shared:4317'\n\n[openshell.gateway.otlp.agent]\n\
+                 enabled = true\ntls_reload_interval_seconds = 60"
+                    .to_string(),
+                "otlp.agent sets tls_reload_interval_seconds without its own endpoint",
+            ),
+        ] {
+            let tmp = write_tmp(&format!("[openshell.gateway.otlp]\n{table}\n"));
+            let error = format!("{:#}", load(tmp.path()).expect_err(&table));
+            assert!(error.contains(problem), "{table}: {error}");
+        }
     }
 
     #[test]
@@ -3628,6 +3794,32 @@ database_lock_max_connections = 0
     }
 
     #[test]
+    fn supervisor_session_tuning_has_defaults_and_bounded_deadlines() {
+        let tmp = write_tmp(
+            "[openshell.gateway.supervisor_sessions]\nrebalance_enabled = false\ndrain_timeout_secs = 0",
+        );
+        let config = load(tmp.path())
+            .unwrap()
+            .openshell
+            .gateway
+            .supervisor_sessions
+            .unwrap();
+        assert!(!config.rebalance_enabled);
+        assert_eq!(config.rebalance_interval_secs, 10);
+        assert_eq!(config.drain_timeout_secs, 0);
+        for invalid in [
+            "rebalance_interval_secs = 0",
+            "rebalance_interval_secs = 3601",
+            "drain_timeout_secs = 3601",
+        ] {
+            let tmp = write_tmp(&format!(
+                "[openshell.gateway.supervisor_sessions]\n{invalid}"
+            ));
+            assert!(load(tmp.path()).is_err(), "{invalid}");
+        }
+    }
+
+    #[test]
     fn parses_and_bounds_the_supervisor_pool_limits() {
         let pool = |table: &str| {
             let tmp = write_tmp(&format!("[openshell.gateway.supervisor_pool]\n{table}"));
@@ -3906,51 +4098,6 @@ ssh_gateway_port = 8080
         let err = load(Path::new("/nonexistent/openshell-gateway.toml"))
             .expect_err("missing file must be io error");
         assert!(matches!(err, ConfigFileError::Io { .. }));
-    }
-
-    /// Contract test: the RPM default config template must parse against the
-    /// current schema and must pin the settings that Podman deployments require.
-    ///
-    /// This test loads `deploy/rpm/gateway.toml.default` through the same
-    /// `load()` path that the gateway uses at runtime, catching:
-    ///   - template corruption or unknown fields (`deny_unknown_fields`)
-    ///   - schema drift (version bump or field renames)
-    ///   - accidental addition of a wildcard bind-address override
-    ///   - accidental changes to the configured compute driver
-    #[test]
-    fn rpm_default_config_parses_and_has_podman_defaults() {
-        let path =
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../deploy/rpm/gateway.toml.default");
-        let config =
-            load(&path).expect("deploy/rpm/gateway.toml.default must parse against current schema");
-        let gw = &config.openshell.gateway;
-
-        if let Some(addr) = gw.bind_address {
-            assert!(
-                !addr.ip().is_unspecified(),
-                "RPM default config must not expose the primary listener on every interface"
-            );
-        }
-
-        assert_eq!(
-            gw.compute_driver.as_deref(),
-            Some("podman"),
-            "RPM default must pin compute_driver to podman to prevent unexpected \
-             driver selection when Docker is also installed"
-        );
-
-        let podman = driver_table(
-            "podman",
-            &config.openshell.gateway,
-            config.openshell.drivers.get("podman"),
-        );
-        assert_eq!(
-            podman
-                .get("health_check_interval_secs")
-                .and_then(toml::Value::as_integer),
-            Some(10),
-            "RPM defaults must retain Podman's readiness health check"
-        );
     }
 
     fn layered_dir(base: &str, drop_ins: &[(&str, &str)]) -> (tempfile::TempDir, PathBuf, PathBuf) {

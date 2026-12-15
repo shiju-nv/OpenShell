@@ -50,6 +50,15 @@ replacement starts a new supervisor and main process. It retains the sandbox
 identity and configuration; filesystem persistence follows the compute driver's stop and
 start behavior. It does not restore process memory or terminal history.
 
+On Kubernetes, the restart policy also applies when the workload container
+stops before the supervisor reports a result, such as when it exceeds its
+memory limit. When the supervisor disconnects, OpenShell waits 30 seconds for
+its report. If none arrives and Kubernetes confirms that the container
+stopped, OpenShell uses the container's exit code as the result and applies
+the policy. A lost connection alone never restarts a sandbox.
+`openshell sandbox get` shows the latest result and its cause, such as
+`OOMKilled`, as `Last termination`, which remains visible after a restart.
+
 Detached commands have no attachment grace period. When the command exits,
 OpenShell records its terminal phase immediately. For a foreground command,
 the create request declares one expected SSH attachment. OpenShell retains the

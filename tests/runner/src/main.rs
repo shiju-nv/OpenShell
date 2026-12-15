@@ -48,7 +48,7 @@ enum Command {
 #[derive(Args)]
 struct Selection {
     /// The test family: the path of a workspace under `tests/suites/`, e.g.
-    /// `conformance` or `drivers/podman`.
+    /// `conformance` or `drivers/kubernetes`.
     #[arg(long)]
     family: String,
     /// Only these packages of the family [default: every package].
@@ -67,10 +67,10 @@ struct BuildArgs {
 
 #[derive(Args)]
 struct RunArgs {
-    /// The tmachine environment to boot, e.g. `ubuntu-docker-rootful`.
+    /// The tmachine environment to boot, e.g. `ubuntu-k3s`.
     #[arg(long)]
     environment: String,
-    /// The tmachine installer that installs OpenShell, e.g. `deb`.
+    /// The tmachine installer that installs OpenShell, e.g. `k3s`.
     #[arg(long)]
     installer: String,
     /// Run `--suite` from this matrix file, such as
@@ -82,7 +82,7 @@ struct RunArgs {
     #[arg(long, requires = "matrix")]
     suite: Option<String>,
     /// The test family: the path of a workspace under `tests/suites/`, e.g.
-    /// `conformance` or `drivers/podman`.
+    /// `conformance` or `drivers/kubernetes`.
     #[arg(long, required_unless_present = "matrix", conflicts_with = "matrix")]
     family: Option<String>,
     /// Only these packages of the family [default: every package].
@@ -121,8 +121,8 @@ struct RunArgs {
         value_parser = clap::value_parser!(u64).range(1..execute::RUN_TIMEOUT.as_secs())
     )]
     test_timeout: Option<u64>,
-    /// The gateway name the installer registers with the CLI. The packaged
-    /// installers register `openshell`.
+    /// The gateway name the installer registers with the CLI. The k3s and
+    /// `binaries` installers register `openshell`.
     #[arg(long, default_value = "openshell")]
     gateway: String,
     /// For a continuity family: run each scenario's `seed` test, apply this
@@ -150,15 +150,13 @@ struct MatrixArgs {
     #[arg(long, value_name = "FILE")]
     file: PathBuf,
     /// Only the suites whose path is this workspace or under it, e.g.
-    /// `drivers` for `drivers/docker` and `drivers/podman`.
+    /// `drivers` for `drivers/kubernetes`.
     #[arg(long)]
     family: Option<String>,
-    /// Include the rows whose installer runs an external compute driver.
+    /// Include the rows whose installer runs the standalone Kubernetes
+    /// compute driver, which needs its binary in the integration inputs.
     #[arg(long)]
-    external_drivers: bool,
-    /// Include the rows whose installer upgrades from a released package.
-    #[arg(long)]
-    upgrade_source: bool,
+    kubernetes_driver: bool,
 }
 
 #[tokio::main(flavor = "current_thread")]
@@ -204,8 +202,7 @@ fn print_matrix(args: &MatrixArgs) -> Result<ExitCode> {
     check_suites(&matrix)?;
     let select = matrix::Select {
         family: args.family.as_deref(),
-        external_drivers: args.external_drivers,
-        upgrade_source: args.upgrade_source,
+        kubernetes_driver: args.kubernetes_driver,
     };
     let jobs = matrix.jobs(&select)?;
     println!("{}", serde_json::json!({ "include": jobs }));
@@ -325,7 +322,7 @@ async fn run(args: RunArgs) -> Result<ExitCode> {
 }
 
 /// The workspace directory of `family`, a relative path under
-/// `tests/suites/` such as `drivers/podman`. Each part of the path must be a
+/// `tests/suites/` such as `drivers/kubernetes`. Each part of the path must be a
 /// plain name, so it can't be absolute or leave `tests/suites/`.
 fn family_workspace(root: &Path, family: &str) -> Result<PathBuf> {
     let plain = |part: &str| {
@@ -336,7 +333,7 @@ fn family_workspace(root: &Path, family: &str) -> Result<PathBuf> {
     };
     ensure!(
         family.split('/').all(plain),
-        "--family must be the path of a workspace under tests/suites/, such as conformance or drivers/podman, got {family:?}"
+        "--family must be the path of a workspace under tests/suites/, such as conformance or drivers/kubernetes, got {family:?}"
     );
     Ok(root.join("tests/suites").join(family))
 }

@@ -334,6 +334,16 @@ impl RequestCorrelation {
         Self { scope, previous }
     }
 
+    pub(super) fn upstream_trace_headers(&self) -> std::collections::HashMap<String, String> {
+        use opentelemetry::propagation::TextMapPropagator as _;
+        use opentelemetry_sdk::propagation::TraceContextPropagator;
+        use tracing_opentelemetry::OpenTelemetrySpanExt as _;
+
+        let mut headers = std::collections::HashMap::new();
+        TraceContextPropagator::new().inject_context(&self.scope.span().context(), &mut headers);
+        headers
+    }
+
     pub(crate) fn request_id(&self) -> &str {
         &self.scope.request_id
     }

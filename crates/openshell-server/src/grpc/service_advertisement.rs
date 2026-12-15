@@ -1,8 +1,8 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Attachment-scoped installation evidence. Addresses always cross the trusted driver
-//! boundary; the authenticated supervisor supplies only installed declarations.
+//! Attachment-scoped installation evidence. Supervisor hosts register listener addresses
+//! on authenticated sessions; sandbox reports supply only installed declarations.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -114,23 +114,21 @@ async fn endpoint_authority_current(
     state: &ServerState,
     sandbox: &Sandbox,
     owner: &OwnerGuard,
-    endpoint: &openshell_core::proto::compute::v1::SupervisorAppEndpoint,
+    endpoint: &crate::supervisor_pool::app_registration::ApplicationAttachment,
 ) -> Result<bool, Status> {
     if !sandbox_term_matches(sandbox, owner.auth_epoch)
-        || endpoint.runtime_identity != runtime_identity(sandbox)?
         || endpoint.port != u32::from(state.config.supervisor_app_listener.port)
         || endpoint.host.parse::<std::net::IpAddr>().is_err()
     {
         return Ok(false);
     }
-    if !endpoint.pool_route.is_empty()
-        && (owner
-            .auth_epoch
-            .map_or(0, openshell_core::jwt::CredentialEpoch::get)
-            != endpoint.ownership_epoch
-            || !crate::supervisor_pool::app_endpoint_current(&state.store, sandbox, endpoint)
-                .await
-                .map_err(|_| Status::unavailable("pool application authority unavailable"))?)
+    if owner
+        .auth_epoch
+        .map_or(0, openshell_core::jwt::CredentialEpoch::get)
+        != endpoint.ownership_epoch
+        || !crate::supervisor_pool::app_endpoint_current(&state.store, sandbox, endpoint)
+            .await
+            .map_err(|_| Status::unavailable("pool application authority unavailable"))?
     {
         return Ok(false);
     }
@@ -141,8 +139,10 @@ async fn current_endpoint(
     state: &ServerState,
     sandbox: &Sandbox,
     owner: &OwnerGuard,
-) -> Result<Option<openshell_core::proto::compute::v1::SupervisorAppEndpoint>, Status> {
-    let Some(endpoint) = state.compute.supervisor_app_endpoint(sandbox).await? else {
+) -> Result<Option<crate::supervisor_pool::app_registration::ApplicationAttachment>, Status> {
+    let endpoint =
+        crate::supervisor_pool::app_registration::endpoint(&state.store, sandbox).await?;
+    let Some(endpoint) = endpoint else {
         return Ok(None);
     };
     Ok(endpoint_authority_current(state, sandbox, owner, &endpoint)
@@ -347,6 +347,7 @@ pub(super) async fn current_sandbox_from(
     if !state.config.supervisor_app_listener.enabled
         || record.service_domain != state.config.supervisor_app_listener.domain()
         || record.routes.is_empty()
+        || record.pool_route.is_empty()
     {
         return Ok(None);
     }
@@ -402,20 +403,17 @@ pub(super) async fn current_sandbox_from(
     ) {
         return Ok(None);
     }
-    if !record.pool_route.is_empty() {
-        let endpoint = openshell_core::proto::compute::v1::SupervisorAppEndpoint {
-            host: record.host.clone(),
-            port: record.port,
-            runtime_identity: record.runtime_identity.clone(),
-            pool_route: record.pool_route.clone(),
-            ownership_epoch: record.ownership_epoch,
-        };
-        if !crate::supervisor_pool::app_endpoint_attached_from(reader, &sandbox, &endpoint)
-            .await
-            .map_err(|_| Status::unavailable("pool application authority unavailable"))?
-        {
-            return Ok(None);
-        }
+    let endpoint = crate::supervisor_pool::app_registration::ApplicationAttachment {
+        host: record.host.clone(),
+        port: record.port,
+        pool_route: record.pool_route.clone(),
+        ownership_epoch: record.ownership_epoch,
+    };
+    if !crate::supervisor_pool::app_endpoint_attached_from(reader, &sandbox, &endpoint)
+        .await
+        .map_err(|_| Status::unavailable("pool application authority unavailable"))?
+    {
+        return Ok(None);
     }
     Ok(Some(sandbox))
 }
@@ -760,6 +758,11 @@ mod tests {
             "service_endpoint",
             "supervisor_session_owner",
             "provider_profile",
+            "supervisor_pool_member",
+            "supervisor_instance_assignment",
+            "supervisor_instance_owner",
+            "supervisor_instance_report",
+            "supervisor_application_assignment",
         ] {
             for row in writer.store.list_by_type(kind, 1000, 0).await.unwrap() {
                 store
@@ -778,18 +781,12 @@ mod tests {
         }
         let other_store = Arc::new(schema.connect_store().await);
         for (state, store) in [(&mut writer, store), (&mut collector, other_store)] {
-            let driver = Arc::new(crate::compute::NoopTestDriver::with_app_endpoint(
-                openshell_core::proto::compute::v1::SupervisorAppEndpoint {
-                    host: "10.0.0.7".into(),
-                    port: 9443,
-                    runtime_identity: "runtime-a".into(),
-                    ..Default::default()
-                },
-            ));
             let inner = Arc::get_mut(state).unwrap();
-            inner.compute =
-                crate::compute::new_test_runtime_with_driver(store.clone(), "test", driver.clone())
-                    .with_app_endpoint_resolver(Some(driver));
+            inner.compute = crate::compute::new_test_runtime_with_driver(
+                store.clone(),
+                "test",
+                Arc::new(crate::compute::NoopTestDriver::default()),
+            );
             inner.store = store;
         }
         assert_stale_cleanup_preserves_recreated_installation(&writer, &collector, &owner, report)
@@ -879,11 +876,12 @@ mod tests {
         assert!(installation.routes.is_empty());
         assert!(!is_current(&state, &installation).await.unwrap());
         SupervisorOwnerIndex::new(state.store.clone(), OWNER_TTL)
-            .publish(
+            .publish_term(
                 "sandbox",
                 "new-session",
                 "instance",
                 2,
+                owner.auth_epoch,
                 "other",
                 "local://other",
             )
@@ -953,11 +951,12 @@ mod tests {
         );
         let index = SupervisorOwnerIndex::new(state.store.clone(), OWNER_TTL);
         index
-            .publish(
+            .publish_term(
                 "sandbox",
                 "replacement",
                 "instance",
                 2,
+                owner.auth_epoch,
                 "other-replica",
                 "local://other",
             )
@@ -1010,6 +1009,73 @@ mod tests {
 #[cfg(test)]
 pub mod test_support {
     use super::*;
+
+    pub async fn put_authority(
+        state: &ServerState,
+        kind: &str,
+        id: &str,
+        name: &str,
+        value: serde_json::Value,
+    ) {
+        state
+            .store
+            .put(
+                kind,
+                id,
+                name,
+                "",
+                &serde_json::to_vec(&value).unwrap(),
+                None,
+            )
+            .await
+            .unwrap();
+    }
+
+    pub async fn shared_assignment(state: &ServerState, sandbox: &Sandbox) -> String {
+        let identity = crate::auth::sandbox_session::PersistedSandboxIdentity::read(
+            &sandbox.metadata.as_ref().unwrap().annotations,
+        )
+        .unwrap();
+        let route = format!("pool-route:{}", sandbox.object_id());
+        let hello = openshell_supervisor_control::proto::HostHello {
+            instance_id: "host-process".into(),
+            app_listener_port: 9443,
+            connection_epoch: 1,
+            member: Some(openshell_supervisor_control::proto::PoolMember {
+                member_id: "host".into(),
+                runtime_address: "10.0.0.7:5500".into(),
+            }),
+            ..Default::default()
+        };
+        let endpoint = crate::supervisor_pool::app_registration::register(state, &hello)
+            .await
+            .unwrap()
+            .unwrap();
+        put_authority(state, "supervisor_pool_member", "supervisor-pool-member:host", "host", serde_json::json!({
+            "member_id": "host", "process_id": "host-process", "runtime_address": "10.0.0.7:5500", "gateway_replica": "replica", "app_endpoint": endpoint
+        })).await;
+        put_authority(state, "supervisor_instance_assignment", &format!("assignment:{}", sandbox.object_id()), &route, serde_json::json!({
+            "route": route, "sandbox_id": sandbox.object_id(), "generation": identity.runtime_generation.as_str(),
+            "workspace": sandbox.object_workspace(), "phase": "published", "writer": "writer", "material_handle": []
+        })).await;
+        let binding_id = crate::supervisor_pool::app_assignment::object_id(
+            sandbox.object_id(),
+            identity.runtime_generation.as_str(),
+        );
+        put_authority(state, crate::supervisor_pool::app_assignment::OBJECT_TYPE, &binding_id, &binding_id, serde_json::json!({
+            "sandbox_id": sandbox.object_id(), "generation": identity.runtime_generation.as_str(), "route": route
+        })).await;
+        put_authority(state, "supervisor_instance_owner", &format!("supervisor-instance-owner:{route}"), &route, serde_json::json!({
+            "route": route, "sandbox_id": sandbox.object_id(), "generation": identity.runtime_generation.as_str(),
+            "member_id": "host", "process_id": "host-process", "auth_epoch": identity.auth_epoch.get(), "phase": "granted"
+        })).await;
+        let report_name = format!("{route}:{}", identity.auth_epoch.get());
+        put_authority(state, "supervisor_instance_report", &format!("supervisor-instance-report:{report_name}"), &report_name, serde_json::json!({
+            "route": route, "sandbox_id": sandbox.object_id(), "member_id": "host", "process_id": "host-process", "auth_epoch": identity.auth_epoch.get(),
+            "phase": openshell_supervisor_control::proto::SandboxInstancePhase::Supervising as i32, "ready": true, "exit_code": 0
+        })).await;
+        route
+    }
     pub async fn installed_fixture()
     -> (Arc<ServerState>, OwnerGuard, SupervisorServiceAdvertisement) {
         installed_fixture_for_gateway(
@@ -1025,25 +1091,11 @@ pub mod test_support {
     ) -> (Arc<ServerState>, OwnerGuard, SupervisorServiceAdvertisement) {
         use openshell_core::proto::datamodel::v1::ObjectMeta;
         use openshell_core::proto::{SandboxPolicy, SandboxSpec, ServiceEndpoint};
-        let endpoint = openshell_core::proto::compute::v1::SupervisorAppEndpoint {
-            host: "10.0.0.7".into(),
-            port: 9443,
-            runtime_identity: "runtime-a".into(),
-            ..Default::default()
-        };
-        let driver = Arc::new(crate::compute::NoopTestDriver::with_app_endpoint(endpoint));
         let mut state = crate::grpc::test_support::test_server_state_with_compute_driver(
             "test",
-            driver.clone(),
+            Arc::new(crate::compute::NoopTestDriver::default()),
         )
         .await;
-        {
-            let inner = Arc::get_mut(&mut state).unwrap();
-            inner.compute = inner
-                .compute
-                .clone()
-                .with_app_endpoint_resolver(Some(driver));
-        }
         Arc::get_mut(&mut state)
             .unwrap()
             .config
@@ -1057,7 +1109,7 @@ pub mod test_support {
         inner.config.name = gateway.into();
         inner.config.service_routing.service_hostname_format = format;
         inner.admin_role = "openshell-admin".into();
-        let sandbox = Sandbox {
+        let mut sandbox = Sandbox {
             metadata: Some(ObjectMeta {
                 id: "sandbox".into(),
                 name: "demo".into(),
@@ -1075,7 +1127,10 @@ pub mod test_support {
             }),
             ..Default::default()
         };
+        let identity = crate::auth::sandbox_session::PersistedSandboxIdentity::new().unwrap();
+        identity.write(&mut sandbox.metadata.as_mut().unwrap().annotations);
         state.store.put_message(&sandbox).await.unwrap();
+        shared_assignment(&state, &sandbox).await;
         let endpoint = ServiceEndpoint {
             metadata: Some(ObjectMeta {
                 id: "endpoint".into(),
@@ -1094,11 +1149,12 @@ pub mod test_support {
         };
         state.store.put_message(&endpoint).await.unwrap();
         let owner = SupervisorOwnerIndex::new(state.store.clone(), OWNER_TTL)
-            .publish(
+            .publish_term(
                 "sandbox",
                 "session",
                 "instance",
                 1,
+                Some(identity.auth_epoch),
                 "replica",
                 "local://replica",
             )

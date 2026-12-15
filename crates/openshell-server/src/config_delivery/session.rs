@@ -166,6 +166,10 @@ struct Outgoing {
 }
 
 impl ConfigSessionState {
+    pub(crate) fn is_idle(&self) -> bool {
+        self.in_flight.is_none() && self.pending.is_none()
+    }
+
     pub fn new(tx: mpsc::Sender<GatewayMessage>) -> Self {
         Self {
             tx,

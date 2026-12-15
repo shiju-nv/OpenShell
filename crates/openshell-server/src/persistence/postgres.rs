@@ -514,7 +514,7 @@ impl PostgresStore {
 
         Ok(Self {
             pool,
-            lock_pool,
+            lock_pool: lock_pool.with_role("mutation_lock"),
             lock_usage: Arc::new(LockPoolUsage::new(lock_pool_size)),
             data_lock_slots: Arc::new(Semaphore::new(data_lock_slot_count(max_connections))),
         })
@@ -1727,6 +1727,21 @@ LIMIT $2 OFFSET $3
         after: Option<&ObjectCursor>,
         limit: u32,
     ) -> PersistenceResult<Vec<ObjectRecord>> {
+        let mut sql = Self::object_page_query(object_type, query, after, limit)?;
+        let rows = sql
+            .build()
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| map_db_error(&e))?;
+        Ok(rows.into_iter().map(row_to_object_record).collect())
+    }
+
+    pub(super) fn object_page_query(
+        object_type: &str,
+        query: ObjectListQuery<'_>,
+        after: Option<&ObjectCursor>,
+        limit: u32,
+    ) -> PersistenceResult<QueryBuilder<Postgres>> {
         use super::parse_label_selector;
 
         let mut sql = QueryBuilder::<Postgres>::new(
@@ -1748,12 +1763,21 @@ LIMIT $2 OFFSET $3
                 workspace,
                 label_selector,
             } => {
-                let labels = serde_json::to_value(parse_label_selector(label_selector)?)
-                    .map_err(|e| PersistenceError::Encode(e.to_string()))?;
-                sql.push(" AND o.workspace = ")
-                    .push_bind(workspace)
-                    .push(" AND o.labels @> ")
-                    .push_bind(labels);
+                let labels = parse_label_selector(label_selector)?;
+                sql.push(" AND o.workspace = ").push_bind(workspace);
+                // Match the sandbox index under generic prepared plans. The
+                // containment predicate below preserves all selector terms.
+                if let Some(sandbox) = labels.get("sandbox") {
+                    sql.push(
+                        " AND jsonb_typeof(o.labels -> 'sandbox') = 'string' \
+                         AND o.labels ->> 'sandbox' = ",
+                    )
+                    .push_bind(sandbox.clone());
+                }
+                sql.push(" AND o.labels @> ").push_bind(
+                    serde_json::to_value(labels)
+                        .map_err(|e| PersistenceError::Encode(e.to_string()))?,
+                );
             }
             ObjectListQuery::AllWorkspacesSelector(label_selector) => {
                 let labels = serde_json::to_value(parse_label_selector(label_selector)?)
@@ -1809,12 +1833,7 @@ LIMIT $2 OFFSET $3
         )
         .push_bind(i64::from(limit));
 
-        let rows = sql
-            .build()
-            .fetch_all(&self.pool)
-            .await
-            .map_err(|e| map_db_error(&e))?;
-        Ok(rows.into_iter().map(row_to_object_record).collect())
+        Ok(sql)
     }
 
     pub async fn list_with_membership(

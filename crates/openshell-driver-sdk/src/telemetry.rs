@@ -63,6 +63,17 @@ pub fn deferred_export_config<'a>(
         ca_file: path(tls.map(|tls| &tls.ca_file)),
         cert_file: path(tls.map(|tls| &tls.cert_file)),
         key_file: path(tls.map(|tls| &tls.key_file)),
+        tls_reload_interval: tls
+            .and_then(|tls| tls.reload_interval)
+            .map(|interval| {
+                std::time::Duration::try_from(interval)
+                    .ok()
+                    .filter(|interval| !interval.is_zero())
+                    .ok_or_else(|| {
+                        Status::invalid_argument("collector TLS reload interval must be positive")
+                    })
+            })
+            .transpose()?,
         gateway_name,
         service_version,
         headers: telemetry.trace_headers.as_str(),
@@ -86,6 +97,7 @@ mod tests {
             agent: None,
             collector: Some(proto::CollectorTls {
                 ca_file: "/etc/ca.pem".to_string(),
+                reload_interval: std::time::Duration::from_hours(1).try_into().ok(),
                 ..Default::default()
             }),
             trace_headers: "authorization=secret".to_string(),
@@ -124,8 +136,39 @@ mod tests {
         assert_eq!(config.endpoint, "http://traces:4317");
         assert_eq!(config.ca_file, Some(Path::new("/etc/ca.pem")));
         assert_eq!(config.cert_file, None);
+        assert_eq!(
+            config.tls_reload_interval,
+            Some(std::time::Duration::from_hours(1))
+        );
         assert_eq!(config.gateway_name, Some("gw"));
         assert_eq!(config.headers, "authorization=secret");
+    }
+
+    #[test]
+    fn a_collector_without_a_reload_interval_is_read_once() {
+        let mut telemetry = telemetry();
+        telemetry.collector.as_mut().unwrap().reload_interval = None;
+        let config = deferred_export_config(Some(&telemetry), None, "1.0")
+            .unwrap()
+            .unwrap();
+        assert_eq!(config.tls_reload_interval, None);
+
+        telemetry.collector = None;
+        let config = deferred_export_config(Some(&telemetry), None, "1.0")
+            .unwrap()
+            .unwrap();
+        assert_eq!(config.tls_reload_interval, None);
+    }
+
+    #[test]
+    fn a_reload_interval_must_be_positive() {
+        for seconds in [0, -1] {
+            let mut telemetry = telemetry();
+            telemetry.collector.as_mut().unwrap().reload_interval =
+                Some(prost_types::Duration { seconds, nanos: 0 });
+            let status = deferred_export_config(Some(&telemetry), None, "1.0").unwrap_err();
+            assert_eq!(status.code(), tonic::Code::InvalidArgument, "{seconds}");
+        }
     }
 
     #[test]

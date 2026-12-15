@@ -36,6 +36,7 @@ tracing-opentelemetry = { workspace = true }
 tracing-subscriber = { workspace = true, optional = true }
 tonic = { workspace = true }
 tower-http = { workspace = true, optional = true }
+tower-service = { version = "0.3", optional = true }
 zeroize = { workspace = true, optional = true }
 
 [dev-dependencies]
@@ -73,6 +74,7 @@ export = [
     "dep:thiserror",
     "dep:tokio",
     "dep:tower-http",
+    "dep:tower-service",
     "dep:tracing-subscriber",
     "dep:zeroize",
     "opentelemetry_sdk/logs",

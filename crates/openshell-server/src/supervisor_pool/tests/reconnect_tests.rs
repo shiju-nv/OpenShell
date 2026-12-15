@@ -39,10 +39,17 @@ impl openshell_core::proto::supervisor_host::v1::supervisor_host_server::Supervi
             subject: "repro".into(),
             token_id: "repro".into(),
             expires_at: i64::MAX,
+            node: None,
         };
         let (_, stream) = self
             .0
-            .attach(identity, request.into_inner(), |_, _| None)
+            .attach_with_app_endpoint(
+                identity,
+                request.into_inner(),
+                |_, _| None,
+                |_| async { Ok(None) },
+                |_| async { Ok(None) },
+            )
             .await?;
         Ok(tonic::Response::new(stream))
     }
@@ -72,6 +79,7 @@ async fn connect_host(
                 runtime_address: "10.0.0.1:5500".into(),
             }),
             accepts_redirect: false,
+            app_listener_port: 0,
         })),
     })
     .await

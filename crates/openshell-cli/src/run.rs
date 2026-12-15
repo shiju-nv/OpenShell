@@ -2233,18 +2233,20 @@ where
     println!("  {} {}", "Phase:".dimmed(), phase_name(sandbox.phase()));
     if let Some(status) = sandbox.status.as_ref() {
         for condition in &status.conditions {
-            if matches!(
-                condition.r#type.as_str(),
-                "ConfigurationReady" | "DesiredConfigurationReady"
-            ) && condition.status.eq_ignore_ascii_case("false")
-            {
-                println!(
-                    "  {} {}: {}",
-                    "Configuration:".dimmed(),
-                    condition.reason,
-                    condition.message
-                );
+            if !condition.status.eq_ignore_ascii_case("false") {
+                continue;
             }
+            let label = match condition.r#type.as_str() {
+                "Ready" => "Ready:",
+                "ConfigurationReady" | "DesiredConfigurationReady" => "Configuration:",
+                _ => continue,
+            };
+            println!(
+                "  {} {}: {}",
+                label.dimmed(),
+                condition.reason,
+                condition.message
+            );
         }
     }
     if let Some(exit_code) = sandbox.status.as_ref().and_then(|status| status.exit_code) {
@@ -2280,6 +2282,17 @@ where
                 .exit_code
                 .map_or_else(|| "-".to_string(), |code| code.to_string())
         );
+        if let Some(last_termination) = status
+            .conditions
+            .iter()
+            .find(|condition| condition.r#type == "LastTermination")
+        {
+            println!(
+                "  {} {}",
+                "Last termination:".dimmed(),
+                last_termination.message
+            );
+        }
         println!("  {} {}", "Restart count:".dimmed(), status.restart_count);
         println!(
             "  {} {}",

@@ -24,16 +24,14 @@ pub struct Matrix {
     rows: Vec<Row>,
 }
 
-/// The settings of a tmachine installer that the workflow needs.
+/// A tmachine installer the rows use. Listing it catches a mistyped
+/// installer name before any job starts.
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 struct Installer {
-    /// The installer runs a compute driver as an external service, which needs
-    /// inputs that only some callers build.
-    external_driver: bool,
-    /// The installer upgrades from the latest release of this package, such
-    /// as `deb`, which the job downloads.
-    upgrade_package: Option<String>,
+    /// The installer runs the standalone Kubernetes compute driver, a binary
+    /// only some callers build, so its rows run only when asked for.
+    kubernetes_driver: bool,
 }
 
 /// What a row runs: the `run` flags of the same names.
@@ -78,8 +76,8 @@ struct Row {
 pub struct Select<'a> {
     /// Only suites whose path is this workspace or under it.
     pub family: Option<&'a str>,
-    pub external_drivers: bool,
-    pub upgrade_source: bool,
+    /// Include the rows whose installer needs the Kubernetes driver binary.
+    pub kubernetes_driver: bool,
 }
 
 /// One job of the GitHub Actions matrix. The workflow passes `suite`,
@@ -96,7 +94,16 @@ pub struct Job<'a> {
     /// The prebuilt bundle artifact of the suite's workspace, without the
     /// target the workflow builds it for.
     bundle: String,
-    upgrade_package: Option<&'a str>,
+}
+
+impl Select<'_> {
+    /// Whether to run a row of `suite` installed by `installer`.
+    fn admits(&self, suite: &Suite, installer: &Installer) -> bool {
+        let in_family = self.family.is_none_or(|family| {
+            suite.family == family || suite.family.starts_with(&format!("{family}/"))
+        });
+        in_family && (!installer.kubernetes_driver || self.kubernetes_driver)
+    }
 }
 
 impl Matrix {
@@ -147,15 +154,10 @@ impl Matrix {
             .rows
             .iter()
             .filter_map(|row| {
+                // `load` checked that every row's suite and installer exist.
                 let suite = &self.suites[&row.suite];
                 let installer = &self.installers[&row.installer];
-                let in_family = select.family.is_none_or(|family| {
-                    suite.family == family || suite.family.starts_with(&format!("{family}/"))
-                });
-                let wanted = in_family
-                    && (!installer.external_driver || select.external_drivers)
-                    && (installer.upgrade_package.is_none() || select.upgrade_source);
-                wanted.then(|| Job {
+                select.admits(suite, installer).then(|| Job {
                     suite: &row.suite,
                     family: &suite.family,
                     environment: &row.environment,
@@ -163,7 +165,6 @@ impl Matrix {
                     artifact: format!("{}-{}-{}", row.suite, row.environment, row.installer)
                         .replace('/', "-"),
                     bundle: format!("openshell-e2e-bundle-{}", suite.family.replace('/', "-")),
-                    upgrade_package: installer.upgrade_package.as_deref(),
                 })
             })
             .collect();

@@ -26,7 +26,6 @@ Run after adding, removing, or renaming a skill or crate; changing issue or PR c
 | Gateway deployment, Helm, drivers, or health checks | `debug-openshell-cluster`, `helm-dev-environment` |
 | Inference providers or native model endpoints | `debug-inference`, `openshell-cli` |
 | TUI behavior | `tui-development` |
-| Release artifacts or smoke coverage | `test-release-canary` |
 | Release cadence, tagging, or qualification workflows | `release-captain` |
 | Release workflows or publishers | `release-openshell`, `release-captain`; keep the Release workflows table and the manual-trigger rule in `CI.md` current |
 | CI diagnostics | `watch-github-actions` |

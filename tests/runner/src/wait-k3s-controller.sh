@@ -22,11 +22,36 @@ cleanup() {
 }
 trap cleanup EXIT
 
+# A booted guest restarts the k3s installer fixtures too. The gateway reaches
+# OpenBao only when a test stores a credential, so its health doesn't cover it.
+if timeout 15s "$k3s" kubectl --request-timeout=10s get namespace openbao >/dev/null 2>&1; then
+  if ! timeout 310s "$k3s" kubectl --request-timeout=10s --namespace=openbao \
+    wait --for=condition=Ready pod/openbao-0 --timeout=300s; then
+    echo "OpenBao did not become ready" >&2
+    exit 1
+  fi
+fi
+# The gateway acquires sandbox identities from SPIRE only on demand too.
+if timeout 15s "$k3s" kubectl --request-timeout=10s get namespace spire >/dev/null 2>&1; then
+  if ! timeout 310s "$k3s" kubectl --request-timeout=10s --namespace=spire \
+    wait --for=condition=Ready pod --selector=app.kubernetes.io/instance=spire \
+    --timeout=300s; then
+    echo "SPIRE did not become ready" >&2
+    exit 1
+  fi
+fi
+
+# Installers pick the Agent Sandbox release, so use the API version its CRD
+# stores: v1beta1, or v1alpha1 on v0.4.6.
 uid=
 for _ in $(seq "$retries"); do
-  uid=$(timeout 15s "$k3s" kubectl --request-timeout=10s apply --filename=- \
+  version=$(timeout 15s "$k3s" kubectl --request-timeout=10s \
+    get crd/sandboxes.agents.x-k8s.io \
+    --output=jsonpath='{.spec.versions[?(@.storage==true)].name}') &&
+    [ -n "$version" ] &&
+    uid=$(timeout 15s "$k3s" kubectl --request-timeout=10s apply --filename=- \
     --output=jsonpath='{.metadata.uid}' <<EOF
-apiVersion: agents.x-k8s.io/v1beta1
+apiVersion: agents.x-k8s.io/$version
 kind: Sandbox
 metadata:
   name: "$name"

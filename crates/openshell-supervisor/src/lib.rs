@@ -710,11 +710,13 @@ pub async fn run_network_proxy(
         sandbox_name: "network-proxy".to_string(),
         container_image: String::new(),
         container_image_uid: None,
+        workload_user: Arc::default(),
         hostname,
         product_version: openshell_core::VERSION.to_string(),
         proxy_ip: listen.ip(),
         proxy_port: listen.port(),
         origin: openshell_ocsf::EventOrigin::Supervisor,
+        container_tags: openshell_ocsf::SandboxTags::default(),
     }) {
         debug!("OCSF context already initialized, keeping existing");
     }
@@ -893,11 +895,13 @@ pub fn sandbox_instance_event_context(
         sandbox_name: sandbox.unwrap_or_default().to_string(),
         container_image,
         container_image_uid: None,
+        workload_user: Arc::default(),
         hostname,
         product_version: openshell_core::VERSION.to_string(),
         proxy_ip: std::net::IpAddr::from([127, 0, 0, 1]),
         proxy_port: 3128,
         origin: openshell_ocsf::EventOrigin::Supervisor,
+        container_tags: openshell_ocsf::SandboxTags::default(),
     }
 }
 
@@ -1035,8 +1039,8 @@ pub struct SandboxInstanceControls {
     /// Completes when the owner asks the instance to stop its workload. It is
     /// first polled once the workload has started.
     pub shutdown: Pin<Box<dyn Future<Output = ()> + Send>>,
-    /// True when `shutdown` also ends this process, so its boundary may be
-    /// stopping too and a lost connection is not worth recovering.
+    /// True when `shutdown` also ends this process, so the whole stop must
+    /// finish within the process shutdown deadline.
     pub shutdown_ends_process: bool,
     /// Requests to suspend only this instance. A failed suspension can be
     /// retried by sending another request. Closing the stream disables it.
@@ -1143,9 +1147,10 @@ pub async fn run_sandbox_instance(
         otlp_agent_protocol,
     } = config;
     // The owner binds the event context and log sink to the instance's
-    // threads; the instance itself uses the rest.
+    // threads.
     let SandboxInstanceBindings {
         gateway_credentials,
+        event_context,
         ocsf_json,
         denial_log,
         ..
@@ -1184,6 +1189,16 @@ pub async fn run_sandbox_instance(
         sandbox_id.as_deref(),
         &auth_bundle,
     )?;
+    let identity = selected_backend.workload_identity();
+    let recorded = event_context.set_workload_user(openshell_ocsf::User::workload(
+        identity.uid,
+        identity.gid,
+        identity.supplementary_gids.iter().copied(),
+    ));
+    debug_assert!(
+        recorded,
+        "a sandbox instance records its workload user once"
+    );
     let sandbox_bearer = gateway_credentials.sandbox_bearer().ok_or_else(|| {
         miette::miette!("supervisor gateway credentials carry no Sandbox Protocol credential")
     })?;
@@ -1851,9 +1866,11 @@ pub async fn run_sandbox_instance(
                     ));
                 }
                 () = &mut shutdown_requested => {
+                    // A workload that is already gone must not hold the stop
+                    // until a reconnect to it times out.
+                    running.begin_stop();
                     if shutdown_ends_process {
                         shutdown_deadline = Some(tokio::time::Instant::now() + SHUTDOWN_TIMEOUT);
-                        running.begin_stop();
                     }
                     let wait = async {
                         let _ = agent
@@ -2490,6 +2507,19 @@ mod baseline_tests {
     }
 
     #[test]
+    fn baseline_read_only_omits_cgroup() {
+        let (ro, rw) = proxy_baseline_paths();
+        assert!(
+            !ro.contains(&"/sys/fs/cgroup".to_string()),
+            "baseline read_only must not implicitly add /sys/fs/cgroup"
+        );
+        assert!(
+            !rw.contains(&"/sys/fs/cgroup".to_string()),
+            "baseline read_write must not include /sys/fs/cgroup"
+        );
+    }
+
+    #[test]
     fn no_duplicate_paths_in_baseline() {
         let (ro, rw) = proxy_baseline_paths();
         // No path should appear in both lists.
@@ -3057,6 +3087,16 @@ async fn load_policy_with_gateway(
         // rebase this fence and displace a newer supervisor instance.
         let registration_snapshot =
             grpc_retry("Startup configuration fetch", || gateway.snapshot(sandbox)).await?;
+        // Labels change only while the sandbox is stopped, so the first
+        // snapshot's hold for this instance's life.
+        ocsf_ctx()
+            .container_tags
+            .set(openshell_ocsf::KeyValue::tags(
+                registration_snapshot
+                    .captured_labels
+                    .iter()
+                    .map(|(key, value)| (key.as_str(), value.as_str())),
+            ));
         grpc_retry("Supervisor registration", || {
             gateway.report(
                 id,
@@ -5439,6 +5479,7 @@ network_policies:
             configuration_error: String::new(),
             configuration_instance_id: String::new(),
             settings_revision: 0,
+            captured_labels: std::collections::HashMap::new(),
         }
     }
 
@@ -5616,6 +5657,65 @@ network_policies:
             .await
             .unwrap()
             .expect("matching repair should permit startup");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn startup_tags_the_sandbox_container_with_its_captured_labels() {
+        use openshell_core::proto::PolicySource;
+        let mut policy = proto_policy_fixture();
+        enrich_proto_baseline_paths(&mut policy);
+        policy.process = Some(openshell_core::proto::ProcessPolicy {
+            run_as_user: "sandbox".into(),
+            run_as_group: "1001".into(),
+        });
+        let mut desired = settings_poll_result(Some(policy), 1, PolicySource::Sandbox);
+        desired.captured_labels = std::collections::HashMap::from([
+            ("team".to_string(), "agents".to_string()),
+            ("run".to_string(), "r-42".to_string()),
+        ]);
+        let (reports, _reported) = tokio::sync::mpsc::unbounded_channel();
+        let gateway = TestStartupGateway {
+            desired: Arc::new(std::sync::Mutex::new(desired)),
+            reports,
+            reject_next_accept: Arc::new(AtomicBool::new(false)),
+            snapshot_error: None,
+            report_error: None,
+            pending_snapshot: false,
+            pending_acceptance: false,
+        };
+        let context = Arc::new(sandbox_instance_event_context(
+            Some("sandbox-id"),
+            Some("sandbox"),
+            String::new(),
+        ));
+        openshell_ocsf::ctx::bind_thread_ctx(Some(context.clone()));
+
+        let loaded = load_policy_with_gateway(
+            Some("sandbox-id".into()),
+            Some("sandbox".into()),
+            Some(test_gateway()),
+            None,
+            None,
+            &openshell_extension_core::ExtensionCredentialStore::new(),
+            LocalPolicyIdentity::Required,
+            Some(VmPolicyIdentity {
+                uid: 1000,
+                gid: 1001,
+            }),
+            Some(ImagePolicyDiscovery::Missing),
+            &gateway,
+        )
+        .await;
+        openshell_ocsf::ctx::bind_thread_ctx(None);
+
+        loaded.expect("startup configuration accepted");
+        assert_eq!(
+            context.container().unwrap().tags,
+            Some(openshell_ocsf::KeyValue::tags([
+                ("run", "r-42"),
+                ("team", "agents")
+            ]))
+        );
     }
 
     #[test]

@@ -14,17 +14,11 @@ APP_NAME="openshell"
 REPO="ai-openshell/openshell"
 GITHUB_URL="https://github.com/${REPO}"
 RELEASE_TAG="${OPENSHELL_VERSION:-}"
-RELEASE_ASSET_DIR=""
+DESKTOP_URL="https://github.com/ai-openshell/desktop"
 CHECKSUMS_NAME="openshell-checksums-sha256.txt"
 LOCAL_GATEWAY_PORT="17670"
 HOMEBREW_TAP="nvidia/openshell"
 HOMEBREW_FORMULA_NAME="openshell"
-HOMEBREW_CLI_ASSET="openshell-aarch64-apple-darwin.tar.gz"
-HOMEBREW_GATEWAY_ASSET="openshell-gateway-aarch64-apple-darwin.tar.gz"
-HOMEBREW_DRIVER_VM_ASSET="openshell-driver-vm-aarch64-apple-darwin.tar.gz"
-HOMEBREW_DRIVER_PODMAN_ASSET="openshell-driver-podman-aarch64-apple-darwin.tar.gz"
-HOMEBREW_DRIVER_DOCKER_ASSET="openshell-driver-docker-aarch64-apple-darwin.tar.gz"
-HOMEBREW_PROVER_ASSET="openshell-prover-aarch64-apple-darwin.tar.gz"
 BREAKING_RELEASE_VERSION="0.0.37"
 LINUX_PACKAGE_GLIBC_MIN_VERSION="2.28"
 UPGRADE_NOTICE_ACK="${OPENSHELL_ACK_BREAKING_UPGRADE:-}"
@@ -56,10 +50,7 @@ OPTIONS:
     --help       Print this help message
 
 ENVIRONMENT VARIABLES:
-    OPENSHELL_VERSION   Release tag to install (default: latest tagged release).
-                        Set OPENSHELL_VERSION=dev to install the rolling dev build.
-                        Set OPENSHELL_VERSION=pre to install the latest prerelease.
-                        Prereleases require an authenticated GitHub CLI session.
+    OPENSHELL_VERSION   Stable release tag to install (default: latest stable release).
     OPENSHELL_ACK_BREAKING_UPGRADE
                         Set to 1 only after backing up and cleaning up a
                         pre-v0.0.37 or non-snap installation.
@@ -70,13 +61,13 @@ ENVIRONMENT VARIABLES:
 NOTES:
     When OPENSHELL_VERSION is unset, this resolves the latest tagged release
     from ${GITHUB_URL}/releases/latest.
+    Desktop development builds and prereleases have moved to ${DESKTOP_URL}.
 
     Linux installs the Debian package on amd64/arm64 or the RPM packages on
     x86_64/aarch64, depending on the host package manager. Set
     OPENSHELL_INSTALL_METHOD=snap to install the OpenShell snap instead; hosts
-    that already have the OpenShell snap keep refreshing it. snap installs use
-    latest/stable by default, latest/beta for pre, and latest/edge for dev. They
-    do not support explicit release tags. The OpenShell snap requires a running
+    that already have the OpenShell snap keep refreshing it from latest/stable.
+    The snap uses the Store channel in place of a release tag and requires a running
     Docker Engine installed from a system package or Docker's package
     repository. The Docker snap is not currently compatible with OpenShell.
     macOS installs the release Homebrew formula on Apple Silicon and starts a
@@ -236,12 +227,6 @@ Please use a newer distribution or container environment."
 }
 
 target_uses_breaking_gateway_model() {
-  case "$RELEASE_TAG" in
-    dev)
-      return 0
-      ;;
-  esac
-
   semver_at_least "$RELEASE_TAG" "$BREAKING_RELEASE_VERSION"
 }
 
@@ -400,11 +385,6 @@ guard_native_to_snap_transition() {
 }
 
 resolve_release_tag() {
-  if [ "${OPENSHELL_VERSION:-}" = "pre" ]; then
-    resolve_latest_prerelease_tag
-    return 0
-  fi
-
   if [ -n "${OPENSHELL_VERSION:-}" ]; then
     echo "$OPENSHELL_VERSION"
     return 0
@@ -432,118 +412,14 @@ resolve_release_tag() {
   echo "$_version"
 }
 
-resolve_latest_prerelease_tag() {
-  require_prerelease_github_access
-
-  info "resolving latest prerelease..."
-  _artifact_platform="$(prerelease_artifact_platform)"
-  _release_tags="$(gh api "repos/${REPO}/git/matching-refs/tags/v" --jq '
-    [.[].ref | sub("^refs/tags/"; "") |
-      select(test("^v[0-9]+\\.[0-9]+\\.[0-9]+-pre\\.[1-9][0-9]*$"))] |
-    sort_by(split("-pre.") as $parts |
-      ($parts[0] | ltrimstr("v") | split(".") | map(tonumber)) +
-      [($parts[1] | tonumber)]) | reverse | .[]')" || {
-    error "failed to list prerelease tags"
-  }
-
-  for _tag in $_release_tags; do
-    _artifact_name="openshell-${_tag}-${_artifact_platform}"
-    info "checking ${_tag} for ${_artifact_platform}..."
-    _run_ids="$(gh api \
-      "repos/${REPO}/actions/artifacts?name=${_artifact_name}&per_page=100" \
-      --jq '[.artifacts[] | select(.expired == false)] |
-        sort_by(.created_at) | reverse | .[] | .workflow_run.id')" || {
-      error "failed to find prerelease artifact ${_artifact_name}"
-    }
-
-    for _run_id in $_run_ids; do
-      # Packages are published before qualification; a failed or running
-      # qualification must not hide an already-published candidate.
-      _release_workflow="$(gh api "repos/${REPO}/actions/runs/${_run_id}" --jq '
-        (.path | split("@")[0]) |
-        . == ".github/workflows/release-prerelease.yml" or
-        . == ".github/workflows/release-tag.yml"')" || {
-        error "failed to check prerelease workflow run ${_run_id}"
-      }
-      if [ "$_release_workflow" = "true" ]; then
-        printf '%s\n' "$_tag"
-        return 0
-      fi
-    done
-  done
-
-  error "no unexpired prerelease artifacts found"
-}
-
 is_prerelease_tag() {
   printf '%s\n' "$1" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+-pre\.[1-9][0-9]*$'
-}
-
-require_prerelease_github_access() {
-  require_cmd gh
-  if ! gh auth status --hostname github.com >/dev/null 2>&1; then
-    error "GitHub CLI authentication is required for prerelease artifacts; run 'gh auth login' and try again"
-  fi
-}
-
-prerelease_artifact_platform() {
-  case "${PLATFORM}:$(uname -m)" in
-    linux:x86_64 | linux:amd64)
-      case "$(linux_package_method)" in
-        deb) echo "linux-amd64-deb" ;;
-        rpm) echo "linux-x86_64-rpm" ;;
-      esac
-      ;;
-    linux:aarch64 | linux:arm64)
-      case "$(linux_package_method)" in
-        deb) echo "linux-arm64-deb" ;;
-        rpm) echo "linux-aarch64-rpm" ;;
-      esac
-      ;;
-    darwin:arm64 | darwin:aarch64) echo "macos-arm64" ;;
-    *) error "no prerelease artifact is available for ${PLATFORM}/$(uname -m)" ;;
-  esac
-}
-
-prepare_prerelease_assets() {
-  _destination="$1"
-  is_prerelease_tag "$RELEASE_TAG" || return 0
-  require_prerelease_github_access
-
-  _artifact_name="openshell-${RELEASE_TAG}-$(prerelease_artifact_platform)"
-  info "locating ${_artifact_name}..."
-  _run_id="$(gh api \
-    "repos/${REPO}/actions/artifacts?name=${_artifact_name}&per_page=100" \
-    --jq '[.artifacts[] | select(.expired == false)] | sort_by(.created_at) | last | .workflow_run.id')" || {
-    error "failed to find prerelease artifact ${_artifact_name}"
-  }
-  if [ -z "$_run_id" ] || [ "$_run_id" = "null" ] || ! printf '%s\n' "$_run_id" | grep -Eq '^[0-9]+$'; then
-    error "no unexpired prerelease artifact found for ${RELEASE_TAG} on this platform"
-  fi
-
-  RELEASE_ASSET_DIR="${_destination}/release"
-  info "downloading ${_artifact_name}..."
-  gh run download "$_run_id" \
-    --repo "$REPO" \
-    --name "$_artifact_name" \
-    --dir "$RELEASE_ASSET_DIR" || {
-    error "failed to download prerelease artifact ${_artifact_name}"
-  }
 }
 
 download_release_asset() {
   _tag="$1"
   _filename="$2"
   _output="$3"
-
-  if [ -n "$RELEASE_ASSET_DIR" ]; then
-    _source="${RELEASE_ASSET_DIR}/${_filename}"
-    if [ -f "$_source" ]; then
-      cp "$_source" "$_output"
-      return 0
-    fi
-    return 1
-  fi
 
   if curl -fLs --retry 3 --max-redirs 5 -o "$_output" \
     "${GITHUB_URL}/releases/download/${_tag}/${_filename}"; then
@@ -690,7 +566,7 @@ linux_package_method() {
   # Keep refreshing an existing snap install instead of adding a second
   # gateway on the same port.
   case "${OPENSHELL_VERSION:-}" in
-    '' | dev)
+    '')
       if has_cmd snap && snap list openshell >/dev/null 2>&1; then
         echo "snap"
         return 0
@@ -908,30 +784,6 @@ patch_homebrew_formula() {
     mv "$_patched_file" "$_formula_file"
   fi
 
-}
-
-patch_prerelease_homebrew_formula_urls() {
-  _formula_file="$1"
-  [ -n "$RELEASE_ASSET_DIR" ] || return 0
-
-  for _asset in "$HOMEBREW_CLI_ASSET" "$HOMEBREW_GATEWAY_ASSET" "$HOMEBREW_DRIVER_VM_ASSET" "$HOMEBREW_DRIVER_PODMAN_ASSET" "$HOMEBREW_DRIVER_DOCKER_ASSET" "$HOMEBREW_PROVER_ASSET"; do
-    if [ ! -f "${RELEASE_ASSET_DIR}/${_asset}" ]; then
-      error "prerelease artifact is missing the required macOS asset: ${_asset}"
-    fi
-  done
-
-  _release_asset_url="${GITHUB_URL}/releases/download/${RELEASE_TAG}"
-  _local_asset_url="file://${RELEASE_ASSET_DIR}"
-  _patched_file="${_formula_file}.prerelease"
-  sed \
-    -e "s#${_release_asset_url}/${HOMEBREW_CLI_ASSET}#${_local_asset_url}/${HOMEBREW_CLI_ASSET}#g" \
-    -e "s#${_release_asset_url}/${HOMEBREW_GATEWAY_ASSET}#${_local_asset_url}/${HOMEBREW_GATEWAY_ASSET}#g" \
-    -e "s#${_release_asset_url}/${HOMEBREW_DRIVER_VM_ASSET}#${_local_asset_url}/${HOMEBREW_DRIVER_VM_ASSET}#g" \
-    -e "s#${_release_asset_url}/${HOMEBREW_DRIVER_PODMAN_ASSET}#${_local_asset_url}/${HOMEBREW_DRIVER_PODMAN_ASSET}#g" \
-    -e "s#${_release_asset_url}/${HOMEBREW_DRIVER_DOCKER_ASSET}#${_local_asset_url}/${HOMEBREW_DRIVER_DOCKER_ASSET}#g" \
-    -e "s#${_release_asset_url}/${HOMEBREW_PROVER_ASSET}#${_local_asset_url}/${HOMEBREW_PROVER_ASSET}#g" \
-    "$_formula_file" >"$_patched_file"
-  mv "$_patched_file" "$_formula_file"
 }
 
 start_user_gateway() {
@@ -1182,7 +1034,6 @@ install_linux_deb() {
   _tmpdir="$(mktemp -d)"
   chmod 0755 "$_tmpdir"
   trap 'rm -rf "$_tmpdir"' EXIT
-  prepare_prerelease_assets "$_tmpdir"
   info "downloading ${RELEASE_TAG} release checksums..."
   download_release_asset "$RELEASE_TAG" "$CHECKSUMS_NAME" "${_tmpdir}/${CHECKSUMS_NAME}" || {
     error "failed to download ${CHECKSUMS_NAME} for ${RELEASE_TAG}"
@@ -1190,7 +1041,7 @@ install_linux_deb() {
 
   _deb_file="$(find_deb_asset "${_tmpdir}/${CHECKSUMS_NAME}" "$_arch")"
   if [ -z "$_deb_file" ]; then
-    error "no Debian package found for architecture: ${_arch}"
+    error "${RELEASE_TAG} publishes no Debian package for ${_arch}; deb and rpm packages are no longer published, so set OPENSHELL_VERSION to an earlier release that has them"
   fi
 
   _deb_path="${_tmpdir}/${_deb_file}"
@@ -1220,7 +1071,6 @@ install_linux_rpm() {
   _tmpdir="$(mktemp -d)"
   chmod 0755 "$_tmpdir"
   trap 'rm -rf "$_tmpdir"' EXIT
-  prepare_prerelease_assets "$_tmpdir"
   info "downloading ${RELEASE_TAG} release checksums..."
   download_release_asset "$RELEASE_TAG" "$CHECKSUMS_NAME" "${_tmpdir}/${CHECKSUMS_NAME}" || {
     error "failed to download ${CHECKSUMS_NAME} for ${RELEASE_TAG}"
@@ -1228,17 +1078,17 @@ install_linux_rpm() {
 
   _rpm_file="$(find_rpm_asset "${_tmpdir}/${CHECKSUMS_NAME}" "$_arch" openshell)"
   if [ -z "$_rpm_file" ]; then
-    error "no openshell RPM package found for architecture: ${_arch}"
+    error "${RELEASE_TAG} publishes no openshell RPM package for ${_arch}; deb and rpm packages are no longer published, so set OPENSHELL_VERSION to an earlier release that has them"
   fi
 
   _gateway_rpm_file="$(find_rpm_asset "${_tmpdir}/${CHECKSUMS_NAME}" "$_arch" openshell-gateway)"
   if [ -z "$_gateway_rpm_file" ]; then
-    error "no openshell-gateway RPM package found for architecture: ${_arch}"
+    error "${RELEASE_TAG} publishes no openshell-gateway RPM package for ${_arch}; deb and rpm packages are no longer published, so set OPENSHELL_VERSION to an earlier release that has them"
   fi
 
   _prover_rpm_file="$(find_rpm_asset "${_tmpdir}/${CHECKSUMS_NAME}" "$_arch" openshell-prover)"
   if [ -z "$_prover_rpm_file" ]; then
-    error "no openshell-prover RPM package found for architecture: ${_arch}"
+    error "${RELEASE_TAG} publishes no openshell-prover RPM package for ${_arch}; deb and rpm packages are no longer published, so set OPENSHELL_VERSION to an earlier release that has them"
   fi
 
   info "selected ${_rpm_file}, ${_gateway_rpm_file}, and ${_prover_rpm_file}"
@@ -1268,8 +1118,6 @@ install_linux_rpm() {
 
 openshell_snap_channel() {
   case "${OPENSHELL_VERSION:-}" in
-    dev) printf '%s\n' "latest/edge" ;;
-    pre) printf '%s\n' "latest/beta" ;;
     '') printf '%s\n' "latest/stable" ;;
     *) error "snap installs do not support OPENSHELL_VERSION=${OPENSHELL_VERSION}; use a native package" ;;
   esac
@@ -1539,7 +1387,6 @@ install_macos_homebrew() {
   _tmpdir="$(mktemp -d)"
   chmod 0755 "$_tmpdir"
   trap 'rm -rf "$_tmpdir"' EXIT
-  prepare_prerelease_assets "$_tmpdir"
   _formula_file="${_tmpdir}/openshell.rb"
   _formula_url="${GITHUB_URL}/releases/download/${RELEASE_TAG}/openshell.rb"
 
@@ -1548,7 +1395,6 @@ install_macos_homebrew() {
     error "failed to download ${_formula_url}; the selected release may not include a Homebrew formula"
   }
   chmod 0644 "$_formula_file"
-  patch_prerelease_homebrew_formula_urls "$_formula_file"
   patch_homebrew_formula "$_formula_file"
 
   _tap_formula_file="$(homebrew_formula_path "$HOMEBREW_TAP" "$HOMEBREW_FORMULA_NAME")"
@@ -1599,6 +1445,11 @@ main() {
         error "unknown option: $1"
         ;;
     esac
+  fi
+
+  if [ "$RELEASE_TAG" = "dev" ] || [ "$RELEASE_TAG" = "pre" ] || is_prerelease_tag "$RELEASE_TAG"; then
+    warn "Development and prerelease installs have moved to ${DESKTOP_URL}."
+    exit 1
   fi
 
   require_cmd curl

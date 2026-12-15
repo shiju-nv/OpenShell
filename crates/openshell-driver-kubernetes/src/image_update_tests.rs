@@ -230,7 +230,7 @@ fn fixture(
         watch_client: client,
         sandbox_api_version: Arc::new(api_version),
         lifecycle_gates: Arc::default(),
-        app_endpoint_index: crate::app_endpoint_index::AppEndpointIndex::default(),
+
         shared_supervisor: None,
         warm_supervision: None,
         network_trust_bundle: None,

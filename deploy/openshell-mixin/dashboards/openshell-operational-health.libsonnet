@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 local queries = import '../queries.libsonnet';
+local database = import 'database-metrics.libsonnet';
 local g = import 'github.com/grafana/grafonnet/gen/grafonnet-latest/main.libsonnet';
 local supervisor = import 'supervisor-metrics.libsonnet';
 {
@@ -1408,6 +1409,6 @@ local supervisor = import 'supervisor-metrics.libsonnet';
                   ],
                 },
               }),
-           ] else []) + supervisor.panels(q, if c.tracesEnabled then 73 else 62), setPanelIDs=false),
+           ] else []) + supervisor.panels(q, if c.tracesEnabled then 73 else 62) + database.panels(q, if c.tracesEnabled then 104 else 93), setPanelIDs=false),
   },
 }
