@@ -1,0 +1,349 @@
+---
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+title: "Logs"
+sidebar-title: "Logs"
+description: "How to view, read, and collect OpenShell logs: diagnostic tracing and the OCSF shorthand."
+keywords: "Generative AI, Cybersecurity, Logging, OCSF, CLI, TUI, Observability"
+position: 5
+---
+
+OpenShell produces three kinds of logs for a sandbox. They come from different components, serve different readers, and keep different amounts of history:
+
+| Log | What it contains | Who reads it | Where to read it | What it keeps |
+|---|---|---|---|---|
+| Supervisor log | Diagnostic tracing, and a one-line shorthand of each OCSF event, from the sandbox supervisor and the gateway | People and agents investigating a sandbox | `openshell logs`, the TUI, or the supervisor's files and stderr | The gateway keeps the latest 2,000 lines per sandbox in memory, and the supervisor keeps three daily files. Lines can be dropped under load. |
+| Workload output | The main process's stdout and stderr, and sandbox-runtime events such as process launches and Landlock setup | People debugging the workload | The container runtime's logs | Whatever the Docker daemon or kubelet retains. |
+| OCSF events | The full record of each security decision and state change | SIEM, audit, and compliance tooling | JSONL files or OTLP log records, each enabled separately | Both outputs are best-effort. OTLP export retries failed batches, which can duplicate records, and reports dropped records. |
+
+The shorthand in the supervisor log leaves out most of each OCSF record's fields, so do not use the supervisor log as an audit record. This page covers the supervisor log and workload output. For OCSF events, refer to [OCSF Events](/observability/ocsf-events).
+
+## View Logs
+
+### CLI
+
+Use `openshell logs` to stream recent supervisor logs from a running sandbox:
+
+```shell
+openshell logs smoke-l4 --source sandbox
+```
+
+The CLI receives logs from the gateway over gRPC. Each line includes a timestamp, source, level, and message:
+
+```text
+[1775014132.118] [sandbox] [OCSF ] [ocsf] NET:OPEN [INFO] ALLOWED /usr/bin/curl(58) -> api.github.com:443 [policy:github_api engine:opa]
+[1775014132.190] [sandbox] [OCSF ] [ocsf] HTTP:GET [INFO] ALLOWED GET https://api.github.com/zen [policy:github_api]
+[1775014132.690] [sandbox] [OCSF ] [ocsf] NET:OPEN [MED] DENIED /usr/bin/curl(64) -> httpbin.org:443 [policy:- engine:opa] [reason:no matching policy]
+[1775014113.058] [sandbox] [INFO ] [openshell_sandbox] Starting sandbox
+```
+
+OCSF structured events show `OCSF` as the level. Standard tracing events show `INFO`, `WARN`, or `ERROR`.
+
+Gateway-originated policy mutations also appear in this stream. When the gateway merges `openshell policy update` operations or approves or removes draft policy chunks, it emits `gateway` `OCSF` `CONFIG:*` lines for the affected sandbox so you can see the exact logical change that produced a new policy revision.
+
+### TUI
+
+The TUI dashboard displays sandbox logs in real time. Logs appear in the log panel with the same format as the CLI.
+
+## Log Formats
+
+Internal operational events use Rust's `tracing` framework with a conventional format:
+
+```text
+2026-04-01T03:28:39.160Z INFO openshell_sandbox: Fetching sandbox policy via gRPC
+2026-04-01T03:28:39.175Z INFO openshell_sandbox: Creating OPA engine from proto policy data
+```
+
+These events cover startup plumbing, gRPC communication, and internal state transitions that are useful for debugging but do not represent security-relevant decisions.
+
+Network, process, filesystem, configuration, and API activity events are [OCSF events](/observability/ocsf-events). In the log they appear in a shorthand format with an `OCSF` level label, designed for quick human and agent scanning:
+
+```text
+2026-04-01T04:04:13.058Z INFO openshell_sandbox: Starting sandbox
+2026-04-01T04:04:13.065Z OCSF CONFIG:DISCOVERY [INFO] Server returned no policy; attempting local discovery
+2026-04-01T04:04:13.074Z INFO openshell_sandbox: Creating OPA engine from proto policy data
+2026-04-01T04:04:13.078Z OCSF CONFIG:VALIDATED [INFO] Validated 'sandbox' user exists in image
+2026-04-01T04:04:32.118Z OCSF NET:OPEN [INFO] ALLOWED /usr/bin/curl(58) -> api.github.com:443 [policy:github_api engine:opa]
+2026-04-01T04:04:32.190Z OCSF HTTP:GET [INFO] ALLOWED GET https://api.github.com/zen [policy:github_api engine:opa]
+2026-04-01T04:04:32.690Z OCSF NET:OPEN [MED] DENIED /usr/bin/curl(64) -> httpbin.org:443 [policy:- engine:opa] [reason:no matching policy]
+```
+
+The `OCSF` label at column 25 distinguishes structured events from standard `INFO` tracing at the same position. Both formats appear in the same file.
+
+## Read the Shorthand Format
+
+The shorthand format follows this pattern:
+
+```text
+CLASS:ACTIVITY [SEVERITY] ACTION DETAILS [CONTEXT]
+```
+
+Base Events use `EVENT [SEVERITY] MESSAGE [CONTEXT]`. Unix socket relay and
+relay-control notifications, plus proxy and mediation failures with no observed
+endpoint, use `EVENT` rather than a network or lifecycle event.
+
+### Components
+
+**Class and activity** (`NET:OPEN`, `HTTP:GET`, `PROC:LAUNCH`) identify the OCSF event class and what happened. The class name always starts at the same column position for vertical scanning. [OCSF Event Classes](/observability/ocsf-events#ocsf-event-classes) lists each prefix and what it covers.
+
+**Severity** indicates the OCSF severity of the event:
+
+| Tag | Meaning | When used |
+|---|---|---|
+| `[INFO]` | Informational | Allowed connections, successful operations |
+| `[LOW]` | Low | DNS failures, operational warnings |
+| `[MED]` | Medium | Denied connections, policy violations |
+| `[HIGH]` | High | Security findings (nonce replay, bypass detection) |
+| `[CRIT]` | Critical | Process timeout kills |
+| `[FATAL]` | Fatal | Unrecoverable failures |
+
+**Action** (`ALLOWED`, `DENIED`, `BLOCKED`) is the security control disposition. Not all events have an action; informational config events, for example, do not.
+
+**Details** vary by event class:
+
+- Network: `process(pid) -> host:port` with the process identity and destination
+- HTTP: `METHOD url` with the HTTP method and target
+- SSH: peer address and authentication type
+- Authentication: the principal as `type:id`, or `unknown` when none was established, and the peer address when known
+- Authorization denial: the principal as `type:id` and the peer address when known, with the refused sandbox or workspace in the context
+- Process: `name(pid)` with exit code or command line
+- Config: description of what changed
+- Finding: quoted title with the stable finding type, optional confidence, and source-specific context attributes when available
+
+**Context** in brackets provides structured fields such as policy provenance, source-specific attributes, and denial reasons. `[reason:...]` on a denied `NET:` or `HTTP:` event is the record's `status_detail`; [Denial Reasons](/observability/ocsf-events#denial-reasons) lists the common values.
+
+### Examples
+
+A gateway request rejected because it presented no credential:
+
+```text
+OCSF AUTH:LOGON [LOW] DENIED unknown [op:/openshell.v1.OpenShell/ListSandboxes reason:missing_credential]
+```
+
+The first request a gateway replica accepts with a user's OIDC token:
+
+```text
+OCSF AUTH:LOGON [INFO] ALLOWED user:8d2f6b1c-3e4a-4f5b-9c7d-0a1b2c3d4e5f from 203.0.113.7:51234 [protocol:OpenID op:/openshell.v1.OpenShell/ListSandboxes]
+```
+
+A sandbox credential used to read another sandbox's configuration:
+
+```text
+OCSF API:OTHER [MED] DENIED sandbox:5d1c2e7a-0b3f-4c8e-9a61-7f2d4b6e8c10 from 10.42.0.7:51234 [op:/openshell.v1.OpenShell/GetSandboxConfig sandbox:9a3e61b0-4c2d-4f7e-8b15-2d6c0e9f7a43 reason:cross_sandbox]
+```
+
+An allowed HTTPS connection:
+
+```text
+OCSF NET:OPEN [INFO] ALLOWED /usr/bin/curl(58) -> api.github.com:443 [policy:github_api engine:opa]
+```
+
+An L7 read-only policy denying a POST:
+
+```text
+OCSF HTTP:POST [MED] DENIED POST https://api.github.com/user/repos [policy:- engine:opa]
+```
+
+`policy:-` means that no single policy decided the request. For which policy each record names, refer to [Policy Attribution](/observability/ocsf-events#policy-attribution).
+
+A connection denied because no policy matched:
+
+```text
+OCSF NET:OPEN [MED] DENIED /usr/bin/curl(64) -> httpbin.org:443 [policy:- engine:opa] [reason:no matching policy]
+```
+
+A connection denied because the destination resolves to an always-blocked address:
+
+```text
+OCSF NET:OPEN [MED] DENIED /usr/bin/curl(1618) -> 169.254.169.254:80 [policy:- engine:ssrf] [reason:resolves to always-blocked address]
+```
+
+An HTTP request to a non-default port. HTTP log URLs include the port whenever it differs from the scheme default (80 for `http`, 443 for `https`):
+
+```text
+OCSF HTTP:GET [INFO] ALLOWED GET http://api.internal.corp:8080/v1/status [policy:internal_api engine:opa]
+```
+
+Supervisor middleware events, including WebSocket middleware and coverage events. For what each records, refer to [Middleware Events](/observability/ocsf-events#middleware-events):
+
+```text
+OCSF HTTP:POST [INFO] ALLOWED POST https://httpbin.org/anything [policy:httpbin engine:middleware] [failed:false transformed:true]
+OCSF FINDING:CREATE [MED] "configured content matched" [type:content_guard.match count:1 middleware:prototype-content-guard]
+OCSF NET:OTHER [INFO] WEBSOCKET_MIDDLEWARE allow config=api-redactor implementation=openshell/regex sequence=3 input_bytes=128 replacement_bytes=96 transformed=true reason_code=-
+OCSF NET:OTHER [INFO] WEBSOCKET_MIDDLEWARE_COVERAGE state=binding_not_selected config=http-dlp implementation=example/http-dlp sequence=- message_type=- input_bytes=0
+OCSF NET:OTHER [INFO] WEBSOCKET_MIDDLEWARE_COVERAGE state=unsupported_message_type config=api-redactor implementation=openshell/regex sequence=4 message_type=binary input_bytes=512
+```
+
+Proxy and SSH servers ready:
+
+```text
+OCSF NET:LISTEN [INFO] 10.200.0.1:3128
+OCSF SSH:LISTEN [INFO]
+```
+
+An SSH connection accepted (one event per invocation, arriving over the supervisor's Unix socket, so there is no network peer address to log):
+
+```text
+OCSF SSH:OPEN [INFO] ALLOWED
+```
+
+A process launched inside the sandbox:
+
+```text
+OCSF PROC:LAUNCH [INFO] /usr/bin/sleep(49)
+```
+
+The same process exiting with status 3:
+
+```text
+OCSF PROC:TERMINATE [INFO] /usr/bin/sleep(49) [exit:3]
+```
+
+A policy reload after a settings change:
+
+```text
+OCSF CONFIG:DETECTED [INFO] Settings poll: config change detected [old_revision:2915564174587774909 new_revision:11008534403127604466 policy_changed:true]
+OCSF CONFIG:LOADED [INFO] Policy reloaded successfully [policy_hash:0cc0c2b525573c07]
+```
+
+## Filesystem Events
+
+Landlock filesystem restrictions emit `CONFIG:` events at startup and whenever the sandbox has to skip a requested path.
+
+These events originate in the sandbox runtime and appear in [workload container logs](#main-process-output) when the runtime's diagnostic log filter permits them. They are not included in the supervisor's JSONL file or pushed to the gateway log stream.
+
+On startup, the probe reports the kernel's supported Landlock ABI version alongside the requested path counts:
+
+```text
+OCSF CONFIG:ENABLED [INFO] Landlock filesystem sandbox available [abi:v2 compat:BestEffort ro:4 rw:2]
+OCSF CONFIG:ENABLED [INFO] Applying Landlock filesystem sandbox [abi:V2 compat:BestEffort ro:4 rw:2]
+OCSF CONFIG:ENABLED [INFO] Landlock ruleset built [rules_applied:5 skipped:1]
+```
+
+When `landlock.compatibility` is `best_effort` and a requested path fails to open for reasons other than `NotFound` (for example, permission denied or a symlink loop), the sandbox continues without that path and emits a `[MED]` event so the degradation is not silent:
+
+```text
+OCSF CONFIG:OTHER [MED] Skipping inaccessible Landlock path (best-effort) [path:/opt/data error:Permission denied (os error 13)]
+```
+
+Set `landlock.compatibility` to `hard_requirement` in the policy to make these failures fatal instead of degraded.
+
+## Filter with grep
+
+The shorthand format is designed for `grep`. After [copying supervisor files](#supervisor-files) into `./supervisor-logs`, use these patterns:
+
+```shell
+# All denied connections
+grep "DENIED\|BLOCKED" ./supervisor-logs/openshell.*.log
+
+# All network events
+grep "OCSF NET:" ./supervisor-logs/openshell.*.log
+
+# All L7 enforcement decisions
+grep "OCSF HTTP:" ./supervisor-logs/openshell.*.log
+
+# Security findings only
+grep "OCSF FINDING:" ./supervisor-logs/openshell.*.log
+
+# Policy changes
+grep "OCSF CONFIG:" ./supervisor-logs/openshell.*.log
+
+# All OCSF events, excluding standard tracing
+grep "^.* OCSF " ./supervisor-logs/openshell.*.log
+
+# Events at medium severity or above
+grep "\[MED\]\|\[HIGH\]\|\[CRIT\]\|\[FATAL\]" ./supervisor-logs/openshell.*.log
+```
+
+## Where Logs Live
+
+The supervisor's files and stderr, the workload container's output, and the gateway's in-memory buffer behind `openshell logs` are not durable archives. For durable retention, collect supervisor output or files and workload container logs into an external log store, or export OCSF events with [OTLP log export](/observability/ocsf-events#otlp-log-export).
+
+### Supervisor Files
+
+The supervisor writes shorthand and standard tracing to `/var/log/openshell.YYYY-MM-DD.log` in its own filesystem, separate from the sandbox workload. When [`ocsf_json_enabled`](/observability/ocsf-events#sandbox-supervisors) is set, it also writes full OCSF records to `openshell-ocsf.YYYY-MM-DD.jsonl` in the same directory.
+
+`openshell sandbox exec` runs in the workload and does not give access to these files. Where they are stored depends on the compute driver:
+
+| Compute driver | Supervisor log location | Local storage lifetime |
+|---|---|---|
+| Kubernetes | `/var/log` in the separate supervisor pod's `supervisor` container | An `emptyDir` volume with no size limit, removed with the pod. The driver deletes the pod when it stops the sandbox. |
+| Docker / Podman | `/var/log` in the separate supervisor container | A tmpfs mount, 64 MiB on Docker, lost when the container stops. The Docker driver removes the supervisor container when the sandbox stops or is deleted or when the supervisor exits. |
+| VM | `/var/log` on the host running the supervisor, if writable | Host-managed storage. The driver also captures stderr in `supervisor.err.log` in the sandbox's driver state directory. |
+| Windows MXC | Gateway-local JSONL output | See [Windows MXC gateways](/observability/ocsf-events#windows-mxc-gateways). |
+
+Each file rotates daily in UTC and keeps the three most recent files, so retention is a file count rather than a number of days. Ship files before rotation or resource teardown, and configure your collector to handle daily rotation.
+
+Use platform tooling with access to the supervisor resources. For Podman, copy the current supervisor files to a local directory while the container is running:
+
+```shell
+mkdir -p ./supervisor-logs
+podman cp <supervisor-container>:/var/log/. ./supervisor-logs/
+```
+
+Docker's `docker cp` cannot copy the live contents of the supervisor's tmpfs log mount. Retrieving those files requires operator-managed access to the live mount on the Docker daemon host. The default supervisor image has no shell or `tar`, so shell-based `docker exec`, `kubectl exec`, and `kubectl cp` collection does not work with that image. Reading Kubernetes supervisor files requires operator-managed access to its log volume, such as cluster debugging tooling. OpenShell does not configure a file collector for you.
+
+For live console output, read the supervisor's stderr through the platform log interface:
+
+```shell
+kubectl -n <sandbox-namespace> logs <supervisor-pod> -c supervisor --follow
+docker logs --follow <supervisor-container>
+podman logs --follow <supervisor-container>
+```
+
+Shorthand and diagnostics on stderr follow the supervisor's diagnostic log filter. With `ocsf_json_enabled=true`, stderr also carries full OCSF records; refer to [Sandbox Supervisors](/observability/ocsf-events#sandbox-supervisors). A cluster or container log collector can ship this output for retention.
+
+File output requires a writable `/var/log`. If the supervisor cannot open it, the supervisor falls back to stderr-only logging and does not produce these files, even when `ocsf_json_enabled` is true. File and console writers are non-blocking and can drop events under pressure.
+
+### Main Process Output
+
+The sandbox's main process writes its stdout and stderr to the sandbox container's stdout and stderr, alongside sandbox-runtime diagnostics. Read this output with the container tooling for the compute driver:
+
+```shell
+kubectl -n <namespace> logs <sandbox-pod> -c agent
+docker logs <sandbox-container>
+podman logs <sandbox-container>
+```
+
+The sandbox runtime also emits OCSF shorthand events, including process-launch and [Landlock filesystem events](#filesystem-events), into these container logs when its diagnostic log filter permits them. These runtime-originated events are not pushed to the gateway log stream or included in the supervisor's JSONL file. Collect workload container logs separately from supervisor logs to retain both sources.
+
+A main process started with a TTY writes only to its attachment; use `openshell sandbox connect` to view that output. Output from `sandbox exec` and SSH sessions does not reach the container log, and `openshell logs` does not include main process output.
+
+When the container runtime falls behind reading the log, the main process blocks on writes, as with any container.
+
+OpenShell sets no log options for container stdout and stderr, so their retention follows the Docker daemon or kubelet configuration.
+
+### Gateway Log Buffer
+
+The supervisor pushes logs to the gateway over gRPC in real time, and `openshell logs` and the TUI read them from the gateway. The gateway stores up to 2,000 recent log lines per sandbox in memory. This buffer is not persisted to disk. It is lost when the gateway restarts and when the sandbox is deleted, so a `--no-keep` sandbox leaves no log in the gateway after it exits. Each gateway replica keeps its own buffer. The push channel is bounded and can drop events under load or during disconnection.
+
+The gateway's separate `ocsf_log` configuration writes gateway-produced OCSF events to JSONL. It does not persist supervisor log lines received over gRPC or main process output.
+
+## Loss and Resume
+
+The watch stream behind `openshell logs` is loss-aware. Each resumable event (log line or platform event) carries an opaque `cursor` token. Status snapshots and warnings carry an empty cursor.
+
+Do not parse a cursor. The only supported operation is comparing two cursors observed on the same stream and keeping the greater one as the resume point. That comparison is a plain string comparison in any language.
+
+The gateway distinguishes recoverable from unrecoverable loss:
+
+- **Recoverable lag.** When a consumer falls behind and the gateway skips ahead in its buffer, the stream emits a warning event and keeps running. The warning is the signal that events were skipped.
+- **Unrecoverable gap.** When a client reconnects and asks to resume after a cursor the gateway has already trimmed from its buffer, the stream ends with an `OUT_OF_RANGE` status. The client should restart observation and, if it needs the missing lines, check collected logs or any remaining supervisor files. Those sources may also have gaps.
+
+A cursor is bound to the cursor space that issued it. A gateway restart, teardown of the sandbox's buffers, or a reconnect that lands on a different gateway replica starts a new space, and cursors from the previous one no longer refer to anything. The gateway rejects them with `OUT_OF_RANGE` instead of treating them as caught up — which would silently suppress the new space's events. A malformed cursor is rejected with `INVALID_ARGUMENT`.
+
+`OUT_OF_RANGE` is terminal for that cursor. Restart the watch with an empty resume cursor; retrying the same one fails identically.
+
+On reconnect, a client passes the highest cursor it processed as the resume point. The gateway replays only events after that cursor — logs and platform events merged in order — then resumes live delivery. The handoff from replay to live delivery is exact: an event buffered while the stream was reopening is delivered once, never twice. It is not a guarantee that nothing was lost — a warning event or an `OUT_OF_RANGE` status still reports loss, both before and after a reconnect.
+
+The gateway merges the log and platform event sources before emitting, so events normally arrive in ascending cursor order. That applies to the buffered tail you receive when the stream opens, to a replay after a resume, and to live delivery. The gateway does not delay an event to wait for a lower cursor that has not been published yet, so a cursor can still arrive late under concurrent publication. Track the highest cursor seen as the resume point rather than the last one received.
+
+## Console Colors
+
+The gateway and compute drivers color their console logs only when the output stream is a terminal that renders ANSI, so logs collected from containers and services are plain text. Set `NO_COLOR` to any non-empty value to disable color on a terminal, or `FORCE_COLOR` to keep it when piping output.
+
+## Next Steps
+
+- See the [Observability Overview](/observability/overview) for every signal OpenShell produces and how to enable it.
+- [Export OCSF events](/observability/ocsf-events) as JSONL or OTLP for SIEM integration and compliance.
+- Learn about [network policies](/how-it-works/policies/overview) that generate these events.

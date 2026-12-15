@@ -2,7 +2,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::*;
-use crate::auth::audit::test_support::{assert_redacted, audited_mutation, cancelled_mutation};
+use crate::auth::audit::test_support::{
+    assert_redacted, audited_mutation, audited_mutation_with_labels, cancelled_mutation,
+};
 use crate::auth::principal::Principal;
 use crate::grpc::OpenShellService;
 use crate::grpc::test_support::{authed_request, test_server_state};
@@ -1782,4 +1784,115 @@ async fn tcp_forwards_record_their_target() {
         }),
         "{event}"
     );
+}
+
+const ATTRIBUTED_LABELS: [&str; 3] = ["team", "run", "tier"];
+
+fn labelled_sandbox(name: &str) -> CreateSandboxRequest {
+    CreateSandboxRequest {
+        workspace_scope: Some(workspace_selector("default")),
+        name: name.into(),
+        spec: Some(SandboxSpec::default()),
+        labels: HashMap::from([
+            ("team".into(), "agents".into()),
+            ("run".into(), "r-42".into()),
+            ("tier".into(), String::new()),
+            ("owner".into(), "alice".into()),
+        ]),
+        ..Default::default()
+    }
+}
+
+/// Mark `sandbox` ready and connect its supervisor.
+async fn make_ready(
+    state: &Arc<crate::ServerState>,
+    mut sandbox: Sandbox,
+) -> tokio::sync::mpsc::Receiver<openshell_core::proto::GatewayMessage> {
+    sandbox.set_phase(openshell_core::proto::SandboxPhase::Ready as i32);
+    state.store.put_message(&sandbox).await.unwrap();
+    let (tx, rx) = tokio::sync::mpsc::channel(8);
+    state.supervisor_sessions.register(
+        sandbox.metadata.unwrap().id,
+        "session-labels".into(),
+        tx,
+        tokio::sync::oneshot::channel().0,
+    );
+    rx
+}
+
+fn sandbox_resource(event: &Value) -> &Value {
+    event["resources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|resource| resource["type"] == "sandbox")
+        .unwrap_or_else(|| panic!("no sandbox resource: {event}"))
+}
+
+#[tokio::test]
+async fn sandbox_records_carry_the_allowed_labels_from_create_to_delete() {
+    let state = test_server_state().await;
+    let service = OpenShellService::new(state.clone());
+    let labels = ATTRIBUTED_LABELS.map(String::from);
+
+    let (created, events) = audited_mutation_with_labels(
+        &path("CreateSandbox"),
+        &principal(),
+        &labels,
+        service.create_sandbox(authed_request(labelled_sandbox("audit-labels"))),
+    )
+    .await;
+    let sandbox = created.unwrap().into_inner().sandbox.unwrap();
+    let mut supervisor = make_ready(&state, sandbox).await;
+    let (exec, exec_events) = audited_mutation_with_labels(
+        &path("ExecSandbox"),
+        &principal(),
+        &labels,
+        service.exec_sandbox(authed_request(ExecSandboxRequest {
+            sandbox: "audit-labels".into(),
+            ..exec_request()
+        })),
+    )
+    .await;
+    exec.unwrap();
+    relay_channel(&mut supervisor);
+    let (deleted, delete_events) = audited_mutation_with_labels(
+        &path("DeleteSandbox"),
+        &principal(),
+        &labels,
+        service.delete_sandbox(authed_request(DeleteSandboxRequest {
+            workspace_scope: Some(workspace_selector("default")),
+            name: "audit-labels".into(),
+            ..Default::default()
+        })),
+    )
+    .await;
+    deleted.unwrap();
+
+    for event in [only(&events), only(&exec_events), only(&delete_events)] {
+        openshell_ocsf_validate::validate_event(event).unwrap_or_else(|e| panic!("{e}\n{event}"));
+        assert_eq!(
+            sandbox_resource(event)["tags"],
+            json!([
+                {"name": "run", "value": "r-42"},
+                {"name": "team", "value": "agents"},
+                {"name": "tier", "value": ""},
+            ]),
+            "{event}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn sandbox_records_carry_no_labels_by_default() {
+    let service = OpenShellService::new(test_server_state().await);
+
+    let (result, event) = record(
+        "CreateSandbox",
+        service.create_sandbox(authed_request(labelled_sandbox("audit-no-labels"))),
+    )
+    .await;
+
+    result.unwrap();
+    assert!(sandbox_resource(&event).get("tags").is_none(), "{event}");
 }

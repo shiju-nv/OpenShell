@@ -1,17 +1,16 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-# Runs testkit suites in tmachine environments on CI. Each row of `ROWS` below
-# names a tmachine environment and installer, the family (the path of a
-# workspace under tests/suites/, such as conformance or drivers/podman) and,
-# optionally, the package in it, the gateway name the installer registers, and
-# the runner label for the environment's architecture. `openshell-test-runner`
-# builds the tests, boots the environment, runs them inside it and checks the
-# results. With `prebuilt`, the rows run what the caller built once for the
-# run instead: conformance rows the static `openshell-conformance`, the other
-# rows their family's test bundle. The `family` input selects the rows of one
-# family, including the workspaces under it (drivers selects drivers/podman);
-# leave it empty to run every row.
+# Runs testkit suites in tmachine environments on CI, one job per row of
+# tests/suites/ci-matrix.yaml. Each row names a suite, a tmachine environment
+# and an installer. `openshell-test-runner matrix` lists the rows, and
+# `openshell-test-runner run --matrix` builds the row's tests, boots the
+# environment, runs them inside it and checks the results. With `prebuilt`,
+# the rows run what the caller built once for the run instead: conformance
+# rows the static `openshell-conformance`, the other rows their family's test
+# bundle. The `family` input selects the rows of one family, including the
+# workspaces under it (drivers selects drivers/kubernetes); leave it empty to run
+# every row.
 
 name: E2E Suites
 
@@ -24,7 +23,7 @@ on:
         type: boolean
         default: true
       family:
-        description: Run only the rows of this family and the workspaces under it (for example conformance or drivers); empty runs every row
+        description: Run only the rows of this family and the workspaces under it (for example conformance or features); empty runs every row
         required: false
         type: string
         default: ""
@@ -36,18 +35,13 @@ on:
         description: Immutable ID of the prepared integration inputs artifact
         required: true
         type: string
-      external-drivers:
-        description: Also run the rows that run a compute driver as an external service, which need the integration inputs prepared with external-drivers
-        required: false
-        type: boolean
-        default: false
-      upgrade-source:
-        description: Also run the rows that upgrade from a released package; each downloads the latest release as its baseline
-        required: false
-        type: boolean
-        default: false
       prebuilt:
         description: Run the rows with this run's prebuilt tests instead of building them in every job; conformance rows take the openshell-conformance-x86_64-unknown-linux-musl artifact, other rows their family's openshell-e2e-bundle-<family>-x86_64-unknown-linux-musl artifact
+        required: false
+        type: boolean
+        default: false
+      kubernetes-driver:
+        description: Also run the rows whose installer runs the standalone Kubernetes compute driver, which need the integration inputs prepared with kubernetes-driver
         required: false
         type: boolean
         default: false
@@ -68,98 +62,48 @@ concurrency:
   cancel-in-progress: ${{ inputs['cancel-in-progress'] }}
 
 jobs:
-  # The rows live here, in one place. Add an environment or a suite by adding a
-  # row; the runner needs no list of its own.
+  # The rows come from tests/suites/ci-matrix.yaml. Add an environment or a
+  # suite there; the runner needs no list of its own.
   select:
     name: Select E2E suites
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    # Building the runner is a download from Cachix unless it changed.
+    timeout-minutes: 30
     outputs:
       matrix: ${{ steps.rows.outputs.matrix }}
-      upgrade_source_tag: ${{ steps.baseline.outputs.tag }}
     steps:
+      # The matrix of the revision under test, which the suites job runs.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs['source-sha'] }}
+          persist-credentials: false
+
+      - uses: ./.github/actions/setup-nix
+        with:
+          cachix-auth-token: ${{ secrets.CACHIX_AUTH_TOKEN }}
+
       - name: Select the rows to run
         id: rows
         env:
           FAMILY: ${{ inputs.family }}
-          EXTERNAL_DRIVERS: ${{ inputs.external-drivers }}
-          UPGRADE_SOURCE: ${{ inputs.upgrade-source }}
+          KUBERNETES_DRIVER: ${{ inputs.kubernetes-driver }}
         run: |
           set -euo pipefail
-          # Only amd64 for now: CI has no arm64 runner with KVM for tmachine,
-          # and the caller only builds amd64 inputs. The gateway is the name the
-          # installer registers with the CLI: `openshell` for the packages,
-          # `tmachine` for the k3s and binaries installers. A row without a
-          # package runs every package in the workspace; each driver suite is a
-          # workspace of its own.
-          rows='[
-            {"environment":"ubuntu-docker-rootful","installer":"deb","family":"conformance","package":"conformance","gateway":"openshell","runner":"ubuntu-24.04","test_threads":4},
-            {"environment":"ubuntu-docker-rootful","installer":"deb-external-docker-driver","family":"conformance","package":"conformance","gateway":"openshell","runner":"ubuntu-24.04","external_driver":true,"test_threads":4},
-            {"environment":"fedora-podman-rootful","installer":"rpm","family":"conformance","package":"conformance","gateway":"openshell","runner":"ubuntu-24.04","test_threads":4},
-            {"environment":"fedora-podman-rootless","installer":"rpm","family":"conformance","package":"conformance","gateway":"openshell","runner":"ubuntu-24.04","test_threads":4},
-            {"environment":"ubuntu-k3s","installer":"k3s","family":"conformance","package":"conformance","gateway":"tmachine","runner":"ubuntu-24.04","test_threads":4},
-            {"environment":"ubuntu-k3s","installer":"k3s-ha","family":"conformance","package":"conformance","gateway":"tmachine","runner":"ubuntu-24.04","test_threads":4},
-            {"environment":"ubuntu-k3s-ipv6","installer":"k3s-ha","family":"conformance","package":"conformance","gateway":"tmachine","runner":"ubuntu-24.04","test_threads":4},
-            {"environment":"ubuntu-docker-rootful-cdi","installer":"deb","family":"features","package":"cdi","gateway":"openshell","runner":"ubuntu-24.04"},
-            {"environment":"fedora-podman-rootful-cdi","installer":"rpm","family":"features","package":"cdi","gateway":"openshell","runner":"ubuntu-24.04"},
-            {"environment":"fedora-podman-rootless-cdi","installer":"rpm","family":"features","package":"cdi","gateway":"openshell","runner":"ubuntu-24.04"},
-            {"environment":"ubuntu-docker-rootful-keycloak","installer":"deb","family":"features","package":"keycloak-provider-refresh","gateway":"openshell","runner":"ubuntu-24.04"},
-            {"environment":"ubuntu-docker-rootful","installer":"deb","family":"features","package":"oci-image","gateway":"openshell","runner":"ubuntu-24.04"},
-            {"environment":"fedora-podman-rootful","installer":"rpm","family":"features","package":"oci-image","gateway":"openshell","runner":"ubuntu-24.04"},
-            {"environment":"fedora-podman-rootless","installer":"rpm","family":"features","package":"oci-image","gateway":"openshell","runner":"ubuntu-24.04"},
-            {"environment":"ubuntu-docker-rootful","installer":"deb","family":"features","package":"host-gateway","gateway":"openshell","runner":"ubuntu-24.04"},
-            {"environment":"fedora-podman-rootful","installer":"rpm","family":"features","package":"host-gateway","gateway":"openshell","runner":"ubuntu-24.04"},
-            {"environment":"fedora-podman-rootless","installer":"rpm","family":"features","package":"host-gateway","gateway":"openshell","runner":"ubuntu-24.04"},
-            {"environment":"ubuntu-k3s","installer":"k3s","family":"features","package":"host-gateway","gateway":"tmachine","runner":"ubuntu-24.04"},
-            {"environment":"ubuntu-k3s","installer":"k3s-ha","family":"features","package":"host-gateway","gateway":"tmachine","runner":"ubuntu-24.04"},
-            {"environment":"ubuntu-docker-rootful","installer":"deb","family":"features","package":"routable-host-ip","gateway":"openshell","runner":"ubuntu-24.04"},
-            {"environment":"fedora-podman-rootful","installer":"rpm","family":"features","package":"routable-host-ip","gateway":"openshell","runner":"ubuntu-24.04"},
-            {"environment":"ubuntu-k3s","installer":"k3s","family":"features","package":"routable-host-ip","gateway":"tmachine","runner":"ubuntu-24.04"},
-            {"environment":"ubuntu-k3s","installer":"k3s-ha","family":"features","package":"routable-host-ip","gateway":"tmachine","runner":"ubuntu-24.04"},
-            {"environment":"ubuntu-k3s-ipv6","installer":"k3s-ha","family":"features","package":"policy-dns-ipv6","gateway":"tmachine","runner":"ubuntu-24.04"},
-            {"environment":"ubuntu-docker-rootful","installer":"deb","family":"features","package":"connect-ssh-supervision","gateway":"openshell","runner":"ubuntu-24.04"},
-            {"environment":"fedora-podman-rootful-keycloak","installer":"rpm","family":"features","package":"keycloak-provider-refresh","gateway":"openshell","runner":"ubuntu-24.04"},
-            {"environment":"fedora-podman-rootless-keycloak","installer":"rpm","family":"features","package":"keycloak-provider-refresh","gateway":"openshell","runner":"ubuntu-24.04"},
-            {"environment":"fedora-podman-rootful-userns-default","installer":"rpm","family":"drivers/podman","gateway":"openshell","runner":"ubuntu-24.04"},
-            {"environment":"fedora-podman-rootful-userns-auto","installer":"rpm","family":"drivers/podman","gateway":"openshell","runner":"ubuntu-24.04"},
-            {"environment":"fedora-podman-rootful-userns-keep-id","installer":"rpm","family":"drivers/podman","gateway":"openshell","runner":"ubuntu-24.04"},
-            {"environment":"fedora-podman-rootful-userns-private","installer":"rpm","family":"drivers/podman","gateway":"openshell","runner":"ubuntu-24.04"},
-            {"environment":"fedora-podman-rootless-userns-default","installer":"rpm","family":"drivers/podman","gateway":"openshell","runner":"ubuntu-24.04"},
-            {"environment":"fedora-podman-rootless-userns-auto","installer":"rpm","family":"drivers/podman","gateway":"openshell","runner":"ubuntu-24.04"},
-            {"environment":"fedora-podman-rootless-userns-keep-id","installer":"rpm","family":"drivers/podman","gateway":"openshell","runner":"ubuntu-24.04"},
-            {"environment":"fedora-podman-rootless-userns-private","installer":"rpm","family":"drivers/podman","gateway":"openshell","runner":"ubuntu-24.04"},
-            {"environment":"ubuntu-docker-rootful","installer":"deb","family":"continuity","disruption":"gateway-restart","gateway":"openshell","runner":"ubuntu-24.04"},
-            {"environment":"ubuntu-docker-rootful","installer":"deb-upgrade-source","family":"continuity","disruption":"upgrade","gateway":"openshell","runner":"ubuntu-24.04","upgrade_source":true,"upgrade_package":"deb"}
-          ]'
-          # `suite` names the row's tests in the job and artifact names.
-          matrix=$(jq -c --arg family "${FAMILY}" --arg external "${EXTERNAL_DRIVERS}" --arg upgrade "${UPGRADE_SOURCE}" '{include: map(
-              select($family == "" or .family == $family or (.family | startswith($family + "/")))
-              | select((.external_driver // false) == false or $external == "true")
-              | select((.upgrade_source // false) == false or $upgrade == "true")
-              | .package //= ""
-              | .disruption //= ""
-              | .suite = ([.family, .package, .disruption] | map(select(. != "")) | join("/"))
-              | .artifact = ([.suite, .environment, .installer] | join("-") | gsub("/"; "-"))
-              | .bundle = "openshell-e2e-bundle-\(.family | gsub("/"; "-"))-x86_64-unknown-linux-musl"
-            )}' <<< "$rows")
-          if [ "$(jq '.include | length' <<< "$matrix")" -eq 0 ]; then
-            echo "::error::No E2E suites match family '${FAMILY}'"
-            exit 1
+          selection=()
+          if [ -n "${FAMILY}" ]; then
+            selection+=(--family "${FAMILY}")
           fi
+          if [ "${KUBERNETES_DRIVER}" = true ]; then
+            selection+=(--kubernetes-driver)
+          fi
+          # openshell-test-matrix is the runner without the VM tools, which
+          # listing rows doesn't need. Retry dependency preparation, then list
+          # the rows once.
+          nix build --no-link .#openshell-test-matrix || nix build --no-link .#openshell-test-matrix
+          matrix=$(nix run .#openshell-test-matrix -- matrix \
+            --file tests/suites/ci-matrix.yaml "${selection[@]}")
           echo "$matrix"
           echo "matrix=${matrix}" >> "$GITHUB_OUTPUT"
-
-      # Resolve the latest release once, so every upgrade row tests against the
-      # same baseline. A failure leaves the tag empty and fails only the upgrade
-      # rows, instead of every row.
-      - name: Resolve the upgrade baseline
-        id: baseline
-        if: inputs.upgrade-source
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          tag=$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName --jq .tagName || true)
-          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
 
   suites:
     name: E2E suites (${{ matrix.suite }}, ${{ matrix.environment }}, ${{ matrix.installer }})
@@ -167,7 +111,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.select.outputs.matrix) }}
-    runs-on: ${{ matrix.runner }}
+    # The workflow, not the matrix file, picks the machine and the target of
+    # the prebuilt tests. Only amd64 for now: CI has no arm64 runner with KVM
+    # for tmachine, and the caller only builds amd64 inputs.
+    runs-on: ubuntu-24.04
+    env:
+      PREBUILT_TARGET: x86_64-unknown-linux-musl
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -222,16 +171,6 @@ jobs:
           artifact-ids: ${{ inputs['integration-inputs-artifact-id'] }}
           path: artifacts
 
-      # The baseline of an upgrade row. It is prepared here, not in the shared
-      # input preparation, so a failure to fetch it affects only this row.
-      - name: Prepare the upgrade baseline
-        if: matrix.upgrade_source
-        uses: ./.github/actions/prepare-upgrade-source
-        with:
-          tag: ${{ needs.select.outputs.upgrade_source_tag }}
-          package: ${{ matrix.upgrade_package }}
-          github-token: ${{ github.token }}
-
       # The program and the bundles are built once per run (see
       # build-conformance and build-e2e-bundles in branch-e2e.yml), so the rows
       # need not each build the suites.
@@ -239,14 +178,14 @@ jobs:
         if: inputs.prebuilt && matrix.family == 'conformance'
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
-          name: openshell-conformance-x86_64-unknown-linux-musl
+          name: openshell-conformance-${{ env.PREBUILT_TARGET }}
           path: artifacts/prebuilt-conformance
 
       - name: Download prebuilt test bundle
         if: inputs.prebuilt && matrix.family != 'conformance'
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
-          name: ${{ matrix.bundle }}
+          name: ${{ matrix.bundle }}-${{ env.PREBUILT_TARGET }}
           path: artifacts/prebuilt-bundle
 
       - name: Run the suites in this environment
@@ -255,10 +194,7 @@ jobs:
           ENVIRONMENT: ${{ matrix.environment }}
           INSTALLER: ${{ matrix.installer }}
           FAMILY: ${{ matrix.family }}
-          PACKAGE: ${{ matrix.package }}
-          GATEWAY: ${{ matrix.gateway }}
-          DISRUPTION: ${{ matrix.disruption }}
-          TEST_THREADS: ${{ matrix.test_threads }}
+          SUITE: ${{ matrix.suite }}
         run: |
           # The tests this environment can't pass yet; the runner passes the
           # variable on to the guest.
@@ -272,36 +208,25 @@ jobs:
           # prebuilt tests, the runner builds the suites for the guest, so it
           # needs no prepared archives.
           nix build --no-link .#openshell-test-runner || nix build --no-link .#openshell-test-runner
-          # A prebuilt program replaces the build, and so the package choice.
-          # A prebuilt bundle holds the whole family; the package selects the
-          # tests to run from it.
+          # The row in the matrix file sets the family, package, disruption,
+          # test threads and test timeout. A prebuilt program replaces the
+          # build, and so the package choice; a prebuilt bundle holds the whole
+          # family, and the row's package selects the tests to run from it.
           selection=()
           if [ "${PREBUILT}" = "true" ] && [ "${FAMILY}" = "conformance" ]; then
             program="artifacts/prebuilt-conformance/openshell-conformance"
             chmod +x "${program}"
             "${program}" list > /dev/null
             selection=(--program "${program}")
-          else
-            if [ "${PREBUILT}" = "true" ]; then
-              selection=(--bundle artifacts/prebuilt-bundle)
-            fi
-            if [ -n "${PACKAGE}" ]; then
-              selection+=(--package "${PACKAGE}")
-            fi
-          fi
-          if [ -n "${TEST_THREADS}" ]; then
-            selection+=(--test-threads "${TEST_THREADS}")
-          fi
-          # A continuity row seeds state, applies the disruption, and verifies.
-          if [ -n "${DISRUPTION}" ]; then
-            selection+=(--disruption "${DISRUPTION}")
+          elif [ "${PREBUILT}" = "true" ]; then
+            selection=(--bundle artifacts/prebuilt-bundle)
           fi
           nix run .#openshell-test-runner -- run \
+            --matrix tests/suites/ci-matrix.yaml \
+            --suite "${SUITE}" \
             --environment "${ENVIRONMENT}" \
             --installer "${INSTALLER}" \
-            --family "${FAMILY}" \
             "${selection[@]}" \
-            --gateway "${GATEWAY}" \
             --results artifacts/test-results
 
       # The results directory holds the JUnit report (junit.xml), the nextest

@@ -9,14 +9,17 @@
 //! evaluated against OPA policy, and either forwarded or denied.
 
 pub(crate) mod correlation;
+pub(crate) mod credential_preparation;
 pub mod graphql;
 pub(crate) mod http;
+mod json_keys;
 pub mod jsonrpc;
 pub(crate) mod mcp;
 pub(crate) mod middleware;
 pub mod path;
 pub mod provider;
 pub mod relay;
+pub(crate) mod request_delivery;
 mod request_trace;
 pub mod rest;
 pub mod tls;
@@ -31,9 +34,9 @@ use openshell_core::endpoint_status::{
 use openshell_core::mcp::McpProtocolVersion;
 pub use openshell_policy_runtime_interface::l7::{
     CredentialSigning, EndpointCredentialGuard, EnforcementMode, L7Decision, L7EndpointConfig,
-    L7Protocol, L7RequestInfo, TlsMode, access_preset_rules, additional_l7_fields,
-    check_glob_syntax, endpoint_has_graphql_policy, endpoint_path_matches, expand_access_presets,
-    glob_uses_wildcard, graphql_rule_json, has_graphql_persisted_query_mode,
+    L7Protocol, L7RequestInfo, TlsMode, UpstreamPropagation, access_preset_rules,
+    additional_l7_fields, check_glob_syntax, endpoint_has_graphql_policy, endpoint_path_matches,
+    expand_access_presets, glob_uses_wildcard, graphql_rule_json, has_graphql_persisted_query_mode,
     json_endpoint_has_graphql_policy, json_rule_has_graphql_fields,
     json_rule_has_non_empty_path_or_query, json_rule_has_transport_fields, jsonrpc_policy_input,
     jsonrpc_rule_json, l7_request_policy_input, matcher_uses_glob_wildcard,
@@ -51,6 +54,26 @@ use std::sync::{Arc, Mutex};
 #[cfg(test)]
 use crate::policy_types::EndpointConfig;
 use crate::policy_types::PolicyGenerationGuard;
+
+/// Firewall rule naming the policy that decided a request, or `-` when none or
+/// several did. Add the generation with
+/// [`openshell_ocsf::FirewallRule::with_policy_generation`] for a policy
+/// decision; a rejection made before policy evaluation omits it.
+pub(crate) fn request_rule(decision: &L7Decision, rule_type: &str) -> openshell_ocsf::FirewallRule {
+    openshell_ocsf::FirewallRule::new(decision.rule_name(), rule_type)
+}
+
+/// Records the policies that decided a request. `rule` comes from
+/// [`request_rule`].
+pub(crate) fn with_request_decision<'a, C>(
+    builder: openshell_ocsf::HttpActivityBuilder<'a, C>,
+    decision: &L7Decision,
+    rule: openshell_ocsf::FirewallRule,
+) -> openshell_ocsf::HttpActivityBuilder<'a, C> {
+    builder
+        .firewall_rule_value(rule)
+        .unmapped("matched_policies", decision.matched_policies.clone())
+}
 
 pub(crate) fn build_credential_endpoint_mismatch_finding(
     policy_name: &str,

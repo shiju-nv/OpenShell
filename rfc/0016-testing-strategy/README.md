@@ -260,7 +260,7 @@ error when the environment cannot complete the run or no test ran. Other
 provisioners may supply targets tmachine cannot represent.
 
 CI reuses provisioning definitions across selected target configurations. The
-rows are an explicit matrix in `e2e-suites.yml`; generating the matrix from a
+rows are an explicit matrix in `tests/suites/ci-matrix.yaml`; generating the matrix from a
 list of tests and environments, and checking that every expected test ran, are
 planned after the legacy suites are retired.
 

@@ -583,31 +583,36 @@ async fn handle_create_sandbox_inner(
         .await?
         .ensure_active()?;
 
-    let (mut spec, created_from_workload_template) = if workload_template_name.is_empty() {
-        let spec = request
-            .spec
-            .ok_or_else(|| Status::invalid_argument("spec is required"))?;
-        (spec, None)
-    } else {
-        let governance_spec = request.spec.unwrap_or_default();
-        let template = state
-            .store
-            .get_message_by_name::<SandboxWorkloadTemplate>(&workspace, &workload_template_name)
-            .await
-            .map_err(|e| Status::internal(format!("fetch sandbox template failed: {e}")))?
-            .ok_or_else(|| Status::not_found("sandbox template not found"))?;
-        let provenance = SandboxWorkloadTemplateProvenance {
-            name: template.object_name().to_string(),
-            resource_version: template.get_resource_version().to_string(),
+    let (mut spec, created_from_workload_template, workload_template_id) =
+        if workload_template_name.is_empty() {
+            let spec = request
+                .spec
+                .ok_or_else(|| Status::invalid_argument("spec is required"))?;
+            (spec, None, None)
+        } else {
+            let governance_spec = request.spec.unwrap_or_default();
+            let template = state
+                .store
+                .get_message_by_name::<SandboxWorkloadTemplate>(&workspace, &workload_template_name)
+                .await
+                .map_err(|e| Status::internal(format!("fetch sandbox template failed: {e}")))?
+                .ok_or_else(|| Status::not_found("sandbox template not found"))?;
+            let provenance = SandboxWorkloadTemplateProvenance {
+                name: template.object_name().to_string(),
+                resource_version: template.get_resource_version().to_string(),
+            };
+            let mut resolved = sandbox_spec_from_stored_workload_template(&template)?;
+            resolved.policy = governance_spec.policy;
+            resolved.providers = governance_spec.providers;
+            resolved.command = governance_spec.command;
+            resolved.tty = governance_spec.tty;
+            resolved.restart_policy = governance_spec.restart_policy;
+            (
+                resolved,
+                Some(provenance),
+                Some(template.object_id().to_string()),
+            )
         };
-        let mut resolved = sandbox_spec_from_stored_workload_template(&template)?;
-        resolved.policy = governance_spec.policy;
-        resolved.providers = governance_spec.providers;
-        resolved.command = governance_spec.command;
-        resolved.tty = governance_spec.tty;
-        resolved.restart_policy = governance_spec.restart_policy;
-        (resolved, Some(provenance))
-    };
 
     // Attachment identity belongs to the gateway. Accepting an epoch from a
     // create request or workload template could revive stale installation proof.
@@ -727,6 +732,18 @@ async fn handle_create_sandbox_inner(
         status: None,
         created_from_workload_template,
     };
+    super::validation::validate_object_metadata(sandbox.metadata.as_ref(), "sandbox")?;
+    if let Some(template_id) = workload_template_id {
+        sandbox
+            .metadata
+            .as_mut()
+            .expect("metadata")
+            .annotations
+            .insert(
+                crate::compute::WORKLOAD_TEMPLATE_ID_ANNOTATION.into(),
+                template_id,
+            );
+    }
     sandbox.set_phase(SandboxPhase::Provisioning as i32);
     sandbox
         .status
@@ -761,8 +778,6 @@ async fn handle_create_sandbox_inner(
     .map_err(Status::internal)?;
     crate::compute::apply_configuration_readiness(&mut sandbox);
 
-    // Ensure metadata is valid (defense in depth - should always be true for server-constructed metadata)
-    super::validation::validate_object_metadata(sandbox.metadata.as_ref(), "sandbox")?;
     super::policy::validate_candidate_provider_attachments(
         state,
         sandbox.object_workspace(),
@@ -969,7 +984,7 @@ fn validate_template_create_governance_spec(spec: &SandboxSpec) -> Result<(), St
     Ok(())
 }
 
-fn sandbox_spec_from_stored_workload_template(
+pub fn sandbox_spec_from_stored_workload_template(
     template: &SandboxWorkloadTemplate,
 ) -> Result<SandboxSpec, Status> {
     sandbox_spec_from_workload_template(template, tonic::Code::Internal)
@@ -1833,7 +1848,17 @@ pub(super) async fn handle_delete_sandbox(
     state: &Arc<ServerState>,
     request: Request<DeleteSandboxRequest>,
 ) -> Result<Response<DeleteSandboxResponse>, Status> {
+    let workspace = crate::auth::workspace_authz::selected_workspace_name(
+        request.get_ref().workspace_scope.as_ref(),
+    )
+    .ok()
+    .map(str::to_string);
     let result = handle_delete_sandbox_inner(state, request).await;
+    if result.is_ok()
+        && let Some(workspace) = workspace
+    {
+        crate::config_delivery::discovery_changed(state, Some(&workspace));
+    }
     let outcome = match &result {
         Ok(_) => TelemetryOutcome::Success,
         _ => TelemetryOutcome::Failure,
@@ -1890,6 +1915,7 @@ async fn handle_delete_sandbox_inner(
     if !result.sandbox_id.is_empty() {
         state.telemetry.end_sandbox_session(&result.sandbox_id);
     }
+    super::mutation_audit::record_deleted_sandbox_labels(&result.labels);
     info!(sandbox_name = %name, "DeleteSandbox request completed successfully");
     Ok(Response::new(DeleteSandboxResponse {
         outcome: result.outcome.into(),
@@ -1901,7 +1927,17 @@ pub(super) async fn handle_stop_sandbox(
     state: &Arc<ServerState>,
     request: Request<StopSandboxRequest>,
 ) -> Result<Response<SandboxResponse>, Status> {
+    let workspace = crate::auth::workspace_authz::selected_workspace_name(
+        request.get_ref().workspace_scope.as_ref(),
+    )
+    .ok()
+    .map(str::to_string);
     let result = handle_stop_sandbox_inner(state, request).await;
+    if result.is_ok()
+        && let Some(workspace) = workspace
+    {
+        crate::config_delivery::discovery_changed(state, Some(&workspace));
+    }
     openshell_core::telemetry::emit_lifecycle(
         LifecycleResource::Sandbox,
         LifecycleOperation::Stop,
@@ -1944,7 +1980,17 @@ pub(super) async fn handle_start_sandbox(
     state: &Arc<ServerState>,
     request: Request<StartSandboxRequest>,
 ) -> Result<Response<SandboxResponse>, Status> {
+    let workspace = crate::auth::workspace_authz::selected_workspace_name(
+        request.get_ref().workspace_scope.as_ref(),
+    )
+    .ok()
+    .map(str::to_string);
     let result = handle_start_sandbox_inner(state, request).await;
+    if result.is_ok()
+        && let Some(workspace) = workspace
+    {
+        crate::config_delivery::discovery_changed(state, Some(&workspace));
+    }
     openshell_core::telemetry::emit_lifecycle(
         LifecycleResource::Sandbox,
         LifecycleOperation::Start,
@@ -2004,7 +2050,17 @@ pub(super) async fn handle_suspend_sandbox(
     state: &Arc<ServerState>,
     request: Request<SuspendSandboxRequest>,
 ) -> Result<Response<SandboxResponse>, Status> {
+    let workspace = crate::auth::workspace_authz::selected_workspace_name(
+        request.get_ref().workspace_scope.as_ref(),
+    )
+    .ok()
+    .map(str::to_string);
     let result = handle_suspend_sandbox_inner(state, request).await;
+    if result.is_ok()
+        && let Some(workspace) = workspace
+    {
+        crate::config_delivery::discovery_changed(state, Some(&workspace));
+    }
     openshell_core::telemetry::emit_lifecycle(
         LifecycleResource::Sandbox,
         LifecycleOperation::Suspend,
@@ -2047,7 +2103,17 @@ pub(super) async fn handle_resume_sandbox(
     state: &Arc<ServerState>,
     request: Request<ResumeSandboxRequest>,
 ) -> Result<Response<SandboxResponse>, Status> {
+    let workspace = crate::auth::workspace_authz::selected_workspace_name(
+        request.get_ref().workspace_scope.as_ref(),
+    )
+    .ok()
+    .map(str::to_string);
     let result = handle_resume_sandbox_inner(state, request).await;
+    if result.is_ok()
+        && let Some(workspace) = workspace
+    {
+        crate::config_delivery::discovery_changed(state, Some(&workspace));
+    }
     openshell_core::telemetry::emit_lifecycle(
         LifecycleResource::Sandbox,
         LifecycleOperation::Resume,
@@ -2886,12 +2952,12 @@ pub(super) async fn handle_exec_sandbox(
 /// Returns `Some(stream)` on success. On any failure the error is sent on `tx`
 /// and `None` is returned; the caller should then `return` immediately.
 async fn await_relay_stream<T: Send + 'static>(
-    relay_rx: oneshot::Receiver<Result<tokio::io::DuplexStream, Status>>,
+    relay_rx: oneshot::Receiver<Result<crate::supervisor_drain::RelayStream, Status>>,
     tx: &mpsc::Sender<Result<T, Status>>,
     sandbox_id: &str,
     channel_id: &str,
     context: &str,
-) -> Option<tokio::io::DuplexStream> {
+) -> Option<crate::supervisor_drain::RelayStream> {
     match tokio::time::timeout(std::time::Duration::from_secs(10), relay_rx).await {
         Ok(Ok(Ok(stream))) => Some(stream),
         Ok(Ok(Err(status))) => {
@@ -3864,7 +3930,7 @@ async fn stream_exec_over_relay(
     tx: mpsc::Sender<Result<ExecSandboxEvent, Status>>,
     sandbox_id: &str,
     channel_id: &str,
-    relay_stream: tokio::io::DuplexStream,
+    relay_stream: crate::supervisor_drain::RelayStream,
     command: &str,
     stdin_payload: Vec<u8>,
     execution_timeout: Option<std::time::Duration>,
@@ -3942,7 +4008,7 @@ async fn stream_interactive_exec_over_relay(
     tx: mpsc::Sender<Result<ExecSandboxEvent, Status>>,
     sandbox_id: &str,
     channel_id: &str,
-    relay_stream: tokio::io::DuplexStream,
+    relay_stream: crate::supervisor_drain::RelayStream,
     command: &str,
     input_stream: tonic::Streaming<ExecSandboxInput>,
     request_tty: bool,
@@ -4264,7 +4330,7 @@ async fn run_interactive_exec_with_russh(
 /// The supervisor bridges the relay to its Unix-socket SSH daemon; filesystem
 /// permissions on that socket are the only access-control boundary.
 async fn start_single_use_ssh_proxy_over_relay(
-    mut relay_stream: tokio::io::DuplexStream,
+    mut relay_stream: crate::supervisor_drain::RelayStream,
 ) -> Result<(u16, tokio::task::JoinHandle<()>), Box<dyn std::error::Error + Send + Sync>> {
     let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
     let port = listener.local_addr()?.port();
@@ -8630,6 +8696,48 @@ mod tests {
             .unwrap();
         assert!(process.run_as_user.is_empty());
         assert_eq!(process.run_as_group, "1234");
+    }
+
+    #[tokio::test]
+    async fn template_annotation_does_not_consume_user_annotation_allowance() {
+        let state = test_server_state().await;
+        handle_create_sandbox_template(
+            &state,
+            authed_request(CreateSandboxTemplateRequest {
+                template: Some(test_workload_template("annotation-template")),
+                workspace_scope: Some(openshell_core::proto::workspace_selector("default")),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        for count in [128, 129] {
+            let result = handle_create_sandbox(
+                &state,
+                authed_request(CreateSandboxRequest {
+                    name: format!("annotations-{count}"),
+                    workspace_scope: Some(openshell_core::proto::workspace_selector("default")),
+                    workload_template: "annotation-template".into(),
+                    annotations: (0..count)
+                        .map(|index| (format!("user-{index}"), "value".into()))
+                        .collect(),
+                    ..Default::default()
+                }),
+            )
+            .await;
+            if count == 128 {
+                let sandbox = result.unwrap().into_inner().sandbox.unwrap();
+                assert!(
+                    sandbox
+                        .metadata
+                        .unwrap()
+                        .annotations
+                        .contains_key(crate::compute::WORKLOAD_TEMPLATE_ID_ANNOTATION)
+                );
+            } else {
+                assert_eq!(result.unwrap_err().code(), tonic::Code::InvalidArgument);
+            }
+        }
     }
 
     #[test]

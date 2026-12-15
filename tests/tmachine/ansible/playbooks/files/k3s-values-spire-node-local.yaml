@@ -1,0 +1,8 @@
+# SPDX-License-Identifier: Apache-2.0
+
+# Helm values for the k3s-spire-node-local installer, after
+# ci/values-supervisor-spiffe-node-local.yaml: the gateway keeps its records
+# in the PostgreSQL database the postgres fixture stages (k3s-postgres.yaml),
+# so tests can move it between nodes.
+server:
+  externalDbSecret: openshell-e2e-postgres-credentials

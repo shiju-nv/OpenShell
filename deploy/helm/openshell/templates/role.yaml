@@ -64,8 +64,7 @@ rules:
     verbs: ["create", "get"]
   - apiGroups: [""]
     resources: ["secrets"]
-    # Bootstrap Secrets are generation-scoped. Recovery deletes them by exact
-    # name.
+    # Warm pooling uses gateway persistence for recovery.
     verbs: ["create", "delete"]
   {{- $proxyAuthSecret := get $kubernetesConfig "proxy_auth_secret_name" | default "" }}
   {{- if and (include "openshell.supervisorEnabled" .) $proxyAuthSecret }}

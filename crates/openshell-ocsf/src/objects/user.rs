@@ -5,6 +5,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use super::Group;
 use crate::enums::UserTypeId;
 
 /// OCSF User object — the principal an event is about.
@@ -27,6 +28,10 @@ pub struct User {
     /// User type label; the schema caption unless `type_id` is Other.
     #[serde(rename = "type")]
     pub type_label: String,
+
+    /// Groups the principal belongs to.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub groups: Vec<Group>,
 }
 
 impl User {
@@ -38,6 +43,7 @@ impl User {
             uid: Some(uid.into()),
             type_id,
             type_label: type_id.label().to_string(),
+            groups: Vec::new(),
         }
     }
 
@@ -49,6 +55,7 @@ impl User {
             uid: Some(uid.into()),
             type_id: UserTypeId::Other,
             type_label: type_label.into(),
+            groups: Vec::new(),
         }
     }
 
@@ -61,7 +68,22 @@ impl User {
             uid: None,
             type_id: UserTypeId::Unknown,
             type_label: UserTypeId::Unknown.label().to_string(),
+            groups: Vec::new(),
         }
+    }
+
+    /// A POSIX account: its uid, primary gid, and supplementary gids.
+    #[must_use]
+    pub fn workload(uid: u32, gid: u32, supplementary: impl IntoIterator<Item = u32>) -> Self {
+        let mut user = Self::new(uid.to_string(), UserTypeId::User);
+        user.groups = std::iter::once((gid, "Primary"))
+            .chain(supplementary.into_iter().map(|gid| (gid, "Supplementary")))
+            .map(|(gid, type_label)| Group {
+                uid: gid.to_string(),
+                type_label: Some(type_label.to_string()),
+            })
+            .collect();
+        user
     }
 
     #[must_use]

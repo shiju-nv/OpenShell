@@ -11,7 +11,12 @@ use tracing::Span;
 use tracing_opentelemetry::OpenTelemetrySpanExt as _;
 
 use super::correlation::HttpOutcome;
+use crate::metrics::Timer;
+#[cfg(test)]
+use crate::metrics::{Scope, Stage};
 
+const TRACEPARENT: &str = "traceparent";
+pub(super) const TRACE_CONTEXT_HEADERS: [&str; 2] = [TRACEPARENT, "tracestate"];
 const MAX_TRACEPARENT_BYTES: usize = 256;
 
 #[derive(Debug)]
@@ -19,6 +24,7 @@ pub(super) struct RequestTrace {
     span: Span,
     outcome: &'static str,
     failure_reason: Option<&'static str>,
+    pub(super) inspection: Option<Timer>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -51,12 +57,31 @@ impl RequestStage {
 }
 
 impl RequestTrace {
+    #[cfg(test)]
     pub(super) fn new(
         request_id: &str,
         method: &str,
         host: &str,
         port: u16,
         raw_request: &[u8],
+    ) -> Self {
+        Self::with_inspection(
+            request_id,
+            method,
+            host,
+            port,
+            raw_request,
+            Timer::new(Stage::Inspection(Scope::Request, "http")),
+        )
+    }
+
+    pub(super) fn with_inspection(
+        request_id: &str,
+        method: &str,
+        host: &str,
+        port: u16,
+        raw_request: &[u8],
+        inspection: Timer,
     ) -> Self {
         let span = tracing::info_span!(
             parent: None,
@@ -84,6 +109,7 @@ impl RequestTrace {
             span,
             outcome: "incomplete",
             failure_reason: None,
+            inspection: Some(inspection),
         }
     }
 
@@ -94,6 +120,20 @@ impl RequestTrace {
     pub(super) fn stage(&self, stage: RequestStage) -> Span {
         if self.span.is_disabled() || !self.span.context().span().span_context().is_valid() {
             return Span::none();
+        }
+        if matches!(stage, RequestStage::CredentialPrepare) {
+            return tracing::info_span!(
+                parent: &self.span,
+                "openshell.http.stage",
+                otel.name = stage.name(),
+                otel.status_code = tracing::field::Empty,
+                openshell.request.failure_reason = tracing::field::Empty,
+                openshell.credential.preparation = tracing::field::Empty,
+                openshell.credential.mechanism = tracing::field::Empty,
+                openshell.credential.placement = tracing::field::Empty,
+                openshell.credential.failure_code = tracing::field::Empty,
+                openshell.credential.failure_stage = tracing::field::Empty,
+            );
         }
         tracing::info_span!(
             parent: &self.span,
@@ -172,7 +212,7 @@ fn workload_link(raw_request: &[u8]) -> Option<SpanContext> {
         let Some(colon) = line.iter().position(|byte| *byte == b':') else {
             continue;
         };
-        if !line[..colon].eq_ignore_ascii_case(b"traceparent") {
+        if !line[..colon].eq_ignore_ascii_case(TRACEPARENT.as_bytes()) {
             continue;
         }
         if value.is_some() {
@@ -194,11 +234,11 @@ struct OnlyTraceparent<'a>(&'a str);
 
 impl Extractor for OnlyTraceparent<'_> {
     fn get(&self, key: &str) -> Option<&str> {
-        (key == "traceparent").then_some(self.0)
+        (key == TRACEPARENT).then_some(self.0)
     }
 
     fn keys(&self) -> Vec<&str> {
-        vec!["traceparent"]
+        vec![TRACEPARENT]
     }
 }
 

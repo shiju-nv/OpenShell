@@ -24,11 +24,6 @@ pub(super) struct UpdateRecoveryBackoff {
 }
 
 impl ComputeRuntime {
-    pub(crate) fn with_sandbox_updates(mut self, enabled: bool) -> Self {
-        self.sandbox_updates_enabled = enabled;
-        self
-    }
-
     #[cfg(test)]
     pub(crate) async fn update_sandbox_image(
         &self,
@@ -85,11 +80,6 @@ impl ComputeRuntime {
             if resume {
                 return Err(Status::failed_precondition(
                     "sandbox has no pending update to resume",
-                ));
-            }
-            if !self.sandbox_updates_enabled {
-                return Err(Status::failed_precondition(
-                    "sandbox updates are disabled; complete the compatible deployment rollout before activating them",
                 ));
             }
             provisioning_operation::ensure_operation_settled(&current)?;
@@ -600,7 +590,7 @@ mod tests {
     use crate::compute::{
         COMPUTE_RUNTIME_IDENTITY_ANNOTATION, apply_driver_snapshot, provisioning_deadline,
     };
-    use crate::persistence::ObjectType;
+    use crate::persistence::{ObjectType, Store};
     use crate::sandbox_index::SandboxIndex;
     use crate::sandbox_watch::SandboxWatchBus;
     use crate::supervisor_session::SupervisorSessionRegistry;
@@ -614,7 +604,14 @@ mod tests {
     use tonic::Code;
 
     async fn fixture(supported: bool) -> (ComputeRuntime, Arc<FakeComputeDriver>, Sandbox) {
-        let store = Arc::new(crate::persistence::test_store().await);
+        fixture_with_store(supported, crate::persistence::test_store().await).await
+    }
+
+    async fn fixture_with_store(
+        supported: bool,
+        store: Store,
+    ) -> (ComputeRuntime, Arc<FakeComputeDriver>, Sandbox) {
+        let store = Arc::new(store);
         crate::ensure_default_workspace(&store).await.unwrap();
         let driver = Arc::new(FakeComputeDriver::new());
         let mut runtime = ComputeRuntime::from_driver(
@@ -629,7 +626,6 @@ mod tests {
         )
         .await
         .unwrap();
-        runtime.sandbox_updates_enabled = true;
         if supported {
             runtime.image_update_driver = Some(driver.clone());
             runtime
@@ -692,9 +688,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn recovery_drains_multiple_pending_pages_with_updates_disabled() {
-        let (mut runtime, driver, original) = fixture(true).await;
-        runtime.sandbox_updates_enabled = false;
+    async fn recovery_drains_multiple_pending_pages() {
+        let (runtime, driver, original) = fixture(true).await;
         let mut expected_ids = Vec::new();
         for index in 0..129 {
             let id = format!("pending-{index:03}");
@@ -816,9 +811,8 @@ mod tests {
                 .update_sandbox_configuration(original.object_id(), &update)
                 .await
                 .unwrap_err();
-            runtime.sandbox_updates_enabled = false;
             // Missing driver support keeps the intent; restoring it is enough
-            // for recovery, without re-enabling admission or reconstructing fields.
+            // for recovery without reconstructing fields.
             let updater = runtime.image_update_driver.take();
             runtime.recover_pending_sandbox_updates().await.unwrap();
             drop(runtime.update_recovery_sweep.acquire().await.unwrap());
@@ -1468,11 +1462,7 @@ mod tests {
         let (mut runtime, driver, original) = fixture(true).await;
         let directory = tempfile::tempdir().unwrap();
         let database_url = format!("sqlite://{}", directory.path().join("delete.db").display());
-        runtime.store = Arc::new(
-            crate::persistence::Store::connect(&database_url)
-                .await
-                .unwrap(),
-        );
+        runtime.store = Arc::new(Store::connect(&database_url).await.unwrap());
         crate::ensure_default_workspace(&runtime.store)
             .await
             .unwrap();
@@ -1576,7 +1566,6 @@ BEGIN SELECT RAISE(ABORT, 'injected sandbox deletion failure'); END",
             .pending
             .unwrap();
         runtime.image_update_driver = None;
-        runtime.sandbox_updates_enabled = false;
         runtime
             .delete_sandbox("default", original.object_name())
             .await
@@ -2585,36 +2574,38 @@ BEGIN SELECT RAISE(ABORT, 'injected sandbox deletion failure'); END",
     }
 
     #[tokio::test]
-    async fn sandbox_update_activation_is_disabled_by_default_without_effects() {
-        let (mut runtime, driver, original) = fixture(true).await;
-        runtime.sandbox_updates_enabled = false;
-        assert_eq!(
-            runtime
-                .update_sandbox_image(
-                    original.object_id(),
-                    "example/workload:new".into(),
-                    original.get_resource_version()
-                )
-                .await
-                .unwrap_err()
-                .code(),
-            Code::FailedPrecondition
-        );
-        assert!(
-            !driver
-                .calls()
-                .iter()
-                .any(|call| matches!(call, FakeComputeDriverCall::UpdateSandboxImage { .. }))
-        );
-        assert_eq!(
-            runtime
-                .store
-                .get_message::<Sandbox>(original.object_id())
-                .await
-                .unwrap()
-                .unwrap(),
-            original
-        );
+    #[ignore = "requires OPENSHELL_TEST_POSTGRES_URL; run mise run test:rust:postgres"]
+    async fn postgres_incompatible_live_member_blocks_compute_but_not_metadata_updates() {
+        use crate::persistence::{WriteCondition, test_postgres::TestSchema};
+        use openshell_core::proto::{SandboxMapUpdate, UpdateSandboxRequest};
+
+        let schema = TestSchema::create("sandbox_update_admission").await;
+        let store = Store::connect(schema.url()).await.unwrap();
+        let (runtime, driver, original) = fixture_with_store(true, store).await;
+        runtime
+            .store
+            .put_if(
+                "gateway_member",
+                "gateway-member:legacy",
+                "legacy",
+                "",
+                br#"{"replica_id":"legacy"}"#,
+                None,
+                WriteCondition::MustCreate,
+            )
+            .await
+            .unwrap();
+
+        let error = runtime
+            .update_sandbox_image(
+                original.object_id(),
+                "example/workload:new".into(),
+                original.get_resource_version(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), Code::FailedPrecondition);
+        assert!(error.message().contains("sandbox-update protocol"));
         assert!(
             runtime
                 .store
@@ -2623,6 +2614,30 @@ BEGIN SELECT RAISE(ABORT, 'injected sandbox deletion failure'); END",
                 .unwrap()
                 .is_none()
         );
+
+        let labels = HashMap::from([("app".into(), "updated".into())]);
+        let updated = runtime
+            .update_sandbox_configuration(
+                original.object_id(),
+                &UpdateSandboxRequest {
+                    expected_resource_version: original.get_resource_version(),
+                    labels: Some(SandboxMapUpdate {
+                        values: labels.clone(),
+                    }),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(updated.metadata.unwrap().labels, labels);
+        assert_eq!(updated.spec, original.spec);
+        assert!(!driver.calls().iter().any(|call| matches!(
+            call,
+            FakeComputeDriverCall::UpdateSandboxImage { .. }
+                | FakeComputeDriverCall::UpdateSandboxConfiguration { .. }
+        )));
+        runtime.store.close().await;
+        schema.drop_schema().await;
     }
     // These are the relevant pre-feature wire fields: no image-update fields
     // exist in public status. Older readers already understand provisioning.

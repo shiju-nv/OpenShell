@@ -32,6 +32,9 @@ Keep `sandboxServiceAccount.name` aligned with the gateway chart's
 `gateway.allowDriverConfig=true` in every workspace release so caller-selected
 PVCs can be admitted.
 
+Warm pooling requires no additional workspace Secret-read permissions.
+Preparation and claim recovery use gateway persistence.
+
 For a shared supervisor using an authenticated upstream proxy, set
 `gateway.proxyAuthSecretName` in each workspace release to the Secret name
 configured on the gateway. This grants the gateway `get` on that Secret in

@@ -39,12 +39,13 @@ use openshell_core::proto::{
     http_response_hook_event, http_whole_body_result,
 };
 
+use crate::PlatformFailure::{BodyOverLimit, InvalidResult, StreamClosed};
 use crate::headers::{self, HeaderAuthority};
 use crate::{
-    ChainRunner, DescribedChainEntry, HttpHookVersion, MAX_MIDDLEWARE_CHAIN_TIMEOUT,
-    MAX_MIDDLEWARE_PAYLOAD_BYTES, MiddlewareDenial, MiddlewareDiagnosticPolicy,
-    MiddlewareInvocation, MiddlewareSessionPermit, NamespacedFinding, OnError,
-    TransformedBodyPolicy, middleware_denial_reason, safe_reason,
+    ChainRunner, DescribedChainEntry, HttpHookVersion, HttpRequestFailureKind,
+    MAX_MIDDLEWARE_CHAIN_TIMEOUT, MAX_MIDDLEWARE_PAYLOAD_BYTES, MiddlewareDenial,
+    MiddlewareDiagnosticPolicy, MiddlewareInvocation, MiddlewareSessionPermit, NamespacedFinding,
+    OnError, PlatformFailure, TransformedBodyPolicy, middleware_denial_reason, safe_reason,
 };
 
 /// Largest normalized body chunk a stage sends or receives.
@@ -113,26 +114,6 @@ impl HttpFailureCode {
             Self::HookVersionsMixed => MIDDLEWARE_HOOK_VERSIONS_MIXED,
         }
     }
-
-    /// Code for a platform-owned failure reason that is not an RPC status or
-    /// a header mutation error.
-    fn of_reason(reason: &str) -> Self {
-        match reason {
-            MIDDLEWARE_CANNOT_INSPECT
-            | "head_input_over_capacity"
-            | "response_input_unrepresentable" => Self::CannotInspect,
-            "middleware_timeout" | "middleware_chain_timeout" | "middleware_body_timeout" => {
-                Self::Timeout
-            }
-            "middleware_stall_timeout" => Self::StreamIdleTimeout,
-            "binding_not_described" | "session_capacity_exhausted" => Self::Unavailable,
-            "buffered_input_over_capacity"
-            | "buffered_output_over_capacity"
-            | "request_output_over_capacity" => Self::BodyOverLimit,
-            MIDDLEWARE_HOOK_VERSIONS_MIXED => Self::HookVersionsMixed,
-            _ => Self::LifecycleViolation,
-        }
-    }
 }
 
 /// Why a chain failed closed, as the sandbox sees it. Both fields are
@@ -197,6 +178,8 @@ pub enum HttpStageOutcome {
 /// Audit record for one stage and phase. Carries no service-provided text.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HttpStageInvocation {
+    /// Failure cause retained without service text or status metadata.
+    pub failure_kind: Option<HttpRequestFailureKind>,
     pub config_name: String,
     pub implementation: String,
     pub outcome: HttpStageOutcome,
@@ -213,6 +196,8 @@ pub struct HttpStageInvocation {
 /// Findings, metadata, and invocations for one exchange.
 #[derive(Debug, Default)]
 pub struct HttpStageDiagnostics {
+    /// Terminal cause, including failures with no failed stage invocation.
+    pub failure_kind: Option<HttpRequestFailureKind>,
     pub findings: Vec<NamespacedFinding>,
     pub metadata: BTreeMap<String, BTreeMap<String, String>>,
     pub invocations: Vec<HttpStageInvocation>,
@@ -221,6 +206,7 @@ pub struct HttpStageDiagnostics {
 impl HttpStageDiagnostics {
     /// Append `other`, keeping chain order.
     pub fn extend(&mut self, other: Self) {
+        self.failure_kind = other.failure_kind.or(self.failure_kind);
         self.findings.extend(other.findings);
         self.metadata.extend(other.metadata);
         self.invocations.extend(other.invocations);
@@ -248,6 +234,7 @@ impl HttpStageDiagnostics {
                 .iter_mut()
                 .find(|(existing, _)| existing.name == invocation.config_name)
             {
+                existing.failure_kind = invocation.failure_kind.or(existing.failure_kind);
                 existing.failed |= invocation.failed;
                 existing.transformed |= invocation.transformed;
                 if denied {
@@ -258,6 +245,7 @@ impl HttpStageDiagnostics {
             }
             applied.push((
                 MiddlewareInvocation {
+                    failure_kind: invocation.failure_kind,
                     name: invocation.config_name.clone(),
                     implementation: invocation.implementation.clone(),
                     decision: if denied {
@@ -286,6 +274,8 @@ impl HttpStageDiagnostics {
 /// The exchange failed closed or was denied.
 #[derive(Debug)]
 pub struct HttpMiddlewareFailure {
+    /// Cause preserved independently of sandbox failure codes and diagnostics.
+    pub kind: Option<HttpRequestFailureKind>,
     /// Platform-owned reason: `middleware_denied:<config>[:<code>]` for a
     /// denial, `middleware_failed: <reason>` for a failure, and
     /// `middleware_cancelled: <reason>` when the input producer went away.
@@ -704,10 +694,10 @@ pub(super) async fn open_stage(
     entry: &DescribedChainEntry,
     preflight: StagePreflight,
     deadline: Instant,
-    timeout_reason: &str,
+    timeout_reason: PlatformFailure,
 ) -> Result<(StageStream, FirstResult), HttpMiddlewareFailure> {
     let Some(service) = entry.service.as_ref() else {
-        return Err(entry_failure(entry, "binding_not_described"));
+        return Err(entry_failure(entry, PlatformFailure::BindingNotDescribed));
     };
     let closed = || tonic::Status::unavailable("middleware stage stream closed");
     let opened = tokio::time::timeout_at(deadline, async {
@@ -764,12 +754,12 @@ pub(super) async fn open_stage(
 pub(super) fn preflight_deadline(
     entry: &DescribedChainEntry,
     chain_deadline: Instant,
-) -> (Instant, &'static str) {
+) -> (Instant, PlatformFailure) {
     let stage_deadline = Instant::now() + entry.timeout();
     if chain_deadline <= stage_deadline {
-        (chain_deadline, "middleware_chain_timeout")
+        (chain_deadline, PlatformFailure::ChainTimeout)
     } else {
-        (stage_deadline, "middleware_timeout")
+        (stage_deadline, PlatformFailure::StageTimeout)
     }
 }
 
@@ -815,9 +805,10 @@ async fn prepare_stage(
     if !entry.is_resolved() {
         if entry.on_error() == OnError::FailOpen {
             let mut diagnostics = HttpStageDiagnostics::default();
-            diagnostics
-                .invocations
-                .push(fail_open_invocation(entry, "binding_not_described"));
+            diagnostics.invocations.push(fail_open_invocation(
+                entry,
+                PlatformFailure::BindingNotDescribed,
+            ));
             return Ok(PreparedStage {
                 headers: input_headers.to_vec(),
                 header_mutations: Vec::new(),
@@ -825,10 +816,10 @@ async fn prepare_stage(
                 stage: None,
             });
         }
-        return Err(entry_failure(entry, "binding_not_described"));
+        return Err(entry_failure(entry, PlatformFailure::BindingNotDescribed));
     }
     if entry.http_hook_version() != Some(HttpHookVersion::Current) {
-        return Err(entry_failure(entry, MIDDLEWARE_HOOK_VERSIONS_MIXED));
+        return Err(entry_failure(entry, PlatformFailure::HookVersionsMixed));
     }
     let offer = head.body_modes(entry, input_headers, declared_body_bytes);
     let permitted = offer.permitted.clone();
@@ -846,7 +837,12 @@ async fn prepare_stage(
         let result = match classify_result(entry, first)? {
             StageResult::PreflightResult(result) => result,
             StageResult::Deny(deny) => return Err(denial(entry, deny.diagnostics.as_ref())),
-            _ => return Err(entry_failure(entry, "preflight_result_expected")),
+            _ => {
+                return Err(entry_failure(
+                    entry,
+                    InvalidResult("preflight_result_expected"),
+                ));
+            }
         };
         let diagnostics = validate_diagnostics(entry, result.diagnostics.as_ref())?;
         let headers = spec
@@ -855,16 +851,20 @@ async fn prepare_stage(
         let mode = match result.decision {
             Some(http_preflight_result::Decision::ContinueWithoutBody(_)) => None,
             Some(http_preflight_result::Decision::Inspect(inspect)) => {
-                let mode = inspect
-                    .mode
-                    .as_ref()
-                    .ok_or_else(|| entry_failure(entry, "preflight_result_unknown"))?;
+                let mode = inspect.mode.as_ref().ok_or_else(|| {
+                    entry_failure(entry, InvalidResult("preflight_result_unknown"))
+                })?;
                 Some(
                     validate_inspect(mode, &permitted, entry.max_payload_bytes())
                         .map_err(|reason| entry_failure(entry, reason))?,
                 )
             }
-            None => return Err(entry_failure(entry, "preflight_result_unknown")),
+            None => {
+                return Err(entry_failure(
+                    entry,
+                    InvalidResult("preflight_result_unknown"),
+                ));
+            }
         };
         let mut retained = HttpStageDiagnostics::default();
         let reason_code = nonempty(&diagnostics.reason_code);
@@ -1293,21 +1293,19 @@ impl Pipeline {
         for stage in done.into_iter().flatten() {
             diagnostics.extend(stage.diagnostics);
         }
-        match (failure, trailers) {
-            (Some(mut failure), _) => {
-                diagnostics.extend(*failure.diagnostics);
-                failure.diagnostics = Box::new(diagnostics);
-                Err(failure)
+        let mut failure = match (failure, trailers) {
+            (Some(failure), _) => failure,
+            (None, None) => cancelled("pipeline_incomplete"),
+            (None, Some(trailers)) => {
+                return Ok(HttpPipelineFinish {
+                    trailers,
+                    diagnostics,
+                });
             }
-            (None, None) => Err(HttpMiddlewareFailure {
-                diagnostics: Box::new(diagnostics),
-                ..cancelled("pipeline_incomplete")
-            }),
-            (None, Some(trailers)) => Ok(HttpPipelineFinish {
-                trailers,
-                diagnostics,
-            }),
-        }
+        };
+        diagnostics.extend(*failure.diagnostics);
+        *failure.diagnostics = diagnostics;
+        Err(failure)
     }
 }
 
@@ -1539,16 +1537,16 @@ async fn run_checkpoint(
                     if body.len().saturating_add(data.len()) > MAX_MIDDLEWARE_PAYLOAD_BYTES {
                         return Err(TaskError::Failed(entry_failure(
                             &entry,
-                            "request_output_over_capacity",
+                            BodyOverLimit("request_output_over_capacity"),
                         )));
                     }
                     body.extend_from_slice(&data);
                 }
                 Some(Frame::End(trailers)) if start.is_some() => break trailers,
                 Some(_) => {
-                    return Err(TaskError::Failed(platform_failure(
+                    return Err(TaskError::Failed(platform_failure(InvalidResult(
                         "pipeline_event_order_invalid",
-                    )));
+                    ))));
                 }
                 None => return Err(TaskError::Aborted),
             }
@@ -1558,13 +1556,17 @@ async fn run_checkpoint(
             .ok()
             .flatten()
             .is_none_or(|previous| previous != body);
-        if replaced && let Some(reason) = transformed_body_denial(body_policy, &body) {
+        if replaced && let Some((reason, kind)) = transformed_body_denial(body_policy, &body) {
             return Err(TaskError::Failed(HttpMiddlewareFailure {
+                kind,
                 reason,
                 denial: None,
                 failure: None,
                 end_reason: MiddlewareSessionEndReason::PolicyDenial,
-                diagnostics: Box::default(),
+                diagnostics: Box::new(HttpStageDiagnostics {
+                    failure_kind: kind,
+                    ..Default::default()
+                }),
             }));
         }
         let (header_mutations, output_body_bytes) = start.expect("a started stage output");
@@ -1621,9 +1623,9 @@ async fn run_sink(
                     return Ok(TaskDone::Sink(trailers));
                 }
                 Some(_) => {
-                    return Err(TaskError::Failed(platform_failure(
+                    return Err(TaskError::Failed(platform_failure(InvalidResult(
                         "pipeline_event_order_invalid",
-                    )));
+                    ))));
                 }
                 None => return Err(TaskError::Aborted),
             };
@@ -1732,7 +1734,9 @@ async fn drive_stage(
             header_mutations,
             output_body_bytes,
         },
-        Some(_) => return Err(entry_failure(entry, "stage_input_order_invalid").into()),
+        Some(_) => {
+            return Err(entry_failure(entry, InvalidResult("stage_input_order_invalid")).into());
+        }
         None => return Err(StageError::LinkClosed),
     };
     let mut begin_head = shared
@@ -1744,13 +1748,12 @@ async fn drive_stage(
             .head_source
             .current_headers(&begin_head, upstream.output_body_bytes);
         let deadline = Instant::now() + MAX_MIDDLEWARE_CHAIN_TIMEOUT;
-        *permit = Some(
-            shared
-                .admission
-                .acquire(deadline)
-                .await
-                .ok_or_else(|| entry_failure(entry, "session_capacity_exhausted"))?,
-        );
+        *permit =
+            Some(
+                shared.admission.acquire(deadline).await.ok_or_else(|| {
+                    entry_failure(entry, PlatformFailure::SessionCapacityExhausted)
+                })?,
+            );
         let prepared = prepare_stage(
             entry,
             &shared.spec,
@@ -1783,7 +1786,9 @@ async fn drive_stage(
                     return Ok(StageDone::default());
                 }
                 Some(Frame::Start { .. }) => {
-                    return Err(entry_failure(entry, "stage_input_order_invalid").into());
+                    return Err(
+                        entry_failure(entry, InvalidResult("stage_input_order_invalid")).into(),
+                    );
                 }
                 None => return Err(StageError::LinkClosed),
             }
@@ -1825,10 +1830,13 @@ async fn send_until(
     stream: &mut StageStream,
     event: StageEvent,
     deadline: Option<Instant>,
-    timeout_reason: &str,
+    timeout_reason: PlatformFailure,
 ) -> Result<(), HttpMiddlewareFailure> {
     let Some(sender) = stream.sender.as_ref() else {
-        return Err(entry_failure(entry, "middleware_stream_closed"));
+        return Err(entry_failure(
+            entry,
+            StreamClosed("middleware_stream_closed"),
+        ));
     };
     let sent = match deadline {
         Some(deadline) => tokio::time::timeout_at(deadline, sender.send(event))
@@ -1853,7 +1861,7 @@ fn closed_stream_failure(entry: &DescribedChainEntry, next: FirstResult) -> Http
     match next {
         Some(Ok(Some(StageResult::Deny(deny)))) => denial(entry, deny.diagnostics.as_ref()),
         Some(Err(status)) => status_failure(entry, &status),
-        _ => entry_failure(entry, "middleware_stream_closed"),
+        _ => entry_failure(entry, StreamClosed("middleware_stream_closed")),
     }
 }
 
@@ -1893,7 +1901,7 @@ async fn drive_buffered(
             headers: begin_head.clone(),
         }),
         Some(body_deadline),
-        "middleware_body_timeout",
+        PlatformFailure::WholeBodyTimeout,
     )
     .await?;
 
@@ -1903,19 +1911,25 @@ async fn drive_buffered(
             biased;
             frame = input.recv() => frame,
             () = tokio::time::sleep_until(body_deadline) => {
-                return Err(entry_failure(entry, "middleware_body_timeout").into());
+                return Err(entry_failure(entry, PlatformFailure::WholeBodyTimeout).into());
             }
         };
         match frame {
             Some(Frame::Chunk(data)) => {
                 if body.len().saturating_add(data.len()) > max_body_bytes {
-                    return Err(entry_failure(entry, "buffered_input_over_capacity").into());
+                    return Err(entry_failure(
+                        entry,
+                        BodyOverLimit("buffered_input_over_capacity"),
+                    )
+                    .into());
                 }
                 body.extend_from_slice(&data);
             }
             Some(Frame::End(trailers)) => break trailers,
             Some(Frame::Start { .. }) => {
-                return Err(entry_failure(entry, "stage_input_order_invalid").into());
+                return Err(
+                    entry_failure(entry, InvalidResult("stage_input_order_invalid")).into(),
+                );
             }
             None => return Err(StageError::LinkClosed),
         }
@@ -1923,9 +1937,9 @@ async fn drive_buffered(
 
     let stage_deadline = Instant::now() + entry.timeout();
     let (exchange_deadline, timeout_reason) = if stage_deadline < body_deadline {
-        (stage_deadline, "middleware_timeout")
+        (stage_deadline, PlatformFailure::StageTimeout)
     } else {
-        (body_deadline, "middleware_body_timeout")
+        (body_deadline, PlatformFailure::WholeBodyTimeout)
     };
     let input_bytes = body.len();
     let event = StageEvent::WholeBody(HttpWholeBody {
@@ -1951,7 +1965,9 @@ async fn drive_buffered(
         StageResult::Deny(deny) => {
             return Err(denial(entry, deny.diagnostics.as_ref()).into());
         }
-        _ => return Err(entry_failure(entry, "whole_body_result_expected").into()),
+        _ => {
+            return Err(entry_failure(entry, InvalidResult("whole_body_result_expected")).into());
+        }
     };
     let diagnostics = validate_diagnostics(entry, result.diagnostics.as_ref())?;
     let late_head = shared
@@ -1969,11 +1985,15 @@ async fn drive_buffered(
         Some(http_whole_body_result::Body::Unchanged(_)) => (body, HttpStageOutcome::Unchanged),
         Some(http_whole_body_result::Body::Replacement(replacement)) => {
             if replacement.len() > max_body_bytes {
-                return Err(entry_failure(entry, "buffered_output_over_capacity").into());
+                return Err(
+                    entry_failure(entry, BodyOverLimit("buffered_output_over_capacity")).into(),
+                );
             }
             (replacement, HttpStageOutcome::Replacement)
         }
-        None => return Err(entry_failure(entry, "whole_body_result_unknown").into()),
+        None => {
+            return Err(entry_failure(entry, InvalidResult("whole_body_result_unknown")).into());
+        }
     };
     let head_changed = late_head != begin_head;
     let transformed = outcome == HttpStageOutcome::Replacement;
@@ -1995,7 +2015,7 @@ async fn drive_buffered(
     };
     tokio::time::timeout_at(body_deadline, delivery)
         .await
-        .map_err(|_| entry_failure(entry, "middleware_body_timeout"))??;
+        .map_err(|_| entry_failure(entry, PlatformFailure::WholeBodyTimeout))??;
     let mut done = StageDone::default();
     let reason_code = nonempty(&diagnostics.reason_code);
     collect_diagnostics(entry, diagnostics, &mut done.diagnostics);
@@ -2009,15 +2029,21 @@ async fn drive_buffered(
 }
 
 /// The body policy's verdict on a replaced body, or `None` when it passes.
-fn transformed_body_denial(policy: TransformedBodyPolicy<'_>, body: &[u8]) -> Option<String> {
+fn transformed_body_denial(
+    policy: TransformedBodyPolicy<'_>,
+    body: &[u8],
+) -> Option<(String, Option<HttpRequestFailureKind>)> {
     let TransformedBodyPolicy::Reevaluate(validate) = policy else {
         return None;
     };
     match validate(body) {
-        Ok(reason) => reason,
-        Err(error) => Some(format!(
-            "transformed_body_policy_evaluation_failed: {}",
-            safe_reason(&error.to_string())
+        Ok(reason) => reason.map(|reason| (reason, None)),
+        Err(error) => Some((
+            format!(
+                "transformed_body_policy_evaluation_failed: {}",
+                safe_reason(&error.to_string())
+            ),
+            Some(HttpRequestFailureKind::PolicyEvaluation),
         )),
     }
 }
@@ -2085,11 +2111,11 @@ async fn drive_stream(
             headers: begin_head.clone(),
         }),
         Some(Instant::now() + idle),
-        "middleware_stall_timeout",
+        PlatformFailure::StreamIdleTimeout,
     )
     .await?;
     let Some(sender) = stream.sender.clone() else {
-        return Err(entry_failure(entry, "middleware_stream_closed").into());
+        return Err(entry_failure(entry, StreamClosed("middleware_stream_closed")).into());
     };
     let chunk_limit = stage_chunk_limit(entry);
     // Trailers are published before InputEnd is sent: a Finish can race the
@@ -2112,7 +2138,7 @@ async fn drive_stream(
                 }
                 Some(Frame::Start { .. }) => {
                     return Err(InputStop::Failed(
-                        entry_failure(entry, "stage_input_order_invalid").into(),
+                        entry_failure(entry, InvalidResult("stage_input_order_invalid")).into(),
                     ));
                 }
                 None => return Err(InputStop::Failed(StageError::LinkClosed)),
@@ -2128,7 +2154,7 @@ async fn drive_stream(
                 }
                 Err(StallError::Stalled) => {
                     return Err(InputStop::Failed(
-                        entry_failure(entry, "middleware_stall_timeout").into(),
+                        entry_failure(entry, PlatformFailure::StreamIdleTimeout).into(),
                     ));
                 }
             }
@@ -2149,7 +2175,7 @@ async fn drive_stream(
             let next = if *input_delivered.borrow_and_update() {
                 tokio::time::timeout(idle, results.next())
                     .await
-                    .map_err(|_| entry_failure(entry, "middleware_stall_timeout"))?
+                    .map_err(|_| entry_failure(entry, PlatformFailure::StreamIdleTimeout))?
             } else {
                 // A stage may withhold output until all input arrives, so
                 // there is no result timeout while input is still flowing.
@@ -2179,12 +2205,27 @@ async fn drive_stream(
                     held.send_replace(false);
                 }
                 StageResult::OutputChunk(chunk) if started => {
-                    if chunk.data.is_empty() || chunk.data.len() > chunk_limit {
-                        return Err(entry_failure(entry, "stream_output_chunk_invalid").into());
+                    if chunk.data.len() > chunk_limit {
+                        return Err(entry_failure(
+                            entry,
+                            PlatformFailure::Capacity("stream_output_chunk_invalid"),
+                        )
+                        .into());
+                    }
+                    if chunk.data.is_empty() {
+                        return Err(entry_failure(
+                            entry,
+                            InvalidResult("stream_output_chunk_invalid"),
+                        )
+                        .into());
                     }
                     output_bytes = output_bytes.saturating_add(chunk.data.len());
                     if declared.is_some_and(|declared| output_bytes as u64 > declared) {
-                        return Err(entry_failure(entry, "stream_output_length_mismatch").into());
+                        return Err(entry_failure(
+                            entry,
+                            InvalidResult("stream_output_length_mismatch"),
+                        )
+                        .into());
                     }
                     held.send_replace(true);
                     send_body(output, &chunk.data, output_limit).await?;
@@ -2192,10 +2233,18 @@ async fn drive_stream(
                 }
                 StageResult::Finish(finish) if started => {
                     let Some(trailers) = input_ended.borrow().clone() else {
-                        return Err(entry_failure(entry, "stream_finish_before_input_end").into());
+                        return Err(entry_failure(
+                            entry,
+                            InvalidResult("stream_finish_before_input_end"),
+                        )
+                        .into());
                     };
                     if declared.is_some_and(|declared| declared != output_bytes as u64) {
-                        return Err(entry_failure(entry, "stream_output_length_mismatch").into());
+                        return Err(entry_failure(
+                            entry,
+                            InvalidResult("stream_output_length_mismatch"),
+                        )
+                        .into());
                     }
                     let diagnostics = validate_diagnostics(entry, finish.diagnostics.as_ref())?;
                     let trailers = headers::apply(
@@ -2211,12 +2260,21 @@ async fn drive_stream(
                 StageResult::Deny(deny) => {
                     return Err(denial(entry, deny.diagnostics.as_ref()).into());
                 }
-                _ => return Err(entry_failure(entry, "stream_result_order_invalid").into()),
+                _ => {
+                    return Err(
+                        entry_failure(entry, InvalidResult("stream_result_order_invalid")).into(),
+                    );
+                }
             }
         }
     };
 
-    let closed = || StageError::from(entry_failure(entry, "middleware_stream_closed"));
+    let closed = || {
+        StageError::from(entry_failure(
+            entry,
+            StreamClosed("middleware_stream_closed"),
+        ))
+    };
     let mut input_pump = std::pin::pin!(input_pump);
     let mut output_pump = std::pin::pin!(output_pump);
     let (input_bytes, (diagnostics, output_bytes)) = tokio::select! {
@@ -2257,28 +2315,42 @@ pub(super) fn classify_result(
 ) -> Result<StageResult, HttpMiddlewareFailure> {
     match next {
         Some(Ok(Some(result))) => Ok(result),
-        Some(Ok(None)) => Err(entry_failure(entry, "result_unknown")),
+        Some(Ok(None)) => Err(entry_failure(entry, InvalidResult("result_unknown"))),
         Some(Err(status)) => Err(status_failure(entry, &status)),
-        None => Err(entry_failure(entry, "middleware_result_stream_closed")),
+        None => Err(entry_failure(
+            entry,
+            StreamClosed("middleware_result_stream_closed"),
+        )),
     }
 }
 
 /// Classify an RPC status. Every status fails the exchange closed; the reason
 /// is platform-owned for external services.
 fn status_failure(entry: &DescribedChainEntry, status: &tonic::Status) -> HttpMiddlewareFailure {
-    match status.code() {
-        tonic::Code::DeadlineExceeded => entry_failure(entry, "middleware_timeout"),
-        // The service does not implement the HTTP hook RPC its binding
-        // selected.
-        tonic::Code::Unimplemented => entry_failure(entry, "middleware_unimplemented"),
-        // The reason may carry an in-process service's status text, so the
-        // sandbox sees only that the middleware failed.
-        _ => entry_failure_with_code(
-            entry,
-            &diagnostic_policy(entry).error_reason(status),
+    let Some(service) = entry.service.as_ref() else {
+        return entry_failure(entry, PlatformFailure::BindingNotDescribed);
+    };
+    let (reason, code) = match status.code() {
+        tonic::Code::DeadlineExceeded => {
+            ("middleware_timeout".to_string(), HttpFailureCode::Timeout)
+        }
+        // The service does not implement the HTTP hook RPC its binding selected.
+        tonic::Code::Unimplemented => (
+            "middleware_unimplemented".to_string(),
+            HttpFailureCode::LifecycleViolation,
+        ),
+        // In-process status text stays in diagnostics, never the sandbox code.
+        _ => (
+            service.diagnostic_policy.error_reason(status),
             HttpFailureCode::Unavailable,
         ),
-    }
+    };
+    entry_failure_with_code(
+        entry,
+        &reason,
+        code,
+        service.service.status_failure_kind(status),
+    )
 }
 
 fn diagnostic_policy(entry: &DescribedChainEntry) -> MiddlewareDiagnosticPolicy {
@@ -2298,6 +2370,7 @@ fn mutation_failure(
         entry,
         &diagnostic_policy(entry).header_mutation_error_reason(error),
         HttpFailureCode::HeaderMutation(error.code()),
+        HttpRequestFailureKind::HeaderMutation,
     )
 }
 
@@ -2305,7 +2378,7 @@ fn validate_inspect(
     mode: &http_inspect::Mode,
     permitted: &[HttpBodyMode],
     buffered_limit: usize,
-) -> Result<StageMode, &'static str> {
+) -> Result<StageMode, PlatformFailure> {
     match mode {
         http_inspect::Mode::WholeBody(mode)
             if permitted.contains(&HttpBodyMode::WholeBody)
@@ -2314,13 +2387,13 @@ fn validate_inspect(
         {
             Ok(StageMode::WholeBody {
                 max_body_bytes: usize::try_from(mode.max_body_bytes)
-                    .map_err(|_| "body_mode_not_permitted")?,
+                    .map_err(|_| InvalidResult("body_mode_not_permitted"))?,
             })
         }
         http_inspect::Mode::Duplex(_) if permitted.contains(&HttpBodyMode::Duplex) => {
             Ok(StageMode::Duplex)
         }
-        _ => Err("body_mode_not_permitted"),
+        _ => Err(InvalidResult("body_mode_not_permitted")),
     }
 }
 
@@ -2413,6 +2486,7 @@ pub(super) fn denial(
         .invocations
         .push(invocation(entry, HttpStageOutcome::Deny, reason_code));
     HttpMiddlewareFailure {
+        kind: None,
         reason: middleware_denial_reason(&denial.config_name, denial.reason_code.as_deref()),
         denial: Some(denial),
         failure: None,
@@ -2422,8 +2496,12 @@ pub(super) fn denial(
 }
 
 /// The stage failed and the exchange fails closed.
-pub fn entry_failure(entry: &DescribedChainEntry, reason: &str) -> HttpMiddlewareFailure {
-    entry_failure_with_code(entry, reason, HttpFailureCode::of_reason(reason))
+pub(super) fn entry_failure(
+    entry: &DescribedChainEntry,
+    failure: PlatformFailure,
+) -> HttpMiddlewareFailure {
+    let (reason, code, kind) = failure.details();
+    entry_failure_with_code(entry, reason, code, kind)
 }
 
 /// The stage failed with `reason`, which the sandbox sees as `code`.
@@ -2431,14 +2509,20 @@ fn entry_failure_with_code(
     entry: &DescribedChainEntry,
     reason: &str,
     code: HttpFailureCode,
+    kind: HttpRequestFailureKind,
 ) -> HttpMiddlewareFailure {
-    let mut diagnostics = HttpStageDiagnostics::default();
+    let mut diagnostics = HttpStageDiagnostics {
+        failure_kind: Some(kind),
+        ..Default::default()
+    };
     diagnostics.invocations.push(HttpStageInvocation {
+        failure_kind: Some(kind),
         failed: true,
         failure_reason: Some(reason.to_string()),
         ..invocation(entry, HttpStageOutcome::FailClosed, None)
     });
     HttpMiddlewareFailure {
+        kind: Some(kind),
         reason: format!("middleware_failed: {reason}"),
         denial: None,
         failure: Some(Box::new(MiddlewareFailureDetail {
@@ -2451,23 +2535,33 @@ fn entry_failure_with_code(
 }
 
 /// The exchange failed for a reason no single stage owns.
-pub fn platform_failure(reason: &str) -> HttpMiddlewareFailure {
+fn platform_failure(failure: PlatformFailure) -> HttpMiddlewareFailure {
+    let (reason, _, kind) = failure.details();
     HttpMiddlewareFailure {
+        kind: Some(kind),
         reason: format!("middleware_failed: {reason}"),
         denial: None,
         failure: None,
         end_reason: MiddlewareSessionEndReason::MiddlewareFailure,
-        diagnostics: Box::default(),
+        diagnostics: Box::new(HttpStageDiagnostics {
+            failure_kind: Some(kind),
+            ..Default::default()
+        }),
     }
 }
 
 fn cancelled(reason: &str) -> HttpMiddlewareFailure {
+    let kind = HttpRequestFailureKind::Cancelled;
     HttpMiddlewareFailure {
+        kind: Some(kind),
         reason: format!("middleware_cancelled: {reason}"),
         denial: None,
         failure: None,
         end_reason: MiddlewareSessionEndReason::Cancellation,
-        diagnostics: Box::default(),
+        diagnostics: Box::new(HttpStageDiagnostics {
+            failure_kind: Some(kind),
+            ..Default::default()
+        }),
     }
 }
 
@@ -2477,6 +2571,7 @@ pub fn invocation(
     reason_code: Option<String>,
 ) -> HttpStageInvocation {
     HttpStageInvocation {
+        failure_kind: None,
         config_name: entry.entry.name.clone(),
         implementation: entry.entry.implementation.clone(),
         outcome,
@@ -2489,8 +2584,13 @@ pub fn invocation(
     }
 }
 
-pub fn fail_open_invocation(entry: &DescribedChainEntry, reason: &str) -> HttpStageInvocation {
+fn fail_open_invocation(
+    entry: &DescribedChainEntry,
+    failure: PlatformFailure,
+) -> HttpStageInvocation {
+    let (reason, _, kind) = failure.details();
     HttpStageInvocation {
+        failure_kind: Some(kind),
         failed: true,
         failure_reason: Some(reason.to_string()),
         ..invocation(entry, HttpStageOutcome::FailOpen, None)

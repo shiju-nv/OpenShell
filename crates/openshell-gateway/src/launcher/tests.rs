@@ -572,6 +572,7 @@ fn configure_carries_the_gateway_metadata_the_argv_used_to() {
         endpoint = "https://traces.test:4317"
         protocol = "http/protobuf"
         ca_file = "{}"
+        tls_reload_interval_seconds = 3600
         [ocsf]
         enabled = true
         endpoint = "https://ocsf.test:4317"
@@ -628,9 +629,11 @@ fn configure_carries_the_gateway_metadata_the_argv_used_to() {
     let sent: openshell_core::resource_admission::DriverAdmissionConfig =
         serde_json::from_str(&request.resource_admission_policy_json).unwrap();
     assert!(sent.allow_driver_config);
+    let collector = telemetry.collector.unwrap();
+    assert_eq!(collector.ca_file, ca.display().to_string());
     assert_eq!(
-        telemetry.collector.unwrap().ca_file,
-        ca.display().to_string()
+        collector.reload_interval.map(|interval| interval.seconds),
+        Some(3600)
     );
 }
 
@@ -657,7 +660,6 @@ fn configure_omits_what_the_gateway_does_not_have() {
 }
 
 #[tokio::test]
-#[cfg(any(feature = "compute-driver-docker", feature = "compute-driver-podman"))]
 async fn an_unreachable_backend_is_retried_a_bounded_number_of_times() {
     let dir = tempfile::tempdir().unwrap();
     let counter = dir.path().join("starts");
@@ -690,7 +692,6 @@ async fn an_unreachable_backend_is_retried_a_bounded_number_of_times() {
 }
 
 #[tokio::test]
-#[cfg(any(feature = "compute-driver-docker", feature = "compute-driver-podman"))]
 async fn an_invalid_table_or_a_crash_is_not_retried() {
     let dir = tempfile::tempdir().unwrap();
     for (name, code) in [("invalid", 78), ("crash", 1)] {

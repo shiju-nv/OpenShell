@@ -20,6 +20,10 @@ local matcher(m) =
          'Metric matchers require exactly name, operator, and value';
   assert std.member(['=', '!=', '=~', '!~'], m.operator) : 'Invalid metric matcher operator';
   identifier(m.name) + m.operator + quoted(m.value);
+local selector(matchers, name) =
+  assert std.isArray(matchers) && std.length(matchers) > 0 :
+         name + ' must be a nonempty array';
+  std.join(',', [matcher(m) for m in matchers]);
 {
   new(c): {
     metricsClusterLabel: identifier(c.metricsClusterLabel),
@@ -29,12 +33,12 @@ local matcher(m) =
     tracesClusterAttribute: identifier(c.tracesClusterAttribute, dotted=true),
     tracesService: quoted(c.tracesService),
     namespaceRegex: quoted(c.namespaceRegex),
-    metricsSelector:
-      assert std.isArray(c.metricsMatchers) && std.length(c.metricsMatchers) > 0 :
-             'metricsMatchers must be a nonempty array';
-      std.join(',', [matcher(m) for m in c.metricsMatchers]),
+    metricsSelector: selector(c.metricsMatchers, 'metricsMatchers'),
     metricsClusterScope: self.metricsSelector + ',' + self.metricsClusterLabel + '=~"${cluster:regex}"',
     metricsScope: self.metricsClusterScope + ',' + self.metricsInstanceLabel + '=~"${instance:regex}"',
+    supervisorMetricsSelector: selector(c.supervisorMetricsMatchers, 'supervisorMetricsMatchers'),
+    supervisorMetricsClusterScope: self.supervisorMetricsSelector + ',' + self.metricsClusterLabel + '=~"${cluster:regex}"',
+    supervisorMetricsScope: self.supervisorMetricsClusterScope + ',' + self.metricsInstanceLabel + '=~"${supervisor:regex}"',
     logsScope: self.logsClusterLabel + '=~"${cluster:regex}",' + self.logsNamespaceLabel + '=~' + self.namespaceRegex,
   },
 }

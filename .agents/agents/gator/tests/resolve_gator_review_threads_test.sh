@@ -27,6 +27,10 @@ for arg in "$@"; do
 done
 
 printf '%s\n' "$*" >> "${MOCK_GH_LOG:?}"
+if [[ -n "${MOCK_GH_ERROR:-}" ]]; then
+    printf 'gh: %s\n' "$MOCK_GH_ERROR" >&2
+    exit 1
+fi
 if [[ "$thread_id" == "${MOCK_FAIL_THREAD:-}" ]]; then
     jq -n --arg id "$thread_id" '{data: {resolveReviewThread: {thread: {id: $id, isResolved: false}}}}'
 else
@@ -37,7 +41,7 @@ chmod +x "$tmp/bin/gh"
 
 cat > "$tmp/ledger.json" <<'JSON'
 {
-  "schema_version": 4,
+  "schema_version": 5,
   "threads": [
     {
       "thread_id": "thread-open",
@@ -88,11 +92,39 @@ if PATH="$tmp/bin:$PATH" "$RESOLVER" "$tmp/ledger.json" GATOR-22222222-01 >/dev/
     exit 1
 fi
 
+# Version 4 trusted the text marker alone.
+jq '.schema_version = 4' "$tmp/ledger.json" > "$tmp/unverified.json"
+: > "$tmp/gh.log"
+status=0
+PATH="$tmp/bin:$PATH" "$RESOLVER" "$tmp/unverified.json" GATOR-11111111-01 \
+    >/dev/null 2>&1 || status=$?
+[[ "$status" == 2 && ! -s "$tmp/gh.log" ]]
+
 if MOCK_FAIL_THREAD=thread-open PATH="$tmp/bin:$PATH" \
     "$RESOLVER" "$tmp/ledger.json" GATOR-11111111-01 >/dev/null 2>&1; then
     echo "expected unconfirmed GitHub resolution to fail" >&2
     exit 1
 fi
+
+jq '.threads[2].viewer_can_resolve = false' "$tmp/ledger.json" > "$tmp/denied.json"
+: > "$tmp/gh.log"
+status=0
+PATH="$tmp/bin:$PATH" "$RESOLVER" "$tmp/denied.json" \
+    GATOR-11111111-01 gator-inline-1234 >"$tmp/denied.out" 2>&1 || status=$?
+[[ "$status" == 3 && ! -s "$tmp/gh.log" ]]
+grep -qx 'gator-inline-1234' "$tmp/denied.out"
+OPENSHELL_AGENT_OPTION_GITHUB=app PATH="$tmp/bin:$PATH" "$RESOLVER" "$tmp/denied.json" \
+    gator-inline-1234 > "$tmp/app.out"
+grep -qx 'Resolved Gator review thread: gator-inline-1234' "$tmp/app.out"
+grep -q 'threadId=thread-legacy' "$tmp/gh.log"
+status=0
+MOCK_GH_ERROR='Resource not accessible by integration' PATH="$tmp/bin:$PATH" \
+    "$RESOLVER" "$tmp/ledger.json" GATOR-11111111-01 >"$tmp/denied.out" 2>&1 || status=$?
+[[ "$status" == 3 ]]
+status=0
+MOCK_GH_ERROR='upstream connection failed' PATH="$tmp/bin:$PATH" \
+    "$RESOLVER" "$tmp/ledger.json" GATOR-11111111-01 >"$tmp/denied.out" 2>&1 || status=$?
+[[ "$status" == 1 ]]
 
 ruby -ryaml -e '
   profile = YAML.load_file(ARGV.fetch(0))

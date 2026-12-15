@@ -18,6 +18,8 @@ hyper = { workspace = true }
 hyper-util = { workspace = true, features = ["tokio"] }
 openshell-crypto = { workspace = true }
 openshell-otel = { path = "../openshell-otel" }
+opentelemetry = { workspace = true }
+opentelemetry_sdk = { workspace = true, features = ["testing"] }
 opentelemetry-proto = { version = "0.33", default-features = false, features = ["gen-tonic", "logs", "trace", "metrics"] }
 prost = { workspace = true }
 rcgen = { workspace = true }

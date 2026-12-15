@@ -19,6 +19,20 @@ links:
 
 # RFC 0017 - Sandbox service exposure
 
+## Revision history
+
+### 2026-12-07: installation reports replace serving leases
+
+[PR #6183](https://github.com/ai-openshell/openshell/pull/6183) revises the discovery and serving contract below:
+
+- Supervisors report their complete installed service routes and retry each report until the gateway acknowledges durable acceptance. Application serving does not depend on periodic lease renewal or control-plane liveness.
+- Supervisors remove routes when they observe service withdrawal, sandbox stop/detach, rejected configuration, or replacement of the sandbox's owning attachment. A control-plane disconnection alone does not remove installed routes.
+- Discovery joins declared services with acknowledged installations and their current supervisor attachment. `expires_at` is a consumer refresh hint, not permission to serve; consumers choose whether to retain cached routes during discovery outages.
+- Revocation that a disconnected supervisor has not observed can be delayed. Review experiments observed withdrawn routes served for roughly 50 seconds with a connected peer and 100 seconds with the pool isolated; a deleted dedicated supervisor endpoint remained discoverable for roughly 50 seconds. These measurements are not upper bounds or revocation guarantees. Availability through a control-plane outage is the deliberate tradeoff; there is no short serving TTL.
+- Application ingress, service discovery, and supervisor installation reports are **Experimental**. This deliberately breaks the earlier serving-lease protocol and persisted installation representation. Upgrade gateways and supervisors together and upgrade discovery consumers to this contract. Mixed-version operation and rollback to the lease implementation are unsupported; no compatibility shim is provided. JWT validity, session authentication, and authorization rules are unchanged.
+
+This revision supersedes the lease-expiry serving behavior and related open questions in the original proposal. Change notifications refresh materialized discovery views; a slower durable synchronization pass recovers missed notifications. Consumer refresh hints do not require repeated database synchronization.
+
 ## Summary
 
 Add a dedicated application listener to supervisors. The listener resolves service hostnames and forwards HTTP and WebSocket traffic to the correct sandbox under its policy, independently of the supervisor's gateway control connection.
@@ -127,7 +141,7 @@ Add authenticated, read-only discovery with a snapshot and a watch for changes. 
 
 Routers cache routes rather than querying the gateway for each connection. Revisions and generations distinguish updates and sandbox replacements. Deletion, rejected configuration, or loss of ownership withdraws a route. Supervisors reject stale routes even if a proxy still has them cached; new owners advertise only after accepting the route.
 
-During discovery outages, the proposed default permits unexpired routes and rejects new connections after expiry. Revocation or sandbox teardown closes affected connections. Lease and draining rules remain open questions. Failures do not automatically fall back through the gateway.
+The original proposal used expiry as serving permission. The 2026-12-07 revision above supersedes that behavior: installed routes survive control-plane outages, and discovery expiry is a consumer refresh hint. Failures do not automatically fall back through the gateway.
 
 ### SNI routing and policy
 
@@ -152,13 +166,15 @@ The ingress policy schema needs definition. Existing egress rules must not impli
 
 Application TLS is configured separately from gateway TLS. Operators provide DNS and certificates; `svc.openshell.internal` is an example domain. Certificate provisioning and rotation remain open questions.
 
-SNI selects a route; it does not authenticate a user. Applications can handle authentication, or operators can apply an edge access policy. Preserve existing header handling: strip `Authorization` by default, allow explicit `bearer-passthrough`, and strip gateway/edge identity headers and edge authentication cookies. Native OpenShell user/workspace authorization is not the proposed default for application requests.
+SNI selects a route; it does not authenticate a user. Direct app-listener access delegates authentication to the ingress provider; implementing that authentication is outside this proposal. Preserve existing listener header handling: strip `Authorization` by default, allow explicit `bearer-passthrough`, and strip gateway/edge identity headers and edge authentication cookies.
+
+Gateway-mediated application HTTP requests and WebSocket upgrades can opt into configured gateway authentication and workspace authorization with `[openshell.gateway].enable_gateway_service_auth = true` (default `false`), independently of app-listener enablement, as tracked by #4722. Use the TCP-forwarding access policy, including `sandbox:write` when scopes are enforced. Keep gateway credentials separate from application bearer passthrough and cookies; consume and strip gateway material before forwarding. Browser sessions require a control-plane login flow, origin/CSRF protections, and revocation. Missing, invalid, expired, or revoked credentials fail before application dial; insufficient permissions return 403. Browser sessions store the gateway token in the configured credential backend so each application request reuses current token validation, role/scope mapping, and workspace checks across replicas. This costs a credential write per login and a read per session request; a background reaper removes expired sessions and their secrets. Signed-claims cookies would need a new principal reconstruction path, while encrypted-token cookies would need shared key distribution/rotation and token-size handling. Both alternatives remain separate design options. WebSockets authenticate at upgrade and are bounded by credential/session expiry and shared revocation checks. Explicit unauthenticated local-development configurations retain their documented behavior.
 
 A passthrough proxy cannot inspect HTTP credentials. An edge that terminates TLS must reconnect with the correct service SNI and authority. Restrict supervisor listener access to prevent bypassing required edge authentication; use authenticated backend transport where network restrictions are insufficient.
 
 ### Deployment and compatibility
 
-Enable the new path explicitly and retain existing gateway-mode behavior. CLI/SDK URLs must use the application ingress domain and public port independently of the gateway endpoint. Status should distinguish configured, advertised, and unavailable routes. Domain migrations require coordinated DNS, TLS, and client changes.
+Application ingress, service discovery, and installation reporting are Experimental; see the revision history for the coordinated-upgrade requirement. Enable the app-listener path explicitly. When gateway service authentication is enabled, gateway-mediated service clients require configured gateway credentials and workspace access, and TLS gateway URLs retain HTTPS on loopback to support client certificates. CLI/SDK URLs must use the application ingress domain and public port independently of the gateway endpoint. Status should distinguish configured, advertised, and unavailable routes. Domain migrations require coordinated DNS, TLS, and client changes.
 
 ## Implementation plan
 
@@ -196,6 +212,6 @@ Start with one sandbox per supervisor while preserving routing boundaries needed
 - Should TLS terminate at supervisors or the proxy? How are certificates provisioned and rotated?
 - Does `service expose` grant ingress permission, or must policy also allow it? Which policy and middleware checks apply?
 - How are discovery credentials scoped, and how does a shared supervisor authenticate ownership of each sandbox?
-- What route expiry, outage grace, revocation acknowledgement, and connection-draining rules should apply?
+- What revocation acknowledgement and connection-draining guarantees should apply beyond the lease-free outage behavior recorded in the revision history?
 - Which driver and ingress integration ship first? What backend authentication is required?
 - What per-sandbox limits and control-plane latency targets demonstrate adequate resource isolation?

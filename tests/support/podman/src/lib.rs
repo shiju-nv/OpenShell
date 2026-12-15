@@ -3,6 +3,10 @@
 
 //! Podman helpers for driver suites.
 //!
+//! Core runs no Podman driver suite. `ai-openshell/desktop`'s Podman
+//! user-namespace suite depends on this crate through git, so keep it while
+//! desktop does.
+//!
 //! The environment runs a Podman gateway configured with one user-namespace
 //! mode and publishes the mode in `OPENSHELL_TEST_PODMAN_USERNS`:
 //!
@@ -42,12 +46,10 @@ pub enum Userns {
 impl Userns {
     /// Read [`USERNS_ENV`].
     pub fn from_env() -> Result<Self> {
-        let value = std::env::var(USERNS_ENV).unwrap_or_default();
-        testkit::ensure!(
-            !value.is_empty(),
-            "{USERNS_ENV} is not set; this suite needs the gateway's Podman user-namespace mode (see the podman-support crate docs)"
-        );
-        Self::parse(&value)
+        Self::parse(&testkit::required_env(
+            USERNS_ENV,
+            "the gateway's Podman user-namespace mode (see the podman-support crate docs)",
+        )?)
     }
 
     pub fn parse(value: &str) -> Result<Self> {
