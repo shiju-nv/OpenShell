@@ -1,10 +1,19 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
 # Caller driver config with volume and bind mounts, for the driver-config
 # suite.
-{ dockerBases, podmanBases, ... }:
+_:
+let
+  local = {
+    driverSettings = {
+      allow_driver_config = true;
+      enable_bind_mounts = true;
+      resource_admission.enabled = false;
+    };
+  };
+in
 {
-  bases = dockerBases ++ podmanBases;
-  setup.playbooks = [ "ansible/playbooks/driver-config.yaml" ];
+  name = "driver-config";
+  docker = local;
+  podman = local;
 }

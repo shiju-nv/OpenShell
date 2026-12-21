@@ -108,6 +108,7 @@ jobs:
       advisory: true
     secrets:
       LLM_INFERENCE_API_KEY: ${{ secrets.LLM_INFERENCE_API_KEY }}
+      LLM_INFERENCE_OAUTH_TOKEN: ${{ secrets.LLM_INFERENCE_OAUTH_TOKEN }}
 
   publish:
     name: Publish

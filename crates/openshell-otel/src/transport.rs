@@ -63,7 +63,22 @@ pub fn signal_url(endpoint: &str, signal_path: &str) -> Result<Uri, http::Error>
 }
 
 /// A Rustls configuration and the settings it was built from.
-type BuiltConfig = (Option<Arc<crate::OtlpTls>>, Arc<rustls::ClientConfig>);
+#[derive(Debug)]
+struct BuiltConfig {
+    settings: Option<Arc<crate::OtlpTls>>,
+    client: Arc<rustls::ClientConfig>,
+}
+
+impl BuiltConfig {
+    fn new(settings: Option<Arc<crate::OtlpTls>>, alpn: &[u8]) -> Result<Self, crate::TlsError> {
+        let mut client = crate::OtlpTls::http_config_for(settings.as_deref())?;
+        client.alpn_protocols = vec![alpn.to_vec()];
+        Ok(Self {
+            settings,
+            client: Arc::new(client),
+        })
+    }
+}
 
 /// Connects to a collector over TCP, and over TLS for an `https://` one.
 /// Each connection uses the collector's current TLS settings.
@@ -84,8 +99,7 @@ impl CollectorConnector {
         alpn: &'static [u8],
         always_tls: bool,
     ) -> Result<Self, crate::TlsError> {
-        let settings = tls.map(crate::ReloadableTls::current);
-        let config = Self::build(settings.as_deref(), alpn)?;
+        let config = BuiltConfig::new(tls.map(crate::ReloadableTls::current), alpn)?;
         let mut tcp = HttpConnector::new();
         tcp.set_connect_timeout(Some(CONNECT_TIMEOUT));
         tcp.set_keepalive(Some(TCP_KEEPALIVE_IDLE));
@@ -97,18 +111,9 @@ impl CollectorConnector {
             tcp,
             tls: tls.cloned(),
             alpn,
-            config: Arc::new(Mutex::new((settings, config))),
+            config: Arc::new(Mutex::new(config)),
             always_tls,
         })
-    }
-
-    fn build(
-        tls: Option<&crate::OtlpTls>,
-        alpn: &[u8],
-    ) -> Result<Arc<rustls::ClientConfig>, crate::TlsError> {
-        let mut config = crate::OtlpTls::http_config_for(tls)?;
-        config.alpn_protocols = vec![alpn.to_vec()];
-        Ok(Arc::new(config))
     }
 
     /// The Rustls configuration for the current TLS settings.
@@ -120,17 +125,14 @@ impl CollectorConnector {
         if let Some(tls) = &self.tls {
             let settings = tls.current();
             if !config
-                .0
+                .settings
                 .as_ref()
                 .is_some_and(|built| Arc::ptr_eq(built, &settings))
             {
-                *config = (
-                    Some(Arc::clone(&settings)),
-                    Self::build(Some(&settings), self.alpn)?,
-                );
+                *config = BuiltConfig::new(Some(settings), self.alpn)?;
             }
         }
-        Ok(Arc::clone(&config.1))
+        Ok(Arc::clone(&config.client))
     }
 }
 
@@ -291,10 +293,10 @@ impl HttpClient for OtlpHttpClient {
 #[cfg(test)]
 mod tests {
     use openshell_otel_test_support::{
-        AlpnRecorder, OtlpHttpTestServer, OtlpTestServer, ServerTls, SilentTlsListener, TestPki,
+        AlpnRecorder, OtlpHttpTestServer, OtlpTestCollector, ServerTls, SilentTlsListener, TestPki,
+        spawn_trace_export,
     };
     use opentelemetry::logs::{AnyValue, LogRecord as _, Logger as _, LoggerProvider as _};
-    use opentelemetry::trace::{Tracer as _, TracerProvider as _};
     use opentelemetry_proto::tonic::collector::logs::v1::ExportLogsServiceRequest;
     use opentelemetry_proto::tonic::collector::trace::v1::ExportTraceServiceRequest;
     use prost::Message as _;
@@ -319,7 +321,7 @@ mod tests {
     /// A collector that answers each request with `head` and `body`, then
     /// closes the connection.
     async fn answering_collector(
-        head: &'static str,
+        head: String,
         body: Vec<u8>,
     ) -> (String, tokio::task::JoinHandle<()>) {
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -357,7 +359,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn truncated_responses_fail() {
         let (endpoint, collector) = answering_collector(
-            "HTTP/1.1 200 OK\r\ncontent-length: 100\r\n\r\n",
+            "HTTP/1.1 200 OK\r\ncontent-length: 100\r\n\r\n".to_string(),
             b"partial".to_vec(),
         )
         .await;
@@ -370,7 +372,7 @@ mod tests {
     async fn oversized_responses_fail() {
         let body = vec![b'x'; MAX_RESPONSE_BYTES + 1];
         let head = format!("HTTP/1.1 200 OK\r\ncontent-length: {}\r\n\r\n", body.len());
-        let (endpoint, collector) = answering_collector(head.leak(), body).await;
+        let (endpoint, collector) = answering_collector(head, body).await;
         let client = OtlpHttpClient::new(None, Duration::from_secs(5)).unwrap();
         assert!(client.send(post(&endpoint)).await.is_err());
         collector.abort();
@@ -401,22 +403,7 @@ mod tests {
         collector.abort();
     }
 
-    fn http_target(endpoint: &str) -> OtlpTarget {
-        OtlpTarget::new(&OtlpExportConfig {
-            endpoint,
-            service_name: ServiceName::Fixed("openshell-test"),
-            service_version: None,
-            resource_attributes: Vec::new(),
-        })
-        .unwrap()
-        .with_protocol(Protocol::HttpProtobuf)
-    }
-
-    fn tls_target(
-        endpoint: &str,
-        protocol: Protocol,
-        tls: impl Into<crate::ReloadableTls>,
-    ) -> OtlpTarget {
+    fn target(endpoint: &str, protocol: Protocol) -> OtlpTarget {
         OtlpTarget::new(&OtlpExportConfig {
             endpoint,
             service_name: ServiceName::Fixed("openshell-test"),
@@ -425,37 +412,38 @@ mod tests {
         })
         .unwrap()
         .with_protocol(protocol)
-        .with_tls(tls)
     }
 
     /// Exports one span through `target` and reports whether it was delivered.
     async fn delivered(target: OtlpTarget) -> bool {
         let provider = target.tracer_provider().expect("tracer provider");
-        provider.tracer("test").in_span("tls-span", |_| {});
-        tokio::task::spawn_blocking(move || provider.force_flush().is_ok())
+        spawn_trace_export(provider, "tls-span")
             .await
             .unwrap()
+            .is_ok()
     }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn exports_verify_the_collector_ca_and_present_a_client_certificate() {
         let pki = TestPki::generate();
-        let tls = crate::OtlpTls::from_pem(
-            Some(pki.ca_pem.as_bytes()),
-            Some((
-                pki.client.cert_pem.as_bytes(),
-                pki.client.key_pem.as_bytes(),
-            )),
-        )
-        .unwrap();
-
-        let grpc = OtlpTestServer::start_with_tls(&ServerTls::mutual(&pki)).await;
-        assert!(delivered(tls_target(grpc.endpoint(), Protocol::Grpc, tls.clone())).await);
-        assert_eq!(grpc.shutdown().await.spans.len(), 1);
-
-        let mut http = OtlpHttpTestServer::start_with_tls(&ServerTls::mutual(&pki)).await;
-        assert!(delivered(tls_target(http.endpoint(), Protocol::HttpProtobuf, tls)).await);
-        assert_eq!(http.next_export().await.path, "/v1/traces");
+        let tls =
+            crate::OtlpTls::from_pem(Some(pki.ca_pem.as_bytes()), Some(pki.client.as_pem_bytes()))
+                .unwrap();
+        let server = ServerTls::mutual(&pki);
+        for protocol in [Protocol::Grpc, Protocol::HttpProtobuf] {
+            let collector =
+                OtlpTestCollector::start_with_tls(&server, protocol == Protocol::HttpProtobuf)
+                    .await;
+            assert!(delivered(target(collector.endpoint(), protocol).with_tls(tls.clone())).await);
+            match collector {
+                OtlpTestCollector::Grpc(collector) => {
+                    assert_eq!(collector.shutdown().await.spans.len(), 1);
+                }
+                OtlpTestCollector::Http(mut collector) => {
+                    assert_eq!(collector.next_export().await.path, "/v1/traces");
+                }
+            }
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -475,17 +463,13 @@ mod tests {
                     "the collector requires a client certificate",
                 ),
             ] {
-                let delivered = match protocol {
-                    Protocol::Grpc => {
-                        let collector = OtlpTestServer::start_with_tls(&server).await;
-                        delivered(tls_target(collector.endpoint(), protocol, tls)).await
-                    }
-                    Protocol::HttpProtobuf => {
-                        let collector = OtlpHttpTestServer::start_with_tls(&server).await;
-                        delivered(tls_target(collector.endpoint(), protocol, tls)).await
-                    }
-                };
-                assert!(!delivered, "{protocol:?}: {case}");
+                let collector =
+                    OtlpTestCollector::start_with_tls(&server, protocol == Protocol::HttpProtobuf)
+                        .await;
+                assert!(
+                    !delivered(target(collector.endpoint(), protocol).with_tls(tls)).await,
+                    "{protocol:?}: {case}"
+                );
             }
         }
     }
@@ -493,39 +477,35 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn an_exporter_connects_with_replaced_tls_settings() {
         let (old, new) = (TestPki::generate(), TestPki::generate());
-        let tls_of = |pki: &TestPki| {
-            crate::OtlpTls::from_pem(
-                Some(pki.ca_pem.as_bytes()),
-                Some((
-                    pki.client.cert_pem.as_bytes(),
-                    pki.client.key_pem.as_bytes(),
-                )),
-            )
-            .unwrap()
-        };
-        let export = |provider: opentelemetry_sdk::trace::SdkTracerProvider| async move {
-            provider.tracer("test").in_span("tls-span", |_| {});
-            tokio::task::spawn_blocking(move || provider.force_flush().is_ok())
-                .await
+        let client_tls = |pki: &TestPki| {
+            crate::OtlpTls::from_pem(Some(pki.ca_pem.as_bytes()), Some(pki.client.as_pem_bytes()))
                 .unwrap()
         };
+        let server = ServerTls::mutual(&new);
         for protocol in [Protocol::Grpc, Protocol::HttpProtobuf] {
-            let (tls, replace) = crate::ReloadableTls::replaceable(tls_of(&old));
-            let grpc = OtlpTestServer::start_with_tls(&ServerTls::mutual(&new)).await;
-            let http = OtlpHttpTestServer::start_with_tls(&ServerTls::mutual(&new)).await;
-            let endpoint = match protocol {
-                Protocol::Grpc => grpc.endpoint(),
-                Protocol::HttpProtobuf => http.endpoint(),
-            };
-            let provider = tls_target(endpoint, protocol, tls)
+            let (tls, replace) = crate::ReloadableTls::replaceable(client_tls(&old));
+            let collector =
+                OtlpTestCollector::start_with_tls(&server, protocol == Protocol::HttpProtobuf)
+                    .await;
+            let provider = target(collector.endpoint(), protocol)
+                .with_tls(tls)
                 .tracer_provider()
                 .unwrap();
             assert!(
-                !export(provider.clone()).await,
+                spawn_trace_export(provider.clone(), "tls-span")
+                    .await
+                    .unwrap()
+                    .is_err(),
                 "{protocol:?}: old settings"
             );
-            replace(tls_of(&new));
-            assert!(export(provider).await, "{protocol:?}: replaced settings");
+            replace(client_tls(&new));
+            assert!(
+                spawn_trace_export(provider, "tls-span")
+                    .await
+                    .unwrap()
+                    .is_ok(),
+                "{protocol:?}: replaced settings"
+            );
         }
     }
 
@@ -533,30 +513,16 @@ mod tests {
     async fn exports_fail_when_the_certificate_does_not_name_the_host() {
         let pki = TestPki::generate();
         let tls = crate::OtlpTls::from_pem(Some(pki.ca_pem.as_bytes()), None).unwrap();
-        let by_address = |endpoint: &str| endpoint.replace("localhost", "127.0.0.1");
-
-        let grpc = OtlpTestServer::start_with_tls(&ServerTls::server_only(&pki)).await;
-        assert!(delivered(tls_target(grpc.endpoint(), Protocol::Grpc, tls.clone())).await);
-        assert!(
-            !delivered(tls_target(
-                &by_address(grpc.endpoint()),
-                Protocol::Grpc,
-                tls.clone()
-            ))
-            .await
-        );
-
-        let http = OtlpHttpTestServer::start_with_tls(&ServerTls::server_only(&pki)).await;
-        assert!(
-            delivered(tls_target(
-                http.endpoint(),
-                Protocol::HttpProtobuf,
-                tls.clone()
-            ))
-            .await
-        );
-        let endpoint = by_address(http.endpoint());
-        assert!(!delivered(tls_target(&endpoint, Protocol::HttpProtobuf, tls)).await);
+        let server = ServerTls::server_only(&pki);
+        for protocol in [Protocol::Grpc, Protocol::HttpProtobuf] {
+            let collector =
+                OtlpTestCollector::start_with_tls(&server, protocol == Protocol::HttpProtobuf)
+                    .await;
+            let endpoint = collector.endpoint();
+            assert!(delivered(target(endpoint, protocol).with_tls(tls.clone())).await);
+            let by_address = endpoint.replace("localhost", "127.0.0.1");
+            assert!(!delivered(target(&by_address, protocol).with_tls(tls.clone())).await);
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -685,12 +651,11 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn trace_provider_exports_over_http_from_the_batch_thread() {
         let mut collector = OtlpHttpTestServer::start().await;
-        let provider = http_target(collector.endpoint())
+        let provider = target(collector.endpoint(), Protocol::HttpProtobuf)
             .with_headers(crate::parse_otlp_headers("x-mlflow-experiment-id=7"))
             .tracer_provider()
             .unwrap();
-        provider.tracer("test").in_span("http-span", |_| {});
-        let flush = tokio::task::spawn_blocking(move || provider.force_flush());
+        let flush = spawn_trace_export(provider, "http-span");
 
         let export = collector.next_export().await;
         assert_eq!(export.method, http::Method::POST);
@@ -714,7 +679,7 @@ mod tests {
             .remove("OTEL_EXPORTER_OTLP_LOGS_HEADERS")
             .run_async(async {
                 let mut collector = OtlpHttpTestServer::start().await;
-                let exporter = http_target(collector.endpoint())
+                let exporter = target(collector.endpoint(), Protocol::HttpProtobuf)
                     .with_headers(crate::parse_otlp_headers(
                         "authorization=Bearer%20token,x-token=abc%252F",
                     ))

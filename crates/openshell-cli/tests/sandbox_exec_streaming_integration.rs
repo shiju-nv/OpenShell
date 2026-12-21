@@ -61,6 +61,7 @@ fn exit(code: i32) -> proto::ExecSandboxEvent {
     proto::ExecSandboxEvent {
         payload: Some(exec_sandbox_event::Payload::Exit(proto::ExecSandboxExit {
             exit_code: code,
+            ..Default::default()
         })),
     }
 }

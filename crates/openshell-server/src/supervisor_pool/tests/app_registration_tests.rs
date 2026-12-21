@@ -326,7 +326,7 @@ async fn gateway_requires_host_port_confirmation_without_a_compute_driver_extens
 async fn port_change_reconciles_discovery_after_supervisor_rollout() {
     let (state, owner, mut report) = installed_fixture().await;
     accept(&state, &owner, &report).await.unwrap();
-    let initial = snapshot(&state).await;
+    let mut initial = snapshot(&state).await;
     assert_eq!(initial.routes[0].endpoint.as_ref().unwrap().port, 9443);
     let (mut rolled_gateway, _, _) = installed_fixture().await;
     let inner = Arc::get_mut(&mut rolled_gateway).unwrap();
@@ -376,9 +376,13 @@ async fn port_change_reconciles_discovery_after_supervisor_rollout() {
         accept(&state, &owner, &report).await.unwrap_err().code(),
         tonic::Code::FailedPrecondition
     );
+    let mut retained = snapshot(&state).await;
+    // Freshness deadlines can advance independently of the installation.
+    for route in initial.routes.iter_mut().chain(&mut retained.routes) {
+        route.expires_at = None;
+    }
     assert_eq!(
-        snapshot(&state).await.routes,
-        initial.routes,
+        retained.routes, initial.routes,
         "the acknowledged installation survives the control-stream interruption"
     );
 

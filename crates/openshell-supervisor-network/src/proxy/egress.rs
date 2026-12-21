@@ -407,14 +407,7 @@ mod tests {
 
     #[test]
     fn authorization_is_a_child_of_the_connect_span() {
-        use tracing_subscriber::layer::SubscriberExt as _;
-
-        let exporter = opentelemetry_sdk::trace::InMemorySpanExporterBuilder::new().build();
-        let provider = opentelemetry_sdk::trace::SdkTracerProvider::builder()
-            .with_simple_exporter(exporter.clone())
-            .build();
-        let subscriber =
-            tracing_subscriber::registry().with(openshell_otel::layer(&provider, "egress-test"));
+        let capture = openshell_otel_test_support::TracingCapture::default();
 
         let authorize = |intent: EgressIntent, action: NetworkAction| {
             let connect = connect_span(&intent);
@@ -424,7 +417,7 @@ mod tests {
             resolve_span(&connect).in_scope(|| {});
             dial_span(&connect).in_scope(|| {});
         };
-        tracing::subscriber::with_default(subscriber, || {
+        tracing::subscriber::with_default(capture.subscriber(), || {
             authorize(
                 EgressIntent::connect("api.example.com".to_string(), 443),
                 NetworkAction::Allow {
@@ -439,7 +432,7 @@ mod tests {
             );
         });
 
-        let spans = exporter.get_finished_spans().unwrap();
+        let spans = capture.spans();
         let attributes = |span: &opentelemetry_sdk::trace::SpanData| {
             span.attributes
                 .iter()

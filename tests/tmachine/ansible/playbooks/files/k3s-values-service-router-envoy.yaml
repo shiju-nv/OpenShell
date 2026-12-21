@@ -1,0 +1,23 @@
+# SPDX-License-Identifier: Apache-2.0
+
+gatewayConfig:
+  openshell.gateway:
+    enable_gateway_service_routing: false
+    service_hostname_format: hashed
+proxy:
+  enabled: true
+  replicas: 1
+  image:
+    tag: tmachine
+    pullPolicy: Never
+  discovery:
+    clientTlsSecretName: openshell-discovery-client-tls
+  gateway:
+    enabled: true
+    create: true
+    className: eg
+  networkPolicy:
+    ingressFrom:
+      - namespaceSelector:
+          matchLabels:
+            kubernetes.io/metadata.name: envoy-gateway-system

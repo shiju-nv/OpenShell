@@ -49,6 +49,9 @@ required_prebuilt_binaries() {
 		supervisor|supervisor-sideload|supervisor-output)
 			echo "openshell-supervisor"
 			;;
+    service-router-envoy)
+      echo "libopenshell_service_router_envoy.so"
+      ;;
 	esac
 }
 
@@ -95,7 +98,7 @@ ensure_prebuilt_binaries() {
 	fi
 }
 
-TARGET=${1:?"Usage: docker-build-image.sh <gateway|sandbox|supervisor|supervisor-output> [extra-args...]"}
+TARGET=${1:?"Usage: docker-build-image.sh <gateway|sandbox|supervisor|supervisor-output|service-router-envoy> [extra-args...]"}
 shift
 
 IS_FINAL_IMAGE=0
@@ -127,6 +130,12 @@ case "${TARGET}" in
     IMAGE_NAME="openshell/supervisor"
     DOCKER_TARGET="supervisor"
     DOCKERFILE="deploy/docker/Dockerfile.supervisor"
+    ;;
+  service-router-envoy)
+    IS_FINAL_IMAGE=1
+    IMAGE_NAME="openshell/service-router-envoy"
+    DOCKER_TARGET="service-router-envoy"
+    DOCKERFILE="deploy/docker/Dockerfile.service-router-envoy"
     ;;
   *)
     echo "Error: unsupported target '${TARGET}'" >&2
@@ -171,6 +180,14 @@ if [[ -z "${CI:-}" ]]; then
 fi
 
 ensure_prebuilt_binaries "${TARGET}"
+
+# Only a gateway built with the experimental feature uses the cvc5 solver, and
+# only the gateway-experimental target installs it. Decide from the requested
+# build mode, not from what is staged: a cvc5.tar left by an earlier
+# experimental build, or staged by hand, must not reach a stable image.
+if [[ "${TARGET}" == "gateway" && " ${EXTRA_CARGO_FEATURES:-} " == *" experimental "* ]]; then
+	DOCKER_TARGET="gateway-experimental"
+fi
 
 TAG_ARGS=()
 if [[ "${IS_FINAL_IMAGE}" == "1" ]]; then

@@ -318,6 +318,25 @@ pub fn install_global_recorder(
     Ok(handle)
 }
 
+/// `build_recorder` skips the exporter's upkeep task. Drain histogram samples at
+/// its default five-second interval even when nobody scrapes the gateway.
+pub async fn run_prometheus_upkeep(
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
+    upkeep: impl Fn() + Send,
+) {
+    loop {
+        tokio::select! {
+            biased;
+            changed = shutdown.changed() => {
+                if changed.is_err() || *shutdown.borrow() {
+                    return;
+                }
+            }
+            () = tokio::time::sleep(Duration::from_secs(5)) => upkeep(),
+        }
+    }
+}
+
 /// Emit HELP metadata, create every fixed-label series at 0, and publish the relay caps and,
 /// with a lock pool, its size. An idle replica then exports 0 instead of "no data", which HPA
 /// and `rate()` need.
@@ -771,6 +790,54 @@ fn series_value(handle: &PrometheusHandle, series: &str) -> Option<i64> {
 mod tests {
     use super::*;
     use std::collections::HashSet;
+
+    #[tokio::test(start_paused = true)]
+    async fn prometheus_upkeep_repeats_without_scrapes_until_shutdown() {
+        let (shutdown, receiver) = tokio::sync::watch::channel(false);
+        let (tick, ticks) = tokio::sync::mpsc::unbounded_channel();
+        let worker = tokio::spawn(run_prometheus_upkeep(receiver, move || {
+            tick.send(()).unwrap();
+        }));
+
+        tokio::time::sleep(Duration::from_secs(11)).await;
+        assert_eq!(ticks.len(), 2);
+        shutdown.send(true).unwrap();
+        tokio::time::timeout(Duration::from_secs(1), worker)
+            .await
+            .expect("upkeep should exit on shutdown")
+            .unwrap();
+        assert!(ticks.is_closed());
+    }
+
+    #[test]
+    fn prometheus_upkeep_preserves_cumulative_histograms_across_scrapes() {
+        let metrics = MetricsCapture::install();
+        let assert_scrape = |le_2_5, le_5, count, sum| {
+            let rendered = metrics.render();
+            for (series, value) in [
+                (r#"bucket{le="2.5"}"#, le_2_5),
+                (r#"bucket{le="5"}"#, le_5),
+                (r#"bucket{le="+Inf"}"#, count),
+                ("count", count),
+                ("sum", sum),
+            ] {
+                let expected = format!("{RELAY_CLAIM_DURATION_SECONDS}_{series} {value}");
+                assert!(
+                    rendered.lines().any(|line| line == expected),
+                    "missing {expected}"
+                );
+            }
+        };
+
+        for seconds in [2, 3, 16] {
+            record_relay_claimed(Duration::from_secs(seconds));
+            metrics.handle.run_upkeep();
+        }
+        assert_scrape(1, 2, 3, 21);
+
+        record_relay_claimed(Duration::from_secs(1));
+        assert_scrape(2, 3, 4, 22);
+    }
 
     #[test]
     fn describe_and_initialize_exports_capacity_and_zero_series() {

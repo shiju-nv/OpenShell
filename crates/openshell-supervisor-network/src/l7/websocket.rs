@@ -2339,7 +2339,7 @@ network_policies:
             r#"{"type":"connection_init"}"#.to_string(),
         ];
 
-        let capture = crate::test_support::request_tracing::RequestTracing::new(None);
+        let capture = crate::test_support::request_tracing::request_tracing(None);
         tracing::subscriber::with_default(capture.subscriber(), || {
             for message in &messages {
                 inspect_websocket_text_message(

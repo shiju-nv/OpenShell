@@ -43,6 +43,8 @@ mod pty;
 pub mod sandbox;
 #[cfg(target_os = "linux")]
 pub mod sftp;
+#[cfg(target_os = "linux")]
+pub mod vm_init;
 
 /// Results of actively qualifying the admitted workload runtime before the
 /// sandbox consumes protected bootstrap material.

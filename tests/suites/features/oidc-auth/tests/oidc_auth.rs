@@ -750,7 +750,7 @@ async fn setup(cx: &mut Context) -> Result<KeycloakContext<'_>> {
     testkit::ensure!(
         me.identity_provider == "mtls" && me.roles.iter().any(|role| role == "operator"),
         "testkit's client certificate signs in as {:?} ({}, roles {:?}), not as an operator; \
-         the <base>-oidc environment makes it an operator's (roles/oidc_gateway)",
+         the <base>-oidc environment makes it an operator's (tests/tmachine/features/oidc/default.nix)",
         me.subject,
         me.identity_provider,
         me.roles

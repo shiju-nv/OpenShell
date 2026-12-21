@@ -24,14 +24,14 @@ Much of the execution model already exists: tests written with testkit under
 `tests/suites/`, run in tmachine environments by `openshell-test-runner`, or
 against any gateway with the `openshell-conformance` program. This RFC records
 the policy those pieces implement and the direction for what remains. The
-migration of the legacy `e2e/rust` tests is tracked in
-[#5281](https://github.com/NVIDIA/OpenShell/issues/5281).
+legacy `e2e/rust` tests have migrated to these suites and been deleted
+([#5281](https://github.com/NVIDIA/OpenShell/issues/5281)).
 
 ## Motivation
 
-The legacy end-to-end tests in `e2e/rust` (about 70 files) mix public behavior,
+The legacy end-to-end tests in `e2e/rust` (about 70 files) mixed public behavior,
 runtime inspection, external integrations, and performance measurements. This
-makes coverage difficult to reuse across drivers and obscures whether a failure
+made coverage difficult to reuse across drivers and obscures whether a failure
 reflects the product or its test infrastructure. The suites already moved to
 testkit separate these concerns, but the rules for what belongs where are
 written down only in `TESTING.md` and a suite README.
@@ -284,23 +284,20 @@ tests/
     └── drivers/podman/            # One workspace per driver
 ```
 
-The legacy `e2e/rust` tests and the tmachine `e2e-podman` testsuite remain until
-their tests migrate. Progress:
+Progress:
 
 1. **Done.** Testkit and cleanup hooks, the runner, conformance on testkit and
    required on Docker, Podman rootful and rootless, k3s, and HA k3s, host lanes
    running `openshell-conformance`, the Keycloak, OCI image, host-gateway, and
    Kubernetes update feature suites, the Podman user-namespace driver suite, and
    per-run bundles so rows do not rebuild tests.
-2. **In progress.** Migrate `e2e/rust` by behavioral intent in batches, each
-   deleting the files it ports, preserving coverage until a validated
-   replacement exists or the test is explicitly retired. The first batch ported
-   credential gating; open PRs move the driver-agnostic sandbox lifecycle and
-   API tests, and the CLI exec, attach, and SSH tests, into conformance and
-   features. Driver-agnostic files go to conformance, driver-specific behavior to
-   driver suites, and benchmarks and tests that check the test environment
-   rather than the product are dropped or moved to crate tests. Batch order and
-   per-file decisions live in
+2. **Done.** Migrated `e2e/rust` by behavioral intent in batches, each
+   deleting the files it ported, preserving coverage until a validated
+   replacement existed or the test was explicitly retired. Driver-agnostic files
+   went to conformance, driver-specific behavior to driver suites, and
+   benchmarks and tests that check the test environment rather than the product
+   were dropped or moved to crate tests. Batch order and per-file decisions live
+   in
    [#5297](https://github.com/NVIDIA/OpenShell/issues/5297) and
    [#5281](https://github.com/NVIDIA/OpenShell/issues/5281), not here.
 3. **Next.** Retire the interim `e2e-podman` testsuite and its exclusion list
@@ -320,9 +317,7 @@ their tests migrate. Progress:
 ### CI selection
 
 Today one `test:e2e` label runs all e2e types in Branch E2E, and each type is its
-own job. The `test:e2e-gpu` and `test:e2e-kubernetes` labels select legacy lanes.
-Migrate those labels according to test intent as `e2e/rust` retires. Introduce a
-per-type label only when run durations justify it.
+own job. Introduce a per-type label only when run durations justify it.
 
 ### Later phase: disruption tests
 

@@ -97,6 +97,7 @@ jobs:
         with:
           platform-arch: amd64
           run-id: ${{ inputs['artifact-run-id'] }}
+          images: gateway sandbox supervisor${{ hashFiles('crates/openshell-service-router-envoy/Cargo.toml') != '' && ' service-router-envoy' || '' }}
 
       - name: Export OpenShell images
         env:
@@ -112,6 +113,11 @@ jobs:
 
           docker tag "ghcr.io/ai-openshell/openshell/supervisor:${IMAGE_TAG}" openshell/supervisor:tmachine
           docker save --output artifacts/images/openshell-supervisor-tmachine.tar openshell/supervisor:tmachine
+
+          if [ -f crates/openshell-service-router-envoy/Cargo.toml ]; then
+            docker tag "ghcr.io/ai-openshell/openshell/service-router-envoy:${IMAGE_TAG}" quay.io/ai-openshell/service-router-envoy:tmachine
+            docker save --output artifacts/images/openshell-service-router-envoy-tmachine.tar quay.io/ai-openshell/service-router-envoy:tmachine
+          fi
 
       - name: Download test inputs
         if: inputs['test-inputs-artifact-name'] != ''

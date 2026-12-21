@@ -61,7 +61,7 @@ telemetry = ["dep:reqwest", "dep:jiff", "reqwest?/blocking"]
 oauth = ["dep:reqwest"]
 ## Strict Ed25519 JWT issuance and verification for authenticated sandbox sessions.
 jwt = ["dep:jsonwebtoken", "dep:zeroize"]
-## Conversions to `openshell-otel` types.
+## OpenTelemetry support through `openshell-otel`.
 otel = ["dep:openshell-otel"]
 ## Command-line flags shared by compute drivers.
 clap = ["dep:clap"]

@@ -32,7 +32,7 @@ retry() { "$@" || { sleep 15; "$@"; } || { sleep 45; "$@"; }; }
 
 read -ra digests <<<"${PUSHED_CHARTS}"
 tags=()
-for image in gateway sandbox supervisor; do
+for image in ${IMAGE_COMPONENTS:-gateway sandbox supervisor service-router-envoy}; do
   digest="$(tar -xOf "artifacts/images/${image}.tar" index.json | jq -er '.manifests[0].digest')"
   digests+=("${REGISTRY}/${image}@${digest}")
   tags+=("${REGISTRY}/${image}:${IMAGE_TAG}")
@@ -42,7 +42,7 @@ for version in ${CHART_VERSIONS}; do
 done
 
 for ref in "${digests[@]}"; do
-  if [[ ! "${ref}" =~ ^quay\.io/ai-openshell/(gateway|sandbox|supervisor|charts/openshell(-workspace)?)@sha256:[0-9a-f]{64}$ ]]; then
+  if [[ ! "${ref}" =~ ^quay\.io/ai-openshell/(gateway|sandbox|supervisor|service-router-envoy|charts/openshell(-workspace)?)@sha256:[0-9a-f]{64}$ ]]; then
     echo "::error::Refusing to sign '${ref}': not a digest in a published repository."
     exit 1
   fi

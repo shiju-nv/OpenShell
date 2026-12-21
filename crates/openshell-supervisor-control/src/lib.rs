@@ -62,8 +62,8 @@ pub use pool_limits::{
     MAX_POOL_INSTANCES_CEILING, PoolLimits, PoolLimitsError,
 };
 pub use registration::{
-    INSTANCE_REMOVAL_GRACE, MAX_LAUNCH_MATERIAL_BYTES, PreparedRuntimeRegistration,
-    ProxyCaMaterial, RegistrationError, RegistrationTraceContext, SandboxInstanceRegistration,
-    SecretPem,
+    INSTANCE_REMOVAL_GRACE, MAX_LAUNCH_MATERIAL_BYTES, MAX_SHARED_TRUST_MATERIAL_BYTES,
+    PreparedRuntimeRegistration, ProxyCaMaterial, RegistrationError, RegistrationTraceContext,
+    SandboxInstanceRegistration, SecretPem,
 };
 pub use status::{SandboxInstancePhaseReport, SandboxInstanceStatusReport};

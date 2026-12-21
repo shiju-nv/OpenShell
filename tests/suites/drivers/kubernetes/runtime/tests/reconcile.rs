@@ -1,10 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! A stopped sandbox whose stored bootstrap image predates a gateway upgrade
-//! starts with the gateway's configured runtime image and keeps its identity
-//! and workspace.
+//! Verify Kubernetes workload placement and reconciliation of stopped sandboxes.
 
-use k8s_openapi::api::core::v1::Service;
+use k8s_openapi::api::core::v1::{Node, Pod, Service};
 use kube_support::kube::Api;
 use kube_support::{Cluster, KubeResultExt as _, k8s_openapi, kube};
 use serde_json::Value;
@@ -55,6 +53,61 @@ fn role(service: &Service) -> Option<&str> {
 
 fn cluster_ip(service: &Service) -> Option<&str> {
     service.spec.as_ref()?.cluster_ip.as_deref()
+}
+
+/// A gateway-wide selector constrains workload scheduling without a RuntimeClass.
+#[testkit::test]
+async fn gateway_node_selector_places_workload_without_runtime_class(
+    cx: &mut Context,
+) -> testkit::Result {
+    cx.expect_compute_driver("kubernetes").await?;
+    let cluster = Cluster::from_env().await?;
+    let sandbox = cx
+        .sandbox("place")
+        .command(["sleep", "infinity"])
+        .create_ready()
+        .await?;
+    let object = cluster.sandbox_object(sandbox.name()).await?;
+    let name = object
+        .metadata
+        .name
+        .as_deref()
+        .ok_or_else(|| Error::msg("Sandbox resource has no name"))?;
+    let workload = cluster.get_in::<Pod>(cluster.namespace(), name).await?;
+    let spec = workload
+        .spec
+        .ok_or_else(|| Error::msg("workload Pod has no spec"))?;
+    testkit::ensure!(
+        spec.runtime_class_name.is_none(),
+        "workload uses a RuntimeClass"
+    );
+    testkit::ensure!(
+        spec.node_selector
+            .as_ref()
+            .and_then(|selector| selector.get("kubernetes.io/os"))
+            .map(String::as_str)
+            == Some("linux"),
+        "workload is missing the gateway node selector: {:?}",
+        spec.node_selector
+    );
+    let node_name = spec
+        .node_name
+        .ok_or_else(|| Error::msg("workload Pod is not scheduled"))?;
+    let node = cluster
+        .cluster_api::<Node>()
+        .get(&node_name)
+        .await
+        .kube_context(format!("get Node {node_name}"))?;
+    testkit::ensure!(
+        node.metadata
+            .labels
+            .as_ref()
+            .and_then(|labels| labels.get("kubernetes.io/os"))
+            .map(String::as_str)
+            == Some("linux"),
+        "workload was scheduled on a node that does not match the gateway selector: {node_name}"
+    );
+    Ok(())
 }
 
 /// Starting a stopped sandbox whose `Sandbox` object stores a stale bootstrap

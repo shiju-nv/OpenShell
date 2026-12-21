@@ -31,6 +31,7 @@ mod gateway_ocsf;
 mod gateway_ring;
 mod grpc;
 mod http;
+mod mcp;
 mod middleware;
 mod multiplex;
 mod network_trust;
@@ -38,6 +39,8 @@ mod ocsf_log;
 mod otel_tracing;
 mod pagination;
 mod persistence;
+#[cfg(feature = "experimental")]
+mod policy_analysis;
 pub(crate) mod policy_store;
 mod provider_profile_sources;
 mod provider_refresh;
@@ -87,8 +90,6 @@ use std::collections::{BTreeMap, HashMap};
 use std::io::ErrorKind;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-#[cfg(test)]
-use std::sync::LazyLock;
 use std::sync::{
     Arc, Mutex, OnceLock,
     atomic::{AtomicBool, AtomicU64, Ordering},
@@ -97,10 +98,6 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 use tracing::{debug, error, info, warn};
-
-/// Serializes tests that assert on captured spans, which share one exporter.
-#[cfg(test)]
-pub(crate) static TEST_TRACING_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
 
 pub(crate) fn install_jsonwebtoken_crypto_provider() {
     openshell_crypto::install_jwt_provider();
@@ -338,6 +335,10 @@ pub struct ServerState {
     /// Persistence store.
     pub store: Arc<Store>,
 
+    /// Symbolic analysis of Cedar policies.
+    #[cfg(feature = "experimental")]
+    pub(crate) policy_analysis: policy_analysis::PolicyAnalysis,
+
     /// Compute orchestration over the configured driver.
     pub compute: ComputeRuntime,
 
@@ -443,6 +444,9 @@ pub struct ServerState {
     /// Gateway-wide gRPC request rate limiter shared by every multiplex path.
     pub(crate) grpc_rate_limiter: Option<multiplex::GrpcRateLimiter>,
     pub(crate) provider_token_rate_limiter: Option<multiplex::GrpcRateLimiter>,
+    /// Gateway-wide `/mcp` request rate limiter, counted apart from the gRPC
+    /// calls its tools make. `None` with child sandboxes off.
+    pub(crate) mcp_rate_limiter: Option<multiplex::GrpcRateLimiter>,
 
     /// Immutable public reflection index and its per-query rate limiter.
     pub(crate) reflection_service: reflection::GatewayReflectionServer,
@@ -477,6 +481,7 @@ fn is_benign_tls_handshake_failure(error: &std::io::Error) -> bool {
 }
 
 const METRICS_TLS_HANDSHAKE_WARNING_INTERVAL: Duration = Duration::from_mins(1);
+const CHILD_SANDBOX_SYNC_INTERVAL: Duration = Duration::from_secs(30);
 
 #[derive(Default)]
 struct MetricsTlsHandshakeLogState {
@@ -686,6 +691,7 @@ impl ServerState {
         let sandbox_identity =
             spiffe_broker::sandbox_identity_provider(&config).map_err(Error::config)?;
         let replica_id = compute::lease::replica_id();
+        let compute = compute.with_child_sandboxes(config.enable_child_sandboxes);
         compute.configure_ssh_identities(credentials.clone());
         let service_route_index = Arc::new(service_routing::ServiceRouteIndex::new(
             config.service_routing_discriminator().map(str::to_string),
@@ -694,6 +700,7 @@ impl ServerState {
         let peer_endpoint = derive_peer_endpoint(&config);
         let grpc_rate_limiter = multiplex::GrpcRateLimiter::from_config(&config);
         let provider_token_rate_limiter = multiplex::GrpcRateLimiter::from_config(&config);
+        let mcp_rate_limiter = multiplex::GrpcRateLimiter::for_mcp(&config);
         let reflection_service = reflection::build_gateway_reflection_service(&config)
             .expect("compiled public gateway descriptors must be valid");
         let admin_role = config
@@ -706,6 +713,8 @@ impl ServerState {
         Ok(Self {
             config,
             store,
+            #[cfg(feature = "experimental")]
+            policy_analysis: policy_analysis::PolicyAnalysis::discover(),
             compute,
             credentials,
             refresh,
@@ -743,6 +752,7 @@ impl ServerState {
             logons: auth::audit::Logons::default(),
             grpc_rate_limiter,
             provider_token_rate_limiter,
+            mcp_rate_limiter,
             reflection_service,
             gateway_interceptors: None,
             provider_profile_sources:
@@ -966,6 +976,15 @@ pub(crate) async fn run_server(
         gateway_tls_enabled: config.tls.is_some(),
         endpoint_overrides: &config.compute_driver_endpoints,
     };
+    let supervisor_metrics = config_file
+        .as_ref()
+        .and_then(|file| file.openshell.supervisor.metrics.as_ref())
+        .and_then(config_file::SupervisorMetricsFileConfig::launch_settings);
+    if supervisor_metrics.is_some() && config.gateway_jwt.is_none() {
+        return Err(Error::config(
+            "openshell.supervisor.metrics requires gateway launch signing",
+        ));
+    }
     let compute = build_compute_runtime(
         &compute_drivers,
         &compute_driver,
@@ -979,6 +998,9 @@ pub(crate) async fn run_server(
         shutdown_rx.clone(),
     )
     .await?;
+    if let Some(settings) = supervisor_metrics {
+        compute.configure_supervisor_metrics(settings);
+    }
     compute.configure_supervisor_otlp_headers(supervisor_otlp_headers(
         config_file
             .as_ref()
@@ -1266,6 +1288,11 @@ pub(crate) async fn run_server(
 
     let state = Arc::new(state);
     state.configure_lifecycle_notifications();
+    #[cfg(feature = "experimental")]
+    {
+        let analysis = state.policy_analysis.clone();
+        tokio::spawn(async move { analysis.log_availability().await });
+    }
 
     // Install the recorder before the endpoint-status startup reconciliation so
     // the lock waits and timeouts recorded there are exported. Its listener
@@ -1278,6 +1305,12 @@ pub(crate) async fn run_server(
         store.mutation_lock_connections(),
     )
     .map_err(|e| Error::config(format!("failed to install metrics recorder: {e}")))?;
+    if let Some(handle) = prometheus_handle.clone() {
+        tokio::spawn(gateway_metrics::run_prometheus_upkeep(
+            shutdown_rx.clone(),
+            move || handle.run_upkeep(),
+        ));
+    }
     let metrics_endpoint = config.metrics_bind_address.zip(prometheus_handle);
 
     grpc::policy::backfill_legacy_policy_history(&state)
@@ -1433,6 +1466,31 @@ pub(crate) async fn run_server(
     }
 
     startup_tx.send_replace(true);
+    // Bring children up to their roots now, for changes made while the
+    // gateway was down, and then every 30 seconds, for copies a failed or
+    // cancelled request or another replica left undone.
+    if config.enable_child_sandboxes {
+        let state = state.clone();
+        let mut shutdown_rx = shutdown_rx.clone();
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(CHILD_SANDBOX_SYNC_INTERVAL);
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tokio::select! {
+                    _ = interval.tick() => {}
+                    changed = shutdown_rx.changed() => {
+                        if changed.is_err() || *shutdown_rx.borrow() {
+                            return;
+                        }
+                        continue;
+                    }
+                }
+                if let Err(error) = grpc::sync_all_children(&state).await {
+                    warn!(error = %error, "child sandbox policy sync failed");
+                }
+            }
+        });
+    }
     // The poller and sweeper exist to observe writes made by other replicas.
     // Single-replica backends have none, so they would only add load.
     if !store.is_single_replica() {
@@ -4389,11 +4447,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn discovery_certificates_never_gain_user_or_operator_authority_without_grants() {
-        for (restricted, mixed_operator) in
-            [(false, false), (true, false), (false, true), (true, true)]
-        {
-            use rustls::pki_types::CertificateDer;
+    async fn discovery_certificates_are_opt_in_and_never_gain_user_or_operator_authority() {
+        for (restricted, mixed_operator, user_auth) in [
+            (false, false, false),
+            (false, false, true),
+            (true, false, false),
+            (true, false, true),
+            (false, true, false),
+            (false, true, true),
+            (true, true, false),
+            (true, true, true),
+        ] {
             let dir = tempdir().unwrap();
             let (ca, ca_key) = generate_test_certs_with_ca(dir.path());
             let mut params = CertificateParams::new(Vec::<String>::new()).unwrap();
@@ -4414,21 +4478,17 @@ mod tests {
             let client_key = openshell_crypto::pki::generate_keypair().unwrap();
             let client =
                 openshell_crypto::pki::signed_by(params, &client_key, &ca, &ca_key).unwrap();
-            let client_cert = CertificateDer::from(client.der().to_vec());
             let key_pem = client_key.serialize_pem().unwrap();
             let client_pem_key = key_pem.clone();
-            let fingerprint = hex::encode(openshell_crypto::sha256(client_cert.as_ref()).unwrap());
-            fs::write(dir.path().join("grants.json"),serde_json::to_vec(&serde_json::json!({"readers":[{"certificate_sha256":fingerprint,"all_workspaces":true}]})).unwrap()).unwrap();
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap();
             let mut state = test_state(addr, false).await;
             let inner = Arc::get_mut(&mut state).unwrap();
-            inner.config.auth.allow_unauthenticated_users = false;
-            inner.config.mtls_auth.enabled = true;
+            inner.config.auth.allow_unauthenticated_users = !restricted;
+            inner.config.mtls_auth.enabled = user_auth;
             inner.config.mtls_auth.operator_enabled = mixed_operator;
             inner.admin_role.clear();
-            inner.config.auth.discovery_grants_file =
-                restricted.then(|| dir.path().join("grants.json"));
+            inner.config.mtls_auth.discovery_enabled = restricted;
             inner.config.supervisor_app_listener.enabled = true;
             inner.config.tls = Some(openshell_core::TlsConfig {
                 cert_path: dir.path().join("server-cert.pem"),
@@ -4559,23 +4619,6 @@ mod tests {
                 .unwrap()
                 .into_inner();
             assert!(watch.message().await.unwrap().is_some());
-            fs::write(dir.path().join("grants.json"), r#"{"readers":[]}"#).unwrap();
-            assert_eq!(
-                tokio::time::timeout(Duration::from_secs(3), watch.message())
-                    .await
-                    .unwrap()
-                    .unwrap_err()
-                    .code(),
-                tonic::Code::PermissionDenied
-            );
-            assert_eq!(
-                discovery
-                    .get_service_route_snapshot(request())
-                    .await
-                    .unwrap_err()
-                    .code(),
-                tonic::Code::PermissionDenied
-            );
             stop_listener(shutdown, handle).await;
         }
     }

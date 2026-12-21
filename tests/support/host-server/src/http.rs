@@ -178,6 +178,7 @@ struct Recorded {
     open: AtomicUsize,
     received: AtomicUsize,
     cut: AtomicUsize,
+    unknown_ca_alerts: AtomicUsize,
 }
 
 /// An HTTP server that records each request it read and answers it with a
@@ -256,6 +257,19 @@ impl HttpRecorder {
                         let handshake = tokio::time::timeout(read_timeout, tls.accept(stream));
                         match handshake.await {
                             Ok(Ok(stream)) => respond(stream, &peer, &*handler, &recorded).await,
+                            Ok(Err(error)) => {
+                                if matches!(
+                                    error
+                                        .get_ref()
+                                        .and_then(|error| error.downcast_ref::<rustls::Error>()),
+                                    Some(rustls::Error::AlertReceived(
+                                        rustls::AlertDescription::UnknownCA
+                                    ))
+                                ) {
+                                    recorded.unknown_ca_alerts.fetch_add(1, Ordering::AcqRel);
+                                }
+                                false
+                            }
                             _ => false,
                         }
                     }
@@ -286,6 +300,13 @@ impl HttpRecorder {
     /// The number of connections the server has accepted.
     pub fn connections(&self) -> usize {
         self.server.connections()
+    }
+
+    /// TLS handshakes rejected by the peer with an `unknown_ca` alert.
+    /// This distinguishes certificate trust rejection from DNS, policy,
+    /// connection, and timeout failures before a TLS handshake.
+    pub fn unknown_ca_alerts(&self) -> usize {
+        self.recorded.unknown_ca_alerts.load(Ordering::Acquire)
     }
 
     /// The number of bytes the server has read, including any it never

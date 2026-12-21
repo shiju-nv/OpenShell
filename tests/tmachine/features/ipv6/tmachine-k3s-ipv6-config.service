@@ -1,0 +1,12 @@
+# SPDX-License-Identifier: Apache-2.0
+
+[Unit]
+Description=Configure IPv6-only K3s cluster
+After=network-online.target
+Wants=network-online.target
+Before=k3s.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/libexec/openshell-test/configure-k3s-ipv6.sh

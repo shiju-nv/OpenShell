@@ -1,0 +1,68 @@
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+admin:
+  address:
+    socket_address:
+      address: 127.0.0.1
+      port_value: 19901
+
+overload_manager:
+  resource_monitors:
+    - name: envoy.resource_monitors.global_downstream_max_connections
+      typed_config:
+        "@type": type.googleapis.com/envoy.extensions.resource_monitors.downstream_connections.v3.DownstreamConnectionsConfig
+        max_active_downstream_connections: 1024
+
+static_resources:
+  listeners:
+    - name: sandbox_tls_passthrough
+      address:
+        socket_address:
+          address: 0.0.0.0
+          port_value: 18443
+      listener_filters_timeout: 5s
+      continue_on_listener_filters_timeout: false
+      listener_filters:
+        - name: envoy.filters.listener.tls_inspector
+          typed_config:
+            "@type": type.googleapis.com/envoy.extensions.filters.listener.tls_inspector.v3.TlsInspector
+            enable_ja3_fingerprinting: false
+      filter_chains:
+        - filters:
+            - name: envoy.filters.network.dynamic_modules
+              typed_config:
+                "@type": type.googleapis.com/envoy.extensions.filters.network.dynamic_modules.v3.DynamicModuleNetworkFilter
+                dynamic_module_config:
+                  name: openshell_service_router_envoy
+                filter_name: sandbox_sni_router
+                filter_config:
+                  "@type": type.googleapis.com/google.protobuf.StringValue
+                  value: |
+                    {
+                      "gateway_endpoint": "https://openshell.openshell.svc:8080",
+                      "gateway_ca": "/etc/openshell/discovery/ca.crt",
+                      "discovery_client_cert": "/etc/openshell/discovery/tls.crt",
+                      "discovery_client_key": "/etc/openshell/discovery/tls.key",
+                      "workspaces": ["default"]
+                    }
+            - name: envoy.filters.network.tcp_proxy
+              typed_config:
+                "@type": type.googleapis.com/envoy.extensions.filters.network.tcp_proxy.v3.TcpProxy
+                stat_prefix: sandbox_passthrough
+                idle_timeout: 300s
+                cluster: supervisor_original_dst
+
+  clusters:
+    - name: supervisor_original_dst
+      connect_timeout: 5s
+      type: ORIGINAL_DST
+      lb_policy: CLUSTER_PROVIDED
+      circuit_breakers:
+        thresholds:
+          - max_connections: 1024
+      original_dst_lb_config:
+        metadata_key:
+          key: openshell.sandbox_proxy
+          path:
+            - key: upstream

@@ -1,0 +1,25 @@
+# SPDX-License-Identifier: Apache-2.0
+
+# A k3s installer fixture: a directory on the node for the gateway's OCSF
+# events (deploy/helm/openshell/ci/values-child-sandboxes.yaml mounts it into
+# the gateway Pod), which the child-sandboxes suite reads.
+---
+- name: Stage a directory for the gateway's OCSF events
+  hosts: all
+  become: true
+  gather_facts: false
+  vars:
+    # The gateway container's UID and fsGroup (the chart's securityContext),
+    # which is also the test user's UID.
+    gateway_uid: "1000"
+  tasks:
+    - name: Wait for SSH
+      ansible.builtin.wait_for_connection:
+
+    - name: Create the OCSF directory
+      ansible.builtin.file:
+        path: /var/lib/openshell-test/ocsf
+        state: directory
+        owner: "{{ gateway_uid }}"
+        group: "{{ gateway_uid }}"
+        mode: "0755"

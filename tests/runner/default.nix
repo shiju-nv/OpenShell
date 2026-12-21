@@ -3,9 +3,7 @@
 
 {
   lib,
-  OVMF,
   rustPlatform,
-  stdenv,
 }:
 
 rustPlatform.buildRustPackage {
@@ -27,10 +25,4 @@ rustPlatform.buildRustPackage {
   cargoRoot = "runner";
   buildAndTestSubdir = "runner";
   cargoLock.lockFile = ./Cargo.lock;
-
-  # tmachine compiles the firmware paths in.
-  env = lib.optionalAttrs stdenv.hostPlatform.isAarch64 {
-    TMACHINE_FIRMWARE_CODE = OVMF.firmware;
-    TMACHINE_FIRMWARE_VARS = OVMF.variables;
-  };
 }

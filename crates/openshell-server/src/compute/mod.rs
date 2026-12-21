@@ -13,7 +13,7 @@ pub mod rootfs_tar;
 mod windows_pipe;
 
 pub use mutation_guard::MutationScope;
-use mutation_guard::{LocalMutationGuard, LocalMutationLocks, MutationGuard};
+use mutation_guard::{LocalMutationGuard, LocalMutationLocks, MutationGuard, SandboxDeleteGuard};
 
 use crate::grpc::policy::SANDBOX_SETTINGS_OBJECT_TYPE;
 use crate::otel_tracing::TraceContextInterceptor;
@@ -1328,6 +1328,9 @@ pub struct ComputeRuntime {
     default_image: String,
     image_preparation_timeout_seconds: u32,
     provisioning_repair_window_ms: i64,
+    /// `experimental_enable_child_sandboxes`. Off, a root delete skips the
+    /// child count, which reads every sandbox in the workspace.
+    child_sandboxes_enabled: bool,
     update_recovery_sweep: Arc<tokio::sync::Semaphore>,
     update_recovery_backoff: Arc<Mutex<HashMap<String, image_update::UpdateRecoveryBackoff>>>,
     store: Arc<Store>,
@@ -1355,6 +1358,7 @@ pub struct ComputeRuntime {
     ssh_identities: Arc<OnceLock<crate::ssh_identity::SshIdentityStore>>,
     supervisor_otlp_headers: Arc<OnceLock<crate::otel_tracing::SupervisorOtlpHeaders>>,
     supervisor_otlp_tls: Arc<OnceLock<crate::otel_tracing::SupervisorOtlpTls>>,
+    supervisor_metrics: Arc<OnceLock<openshell_core::jwt::SupervisorMetrics>>,
     /// Desired assignments of the shared supervisor host, when the gateway
     /// coordinates one for the in-process driver.
     supervisor_host: Option<openshell_supervisor_control::SupervisorHostController>,
@@ -1460,6 +1464,7 @@ impl ComputeRuntime {
             default_image,
             image_preparation_timeout_seconds: 1800,
             provisioning_repair_window_ms: 300_000,
+            child_sandboxes_enabled: false,
             update_recovery_sweep: Arc::new(tokio::sync::Semaphore::new(1)),
             update_recovery_backoff: Arc::default(),
             store,
@@ -1478,6 +1483,7 @@ impl ComputeRuntime {
             ssh_identities: Arc::new(OnceLock::new()),
             supervisor_otlp_headers: Arc::new(OnceLock::new()),
             supervisor_otlp_tls: Arc::new(OnceLock::new()),
+            supervisor_metrics: Arc::new(OnceLock::new()),
             supervisor_host: None,
             dedicated_warm_supervision: None,
             service_route_index: Arc::new(OnceLock::new()),
@@ -1572,6 +1578,13 @@ impl ComputeRuntime {
         let _ = self.supervisor_otlp_tls.set(tls);
     }
 
+    pub(crate) fn configure_supervisor_metrics(
+        &self,
+        settings: openshell_core::jwt::SupervisorMetrics,
+    ) {
+        let _ = self.supervisor_metrics.set(settings);
+    }
+
     pub(crate) async fn prepare_ssh_identity(
         &self,
         sandbox: &mut Sandbox,
@@ -1604,6 +1617,7 @@ impl ComputeRuntime {
         if let Some(tls) = self.supervisor_otlp_tls.get() {
             tls.apply(&mut authentication.supervisor);
         }
+        authentication.supervisor.metrics = self.supervisor_metrics.get().cloned();
         serialize_launch_authentication(authentication)
     }
 
@@ -1756,6 +1770,11 @@ impl ComputeRuntime {
             restart_if_restore_fails: resume.unwrap_or(false),
             sandbox: Some(driver_sandbox),
         })
+    }
+
+    pub(crate) fn with_child_sandboxes(mut self, enabled: bool) -> Self {
+        self.child_sandboxes_enabled = enabled;
+        self
     }
 
     /// Validate the budget once at startup. Persisted attempts keep their
@@ -2748,9 +2767,13 @@ impl ComputeRuntime {
                 Ok(settled)
             }
             Err(err) => {
-                if let Some(terminal) = self
-                    .recover_failed_lifecycle(&lifecycle_guard, &transition, &previous, true)
-                    .await
+                if let Some(terminal) = Box::pin(self.recover_failed_lifecycle(
+                    &lifecycle_guard,
+                    &transition,
+                    &previous,
+                    true,
+                ))
+                .await
                 {
                     return Ok(terminal);
                 }
@@ -3231,9 +3254,13 @@ impl ComputeRuntime {
                 settled,
             }) => {
                 provisioning_operation::ensure_current_result(&settled, &settled)?;
-                let _ = self
-                    .recover_failed_lifecycle(&lifecycle_guard, &settled, &previous, false)
-                    .await;
+                let _ = Box::pin(self.recover_failed_lifecycle(
+                    &lifecycle_guard,
+                    &settled,
+                    &previous,
+                    false,
+                ))
+                .await;
                 Err(Status::new(
                     err.code(),
                     format!("start sandbox failed: {}", err.message()),
@@ -3932,7 +3959,11 @@ impl ComputeRuntime {
         preconditions: SandboxDeletePreconditions,
     ) -> Result<DeleteSandboxResult, Status> {
         let delete_guard = self.lifecycle_gates.lock_for(&target.sandbox_id).await;
-        let sandbox_guard = self.lock_sandbox_for_lifecycle(&delete_guard).await;
+        let sandbox_guard = Box::pin(self.lock_sandbox_for_delete(&delete_guard))
+            .await
+            .map_err(|err| {
+                crate::grpc::persistence_error_to_status(err, "acquire sandbox delete lock")
+            })?;
 
         // There is no await between acquiring the initial guards and spawning
         // the worker. From this commitment point onward, request cancellation
@@ -3966,7 +3997,7 @@ impl ComputeRuntime {
         target: SandboxDeleteTarget,
         preconditions: SandboxDeletePreconditions,
         delete_guard: SandboxLifecycleGuard,
-        guard: LocalMutationGuard,
+        guard: SandboxDeleteGuard,
     ) -> Result<DeleteSandboxResult, Status> {
         let current = self
             .store
@@ -4010,6 +4041,19 @@ impl ComputeRuntime {
             return Err(Status::aborted(
                 "sandbox resource version changed before delete mutation",
             ));
+        }
+        // Checked under the root's mutation guard, which a child create on any
+        // replica also takes on its parent, so a child cannot be added between
+        // this check and the delete. A child whose delete has started blocks
+        // too: until it finishes its compute resources may still run, and the
+        // root must not leave it without a parent.
+        if self.child_sandboxes_enabled && current.parent.is_none() {
+            let children =
+                count_children(&self.store, current.object_workspace(), current.object_id())
+                    .await?;
+            if children.total() > 0 {
+                return Err(root_has_children(&target.sandbox_name, children));
+            }
         }
 
         // `Started` carries both sides of the CAS transition: the durable
@@ -4860,6 +4904,27 @@ impl ComputeRuntime {
                 authentication_failed(sandbox.object_id());
                 failed += 1;
                 continue;
+            }
+            // A child whose parent record is gone is not started again. One
+            // that is already running keeps running. Read by id; a store error only
+            // skips the check, so a brief outage cannot strand every child.
+            if let Some(parent) = sandbox.parent.as_ref() {
+                match self.store.get_message::<Sandbox>(&parent.id).await {
+                    Ok(None) => {
+                        warn!(
+                            sandbox_id,
+                            parent_id = %parent.id,
+                            "Not starting child sandbox whose parent no longer exists"
+                        );
+                        continue;
+                    }
+                    Ok(Some(_)) => {}
+                    Err(err) => warn!(
+                        sandbox_id,
+                        error = %err,
+                        "Failed to check child sandbox's parent during gateway startup"
+                    ),
+                }
             }
             if is_automatic_restart_transition(&sandbox) {
                 // The restart loop resumes both scheduled and claimed
@@ -6225,6 +6290,15 @@ impl ComputeRuntime {
                 SandboxPhase::try_from(sandbox.phase()).unwrap_or(SandboxPhase::Unknown)
             });
 
+        let workspace_failure = driver_snapshot_reports_workspace_failure(incoming);
+        if workspace_failure
+            && !matches!(
+                existing_phase,
+                SandboxPhase::Starting | SandboxPhase::Provisioning | SandboxPhase::Ready
+            )
+        {
+            return Ok(());
+        }
         if !revalidate && !snapshot_needs_live_check(existing_phase, incoming) {
             // Boxed so this update's future stays small for its callers.
             return Box::pin(self.apply_sandbox_update_locked(incoming, existing)).await;
@@ -6235,7 +6309,7 @@ impl ComputeRuntime {
         // lock, wait for that lifecycle operation, and then reread both the
         // driver and store before applying an authoritative observation. A
         // first-attempt ambiguous snapshot waits on the per-sandbox gate as
-        // before. A retry only tries the gate without blocking: the sequential
+        // before, except for init failures. These and retries never wait: the sequential
         // watch loop must never stall behind a lifecycle operation that holds
         // the gate across a slow driver RPC, so a busy gate defers the stale
         // retry to reconciliation instead.
@@ -6244,11 +6318,11 @@ impl ComputeRuntime {
             |sandbox| sandbox.object_name().to_string(),
         );
         drop(guard);
-        let _lifecycle_guard = if revalidate {
+        let _lifecycle_guard = if revalidate || workspace_failure {
             let Some(guard) = self.lifecycle_gates.try_lock_for(&incoming.id) else {
                 warn!(
                     sandbox_id = %incoming.id,
-                    "Sandbox update retry deferred to reconciliation: lifecycle gate is busy"
+                    "Sandbox update deferred to reconciliation: lifecycle gate is busy"
                 );
                 return Ok(());
             };
@@ -6258,16 +6332,19 @@ impl ComputeRuntime {
         };
         let observed = self.get_driver_sandbox(&incoming.id, &existing_name).await;
         let _guard = self.lock_sandbox_local(&incoming.id).await;
+        let previous_version = existing.as_ref().map(|record| record.resource_version);
         existing = self
             .store
             .get(Sandbox::object_type(), &incoming.id)
             .await
             .map_err(|e| SandboxUpdateError::Other(e.to_string()))?;
-        let current_phase = existing
+        let current_sandbox = existing
             .as_ref()
             .map(decode_sandbox_record)
             .transpose()
-            .map_err(SandboxUpdateError::Other)?
+            .map_err(SandboxUpdateError::Other)?;
+        let current_phase = current_sandbox
+            .as_ref()
             .map_or(SandboxPhase::Unknown, |sandbox| {
                 SandboxPhase::try_from(sandbox.phase()).unwrap_or(SandboxPhase::Unknown)
             });
@@ -6296,6 +6373,19 @@ impl ComputeRuntime {
             Ok(Some(_) | None) | Err(_) => incoming,
         };
 
+        // An init failure has no agent termination timestamp. Another replica
+        // may have replaced the runtime while the driver read was in flight.
+        // A remote start can also own the previous pod before replacing it.
+        if (workspace_failure || driver_snapshot_reports_workspace_failure(incoming))
+            && (existing_phase != current_phase
+                || previous_version != existing.as_ref().map(|record| record.resource_version)
+                || (current_phase == SandboxPhase::Starting
+                    && current_sandbox
+                        .as_ref()
+                        .is_some_and(provisioning_deadline::driver_operation_pending)))
+        {
+            return Ok(());
+        }
         Box::pin(self.apply_sandbox_update_locked(incoming, existing)).await
     }
 
@@ -7082,13 +7172,7 @@ impl ComputeRuntime {
         if provisioning_deadline::timed_out(sandbox) {
             return;
         }
-        let ephemeral = sandbox.metadata.as_ref().is_some_and(|metadata| {
-            metadata
-                .annotations
-                .get("openshell.nvidia.com/retention")
-                .is_some_and(|value| value == "ephemeral")
-        });
-        if !ephemeral {
+        if !is_ephemeral(sandbox) {
             return;
         }
 
@@ -8647,6 +8731,12 @@ fn apply_driver_snapshot(
     let old_phase = SandboxPhase::try_from(sandbox.phase()).unwrap_or(SandboxPhase::Unknown);
     let sandbox_name = &incoming.name;
 
+    if matches!(old_phase, SandboxPhase::Stopping | SandboxPhase::Stopped)
+        && driver_snapshot_reports_workspace_failure(incoming)
+    {
+        return;
+    }
+
     // Infrastructure errors and successful main-process completions are
     // sticky until an explicit lifecycle operation changes desired state. A
     // late signal-exit snapshot must also not overwrite the terminal reason
@@ -9112,12 +9202,24 @@ pub fn apply_configuration_readiness(sandbox: &mut Sandbox) {
     provisioning_deadline::reconcile_readiness(sandbox, openshell_core::time::now_ms());
 }
 
+fn driver_snapshot_reports_workspace_failure(incoming: &DriverSandbox) -> bool {
+    incoming.status.as_ref().is_some_and(|status| {
+        status.conditions.iter().any(|condition| {
+            condition.reason == "WorkspaceInitFailed"
+                && condition.status.eq_ignore_ascii_case("false")
+        })
+    })
+}
+
 /// Whether `incoming` may describe a previous runtime generation, and must be
 /// checked against the live driver before it is applied over a sandbox in
 /// `phase`. A snapshot that cannot be checked is dropped, so an out-of-band
 /// stop of a Ready or Provisioning sandbox is applied only once the live
 /// driver confirms it.
 fn snapshot_needs_live_check(phase: SandboxPhase, incoming: &DriverSandbox) -> bool {
+    if driver_snapshot_reports_workspace_failure(incoming) {
+        return true;
+    }
     match phase {
         // Any snapshot can already be queued when StartSandbox moves the
         // durable phase to Starting. An old-generation Ready event followed by
@@ -9405,6 +9507,85 @@ fn rewrite_user_facing_conditions(status: &mut Option<SandboxStatus>, spec: Opti
     }
 }
 
+/// A parent's children, split by whether their delete has started.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ChildCount {
+    pub live: usize,
+    pub being_deleted: usize,
+}
+
+impl ChildCount {
+    pub fn total(self) -> usize {
+        self.live + self.being_deleted
+    }
+}
+
+/// Why a root with children cannot be deleted yet.
+fn root_has_children(name: &str, children: ChildCount) -> Status {
+    let noun = |count: usize| {
+        if count == 1 {
+            "child sandbox"
+        } else {
+            "child sandboxes"
+        }
+    };
+    if children.live > 0 {
+        return Status::failed_precondition(format!(
+            "sandbox '{name}' has {} {}; delete them first",
+            children.live,
+            noun(children.live)
+        ));
+    }
+    Status::failed_precondition(format!(
+        "sandbox '{name}' has {} {} still being deleted; try again once they are gone",
+        children.being_deleted,
+        noun(children.being_deleted)
+    ))
+}
+
+/// Whether a sandbox's delete has started. It keeps its record, and its
+/// compute resources may still run, until the driver finishes.
+pub fn is_being_deleted(sandbox: &Sandbox) -> bool {
+    sandbox.phase() == SandboxPhase::Deleting as i32
+}
+
+/// Whether the gateway deletes this sandbox once its main command finishes
+/// (`sandbox create --no-keep`).
+pub fn is_ephemeral(sandbox: &Sandbox) -> bool {
+    sandbox.metadata.as_ref().is_some_and(|metadata| {
+        metadata
+            .annotations
+            .get("openshell.nvidia.com/retention")
+            .is_some_and(|value| value == "ephemeral")
+    })
+}
+
+/// Count a parent's children by scanning its workspace.
+pub async fn count_children(
+    store: &Store,
+    workspace: &str,
+    parent_id: &str,
+) -> Result<ChildCount, Status> {
+    let sandboxes = store
+        .collect_messages::<Sandbox>(ObjectListQuery::Workspace(workspace))
+        .await
+        .map_err(|e| crate::grpc::persistence_error_to_status(e, "list sandboxes"))?;
+    let mut count = ChildCount::default();
+    for sandbox in sandboxes.iter().filter(|sandbox| {
+        sandbox
+            .parent
+            .as_ref()
+            .is_some_and(|parent| parent.id == parent_id)
+    }) {
+        if is_being_deleted(sandbox) {
+            count.being_deleted += 1;
+        } else {
+            count.live += 1;
+        }
+    }
+    Ok(count)
+}
+
 /// Phases for which a sandbox should have a running compute resource.
 /// Terminal and lifecycle-controller-owned phases are intentionally excluded:
 /// they must not be silently revived or bypass a persisted transition/backoff.
@@ -9678,6 +9859,7 @@ impl ComputeDriver for NoopTestDriver {
                     sandbox_id: sandbox_id.clone(),
                     runtime_identity: runtime_identity.clone(),
                     supervisor_registration: None,
+                    application_endpoint: None,
                 },
             )),
             Some(Err((code, message))) => Err(Status::new(*code, message.clone())),
@@ -9909,6 +10091,7 @@ pub fn new_test_runtime_with_driver(
         default_image: "openshell/sandbox:test".to_string(),
         image_preparation_timeout_seconds: 1800,
         provisioning_repair_window_ms: 300_000,
+        child_sandboxes_enabled: false,
         update_recovery_sweep: Arc::new(tokio::sync::Semaphore::new(1)),
         update_recovery_backoff: Arc::default(),
         store,
@@ -9927,6 +10110,7 @@ pub fn new_test_runtime_with_driver(
         ssh_identities: Arc::new(OnceLock::new()),
         supervisor_otlp_headers: Arc::new(OnceLock::new()),
         supervisor_otlp_tls: Arc::new(OnceLock::new()),
+        supervisor_metrics: Arc::new(OnceLock::new()),
         supervisor_host: None,
         dedicated_warm_supervision: None,
         service_route_index: Arc::new(OnceLock::new()),
@@ -11815,6 +11999,7 @@ mod tests {
             default_image: "openshell/sandbox:test".to_string(),
             image_preparation_timeout_seconds: 1800,
             provisioning_repair_window_ms: 300_000,
+            child_sandboxes_enabled: false,
             update_recovery_sweep: Arc::new(Semaphore::new(1)),
             update_recovery_backoff: Arc::default(),
             store,
@@ -11833,6 +12018,7 @@ mod tests {
             ssh_identities: Arc::new(OnceLock::new()),
             supervisor_otlp_headers: Arc::new(OnceLock::new()),
             supervisor_otlp_tls: Arc::new(OnceLock::new()),
+            supervisor_metrics: Arc::new(OnceLock::new()),
             supervisor_host: None,
             dedicated_warm_supervision: None,
             service_route_index: Arc::new(OnceLock::new()),
@@ -13718,6 +13904,48 @@ mod tests {
         .expect("terminal finalization should delete before the supervisor disconnects");
     }
 
+    /// With child sandboxes on, a delete first checks for children. An
+    /// ephemeral sandbox cannot be a parent, so it has none, and its
+    /// automatic cleanup still deletes it.
+    #[tokio::test]
+    async fn ephemeral_cleanup_still_deletes_with_child_sandboxes_on() {
+        let driver = ControlledDriver::new();
+        let runtime = test_runtime(driver.clone())
+            .await
+            .with_child_sandboxes(true);
+        let mut sandbox = sandbox_record("sb-1", "sandbox-a", SandboxPhase::Provisioning);
+        sandbox.metadata.as_mut().unwrap().annotations.insert(
+            "openshell.nvidia.com/retention".to_string(),
+            "ephemeral".to_string(),
+        );
+        runtime.store.put_message(&sandbox).await.unwrap();
+        runtime
+            .supervisor_session_connected("sb-1", "instance-1")
+            .await
+            .unwrap();
+        runtime
+            .report_main_process_exit("sb-1", "instance-1", 0)
+            .await
+            .unwrap();
+        runtime
+            .finalize_main_process_exit("sb-1", "instance-1")
+            .await
+            .unwrap();
+
+        runtime
+            .cleanup_finalized_ephemeral_sandbox("sb-1", "instance-1")
+            .await
+            .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while driver.delete_calls() == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the ephemeral sandbox is deleted");
+    }
+
     #[tokio::test]
     async fn finalized_ephemeral_cleanup_skips_retained_and_restarting_sandboxes() {
         for (retention, restart_policy, exit_code) in [
@@ -14760,26 +14988,27 @@ mod tests {
             "sandbox.id",
             "sb-trace",
         );
-        test_exporter::assert_has_parent(&driver_span);
+        openshell_otel_test_support::assert_has_parent(&driver_span);
         assert_eq!(
-            test_exporter::attribute(&driver_span, "driver.name").as_deref(),
+            openshell_otel_test_support::span_attribute(&driver_span, "driver.name").as_deref(),
             Some("test-driver"),
             "the span names which driver was called"
         );
         assert_eq!(
-            test_exporter::attribute(&driver_span, "sandbox.id").as_deref(),
+            openshell_otel_test_support::span_attribute(&driver_span, "sandbox.id").as_deref(),
             Some("sb-trace"),
         );
         assert_eq!(
-            test_exporter::attribute(&driver_span, "rpc.method").as_deref(),
+            openshell_otel_test_support::span_attribute(&driver_span, "rpc.method").as_deref(),
             Some("openshell.compute.v1.ComputeDriver/CreateSandbox"),
         );
         assert!(
-            test_exporter::attribute(&driver_span, "rpc.service").is_none(),
+            openshell_otel_test_support::span_attribute(&driver_span, "rpc.service").is_none(),
             "the current RPC semantic conventions integrate the service into rpc.method"
         );
         assert_eq!(
-            test_exporter::attribute(&driver_span, "rpc.response.status_code").as_deref(),
+            openshell_otel_test_support::span_attribute(&driver_span, "rpc.response.status_code")
+                .as_deref(),
             Some("OK"),
         );
         assert_eq!(
@@ -14824,7 +15053,8 @@ mod tests {
             .expect("watch client span should finish with the stream");
         assert_eq!(span.span_kind, opentelemetry::trace::SpanKind::Client);
         assert_eq!(
-            test_exporter::attribute(span, "rpc.response.status_code").as_deref(),
+            openshell_otel_test_support::span_attribute(span, "rpc.response.status_code")
+                .as_deref(),
             Some("OK"),
         );
     }
@@ -14977,7 +15207,8 @@ mod tests {
             driver_span.status
         );
         assert_eq!(
-            test_exporter::attribute(&driver_span, "rpc.response.status_code").as_deref(),
+            openshell_otel_test_support::span_attribute(&driver_span, "rpc.response.status_code")
+                .as_deref(),
             Some("UNAVAILABLE"),
             "the gRPC code names the cause without reading the message"
         );
@@ -15708,7 +15939,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn launch_bundles_carry_each_supervisor_exports_headers_and_tls() {
+    async fn launch_bundles_carry_supervisor_metrics_and_collector_credentials() {
         use openshell_core::jwt::SecretOtlpHeaders;
 
         let driver = ControlledDriver::new();
@@ -15726,6 +15957,19 @@ mod tests {
             }],
             agent: Some(0),
             ..Default::default()
+        });
+        runtime.configure_supervisor_metrics(openshell_core::jwt::SupervisorMetrics {
+            bind_address: None,
+            port: 9191,
+            otlp: Some(openshell_core::jwt::SupervisorMetricsOtlp {
+                endpoint: "https://metrics.example:4318".into(),
+                protocol: openshell_core::sandbox_env::OtlpProtocol::HttpProtobuf,
+                headers: secret("authorization=metrics"),
+                tls: Some(openshell_core::jwt::OtlpTlsMaterial {
+                    ca_pem: Some("metrics-ca".into()),
+                    ..Default::default()
+                }),
+            }),
         });
         let sandbox = sandbox_record(
             "sb-otlp-headers",
@@ -15772,6 +16016,18 @@ mod tests {
                 .tls
                 .and_then(|tls| tls.ca_pem.as_deref()),
             Some("agent-ca")
+        );
+        let metrics = bundle.metrics.as_ref().unwrap();
+        assert_eq!(metrics.port, 9191);
+        let otlp = metrics.otlp.as_ref().unwrap();
+        assert_eq!(otlp.endpoint, "https://metrics.example:4318");
+        assert_eq!(
+            exposed(&otlp.headers).as_deref(),
+            Some("authorization=metrics")
+        );
+        assert_eq!(
+            otlp.tls.as_ref().unwrap().ca_pem.as_deref(),
+            Some("metrics-ca")
         );
     }
 
@@ -16236,6 +16492,153 @@ mod tests {
             assert_eq!(status.main_process_instance_id, "replacement");
             assert_eq!(status.restart_count, 1);
             assert_eq!(status.exit_code, None);
+        }
+    }
+
+    #[tokio::test]
+    async fn workspace_failure_cannot_override_concurrent_replacement() {
+        for (versioned, stop) in [(false, false), (true, false), (true, true)] {
+            let driver = ControlledDriver::new();
+            let mut failed = ready_driver_sandbox("sb-seed", "sandbox-seed");
+            failed.status = Some(make_driver_status(make_driver_condition(
+                "WorkspaceInitFailed",
+                "seed failed",
+            )));
+            let mut live = failed.clone();
+            if stop {
+                let mut status =
+                    make_driver_status(make_driver_condition("DependenciesNotReady", "starting"));
+                status.conditions.push(DriverCondition {
+                    r#type: "Bootstrapping".into(),
+                    status: "True".into(),
+                    reason: "GenerationStarting".into(),
+                    message: "starting".into(),
+                    transition_time: None,
+                });
+                live.status = Some(status);
+            }
+            driver.set_get_outcome(ControlledGetOutcome::Sandbox(Box::new(live)));
+            driver.block_get();
+            let runtime = test_runtime(driver.clone()).await;
+            let phase = if versioned {
+                SandboxPhase::Ready
+            } else {
+                SandboxPhase::Provisioning
+            };
+            let initial = sandbox_record("sb-seed", "sandbox-seed", phase);
+            runtime.store.put_message(&initial).await.unwrap();
+            let watcher = runtime.clone();
+            let task = tokio::spawn(async move { watcher.apply_sandbox_update(failed).await });
+            tokio::time::timeout(Duration::from_secs(2), driver.get_started.notified())
+                .await
+                .unwrap();
+            if versioned {
+                let current = runtime
+                    .store
+                    .get_message::<Sandbox>("sb-seed")
+                    .await
+                    .unwrap()
+                    .unwrap();
+                runtime
+                    .store
+                    .update_message_cas::<Sandbox, _>(
+                        "sb-seed",
+                        sandbox_resource_version(&current),
+                        |replacement| {
+                            if stop {
+                                replacement.status.as_mut().unwrap().phase =
+                                    SandboxPhase::Stopped as i32;
+                            } else {
+                                set_compute_runtime_binding(replacement, "replacement");
+                            }
+                        },
+                    )
+                    .await
+                    .unwrap();
+            } else {
+                let replacement = sandbox_record("sb-seed", "sandbox-seed", SandboxPhase::Ready);
+                runtime.store.put_message(&replacement).await.unwrap();
+            }
+            driver.release_get();
+            task.await.unwrap().unwrap();
+            let stored = runtime
+                .store
+                .get_message::<Sandbox>("sb-seed")
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                stored.phase(),
+                if stop {
+                    SandboxPhase::Stopped
+                } else {
+                    SandboxPhase::Ready
+                } as i32,
+                "versioned={versioned}, stop={stop}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn workspace_failure_reports_failed_start_but_preserves_explicit_stop() {
+        for (phase, expected) in [
+            (SandboxPhase::Provisioning, SandboxPhase::Error),
+            (SandboxPhase::Starting, SandboxPhase::Starting),
+            (SandboxPhase::Stopping, SandboxPhase::Stopping),
+            (SandboxPhase::Stopped, SandboxPhase::Stopped),
+        ] {
+            let driver = ControlledDriver::new();
+            let mut failed = ready_driver_sandbox("sb-seed", "sandbox-seed");
+            failed.status = Some(make_driver_status(make_driver_condition(
+                "WorkspaceInitFailed",
+                "seed failed",
+            )));
+            driver.set_get_outcome(ControlledGetOutcome::Sandbox(Box::new(failed.clone())));
+            let runtime = test_runtime(driver).await;
+            let mut sandbox = sandbox_record("sb-seed", "sandbox-seed", phase);
+            if phase == SandboxPhase::Starting {
+                let mut claim = provisioning_deadline::new_record(1000, 60000);
+                claim.driver_operation_pending = true;
+                sandbox.status.as_mut().unwrap().provisioning = Some(claim);
+            }
+            runtime.store.put_message(&sandbox).await.unwrap();
+            runtime.apply_sandbox_update(failed).await.unwrap();
+            let stored = runtime
+                .store
+                .get_message::<Sandbox>("sb-seed")
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(stored.phase(), expected as i32, "{phase:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn stale_workspace_failure_cannot_replace_the_live_generation() {
+        for phase in [
+            SandboxPhase::Ready,
+            SandboxPhase::Provisioning,
+            SandboxPhase::Stopping,
+        ] {
+            let driver = ControlledDriver::new();
+            let sandbox = sandbox_record("sb-seed", "sandbox-seed", phase);
+            let live = ready_driver_sandbox(sandbox.object_id(), sandbox.object_name());
+            let mut failed = live.clone();
+            failed.status = Some(make_driver_status(make_driver_condition(
+                "WorkspaceInitFailed",
+                "previous workspace failed",
+            )));
+            driver.set_get_outcome(ControlledGetOutcome::Sandbox(Box::new(live)));
+            let runtime = test_runtime(driver).await;
+            runtime.store.put_message(&sandbox).await.unwrap();
+            runtime.apply_sandbox_update(failed).await.unwrap();
+            let stored = runtime
+                .store
+                .get_message::<Sandbox>(sandbox.object_id())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_ne!(stored.phase(), SandboxPhase::Error as i32, "{phase:?}");
         }
     }
 
@@ -17138,6 +17541,11 @@ mod tests {
         stale_snapshot.status = Some(make_driver_status(make_driver_condition(
             "ContainerExited",
             "container exited during deletion",
+        )));
+        driver.send_event(sandbox_watch_event(stale_snapshot.clone()));
+        stale_snapshot.status = Some(make_driver_status(make_driver_condition(
+            "WorkspaceInitFailed",
+            "seed failed during deletion",
         )));
         driver.send_event(sandbox_watch_event(stale_snapshot));
         driver.send_event(deleted_watch_event("sb-b"));
@@ -19821,9 +20229,9 @@ mod tests {
         let root = traced.wait_for_span("driver_watch.sandbox_deleted").await;
         let spans = traced.finished_spans();
 
-        test_exporter::assert_is_root(&root);
+        openshell_otel_test_support::assert_is_root(&root);
         assert_eq!(
-            test_exporter::attribute(&root, "sandbox.id").as_deref(),
+            openshell_otel_test_support::span_attribute(&root, "sandbox.id").as_deref(),
             Some("sb-1"),
             "the span names which sandbox the driver reported on"
         );
@@ -19835,7 +20243,7 @@ mod tests {
                     && span.span_context.trace_id() == root.span_context.trace_id()
             })
             .expect("the event records its store operation");
-        test_exporter::assert_has_parent(store_span);
+        openshell_otel_test_support::assert_has_parent(store_span);
     }
 
     /// The reconciler runs on a timer with no inbound request, so without a
@@ -19875,7 +20283,7 @@ mod tests {
                 })
             })
             .expect("the sweep records its driver and store operations");
-        test_exporter::assert_is_root(root);
+        openshell_otel_test_support::assert_is_root(root);
 
         let driver_span = spans
             .iter()
@@ -19884,7 +20292,7 @@ mod tests {
                     && span.span_context.trace_id() == root.span_context.trace_id()
             })
             .expect("the sweep records its driver call");
-        test_exporter::assert_has_parent(driver_span);
+        openshell_otel_test_support::assert_has_parent(driver_span);
         let store_span = spans
             .iter()
             .find(|span| {
@@ -19892,7 +20300,7 @@ mod tests {
                     && span.span_context.trace_id() == root.span_context.trace_id()
             })
             .expect("the sweep records its store operation");
-        test_exporter::assert_has_parent(store_span);
+        openshell_otel_test_support::assert_has_parent(store_span);
     }
 
     #[tokio::test]
@@ -20380,6 +20788,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn start_persisted_sandboxes_skips_a_child_whose_parent_is_gone() {
+        let driver = ControlledDriver::new();
+        let runtime =
+            test_runtime_with_gateway_managed_lifecycle(driver.clone(), "arbitrary").await;
+        let child_of = |id: &str, name: &str, parent_id: &str| {
+            let mut child = sandbox_record(id, name, SandboxPhase::Ready);
+            child.parent = Some(openshell_core::proto::SandboxParent {
+                name: "lead".to_string(),
+                id: parent_id.to_string(),
+            });
+            child
+        };
+        for sandbox in [
+            sandbox_record("sb-lead", "lead", SandboxPhase::Ready),
+            child_of("sb-child", "child", "sb-lead"),
+            child_of("sb-orphan", "orphan", "sb-gone"),
+        ] {
+            runtime.store.put_message(&sandbox).await.unwrap();
+        }
+
+        runtime.start_persisted_sandboxes().await.unwrap();
+
+        let mut started = driver
+            .start_requests()
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect::<Vec<_>>();
+        started.sort();
+        assert_eq!(started, ["sb-child", "sb-lead"]);
+    }
+
+    #[tokio::test]
     async fn start_persisted_sandboxes_supplies_fresh_authentication() {
         let driver = ControlledDriver::new();
         let runtime =
@@ -20793,7 +21233,7 @@ mod tests {
         .unwrap();
 
         let initialization = traced.span_with("driver.initialize", "driver.name", "test-driver");
-        test_exporter::assert_is_root(&initialization);
+        openshell_otel_test_support::assert_is_root(&initialization);
     }
 
     #[tokio::test]

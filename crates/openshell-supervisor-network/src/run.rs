@@ -579,7 +579,8 @@ pub async fn run_networking(
             source,
             host_gateway_ip,
             crate::policy_dns::PolicyDnsRuntimeConfig::for_epoch(0)?
-                .with_ipv6_egress(ipv6_egress.enabled),
+                .with_ipv6_egress(ipv6_egress.enabled)
+                .with_mcp_door(policy_local_ctx.mcp_door_switch().clone()),
             engine_ready_rx.clone(),
         )?)
     } else {
@@ -663,7 +664,10 @@ pub async fn run_networking(
             runtime.dns_udp,
             runtime.dns_tcp,
             trusted_gateway,
-            runtime.config.with_ipv6_egress(ipv6_egress.enabled),
+            runtime
+                .config
+                .with_ipv6_egress(ipv6_egress.enabled)
+                .with_mcp_door(policy_local_ctx.mcp_door_switch().clone()),
             policy_dns_engine_ready_rx,
         )?;
         let transparent = crate::proxy::TransparentTcpHandle::start(

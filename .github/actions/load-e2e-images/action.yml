@@ -16,10 +16,6 @@ inputs:
     description: Container engine to load the images into (docker or podman)
     required: false
     default: docker
-  kind-cluster:
-    description: Also load the images into this kind cluster
-    required: false
-    default: ""
   platform-arch:
     description: Image architecture (amd64 or arm64); defaults to the runner's
     required: false
@@ -74,7 +70,6 @@ runs:
         ARCH: ${{ steps.arch.outputs.arch }}
         ENGINE: ${{ inputs.engine }}
         IMAGE_COMPONENTS: ${{ inputs.images }}
-        KIND_CLUSTER: ${{ inputs.kind-cluster }}
         ARCHIVE_DIR: ${{ runner.temp }}/e2e-images
       run: |
         set -euo pipefail
@@ -84,12 +79,9 @@ runs:
         esac
         for component in $IMAGE_COMPONENTS; do
           case "$component" in
-            gateway | sandbox | supervisor) ;;
+            gateway | sandbox | supervisor | service-router-envoy) ;;
             *) echo "ERROR: unsupported OpenShell image component: $component" >&2; exit 1 ;;
           esac
           archive="$ARCHIVE_DIR/${component}-linux-${ARCH}.tar"
           "$ENGINE" load --input "$archive"
-          if [ -n "$KIND_CLUSTER" ]; then
-            kind load image-archive "$archive" --name "$KIND_CLUSTER"
-          fi
         done
