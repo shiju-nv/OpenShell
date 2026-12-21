@@ -834,7 +834,7 @@ openshell provider create \
   --runtime-credentials
 ```
 
-For `token_exchange` profiles, the provider also stores the user subject token referenced by `token_grant.subject_token.credential`. That credential is gateway-only: the sandbox does not receive it as environment material, static credential binding metadata, or workload placeholder ownership. Create or update that provider credential from the current gateway OIDC login with `--from-oidc-token`. This requires an active named gateway that was registered for OIDC. The CLI copies the current OIDC access token and its expiry into the provider. If the stored gateway access token is expired and a refresh token is available, the CLI refreshes it first. OpenShell does not store the OIDC refresh token in the provider. When the stored subject-token credential expires, the gateway rejects intermediate token exchange until the provider is updated with a fresh token.
+For `token_exchange` profiles, the provider also stores the subject token referenced by `token_grant.subject_token.credential`. That credential is gateway-only: the sandbox does not receive it as environment material, static credential binding metadata, or workload placeholder ownership. To use the logged-in user's identity, create or update that credential with `--from-oidc-token`. This requires an active named gateway that was registered for OIDC. The CLI copies the current OIDC access token and its expiry into the provider. If the stored gateway access token is expired and a refresh token is available, the CLI refreshes it first. OpenShell does not store the OIDC refresh token in the provider. Without gateway-managed refresh, use `provider update --from-oidc-token` to replace an expired subject token.
 
 ```shell
 openshell provider create \
@@ -848,6 +848,30 @@ openshell provider update custom-api \
 
 OpenShell infers the destination credential when the provider profile has exactly one `token_grant.subject_token.credential`. If a profile declares more than one token-exchange subject credential, pass `--credential <key>` to choose one.
 
+For gateway-managed renewal, set the subject credential's refresh strategy and token URL. Use `oauth2_refresh_token` for a delegated user identity or `oauth2_client_credentials` for the OAuth client's own identity. The following example renews a user token.
+
+```yaml
+credentials:
+  - name: user-token
+    refresh:
+      strategy: oauth2_refresh_token
+      token_url: https://issuer.example.com/oauth2/token
+```
+
+If all required credentials are resolved at runtime, create the provider with `--runtime-credentials`. Set `USER_REFRESH_TOKEN` to the user's refresh token, configure the grant using the subject credential's profile name, and run `rotate` to mint the first access token immediately.
+
+```shell
+openshell provider refresh configure custom-api \
+  --credential-key user-token \
+  --strategy oauth2-refresh-token \
+  --material client_id=my-client \
+  --secret-material-env refresh_token=USER_REFRESH_TOKEN
+
+openshell provider refresh rotate custom-api --credential-key user-token
+```
+
+The gateway uses the renewed access token for subsequent exchanges, including for running sandboxes.
+
 Token grant fields:
 
 | Field | Required | Behavior |
@@ -860,8 +884,8 @@ Token grant fields:
 | `scopes` | No | OAuth2 scopes sent as a space-separated `scope` parameter. |
 | `cache_ttl` | No | Protobuf-duration cache override, such as `300s`. Omission uses the token response expiry; `0s` disables caching. Shared supervisor grants require a positive override to be at least `1s` and cap it at the issuer and identity expiries. The legacy `cache_ttl_seconds` input remains accepted. |
 | `requested_token_type` | No | RFC 8693 `requested_token_type` sent during token exchange. Defaults to `urn:ietf:params:oauth:token-type:access_token`. |
-| `subject_token` | Required for `token_exchange` | Subject-token source used for the gateway-brokered intermediate exchange. Phase one supports `source: provider_credential`, where `credential` names another credential declared in the same profile. That referenced credential is broker-only and cannot declare workload injection metadata such as env vars, static placement, refresh, or token grant metadata. |
-| `subject_token.subject_token_type` | No | RFC 8693 `subject_token_type` for the stored subject token. Defaults to `urn:ietf:params:oauth:token-type:access_token`. |
+| `subject_token` | Required for `token_exchange` | Subject-token source used for the gateway-brokered intermediate exchange. Use `source: provider_credential`, where `credential` names another credential declared in the same profile. That referenced credential is broker-only and cannot declare workload injection metadata such as env vars, static placement, or token grant metadata. It supports the `oauth2_refresh_token` and `oauth2_client_credentials` refresh strategies. |
+| `subject_token.subject_token_type` | No | RFC 8693 token type for the stored subject. Defaults to `urn:ietf:params:oauth:token-type:access_token`. When the referenced credential declares refresh, omit this field or set it to that access-token type. |
 | `audience_overrides` | No | Endpoint-specific final-exchange `audience` and `scopes` overrides selected by host, port, and path. These overrides do not affect the gateway intermediate exchange. |
 
 Dedicated supervisors use a local SPIFFE Workload API socket for the exchanges above. Shared supervisors use the gateway's [SPIFFE Broker API integration](/how-it-works/gateways/configuration#sandbox-identity-through-the-spiffe-broker-api): the gateway obtains the stable sandbox JWT-SVID and performs both exchanges, then returns only the final access token. The intermediate audience is the stable sandbox SPIFFE ID. Only the gateway mounts the Workload API socket, including for its own JWT-SVID in `token_exchange`.
@@ -1102,7 +1126,28 @@ openshell provider refresh configure my-graph \
   --credential-expires-at 2026-01-01T00:00:00Z
 ```
 
-Configure OAuth2 refresh-token refresh:
+To populate an existing provider credential through browser sign-in, select a credential
+that declares `oauth2_refresh_token` and a public OAuth client registered for
+loopback redirects. Use a credential name or environment key that identifies a
+single profile credential. Before opening the browser, the CLI checks that the
+issuer's discovered token endpoint matches the credential's `refresh.token_url`.
+
+```shell
+openshell provider refresh authorize my-services \
+  --credential access_token \
+  --issuer https://sso.example.com/realms/services \
+  --client-id openshell-provider
+```
+
+The CLI requests the scopes listed in the credential's `refresh.scopes`. Include
+`offline_access` there if your issuer requires it to issue a refresh token. After sign-in, the CLI saves
+the refresh token and asks the gateway to rotate the credential immediately.
+The gateway can then renew it independently of your CLI login. If the issuer
+declines authorization or omits the refresh token, the existing credential stays
+in place. If initial rotation fails after configuration, check refresh status
+and retry with `openshell provider refresh rotate` on the same gateway.
+
+Configure OAuth2 refresh manually with an existing refresh token:
 
 ```shell
 openshell provider refresh configure my-graph \
@@ -1404,8 +1449,10 @@ previous value. After that revision leaves retained history, its reference can
 fall back to the current value only while it remains authorized for the same
 provider identity epoch. A revision-scoped reference is therefore not a
 permanent pin to one credential value. After an update wait succeeds, launch a
-new process to receive the updated credential reference. Expiry, endpoint
-authorization, and acknowledged detach continue to apply to retained references.
+new process, or restart the sandbox's main process with `openshell sandbox stop`
+and `openshell sandbox start`, to receive the updated credential reference.
+Expiry, endpoint authorization, and acknowledged detach continue to apply to
+retained references.
 
 For credentials configured with
 [`stable_placeholder: true`](#keep-an-externally-updated-placeholder-stable), a

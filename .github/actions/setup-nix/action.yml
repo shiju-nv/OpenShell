@@ -32,11 +32,21 @@ runs:
         extra-conf: |
           http2 = false
 
+    - name: Read Cachix push filter
+      if: inputs.cachix-auth-token != ''
+      id: cachix
+      shell: bash
+      working-directory: ${{ github.action_path }}/../../..
+      run: |
+        filter=$(nix eval --raw .#lib.cachixPushFilter)
+        echo "filter=$filter" >> "$GITHUB_OUTPUT"
+
     - uses: cachix/cachix-action@5f2d7c5294214f71b873db4b969586b980625e71 # v17
       with:
         name: openshell
         authToken: ${{ inputs.cachix-auth-token }}
         skipPush: ${{ inputs.cachix-auth-token == '' }}
+        pushFilter: ${{ steps.cachix.outputs.filter }}
 
     - name: Prepare Nix development shell
       if: inputs.prepare-shell == 'true'

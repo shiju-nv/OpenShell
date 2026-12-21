@@ -6266,12 +6266,12 @@ mod tests {
 
     #[tokio::test]
     async fn header_endpoint_mismatch_traces_refusal_without_failing_request_root() {
-        use crate::test_support::request_tracing::{RequestTracing, span_attribute};
+        use crate::test_support::request_tracing::{request_tracing, span_attribute};
         use opentelemetry_sdk::trace::Sampler;
         use tracing::instrument::WithSubscriber as _;
 
         let _lock = openshell_otel_test_support::tracing_test_lock().await;
-        let capture = RequestTracing::new(Some(Sampler::AlwaysOn));
+        let capture = request_tracing(Some(Sampler::AlwaysOn));
         let (_state, resolver) = endpoint_mismatch_resolver(TestHashMap::from([(
             "API_TOKEN".to_string(),
             "secret".to_string(),
@@ -15042,7 +15042,7 @@ network_policies:
 
     #[tokio::test]
     async fn live_request_body_is_completed_only_after_the_stage_finishes() {
-        use crate::test_support::request_tracing::RequestTracing;
+        use crate::test_support::request_tracing::request_tracing;
         use opentelemetry_sdk::trace::Sampler;
         use tracing::instrument::WithSubscriber as _;
 
@@ -15079,7 +15079,7 @@ network_policies:
             ("emptied, finished", true, false, Some("")),
             ("emptied, rejected", true, true, None),
         ] {
-            let capture = RequestTracing::new(Some(Sampler::AlwaysOn));
+            let capture = request_tracing(Some(Sampler::AlwaysOn));
             let preflights = Arc::new(std::sync::Mutex::new(Vec::new()));
             let engine = OpaEngine::from_strings(TEST_POLICY, data).expect("test policy");
             engine.set_middleware_runner_for_tests(

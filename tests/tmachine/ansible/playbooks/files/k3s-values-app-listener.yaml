@@ -3,7 +3,7 @@
 # The supervisor's application listener for the app-listener suites
 # (tests/suites/drivers/kubernetes/app-listener*), serving the TLS Secret that
 # playbooks/k3s-app-listener-tls.yaml creates. appListenerInstaller in
-# tests/tmachine/config.nix publishes this port and domain to the suites.
+# tests/tmachine/installers.nix publishes this port and domain to the suites.
 # Dedicated supervisors and poll delivery are the chart defaults;
 # k3s-values-app-listener-shared.yaml and k3s-values-config-push.yaml switch
 # them.

@@ -1,0 +1,23 @@
+# SPDX-License-Identifier: Apache-2.0
+[package]
+name = "istio-sidecar"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.95"
+license = "Apache-2.0"
+publish = false
+
+[features]
+sidecar-lab = []
+
+[[test]]
+name = "kubernetes-istio-single-sandbox"
+path = "tests/single_sandbox.rs"
+harness = false
+required-features = ["sidecar-lab"]
+
+[dependencies]
+kube-support = { path = "../../../../support/kube" }
+openshell-testkit = { path = "../../../../testkit/testkit" }
+serde_json = "1"
+tokio = { version = "1.43", features = ["process", "time"] }

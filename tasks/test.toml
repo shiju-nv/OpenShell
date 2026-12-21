@@ -12,7 +12,6 @@ depends = [
   "test:install-sh",
   "test:build-env",
   "test:postgres-runner",
-  "test:e2e-image-overrides",
   "test:qualification-summary",
   "test:codex-security-release-range",
   "test:codex-security-diagnostics",
@@ -67,12 +66,6 @@ hide = true
 description = "Run build-env.sh helper shell tests"
 run = "tasks/scripts/test-build-env.sh"
 run_windows = "echo Skipping test:build-env: the Unix build-env.sh helper does not apply on Windows."
-hide = true
-
-["test:e2e-image-overrides"]
-description = "Test E2E gateway and supervisor image override resolution"
-run = "tasks/scripts/test-e2e-image-overrides.sh"
-run_windows = "echo Skipping test:e2e-image-overrides: Unix E2E wrappers do not apply on Windows."
 hide = true
 
 ["test:qualification-summary"]
@@ -159,45 +152,9 @@ run_windows = "echo Skipping test:postgres-runner: the Unix PostgreSQL test runn
 hide = true
 
 ["test:python-scripts"]
-description = "Test the release, E2E gateway config, and license header tooling"
-run = "uv run --no-project --with pytest --with pyyaml pytest -o \"python_files=*_test.py\" tasks/scripts/release_formula_test.py tasks/scripts/release_tooling_test.py tasks/scripts/check_proto_compatibility_test.py e2e/configs/gateway/ scripts/update_license_headers_test.py"
+description = "Test the release, test-guest gateway config, and license header tooling"
+run = "uv run --no-project --with pytest --with pyyaml pytest -o \"python_files=*_test.py\" tasks/scripts/release_formula_test.py tasks/scripts/release_tooling_test.py tasks/scripts/check_proto_compatibility_test.py nix/test-guest/gateway_config_test.py scripts/update_license_headers_test.py"
 hide = true
-
-["e2e:kubernetes"]
-description = "Run Rust CLI e2e tests against an OpenShell gateway deployed on Kubernetes via Helm (set OPENSHELL_E2E_KUBE_CONTEXT to reuse a cluster; otherwise creates a local k3d cluster when k3d is installed; set OPENSHELL_E2E_KUBE_TEST=<name> to scope to one test)"
-run = "e2e/rust/e2e-kubernetes.sh"
-
-["e2e:kubernetes:v1alpha1"]
-description = "Run Kubernetes e2e against Agent Sandbox v1alpha1"
-env = { AGENT_SANDBOX_VERSION = "v0.4.6" }
-run = "e2e/rust/e2e-kubernetes.sh"
-
-["e2e:kubernetes:agent-sandbox-versions"]
-description = "Run Kubernetes e2e against Agent Sandbox v1beta1 and v1alpha1"
-run = [
-  "e2e/rust/e2e-kubernetes.sh",
-  "AGENT_SANDBOX_VERSION=v0.4.6 e2e/rust/e2e-kubernetes.sh",
-]
-
-["e2e:kubernetes:isolation"]
-description = "Run Kubernetes e2e with the workload network fence and separate supervisor"
-run = "e2e/rust/e2e-kubernetes.sh"
-
-["e2e:kubernetes:db"]
-description = "Run Kubernetes e2e with all database backend scenarios (SQLite and external PostgreSQL with existingSecret)"
-env = { OPENSHELL_E2E_KUBE_DB_SCENARIOS = "1" }
-run = "e2e/rust/e2e-kubernetes.sh"
-
-["e2e:kubernetes:gateway-session-migration"]
-description = "Validate established supervisor scale-out and active relay draining during a surge rollout"
-env = { OPENSHELL_E2E_KUBE_EXTERNAL_POSTGRES_SECRET = "openshell-ha-pg", OPENSHELL_E2E_KUBE_TLS = "1" }
-run = '''
-cargo build -p openshell-cli
-cargo nextest run --locked --manifest-path tests/suites/features/Cargo.toml --package gateway-session-migration --no-run
-OPENSHELL_BIN="$PWD/target/debug/openshell" \
-OPENSHELL_E2E_KUBE_EXTRA_VALUES="deploy/helm/openshell/ci/values-tls-port-forward.yaml:deploy/helm/openshell/ci/values-gateway-session-migration.yaml" \
-  e2e/with-kube-gateway.sh bash tasks/scripts/run-gateway-session-migration.sh
-'''
 
 ["e2e:cedar"]
 description = "Run the focused Cedar suite against an already running development gateway and supervisor"

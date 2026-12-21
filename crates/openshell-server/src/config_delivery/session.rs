@@ -51,6 +51,8 @@ struct ConfigFingerprint {
     provider_env_revision: u64,
     provider_attachment_epoch: String,
     policy_hash: String,
+    /// Carried by rejected configurations too, whose revision is zero.
+    child_sandboxes_enabled: bool,
 }
 
 impl ConfigFingerprint {
@@ -66,6 +68,7 @@ impl ConfigFingerprint {
             provider_env_revision: snapshot.provider_env_revision,
             provider_attachment_epoch: snapshot.provider_attachment_epoch.clone(),
             policy_hash: snapshot.policy_hash.clone(),
+            child_sandboxes_enabled: snapshot.child_sandboxes_enabled,
         }
     }
 }
@@ -335,6 +338,16 @@ impl SupervisorSessionRegistry {
                 session.persisted_admission = persisted_admission;
             }
         });
+    }
+
+    /// Whether an update, the bootstrap included, still waits for its
+    /// result to be recorded.
+    #[cfg(test)]
+    pub(crate) fn config_update_in_flight(&self, sandbox_id: &str, session_id: &str) -> bool {
+        self.with_config_session(sandbox_id, session_id, |session| {
+            session.is_some_and(|session| session.in_flight.is_some())
+        })
+        .unwrap_or(false)
     }
 
     fn complete_config_update(
@@ -2505,6 +2518,65 @@ BEGIN SELECT RAISE(ABORT, 'database unavailable'); END;
             );
             assert!(take_update(&mut slots).is_some());
         }
+    }
+
+    /// A gateway that turns child sandboxes on or off changes nothing else in
+    /// a sandbox's configuration, so the door flag alone must make the update
+    /// a new one, for an admitted configuration and for a rejected one.
+    #[test]
+    fn a_door_toggle_is_delivered_and_not_suppressed_as_unchanged() {
+        let registry = SupervisorSessionRegistry::new();
+        let snapshot = SandboxConfigSnapshot {
+            configuration_admitted: true,
+            config_revision: 7,
+            ..Default::default()
+        };
+        let with = |snapshot: SandboxConfigSnapshot| SupervisorConfig {
+            sandbox_config: snapshot,
+            provider_environment: ProviderEnvironmentSnapshot::default(),
+        };
+        let (mut slots, bootstrap) =
+            register_bootstrapped_session(&registry, "sb-1", "session-1", with(snapshot.clone()));
+        answer_bootstrap(
+            &registry,
+            "sb-1",
+            "session-1",
+            &bootstrap,
+            ConfigApplyOutcome::Applied,
+        );
+        assert_eq!(
+            registry.deliver_config("sb-1", "session-1", with(snapshot.clone())),
+            DeliveryDisposition::SuppressedUnchanged
+        );
+        assert_eq!(
+            registry.deliver_config(
+                "sb-1",
+                "session-1",
+                with(SandboxConfigSnapshot {
+                    child_sandboxes_enabled: true,
+                    ..snapshot
+                })
+            ),
+            DeliveryDisposition::Queued
+        );
+        assert!(take_update(&mut slots).is_some());
+
+        // A rejected configuration has revision zero, so the flag is all that
+        // tells two of them apart.
+        let rejected = |child_sandboxes_enabled| SandboxConfigSnapshot {
+            configuration_admitted: false,
+            configuration_error: "stored policy is invalid".into(),
+            child_sandboxes_enabled,
+            ..Default::default()
+        };
+        assert_ne!(
+            ConfigFingerprint::of(&rejected(false)),
+            ConfigFingerprint::of(&rejected(true))
+        );
+        assert_eq!(
+            ConfigFingerprint::of(&rejected(true)),
+            ConfigFingerprint::of(&rejected(true))
+        );
     }
 
     #[tokio::test]

@@ -1,0 +1,8 @@
+# SPDX-License-Identifier: Apache-2.0
+
+# Scenarios the upstream runner allows to fail: add only known OpenShell MCP
+# conformance gaps. The runner also fails on a listed scenario that passes.
+# Upstream fixture drift is patched in patch-fixtures.mjs instead, so it can't
+# hide an OpenShell regression.
+client: []
+server: []

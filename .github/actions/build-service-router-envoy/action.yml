@@ -1,0 +1,65 @@
+# SPDX-License-Identifier: Apache-2.0
+
+name: Build Envoy service router module
+description: Build and verify the Linux dynamic module for the pinned Envoy runtime
+inputs:
+  arch:
+    description: Linux architecture (amd64 or arm64)
+    required: true
+  cargo-version:
+    description: Cargo package version embedded in the module
+    default: "0.0.0"
+  upload-artifact:
+    description: Upload the module for downstream image builds
+    default: "true"
+runs:
+  using: composite
+  steps:
+    - name: Resolve module target
+      id: target
+      shell: bash
+      env:
+        MODULE_ARCH: ${{ inputs.arch }}
+      run: |
+        case "$MODULE_ARCH" in
+          amd64) echo "triple=x86_64-unknown-linux-gnu" >> "$GITHUB_OUTPUT" ;;
+          arm64) echo "triple=aarch64-unknown-linux-gnu" >> "$GITHUB_OUTPUT" ;;
+          *) exit 1 ;;
+        esac
+
+    - name: Set version
+      shell: nix develop -c bash -euo pipefail {0}
+      env:
+        CARGO_VERSION: ${{ inputs.cargo-version }}
+      run: sed -i "s/^version = \"0\\.0\\.0\"$/version = \"${CARGO_VERSION}\"/" Cargo.toml crates/openshell-service-router-envoy/Cargo.toml
+
+    - name: Build auditable module
+      shell: nix develop -c bash -euo pipefail {0}
+      env:
+        GIT_DIR: /nonexistent
+        MODULE_TRIPLE: ${{ steps.target.outputs.triple }}
+        MODULE_ARCH: ${{ inputs.arch }}
+      run: |
+        cargo auditable build --release --target "$MODULE_TRIPLE" --manifest-path crates/openshell-service-router-envoy/Cargo.toml --lib
+        module="crates/openshell-service-router-envoy/target/${MODULE_TRIPLE}/release/libopenshell_service_router_envoy.so"
+        tasks/scripts/verify-glibc-symbols.sh 2.28 "$module"
+        install -Dm0755 "$module" "deploy/docker/.build/prebuilt-binaries/${MODULE_ARCH}/libopenshell_service_router_envoy.so"
+
+    - name: Verify Rust dependency metadata
+      shell: nix develop -c bash -euo pipefail {0}
+      env:
+        MODULE_ARCH: ${{ inputs.arch }}
+      run: |
+        SYFT_CHECK_FOR_APP_UPDATE=false syft \
+          "file:deploy/docker/.build/prebuilt-binaries/${MODULE_ARCH}/libopenshell_service_router_envoy.so" \
+          -o cyclonedx-json > module-sbom.json
+        grep -q 'pkg:cargo/openshell-service-router-envoy' module-sbom.json
+
+    - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+      if: inputs.upload-artifact == 'true'
+      with:
+        name: libopenshell_service_router_envoy.so-${{ steps.target.outputs.triple }}
+        path: deploy/docker/.build/prebuilt-binaries/${{ inputs.arch }}/libopenshell_service_router_envoy.so
+        compression-level: 0
+        retention-days: 5
+        if-no-files-found: error

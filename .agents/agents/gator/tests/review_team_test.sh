@@ -166,6 +166,14 @@ if grep -q 'GATOR-aaaaaaaa-09' "$tmp/work-fix/principal-engineer-reviewer.prompt
 if grep -q 'Fix checks' "$tmp/work-fix/review-contracts.prompt.md"; then exit 1; fi
 jq -e '[.fix_checks[].finding_id] == ["GATOR-aaaaaaaa-01", "GATOR-aaaaaaaa-02"]' "$tmp/out.json" >/dev/null
 
+# A waiver is a separate disposition from a technical fix and survives merge.
+grep -Fq 'including a maintainer who is also the PR author' \
+    "$tmp/work-fix/principal-engineer-reviewer.prompt.md"
+grep -Fq 'rather than `not_fixed` for the accepted behavior' \
+    "$tmp/work-fix/principal-engineer-reviewer.prompt.md"
+FAKE_FIX_VERDICT=waived FAKE_FINDINGS=review-contracts run_team follow_up plain.diff
+jq -e '[.fix_checks[].verdict] == ["waived", "waived"]' "$tmp/out.json" >/dev/null
+
 # Fix checks survive the merge.
 FAKE_FINDINGS="review-contracts" run_team follow_up plain.diff
 [[ "$(calls)" == *"review-merge"* ]]

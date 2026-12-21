@@ -26,10 +26,6 @@ use openshell_core::{
     proto::{Provider, UpdateProviderRequest},
 };
 use openshell_gateway_interceptors::{EvaluationContext, GatewayInterceptorRuntime};
-use openshell_otel::HeaderMapExtractor;
-use opentelemetry::propagation::TextMapPropagator;
-use opentelemetry::trace::TraceContextExt as _;
-use opentelemetry_sdk::propagation::TraceContextPropagator;
 use prost::Message;
 use std::collections::BTreeMap;
 use std::convert::Infallible;
@@ -42,7 +38,6 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tower::ServiceExt;
 use tower_http::request_id::{MakeRequestId, RequestId};
 use tracing::{Span, warn};
-use tracing_opentelemetry::OpenTelemetrySpanExt as _;
 
 use crate::{
     OpenShellService, ServerState,
@@ -129,15 +124,7 @@ fn make_request_span<B>(req: &Request<B>) -> Span {
         span
     };
 
-    let propagator = TraceContextPropagator::new();
-    let parent = propagator.extract_with_context(
-        &opentelemetry::Context::new(),
-        &HeaderMapExtractor::new(req.headers()),
-    );
-    if parent.span().span_context().is_valid() {
-        let _ = span.set_parent(parent);
-    }
-
+    openshell_otel::set_parent_from_headers(&span, req.headers());
     span
 }
 
@@ -217,7 +204,7 @@ macro_rules! request_id_middleware {
 /// Replaces tonic's implicit 4 MB default with a conservative limit to
 /// bound memory allocation from a single request. Sandbox creation is
 /// the largest payload and well within this cap under normal use.
-const MAX_GRPC_DECODE_SIZE: usize = 1_048_576;
+pub const MAX_GRPC_DECODE_SIZE: usize = 1_048_576;
 const MAX_INTERCEPTED_GRPC_BODY_SIZE: usize = MAX_GRPC_DECODE_SIZE + 5;
 /// Concurrent HTTP/2 streams allowed per connection. Sits above the
 /// per-replica pending relay budget so pooled peer connections are bounded by
@@ -375,10 +362,7 @@ impl MultiplexService {
         )
         .with_peer_certificate(certificate_sha256.clone())
         .with_operator(operator)
-        .with_discovery(
-            discovery,
-            self.state.config.auth.discovery_grants_file.clone(),
-        )
+        .with_discovery(discovery, self.state.config.mtls_auth.discovery_enabled)
         .with_connection_source(source)
         .with_logons(self.state.logons.clone())
         .with_captured_labels(
@@ -389,10 +373,15 @@ impl MultiplexService {
                 .as_slice()
                 .into(),
         );
+        let caller_authenticator = self
+            .state
+            .config
+            .enable_child_sandboxes
+            .then(|| grpc_service.caller_authenticator());
         let mut grpc_service =
             GrpcRateLimitService::new(grpc_service, self.state.grpc_rate_limiter.clone());
         grpc_service.provider_token_limiter = self.state.provider_token_rate_limiter.clone();
-        let http_service = http_router(self.state.clone()).layer(axum::Extension(
+        let mut http_service = http_router(self.state.clone()).layer(axum::Extension(
             crate::auth::service_access::ServicePeer {
                 secure: self.state.config.tls.is_some(),
                 identity: peer_identity,
@@ -401,6 +390,20 @@ impl MultiplexService {
                 source: Some(source),
             },
         ));
+        // `/mcp` is routed only with child sandboxes on.
+        if let Some(caller_authenticator) = caller_authenticator {
+            let mcp_connection = mcp_connection(
+                &self.state,
+                caller_authenticator,
+                grpc_service
+                    .clone()
+                    .map_request(|req: Request<tonic::body::Body>| {
+                        let (parts, body) = req.into_parts();
+                        Request::from_parts(parts, BoxBody(body.map_err(Into::into).boxed_unsync()))
+                    }),
+            );
+            http_service = http_service.layer(axum::Extension(mcp_connection));
+        }
 
         let grpc_service = request_id_middleware!(grpc_service);
         let http_service = request_id_middleware!(http_service);
@@ -961,6 +964,30 @@ fn identity_provider_name(provider: crate::auth::identity::IdentityProvider) -> 
     }
 }
 
+/// One connection's `/mcp` endpoint. `grpc` is the connection's gRPC stack
+/// with its rate limit, so the RPC a tool makes is authenticated, rate limited
+/// and intercepted like a direct call. The request itself is counted by the
+/// gateway's `/mcp` limiter, a different counter, so a request that is
+/// admitted still has the unit its RPC needs.
+fn mcp_connection<S>(
+    state: &ServerState,
+    auth: CallerAuthenticator,
+    grpc: S,
+) -> crate::mcp::McpConnection
+where
+    S: tower::Service<Request<tonic::body::Body>, Response = Response<tonic::body::Body>>
+        + Clone
+        + Send
+        + Sync
+        + 'static,
+    S::Error: Into<tower::BoxError>,
+    S::Future: Send + 'static,
+{
+    crate::mcp::McpConnection::new(auth, grpc)
+        .with_exec_command_capture(state.config.audit.capture_exec_command)
+        .with_rate_limiter(state.mcp_rate_limiter.clone())
+}
+
 #[derive(Clone, Debug)]
 pub struct GrpcRateLimiter {
     requests: u64,
@@ -985,6 +1012,17 @@ impl GrpcRateLimiter {
                 remaining: requests,
             })),
         })
+    }
+
+    /// The counter for `/mcp` requests: the gRPC rate and window, counted
+    /// apart from gRPC calls, so admitting a request never takes the unit its
+    /// tool's RPC needs. `None` with child sandboxes off, when `/mcp` is not
+    /// routed.
+    pub fn for_mcp(config: &Config) -> Option<Self> {
+        config
+            .enable_child_sandboxes
+            .then(|| Self::from_config(config))
+            .flatten()
     }
 
     pub(crate) fn allow(&self) -> bool {
@@ -1052,6 +1090,21 @@ impl<S> GrpcRateLimitService<S> {
     }
 }
 
+/// The refusal for a call over the gRPC rate limit, tagged `RATE_LIMITED` so
+/// clients can tell it from other `ResourceExhausted` errors and retry later.
+fn rate_limit_exceeded() -> tonic::Status {
+    use openshell_core::rpc_error::StatusExt;
+    tonic::Status::with_error_details(
+        tonic::Code::ResourceExhausted,
+        "gRPC rate limit exceeded",
+        openshell_core::rpc_error::ErrorDetails::with_error_info(
+            openshell_core::rpc_error::RATE_LIMITED,
+            openshell_core::rpc_error::ERROR_DOMAIN,
+            std::collections::HashMap::new(),
+        ),
+    )
+}
+
 impl<S, B> tower::Service<Request<B>> for GrpcRateLimitService<S>
 where
     S: tower::Service<Request<B>, Response = Response<tonic::body::Body>>,
@@ -1096,8 +1149,7 @@ where
         // Tower contract forbids forwarding to an inner service that did not
         // report readiness.
         if std::mem::take(&mut self.rate_limited) {
-            let response =
-                tonic::Status::resource_exhausted("gRPC rate limit exceeded").into_http();
+            let response = rate_limit_exceeded().into_http();
             return Box::pin(async move { Ok(response) });
         }
         let limiter = if req.uri().path() == "/openshell.v1.OpenShell/GetSandboxProviderAccessToken"
@@ -1109,8 +1161,7 @@ where
             self.limiter.as_ref()
         };
         if limiter.is_some_and(|limiter| !limiter.allow()) {
-            let response =
-                tonic::Status::resource_exhausted("gRPC rate limit exceeded").into_http();
+            let response = rate_limit_exceeded().into_http();
             return Box::pin(async move { Ok(response) });
         }
         let future = self.inner.call(req);
@@ -1298,7 +1349,7 @@ pub struct AuthGrpcRouter<S> {
     allow_unauthenticated_users: bool,
     operator: Option<OperatorPrincipal>,
     discovery: Option<crate::auth::principal::DiscoveryPrincipal>,
-    discovery_grants_file: Option<std::path::PathBuf>,
+    discovery_auth_enabled: bool,
     connection_source: Option<ConnectionSource>,
     logons: audit::Logons,
     captured_labels: Arc<[String]>,
@@ -1306,7 +1357,7 @@ pub struct AuthGrpcRouter<S> {
 
 impl<S> AuthGrpcRouter<S> {
     #[cfg(test)]
-    fn new(
+    pub(crate) fn new(
         inner: S,
         authenticator_chain: Option<AuthenticatorChain>,
         authz_policy: Option<AuthzPolicy>,
@@ -1332,7 +1383,7 @@ impl<S> AuthGrpcRouter<S> {
             allow_unauthenticated_users,
             operator: None,
             discovery: None,
-            discovery_grants_file: None,
+            discovery_auth_enabled: false,
             connection_source: None,
             logons: audit::Logons::default(),
             captured_labels: Arc::default(),
@@ -1342,10 +1393,10 @@ impl<S> AuthGrpcRouter<S> {
     fn with_discovery(
         mut self,
         discovery: Option<crate::auth::principal::DiscoveryPrincipal>,
-        path: Option<std::path::PathBuf>,
+        enabled: bool,
     ) -> Self {
         self.discovery = discovery;
-        self.discovery_grants_file = path;
+        self.discovery_auth_enabled = enabled;
         self
     }
 
@@ -1376,6 +1427,159 @@ impl<S> AuthGrpcRouter<S> {
     fn with_captured_labels(mut self, keys: Arc<[String]>) -> Self {
         self.captured_labels = keys;
         self
+    }
+
+    /// The caller resolution this router applies, for the HTTP `/mcp` endpoint.
+    pub(crate) fn caller_authenticator(&self) -> CallerAuthenticator {
+        CallerAuthenticator {
+            authenticator_chain: self.authenticator_chain.clone(),
+            peer_identity: self.peer_identity.clone(),
+            mtls_auth_enabled: self.mtls_auth_enabled,
+            allow_unauthenticated_users: self.allow_unauthenticated_users,
+            operator: self.operator.clone(),
+            discovery: self.discovery.clone(),
+            discovery_auth_enabled: self.discovery_auth_enabled,
+            connection_source: self.connection_source,
+        }
+    }
+}
+
+/// Who is calling: the connection's credentials and settings that the gateway
+/// authenticates every request against. Shared by the gRPC auth router and
+/// the HTTP `/mcp` endpoint so both resolve callers the same way.
+#[derive(Clone)]
+pub struct CallerAuthenticator {
+    authenticator_chain: Option<AuthenticatorChain>,
+    peer_identity: Option<Identity>,
+    mtls_auth_enabled: bool,
+    allow_unauthenticated_users: bool,
+    operator: Option<OperatorPrincipal>,
+    discovery: Option<crate::auth::principal::DiscoveryPrincipal>,
+    discovery_auth_enabled: bool,
+    connection_source: Option<ConnectionSource>,
+}
+
+impl CallerAuthenticator {
+    /// Where this connection came from, for audit events.
+    pub const fn connection_source(&self) -> Option<ConnectionSource> {
+        self.connection_source
+    }
+
+    /// Resolve the caller of `path` from `headers` and the connection, or the
+    /// status to refuse it with. Authentication failures are audited here.
+    pub async fn authenticate(
+        &self,
+        headers: &http::HeaderMap,
+        path: &str,
+    ) -> Result<Principal, tonic::Status> {
+        // Borrowed: only the branch that builds a principal copies anything.
+        let chain = self.authenticator_chain.as_ref();
+        let peer_identity = self.peer_identity.as_ref();
+        let mtls_auth_enabled = self.mtls_auth_enabled;
+        let allow_unauthenticated_users = self.allow_unauthenticated_users;
+        let operator = self.operator.clone();
+        let discovery = self.discovery.clone();
+        let connection_source = self.connection_source;
+        let origin = |headers: &http::HeaderMap| RequestOrigin::new(connection_source, headers);
+        let principal = if let Some(reader) = discovery {
+            if headers.contains_key(http::header::AUTHORIZATION)
+                || !crate::auth::discovery::is_method(path)
+            {
+                audit::emit_authorization_denial_for(
+                    path,
+                    &origin(headers),
+                    &Principal::Discovery(reader),
+                    AuthzDenial::MethodNotPermitted,
+                );
+                return Err(tonic::Status::permission_denied(
+                    "discovery certificates may call only discovery methods without bearer credentials",
+                ));
+            }
+            if let Err(status) =
+                crate::auth::discovery::authorize(self.discovery_auth_enabled, &reader)
+            {
+                let principal = Principal::Discovery(reader);
+                let status = audit::with_request(path.to_string(), origin(headers), async {
+                    crate::auth::discovery::audit_failure(&principal, status)
+                })
+                .await;
+                return Err(status);
+            }
+            Principal::Discovery(reader)
+        } else if let Some(operator) = operator {
+            if headers.contains_key(http::header::AUTHORIZATION) {
+                audit::emit_authentication_failure(
+                    path,
+                    &origin(headers),
+                    Some(AuthMechanism::Mtls),
+                    AuthFailureReason::ConflictingCredentials,
+                );
+                return Err(tonic::Status::unauthenticated(
+                    "operator certificates must not be combined with authorization headers",
+                ));
+            }
+            Principal::Operator(operator)
+        } else if let Some(chain) = chain {
+            match chain.authenticate(headers, path).await {
+                Ok(Authentication::Accepted(p)) => p,
+                Ok(outcome) => match (mtls_auth_enabled, peer_identity) {
+                    (true, Some(identity)) => Principal::User(UserPrincipal {
+                        identity: identity.clone(),
+                    }),
+                    _ if allow_unauthenticated_users => unauthenticated_dev_user_principal(),
+                    _ => {
+                        let (mechanism, reason) = match outcome {
+                            Authentication::Declined(decline) => {
+                                (Some(decline.mechanism), decline.reason)
+                            }
+                            _ => (None, AuthFailureReason::MissingCredential),
+                        };
+                        audit::emit_authentication_failure(
+                            path,
+                            &origin(headers),
+                            mechanism,
+                            reason,
+                        );
+                        return Err(tonic::Status::unauthenticated(
+                            "missing authorization header",
+                        ));
+                    }
+                },
+                Err(rejection) => {
+                    audit::emit_authentication_failure(
+                        path,
+                        &origin(headers),
+                        Some(rejection.mechanism),
+                        rejection.reason,
+                    );
+                    return Err(rejection.status);
+                }
+            }
+        } else if mtls_auth_enabled {
+            let Some(identity) = peer_identity else {
+                audit::emit_authentication_failure(
+                    path,
+                    &origin(headers),
+                    Some(AuthMechanism::Mtls),
+                    AuthFailureReason::MissingCredential,
+                );
+                return Err(tonic::Status::unauthenticated("missing client certificate"));
+            };
+            Principal::User(UserPrincipal {
+                identity: identity.clone(),
+            })
+        } else if allow_unauthenticated_users {
+            unauthenticated_dev_user_principal()
+        } else {
+            audit::emit_authentication_failure(
+                path,
+                &origin(headers),
+                None,
+                AuthFailureReason::MissingCredential,
+            );
+            return Err(tonic::Status::unauthenticated("authentication required"));
+        };
+        Ok(principal)
     }
 }
 
@@ -1411,14 +1615,8 @@ where
     }
 
     fn call(&mut self, req: Request<B>) -> Self::Future {
-        let chain = self.authenticator_chain.clone();
+        let caller_authenticator = self.caller_authenticator();
         let authz_policy = self.authz_policy.clone();
-        let peer_identity = self.peer_identity.clone();
-        let mtls_auth_enabled = self.mtls_auth_enabled;
-        let allow_unauthenticated_users = self.allow_unauthenticated_users;
-        let operator = self.operator.clone();
-        let discovery = self.discovery.clone();
-        let discovery_grants_file = self.discovery_grants_file.clone();
         let connection_source = self.connection_source;
         let logons = self.logons.clone();
         let captured_labels = self.captured_labels.clone();
@@ -1433,109 +1631,21 @@ where
 
             let path = req.uri().path().to_string();
             let origin = |headers: &http::HeaderMap| RequestOrigin::new(connection_source, headers);
+            // Set only by the in-process `/mcp` dispatch; tonic never fills
+            // request extensions from the network.
+            let mcp_origin = req.extensions().get::<crate::mcp::McpOrigin>().is_some();
 
             // Health probes and reflection — truly unauthenticated.
             if oidc::is_unauthenticated_method(&path) {
                 return inner.ready().await?.call(req).await;
             }
 
-            let principal = if let Some(reader) = discovery {
-                if req.headers().contains_key(http::header::AUTHORIZATION)
-                    || !crate::auth::discovery::is_method(&path)
-                {
-                    audit::emit_authorization_denial_for(
-                        &path,
-                        &origin(req.headers()),
-                        &Principal::Discovery(reader),
-                        AuthzDenial::MethodNotPermitted,
-                    );
-                    return Ok(status_response(tonic::Status::permission_denied(
-                        "discovery certificates may call only discovery methods without bearer credentials",
-                    )));
-                }
-                if let Err(status) =
-                    crate::auth::discovery::grant(discovery_grants_file.as_deref(), &reader).await
-                {
-                    let principal = Principal::Discovery(reader);
-                    let status = audit::with_request(path.clone(), origin(req.headers()), async {
-                        crate::auth::discovery::audit_failure(&principal, status)
-                    })
-                    .await;
-                    return Ok(status_response(status));
-                }
-                Principal::Discovery(reader)
-            } else if let Some(operator) = operator {
-                if req.headers().contains_key(http::header::AUTHORIZATION) {
-                    audit::emit_authentication_failure(
-                        &path,
-                        &origin(req.headers()),
-                        Some(AuthMechanism::Mtls),
-                        AuthFailureReason::ConflictingCredentials,
-                    );
-                    return Ok(status_response(tonic::Status::unauthenticated(
-                        "operator certificates must not be combined with authorization headers",
-                    )));
-                }
-                Principal::Operator(operator)
-            } else if let Some(chain) = &chain {
-                match chain.authenticate(req.headers(), &path).await {
-                    Ok(Authentication::Accepted(p)) => p,
-                    Ok(outcome) => match (mtls_auth_enabled, peer_identity) {
-                        (true, Some(identity)) => Principal::User(UserPrincipal { identity }),
-                        _ if allow_unauthenticated_users => unauthenticated_dev_user_principal(),
-                        _ => {
-                            let (mechanism, reason) = match outcome {
-                                Authentication::Declined(decline) => {
-                                    (Some(decline.mechanism), decline.reason)
-                                }
-                                _ => (None, AuthFailureReason::MissingCredential),
-                            };
-                            audit::emit_authentication_failure(
-                                &path,
-                                &origin(req.headers()),
-                                mechanism,
-                                reason,
-                            );
-                            return Ok(status_response(tonic::Status::unauthenticated(
-                                "missing authorization header",
-                            )));
-                        }
-                    },
-                    Err(rejection) => {
-                        audit::emit_authentication_failure(
-                            &path,
-                            &origin(req.headers()),
-                            Some(rejection.mechanism),
-                            rejection.reason,
-                        );
-                        return Ok(status_response(rejection.status));
-                    }
-                }
-            } else if mtls_auth_enabled {
-                let Some(identity) = peer_identity else {
-                    audit::emit_authentication_failure(
-                        &path,
-                        &origin(req.headers()),
-                        Some(AuthMechanism::Mtls),
-                        AuthFailureReason::MissingCredential,
-                    );
-                    return Ok(status_response(tonic::Status::unauthenticated(
-                        "missing client certificate",
-                    )));
-                };
-                Principal::User(UserPrincipal { identity })
-            } else if allow_unauthenticated_users {
-                unauthenticated_dev_user_principal()
-            } else {
-                audit::emit_authentication_failure(
-                    &path,
-                    &origin(req.headers()),
-                    None,
-                    AuthFailureReason::MissingCredential,
-                );
-                return Ok(status_response(tonic::Status::unauthenticated(
-                    "authentication required",
-                )));
+            let principal = match caller_authenticator
+                .authenticate(req.headers(), &path)
+                .await
+            {
+                Ok(principal) => principal,
+                Err(status) => return Ok(status_response(status)),
             };
             let origin = origin(req.headers());
             audit::emit_logon(
@@ -1572,7 +1682,8 @@ where
                     .and_then(|policy| policy.check(&user.identity, &path).err())
                     .map(|rbac| (rbac.denial, rbac.status)),
                 Principal::Sandbox(_)
-                    if !crate::auth::sandbox_methods::is_sandbox_callable(&path) =>
+                    if !(crate::auth::sandbox_methods::is_sandbox_callable(&path)
+                        || (mcp_origin && crate::mcp::is_sandbox_tool_method(&path))) =>
                 {
                     method_denied("sandbox principals may not call this method")
                 }
@@ -1610,7 +1721,8 @@ where
 
             if path.starts_with("/openshell.v1.ServiceDiscovery/")
                 && req.headers().contains_key(http::header::AUTHORIZATION)
-                && let Some(chain) = &chain
+                // Service discovery rechecks a bearer token with the same chain.
+                && let Some(chain) = &caller_authenticator.authenticator_chain
             {
                 let recheck = crate::grpc::service_discovery::BearerRecheck {
                     chain: chain.clone(),
@@ -2750,6 +2862,252 @@ mod tests {
         assert_eq!(grpc_status_from_response(&exhausted), "8");
     }
 
+    /// A gateway whose gRPC and `/mcp` limits are each `limit` requests per
+    /// window, a sandbox `lead` with a policy, and the `/mcp` connection of a
+    /// rate-limited gRPC stack that authenticates every caller as `lead`.
+    async fn mcp_at_a_limit_of(limit: u64) -> (Arc<ServerState>, crate::mcp::McpConnection) {
+        use crate::auth::authenticator::test_support::MockAuthenticator;
+        use crate::auth::authenticator::{Authentication, AuthenticatorChain};
+        use crate::auth::principal::{Principal, SandboxIdentitySource, SandboxPrincipal};
+        use crate::policy_store::PolicyStoreExt as _;
+
+        let mut state = crate::grpc::test_support::test_server_state().await;
+        let inner = Arc::get_mut(&mut state).unwrap();
+        inner.config = inner
+            .config
+            .clone()
+            .with_grpc_rate_limit(Some(limit), Some(60));
+        inner.config.enable_child_sandboxes = true;
+        inner.compute = inner.compute.clone().with_child_sandboxes(true);
+        inner.grpc_rate_limiter = GrpcRateLimiter::from_config(&inner.config);
+        inner.mcp_rate_limiter = GrpcRateLimiter::for_mcp(&inner.config);
+        state
+            .store
+            .put_message(&openshell_core::proto::Sandbox {
+                metadata: Some(openshell_core::proto::datamodel::v1::ObjectMeta {
+                    id: "lead-id".to_string(),
+                    name: "lead".to_string(),
+                    workspace: "default".to_string(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        // A child copies its parent's policy, so the parent needs one.
+        let policy = openshell_policy::restrictive_default_policy();
+        state
+            .store
+            .put_policy_revision(
+                "lead-policy-1",
+                "lead-id",
+                "default",
+                1,
+                &policy.encode_to_vec(),
+                &openshell_core::policy_identity::deterministic_policy_hash(&policy),
+            )
+            .await
+            .unwrap();
+
+        let caller = Principal::Sandbox(SandboxPrincipal {
+            sandbox_id: "lead-id".to_string(),
+            source: SandboxIdentitySource::BootstrapJwt {
+                issuer: "openshell-gateway:test".to_string(),
+                auth_epoch: None,
+            },
+            trust_domain: Some("openshell".to_string()),
+        });
+        let chain = AuthenticatorChain::new(vec![Arc::new(MockAuthenticator::returning(Ok(
+            Authentication::Accepted(caller),
+        )))]);
+        let stack = AuthGrpcRouter::new(
+            OpenShellServer::new(OpenShellService::new(state.clone())),
+            Some(chain),
+            None,
+        );
+        let connection = mcp_connection(
+            &state,
+            stack.caller_authenticator(),
+            GrpcRateLimitService::new(stack, state.grpc_rate_limiter.clone()),
+        )
+        .with_short_create_wait();
+        (state, connection)
+    }
+
+    /// Call one MCP tool on `connection` and return the HTTP status and reply.
+    async fn call_mcp_tool(
+        connection: &crate::mcp::McpConnection,
+        tool: &str,
+        arguments: serde_json::Value,
+    ) -> (StatusCode, serde_json::Value) {
+        let body = serde_json::json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": tool, "arguments": arguments},
+        });
+        let response = crate::mcp::router()
+            .layer(axum::Extension(connection.clone()))
+            .oneshot(
+                Request::post("/mcp")
+                    .header("content-type", "application/json")
+                    .header("authorization", "Bearer caller-token")
+                    .body(axum::body::Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (status, serde_json::from_slice(&bytes).unwrap_or_default())
+    }
+
+    /// A `/mcp` request and the RPC its tool makes each take a unit. With a
+    /// limit of one and no other traffic, a list call still reaches its RPC,
+    /// because the request is not counted against the RPC's limiter.
+    #[tokio::test]
+    async fn an_mcp_request_does_not_take_the_unit_its_rpc_needs() {
+        let (_state, connection) = mcp_at_a_limit_of(1).await;
+
+        let (status, reply) = call_mcp_tool(&connection, "list", serde_json::json!({})).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(reply["result"]["isError"], false, "{reply}");
+
+        // The request's own limit is one as well, so the next is refused.
+        let (status, _) = call_mcp_tool(&connection, "list", serde_json::json!({})).await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    }
+
+    /// The sandbox exists once its create returns. A look at it that the
+    /// gRPC rate limit refuses is reported as a sandbox that is still
+    /// starting, not as a failed create.
+    #[tokio::test]
+    async fn an_mcp_create_rate_limited_while_it_waits_returns_the_sandbox() {
+        // Two units: the name lookup and the create. The first look at the
+        // new sandbox is the third request in the window.
+        let (state, connection) = mcp_at_a_limit_of(2).await;
+
+        let (status, reply) = call_mcp_tool(
+            &connection,
+            "create_sandbox",
+            serde_json::json!({"name": "w1"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let result = &reply["result"];
+        assert_eq!(result["isError"], false, "{reply}");
+        let created = &result["structuredContent"];
+        let stored = state
+            .store
+            .get_message_by_name::<openshell_core::proto::Sandbox>("default", "w1")
+            .await
+            .unwrap()
+            .expect("the create reached the store");
+        assert_eq!(created["id"], stored.metadata.as_ref().unwrap().id.as_str());
+        assert_eq!(created["name"], "w1");
+        assert_eq!(created["state"], "provisioning");
+        assert_eq!(created["already_existed"], false);
+        assert_eq!(created["ready"], false);
+        assert!(created.get("timed_out").is_none(), "{reply}");
+        let message = created["message"].as_str().unwrap();
+        assert!(
+            message.contains("call create_sandbox again with the same name to keep waiting"),
+            "{message}"
+        );
+    }
+
+    /// A rate-limited look at a sandbox the caller already has does not
+    /// replace what the lookup just saw: the reply follows the phase the
+    /// sandbox was last seen in, and only a sandbox that can still become
+    /// ready gets the hint to call again.
+    #[tokio::test]
+    async fn an_mcp_create_rate_limited_while_it_waits_keeps_the_phase_it_saw() {
+        use openshell_core::proto::{SandboxCondition, SandboxParent, SandboxPhase, SandboxStatus};
+
+        for phase in [
+            SandboxPhase::Ready,
+            SandboxPhase::Error,
+            SandboxPhase::Stopped,
+            SandboxPhase::Provisioning,
+        ] {
+            // One unit: the name lookup, which finds the sandbox. The look
+            // that follows is the second request in the window.
+            let (state, connection) = mcp_at_a_limit_of(1).await;
+            state
+                .store
+                .put_message(&openshell_core::proto::Sandbox {
+                    metadata: Some(openshell_core::proto::datamodel::v1::ObjectMeta {
+                        id: "w1-id".to_string(),
+                        name: "w1".to_string(),
+                        workspace: "default".to_string(),
+                        ..Default::default()
+                    }),
+                    parent: Some(SandboxParent {
+                        name: "lead".to_string(),
+                        id: "lead-id".to_string(),
+                    }),
+                    status: Some(SandboxStatus {
+                        phase: phase as i32,
+                        conditions: vec![SandboxCondition {
+                            r#type: "Ready".to_string(),
+                            status: "False".to_string(),
+                            message: "image pull failed".to_string(),
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+
+            let (status, reply) = call_mcp_tool(
+                &connection,
+                "create_sandbox",
+                serde_json::json!({"name": "w1"}),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+            let result = &reply["result"];
+            let content = &result["structuredContent"];
+            if phase == SandboxPhase::Error {
+                assert_eq!(result["isError"], true, "{reply}");
+                assert_eq!(content["error"], "failed_precondition");
+                assert_eq!(content["message"], "sandbox 'w1' failed: image pull failed");
+                continue;
+            }
+            assert_eq!(result["isError"], false, "{phase:?}: {reply}");
+            assert_eq!(content["id"], "w1-id");
+            assert_eq!(content["already_existed"], true);
+            assert!(content.get("timed_out").is_none(), "{phase:?}: {reply}");
+            match phase {
+                SandboxPhase::Ready => {
+                    assert_eq!(content["state"], "ready");
+                    assert!(content.get("ready").is_none(), "{reply}");
+                    assert!(content.get("message").is_none(), "{reply}");
+                }
+                SandboxPhase::Stopped => {
+                    assert_eq!(content["ready"], false);
+                    assert_eq!(
+                        content["message"],
+                        "sandbox 'w1' is stopped; it will not become ready on its own"
+                    );
+                }
+                _ => {
+                    assert_eq!(content["state"], "provisioning");
+                    assert_eq!(content["ready"], false);
+                    let message = content["message"].as_str().unwrap();
+                    assert!(
+                        message.contains(
+                            "call create_sandbox again with the same name to keep waiting"
+                        ),
+                        "{message}"
+                    );
+                }
+            }
+        }
+    }
+
     #[tokio::test]
     async fn grpc_rate_limit_returns_resource_exhausted_after_limit() {
         let config = Config::new(None).with_grpc_rate_limit(Some(1), Some(60));
@@ -2779,6 +3137,16 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(grpc_status_from_response(&second), "8");
+        let status = tonic::Status::from_header_map(second.headers()).expect("grpc status");
+        let details = openshell_core::rpc_error::decode_details(&status).expect("error details");
+        let info = details.error_info().expect("error info");
+        assert_eq!(
+            (info.reason.as_str(), info.domain.as_str()),
+            (
+                openshell_core::rpc_error::RATE_LIMITED,
+                openshell_core::rpc_error::ERROR_DOMAIN
+            )
+        );
         assert_eq!(calls.load(Ordering::Relaxed), 1);
     }
 
@@ -3040,11 +3408,11 @@ mod tests {
                 )
             });
         assert_eq!(
-            test_exporter::attribute(span, "request_id").as_deref(),
+            openshell_otel_test_support::span_attribute(span, "request_id").as_deref(),
             Some("otlp-req-id-9876"),
         );
         assert_eq!(
-            test_exporter::attribute(span, "path").as_deref(),
+            openshell_otel_test_support::span_attribute(span, "path").as_deref(),
             Some("/openshell.v1.OpenShell/CreateSandbox"),
         );
         assert_eq!(
@@ -3052,17 +3420,17 @@ mod tests {
             opentelemetry::trace::SpanKind::Server,
             "trace UIs lay this out as a served call, not an internal operation"
         );
-        test_exporter::assert_is_root(span);
+        openshell_otel_test_support::assert_is_root(span);
         assert_eq!(
-            test_exporter::attribute(span, "rpc.system").as_deref(),
+            openshell_otel_test_support::span_attribute(span, "rpc.system").as_deref(),
             Some("grpc"),
         );
         assert_eq!(
-            test_exporter::attribute(span, "rpc.service").as_deref(),
+            openshell_otel_test_support::span_attribute(span, "rpc.service").as_deref(),
             Some("openshell.v1.OpenShell"),
         );
         assert_eq!(
-            test_exporter::attribute(span, "rpc.method").as_deref(),
+            openshell_otel_test_support::span_attribute(span, "rpc.method").as_deref(),
             Some("CreateSandbox"),
         );
     }
@@ -3137,7 +3505,8 @@ mod tests {
             .expect("successful request span recorded");
 
         assert_eq!(
-            test_exporter::attribute(failed, "http.response.status_code").as_deref(),
+            openshell_otel_test_support::span_attribute(failed, "http.response.status_code")
+                .as_deref(),
             Some("500"),
             "the response status is an attribute, not only a log field"
         );
@@ -3174,7 +3543,7 @@ mod tests {
             "CreateSandbox",
         );
         assert_eq!(
-            test_exporter::attribute(&span, "rpc.grpc.status_code").as_deref(),
+            openshell_otel_test_support::span_attribute(&span, "rpc.grpc.status_code").as_deref(),
             Some("13")
         );
         assert!(
@@ -4638,6 +5007,51 @@ mod tests {
             }
         }
 
+        #[tokio::test]
+        async fn sandbox_principal_reaches_mcp_methods_only_with_the_mcp_marker() {
+            for (path, tool_method) in [
+                ("/openshell.v1.OpenShell/CreateSandbox", true),
+                ("/openshell.v1.OpenShell/ListSandboxes", true),
+                ("/openshell.v1.OpenShell/ExecSandbox", true),
+                ("/openshell.v1.OpenShell/DeleteSandbox", true),
+                ("/openshell.v1.OpenShell/GetSandboxLogs", true),
+                ("/openshell.v1.OpenShell/ListSandboxTemplates", true),
+                ("/openshell.v1.OpenShell/GetSandboxTemplate", false),
+                ("/openshell.v1.OpenShell/CreateProvider", false),
+            ] {
+                // Without the marker is a direct gRPC call with a sandbox token.
+                for marked in [true, false] {
+                    let mock = Arc::new(MockAuthenticator::returning(Ok(
+                        Authentication::Accepted(sandbox("sandbox-a")),
+                    )));
+                    let (recorder, seen) = PrincipalRecorder::new();
+                    let mut router = AuthGrpcRouter::new(
+                        recorder,
+                        Some(AuthenticatorChain::new(vec![mock])),
+                        None,
+                    );
+                    let mut request = empty_request(path);
+                    if marked {
+                        request.extensions_mut().insert(crate::mcp::McpOrigin);
+                    }
+
+                    let res = router.call(request).await.unwrap();
+
+                    if tool_method && marked {
+                        assert!(grpc_status(&res).is_none(), "{path}");
+                        assert!(matches!(*seen.lock().unwrap(), Some(Principal::Sandbox(_))));
+                    } else {
+                        assert!(seen.lock().unwrap().is_none(), "{path} marked={marked}");
+                        assert_eq!(
+                            grpc_status(&res).as_deref(),
+                            Some("7"),
+                            "{path} marked={marked}"
+                        );
+                    }
+                }
+            }
+        }
+
         fn assert_authorization_denial(event: &serde_json::Value, operation: &str, reason: &str) {
             assert_denial(
                 event,
@@ -5912,6 +6326,7 @@ mod tests {
                         source: SandboxIdentitySource::ComputeDriver {
                             driver_name: "kubernetes".to_string(),
                             runtime_identity: "pod-uid".to_string(),
+                            application_endpoint: None,
                         },
                         trust_domain: None,
                     }),

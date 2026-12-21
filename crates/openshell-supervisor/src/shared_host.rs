@@ -998,6 +998,9 @@ impl SharedHost {
                 .as_bytes(),
         )
         .map_err(failure)?;
+        let additional_ca_bundle =
+            write_additional_ca_bundle(dir, registration.additional_ca_bundle.as_deref())
+                .map_err(failure)?;
         let trust_dir = dir.join("trust");
         crate::sandbox_instance_host::prepare_private_dir(&trust_dir).map_err(failure)?;
         let ssh_socket = dir.join("ssh.sock");
@@ -1022,11 +1025,10 @@ impl SharedHost {
             ssh_socket_path: Some(ssh_socket.to_string_lossy().into_owned()),
             shared_ssh_socket: false,
             // The Kubernetes driver refuses the gateway topology when an
-            // upstream proxy is configured,
-            // and it configures no extra CA for dedicated supervisors.
+            // upstream proxy is configured.
             upstream_proxy_args:
                 openshell_supervisor_network::upstream_proxy::UpstreamProxyArgs::default(),
-            additional_ca_bundle: None,
+            additional_ca_bundle,
             policy_dns_ipv6_egress: self.policy_dns_ipv6_egress,
             nat64_prefixes: self.nat64_prefixes.clone(),
             backend_descriptor: descriptor,
@@ -1163,6 +1165,17 @@ fn write_private_file(path: &Path, contents: &[u8]) -> Result<()> {
 #[cfg(not(unix))]
 fn write_private_file(_path: &Path, _contents: &[u8]) -> Result<()> {
     Err(miette::miette!("shared supervision requires a Unix host"))
+}
+
+/// Write the instance's additional CA bundle into `dir`, returning the path
+/// the network supervisor reads it from.
+fn write_additional_ca_bundle(dir: &Path, pem: Option<&str>) -> Result<Option<String>> {
+    let Some(pem) = pem else {
+        return Ok(None);
+    };
+    let path = dir.join("additional-ca.pem");
+    write_private_file(&path, pem.as_bytes())?;
+    Ok(Some(path.to_string_lossy().into_owned()))
 }
 
 /// How the host reaches the gateway's supervisor host service.
@@ -1943,6 +1956,26 @@ mod tests {
                     .any(|assignment| assignment.route == "rt-00")
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn additional_ca_bundle_is_written_privately_only_when_present() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(write_additional_ca_bundle(dir.path(), None).unwrap(), None);
+        assert!(!dir.path().join("additional-ca.pem").exists());
+
+        let pem = "-----BEGIN CERTIFICATE-----\nfixture\n-----END CERTIFICATE-----\n";
+        let path = write_additional_ca_bundle(dir.path(), Some(pem))
+            .unwrap()
+            .expect("a bundle yields a path");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), pem);
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
     }
 
     /// A hosted instance whose stop path reports on `stopped`.

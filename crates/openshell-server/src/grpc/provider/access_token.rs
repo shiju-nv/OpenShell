@@ -113,8 +113,12 @@ async fn grant_configuration(
         .await
         .map_err(|_| token_grant_store_status())?
         .ok_or_else(invalid)?;
-    let spec = sandbox.spec.as_ref().ok_or_else(invalid)?;
-    if !spec.providers.iter().any(|name| name == provider_name) {
+    sandbox.spec.as_ref().ok_or_else(invalid)?;
+    // For a child, the provider must still be attached to its parent too.
+    if !super::super::sandbox::provider_attached_for_delivery(state, &sandbox, provider_name)
+        .await
+        .map_err(|_| token_grant_store_status())?
+    {
         return Err(invalid());
     }
     let provider = state

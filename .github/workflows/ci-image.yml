@@ -51,21 +51,19 @@ jobs:
         uses: ./.github/actions/setup-buildx
 
       - name: Build and push CI image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
         env:
           MISE_GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          ARCH_IMAGE: ${{ env.CI_IMAGE }}:${{ github.sha }}-${{ matrix.arch }}
-        run: |
-          set -euo pipefail
-          docker buildx build \
-            --builder openshell \
-            --platform "${{ matrix.platform }}" \
-            --secret id=MISE_GITHUB_TOKEN,env=MISE_GITHUB_TOKEN \
-            --cache-from "type=gha,scope=ci-image-${{ matrix.arch }}" \
-            --cache-to "type=gha,mode=max,scope=ci-image-${{ matrix.arch }}" \
-            --push \
-            -t "$ARCH_IMAGE" \
-            -f deploy/docker/Dockerfile.ci \
-            .
+        with:
+          context: .
+          builder: openshell
+          platforms: ${{ matrix.platform }}
+          file: deploy/docker/Dockerfile.ci
+          tags: ${{ env.CI_IMAGE }}:${{ github.sha }}-${{ matrix.arch }}
+          secret-envs: MISE_GITHUB_TOKEN=MISE_GITHUB_TOKEN
+          cache-from: type=gha,version=2,scope=ci-image-${{ matrix.arch }}
+          cache-to: ${{ github.ref == 'refs/heads/main' && format('type=gha,version=2,mode=max,scope=ci-image-{0}', matrix.arch) || '' }}
+          push: true
 
       - name: Smoke check CI image
         env:

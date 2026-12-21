@@ -1220,6 +1220,10 @@ message Sandbox {
   string host_key_fingerprint = 6;
   // Read-only provenance for sandboxes created from a reusable workload template.
   SandboxWorkloadTemplateProvenance created_from_workload_template = 20;
+  // EXPERIMENTAL: Read-only parent of a child sandbox, set by the gateway at
+  // creation. Absent on a sandbox with no parent. Never changes. This API and its
+  // behavior may change or be removed.
+  SandboxParent parent = 21;
 
   reserved 4, 5;
   reserved "phase", "current_policy_version";
@@ -1366,6 +1370,15 @@ message SandboxWorkloadTemplateProvenance {
   string resource_version = 2;
 }
 
+// EXPERIMENTAL: The parent of a child sandbox. This API and its behavior may
+// change or be removed.
+message SandboxParent {
+  // The parent's name, for display.
+  string name = 1;
+  // The parent's immutable id; names can be reused after a delete.
+  string id = 2;
+}
+
 // User-facing sandbox status derived by the gateway from compute-driver observations.
 //
 // Public status does not embed driver-only flags such as `deleting`.
@@ -1494,6 +1507,13 @@ message CreateSandboxRequest {
   // registered after the sandbox has been persisted and route only while the
   // sandbox is ready.
   repeated SandboxServiceExposure service_exposures = 9;
+  // EXPERIMENTAL: Optional name of a sandbox in the same workspace to create
+  // this sandbox under, as its child. The parent cannot itself be a child.
+  // Empty creates a sandbox with no parent. Refused with FAILED_PRECONDITION
+  // while the gateway has child sandboxes off, and with NOT_FOUND when no
+  // sandbox has that name. This API and its behavior may change or be
+  // removed.
+  string parent = 10;
 }
 
 // Update selected configuration of a stopped sandbox. Omitted fields are unchanged.
@@ -1632,6 +1652,12 @@ message ListSandboxesRequest {
   string page_token = 2;
   // Optional label selector for filtering (format: "key1=value1,key2=value2").
   string label_selector = 3;
+  // EXPERIMENTAL: Optional name of a parent sandbox; lists only its children.
+  // Needs a named workspace scope. A child of a deleted parent of the same name
+  // is not listed. Refused with FAILED_PRECONDITION while the gateway has
+  // child sandboxes off, and with NOT_FOUND when no sandbox has that name.
+  // This API and its behavior may change or be removed.
+  string parent = 5;
 }
 
 // List providers attached to a sandbox request.
@@ -1751,6 +1777,12 @@ message ListSandboxesResponse {
   repeated Sandbox sandboxes = 1;
   // Token for the next page. Empty when there are no subsequent pages.
   string next_page_token = 2;
+  // EXPERIMENTAL: The parent whose children this response lists, set when
+  // the request named a parent. A gateway that predates child sandboxes
+  // ignores the request's `parent` and leaves this unset, so a client can
+  // tell that the list was not filtered. This API and its behavior may
+  // change or be removed.
+  SandboxParent parent = 3;
 }
 
 // List providers attached to a sandbox response.
@@ -2215,6 +2247,11 @@ message ExecSandboxStderr {
 // Final exit status for a sandbox exec.
 message ExecSandboxExit {
   int32 exit_code = 1;
+
+  // True when the gateway ended the exec at its `execution_timeout`.
+  // `exit_code` is then 124 and the command may still be running. False when
+  // the command itself exited, including with status 124.
+  bool timed_out = 2;
 }
 
 // One event in a sandbox exec stream.

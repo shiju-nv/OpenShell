@@ -20,7 +20,7 @@ use openshell_core::proto::{
     DetachSandboxProviderRequest, GetProviderProfileRequest, GetProviderRefreshStatusRequest,
     GetProviderRequest, GetSandboxRequest, ImportProviderProfilesRequest,
     InlineProviderRefreshSecretsRequest, LintProviderProfilesRequest, ListProviderProfilesRequest,
-    ListProvidersRequest, ListSandboxProvidersRequest, Provider,
+    ListProvidersRequest, ListSandboxProvidersRequest, Provider, ProviderCredentialRefresh,
     ProviderCredentialRefreshRecoveryAction, ProviderCredentialRefreshStatus,
     ProviderCredentialRefreshStrategy, ProviderCredentialTokenGrantType, ProviderMutationKind,
     ProviderProfile, ProviderProfileDiagnostic, ProviderProfileImportItem,
@@ -810,6 +810,17 @@ pub async fn fetch_provider_profile_catalog(
     client: &mut crate::tls::GrpcClient,
     workspace: &str,
 ) -> Result<Vec<ProviderTypeProfile>> {
+    Ok(list_visible_provider_profiles(client, workspace)
+        .await?
+        .iter()
+        .map(ProviderTypeProfile::from_proto)
+        .collect())
+}
+
+async fn list_visible_provider_profiles(
+    client: &mut crate::tls::GrpcClient,
+    workspace: &str,
+) -> Result<Vec<ProviderProfile>> {
     let mut page_token = String::new();
     let mut profiles = Vec::new();
     loop {
@@ -828,10 +839,7 @@ pub async fn fetch_provider_profile_catalog(
         }
         page_token = response.next_page_token;
     }
-    Ok(profiles
-        .iter()
-        .map(ProviderTypeProfile::from_proto)
-        .collect())
+    Ok(profiles)
 }
 
 /// Fetch one provider profile from the gateway by its exact ID.
@@ -1959,6 +1967,186 @@ fn refresh_status_header() -> String {
     )
 }
 
+fn oauth_refresh_target<'a>(
+    profile: &'a ProviderProfile,
+    key: &'a str,
+) -> Result<(&'a str, &'a ProviderCredentialRefresh)> {
+    let resolve = |key: &str| {
+        let mut matches = profile.credentials.iter().filter(|credential| {
+            credential.name == key || credential.env_vars.iter().any(|alias| alias == key)
+        });
+        let credential = matches.next().ok_or_else(|| {
+            miette!(
+                "credential '{key}' is missing from profile '{}'",
+                profile.id
+            )
+        })?;
+        if let Some(other) = matches.next() {
+            return Err(miette!(
+                "ambiguous credential '{key}' matches both '{}' and '{}' in profile '{}'",
+                credential.name,
+                other.name,
+                profile.id
+            ));
+        }
+        Ok(credential)
+    };
+    let credential = resolve(key)?;
+    let refresh = credential
+        .refresh
+        .as_ref()
+        .filter(|refresh| {
+            refresh.strategy == ProviderCredentialRefreshStrategy::Oauth2RefreshToken as i32
+        })
+        .ok_or_else(|| miette!("credential '{key}' must declare oauth2_refresh_token refresh"))?;
+    if let Some(material) = refresh
+        .material
+        .iter()
+        .find(|item| item.required && !matches!(item.name.as_str(), "refresh_token" | "client_id"))
+    {
+        return Err(miette!(
+            "browser authorization for a public client cannot supply required material '{}'",
+            material.name
+        ));
+    }
+    let key = if credential.name == key && !credential.env_vars.iter().any(|alias| alias == key) {
+        match credential.env_vars.as_slice() {
+            [] => key,
+            [alias] => {
+                // Configure receives the environment key, which can itself match another name.
+                resolve(alias)?;
+                alias
+            }
+            aliases => {
+                return Err(miette!(
+                    "select a credential environment key with --credential: {}",
+                    aliases.join(", ")
+                ));
+            }
+        }
+    } else {
+        key
+    };
+    Ok((key, refresh))
+}
+
+#[derive(clap::Args, Debug)]
+pub struct ProviderRefreshAuthorizeArgs {
+    /// Provider name.
+    #[arg(add = clap_complete::engine::ArgValueCompleter::new(crate::completers::complete_provider_names))]
+    name: String,
+
+    /// Profile credential name or environment key that identifies one credential.
+    #[arg(long = "credential", visible_alias = "credential-key")]
+    credential: String,
+
+    /// OIDC issuer URL for provider authorization.
+    #[arg(long)]
+    issuer: String,
+
+    /// Public OAuth client registered for loopback redirects.
+    #[arg(long)]
+    client_id: String,
+}
+
+pub async fn provider_refresh_authorize(
+    server: &str,
+    args: &ProviderRefreshAuthorizeArgs,
+    workspace: &str,
+    tls: &TlsOptions,
+) -> Result<()> {
+    let mut client = grpc_client(server, tls).await?;
+    let workspace_scope = Some(openshell_core::proto::workspace_selector(
+        workspace.to_string(),
+    ));
+    let provider = client
+        .get_provider(GetProviderRequest {
+            name: args.name.clone(),
+            workspace_scope: workspace_scope.clone(),
+        })
+        .await
+        .into_diagnostic()?
+        .into_inner()
+        .provider
+        .ok_or_else(|| miette!("provider missing from response"))?;
+    let profile = if provider.profile_workspace.is_empty() {
+        // A workspace can see both its own profile and the platform profile with this ID.
+        list_visible_provider_profiles(&mut client, workspace)
+            .await?
+            .into_iter()
+            .find(|profile| {
+                profile.id.eq_ignore_ascii_case(provider.r#type.trim())
+                    // The gateway encodes static profile scope as an empty string.
+                    && matches!(profile.scope.as_str(), "platform" | "")
+            })
+            .ok_or_else(|| {
+                miette!(
+                    "no visible platform or static profile for '{}'",
+                    provider.r#type
+                )
+            })?
+    } else {
+        fetch_provider_profile(&mut client, &provider.r#type, &provider.profile_workspace).await?
+    };
+    let (key, refresh) = oauth_refresh_target(&profile, &args.credential)?;
+    let refresh_token = crate::oidc_auth::provider_browser_auth(
+        &args.issuer,
+        &args.client_id,
+        &refresh.scopes,
+        &refresh.token_url,
+    )
+    .await?;
+    client
+        .configure_provider_refresh(ConfigureProviderRefreshRequest {
+            provider: args.name.clone(),
+            credential_key: key.to_string(),
+            workspace_scope: workspace_scope.clone(),
+            strategy: ProviderCredentialRefreshStrategy::Oauth2RefreshToken as i32,
+            material: HashMap::from([
+                ("client_id".into(), args.client_id.clone()),
+                ("refresh_token".into(), refresh_token),
+            ]),
+            secret_material_keys: vec!["refresh_token".into()],
+            ..Default::default()
+        })
+        .await
+        .map_err(|status| provider_mutation_error(&status, "refresh configuration"))?;
+    let retry = format!(
+        "Refresh material was saved. Check refresh status and retry with 'openshell provider refresh rotate {} --credential-key {key}' in the same workspace and gateway.",
+        args.name
+    );
+    let status = client
+        .rotate_provider_credential(RotateProviderCredentialRequest {
+            provider: args.name.clone(),
+            credential_key: key.to_string(),
+            workspace_scope,
+            ..Default::default()
+        })
+        .await
+        .map_err(|status| miette!("initial rotation failed ({}). {retry}", status.code()))?
+        .into_inner()
+        .status
+        .ok_or_else(|| miette!("missing initial rotation status. {retry}"))?;
+    if !status.last_error.is_empty() {
+        return Err(miette!(
+            "initial rotation did not complete: {}. {retry}",
+            status.last_error
+        ));
+    }
+    if status.status != "refreshed" {
+        let state = if status.status.is_empty() {
+            "unknown"
+        } else {
+            &status.status
+        };
+        return Err(miette!(
+            "initial rotation did not complete (status: {state}). {retry}"
+        ));
+    }
+    println!("{} Authorized {} {}", "✓".green().bold(), args.name, key);
+    Ok(())
+}
+
 pub struct ProviderRefreshConfigInput<'a> {
     pub name: &'a str,
     pub credential_key: &'a str,
@@ -2788,6 +2976,17 @@ fn format_provider_profile_details(profile: &ProviderProfile) -> String {
     rendered
 }
 
+/// Printed in table output after a credential update that selected attached
+/// sandboxes. Readiness installs the new reference only for new processes; a
+/// running process keeps its ordinary static reference. The CLI does not read
+/// the provider profile here, so the text names the live-rotation options
+/// instead of assuming every credential is ordinary static.
+const STATIC_CREDENTIAL_ROTATION_GUIDANCE: [&str; 3] = [
+    "Running processes keep ordinary static credential references from before this update, even with --wait.",
+    "After readiness, start new clients with `openshell sandbox exec`, or restart a sandbox's main process with `openshell sandbox stop` and `openshell sandbox start`.",
+    "For live rotation without restarts, set `stable_placeholder: true` on the credential before the workload starts, or use gateway-managed refresh.",
+];
+
 /// Credential update inputs and observation choices for all attached sandboxes.
 pub struct ProviderUpdateOptions<'a> {
     pub server: &'a str,
@@ -2908,6 +3107,7 @@ pub async fn provider_update(options: ProviderUpdateOptions<'_>) -> Result<()> {
         }
     }
 
+    let credentials_changed = !credential_map.is_empty();
     let response = client
         .update_provider(UpdateProviderRequest {
             request_id: String::new(),
@@ -2957,6 +3157,8 @@ pub async fn provider_update(options: ProviderUpdateOptions<'_>) -> Result<()> {
             "gateway did not return a provider mutation receipt; saved credentials cannot establish readiness"
         ));
     }
+    let show_rotation_guidance =
+        credentials_changed && !response.target_receipts.is_empty() && readiness.output == "table";
     finish_provider_mutation(
         &client,
         &response.mutation_id,
@@ -2970,7 +3172,14 @@ pub async fn provider_update(options: ProviderUpdateOptions<'_>) -> Result<()> {
         },
         readiness,
     )
-    .await
+    .await?;
+    if show_rotation_guidance {
+        // Indent like the per-target detail lines above it.
+        for line in STATIC_CREDENTIAL_ROTATION_GUIDANCE {
+            println!("  {line}");
+        }
+    }
+    Ok(())
 }
 
 pub async fn provider_delete(
@@ -3026,6 +3235,50 @@ mod tests {
         ProviderCredentialRefreshStrategy, ProviderCredentialTokenGrant, ProviderProfile,
         ProviderProfileCredential, datamodel::v1::ObjectMeta,
     };
+
+    #[test]
+    fn oauth_refresh_target_rejects_ambiguous_selectors_and_resolved_keys() {
+        let mut profile = ProviderProfile {
+            credentials: vec![
+                ProviderProfileCredential {
+                    name: "access".into(),
+                    env_vars: vec!["ACCESS_TOKEN".into()],
+                    refresh: Some(ProviderCredentialRefresh {
+                        strategy: ProviderCredentialRefreshStrategy::Oauth2RefreshToken as i32,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                ProviderProfileCredential {
+                    name: "ACCESS_TOKEN".into(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        for _ in 0..2 {
+            for selector in ["ACCESS_TOKEN", "access"] {
+                let error = oauth_refresh_target(&profile, selector)
+                    .unwrap_err()
+                    .to_string();
+                assert!(
+                    error.contains("ambiguous credential 'ACCESS_TOKEN'"),
+                    "{error}"
+                );
+            }
+            profile.credentials.reverse();
+        }
+        profile.credentials.pop();
+        assert_eq!(
+            oauth_refresh_target(&profile, "access").unwrap().0,
+            "ACCESS_TOKEN"
+        );
+        profile.credentials[0].name = "ACCESS_TOKEN".into();
+        assert_eq!(
+            oauth_refresh_target(&profile, "ACCESS_TOKEN").unwrap().0,
+            "ACCESS_TOKEN"
+        );
+    }
 
     #[test]
     fn provider_profile_workspace_scope_omits_platform_scope() {

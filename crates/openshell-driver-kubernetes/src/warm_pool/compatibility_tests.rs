@@ -100,8 +100,9 @@ async fn compatibility_changes_with_runtime_shape_and_trust() {
     let pool = pool_config();
     let trust = request().trust;
     let original = driver.warm_pool_fingerprint(&pool, &trust).await.unwrap();
-    let cases: [fn(&mut KubernetesComputeConfig); 6] = [
+    let cases: [fn(&mut KubernetesComputeConfig); 7] = [
         |c| c.sandbox_runtime_image = "runtime:v2".into(),
+        |c| c.sandbox_node_selector = BTreeMap::from([("pool".into(), "sandboxes".into())]),
         |c| c.service_account_name = "another-account".into(),
         |c| c.sandbox_uid = Some(2000),
         |c| c.sandbox_runtime.boundary_port += 1,

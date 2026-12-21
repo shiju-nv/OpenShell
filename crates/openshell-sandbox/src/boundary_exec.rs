@@ -36,6 +36,7 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 pub struct LocalBoundaryExec {
     policy: SandboxPolicy,
     base_workdir: Option<String>,
+    sftp_root: Result<Arc<crate::sftp::WorkspaceRoot>, String>,
     ca_file_paths: Option<Arc<(std::path::PathBuf, std::path::PathBuf)>>,
     provider_credentials: ProviderCredentialState,
     user_environment: HashMap<String, String>,
@@ -59,9 +60,20 @@ impl LocalBoundaryExec {
         otlp_relay_active: bool,
         #[cfg(target_os = "linux")] launcher: crate::linux::workload_launcher::WorkloadLauncher,
     ) -> Self {
+        // Pin before launching the workload. A failed pin disables only SFTP;
+        // never retry path resolution after the workload has started.
+        let sftp_root = base_workdir
+            .as_deref()
+            .ok_or_else(|| "SFTP requires a workload directory".to_string())
+            .and_then(|path| {
+                crate::sftp::WorkspaceRoot::open(std::path::Path::new(path))
+                    .map(Arc::new)
+                    .map_err(|error| format!("open SFTP workspace: {error}"))
+            });
         Self {
             policy,
             base_workdir,
+            sftp_root,
             ca_file_paths,
             provider_credentials,
             user_environment,
@@ -83,14 +95,12 @@ impl LocalBoundaryExec {
                 "unsupported sandbox runtime helper request".to_string(),
             ));
         }
-        let root = spec
-            .workdir
-            .as_deref()
-            .or(self.base_workdir.as_deref())
-            .map(std::path::PathBuf::from)
-            .ok_or_else(|| {
-                BackendError::Process("SFTP requires a workload directory".to_string())
-            })?;
+        if spec.workdir.is_some() {
+            return Err(BackendError::Process(
+                "SFTP does not accept a working directory override".to_string(),
+            ));
+        }
+        let root = self.sftp_root.clone().map_err(BackendError::Process)?;
 
         let (stdin_client, stdin_helper) = helper_socket_pair()?;
         let (stdout_client, stdout_helper) = helper_socket_pair()?;
@@ -858,10 +868,13 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     fn executor() -> LocalBoundaryExec {
-        executor_with_relay(true)
+        test_executor(true, None)
     }
 
-    fn executor_with_relay(otlp_relay_active: bool) -> LocalBoundaryExec {
+    fn test_executor(
+        otlp_relay_active: bool,
+        workspace: Option<&std::path::Path>,
+    ) -> LocalBoundaryExec {
         let (launcher, listener) =
             crate::linux::workload_launcher::start().expect("start test workload launcher");
         std::thread::spawn(move || {
@@ -887,7 +900,7 @@ mod tests {
                 landlock: openshell_core::policy::LandlockPolicy::default(),
                 process: openshell_core::policy::ProcessPolicy::default(),
             },
-            None,
+            workspace.map(|path| path.to_str().unwrap().to_owned()),
             None,
             ProviderCredentialState::from_environment(
                 0,
@@ -1029,7 +1042,7 @@ mod tests {
 
     #[test]
     fn exec_children_get_no_relay_endpoint_while_the_relay_is_inactive() {
-        let command = executor_with_relay(false)
+        let command = test_executor(false, None)
             .command(&ExecSpec {
                 program: "/bin/true".to_string(),
                 args: Vec::new(),
@@ -1095,23 +1108,118 @@ mod tests {
         assert_eq!(stderr, "err:value");
     }
 
+    fn sftp_spec() -> ExecSpec {
+        ExecSpec {
+            program: String::new(),
+            args: Vec::new(),
+            shell: None,
+            runtime_helper: Some(openshell_isolation_interface::contract::RuntimeHelper::Sftp),
+            env: Vec::new(),
+            workdir: None,
+            pty: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn sftp_rejects_workdir_overrides() {
+        let root = tempfile::tempdir().unwrap();
+        let executor = test_executor(true, Some(root.path()));
+        let mut spec = sftp_spec();
+        spec.workdir = Some("/".into());
+        assert!(
+            matches!(executor.exec(spec).await, Err(BackendError::Process(message))
+            if message.contains("working directory override"))
+        );
+    }
+
+    #[tokio::test]
+    async fn sftp_does_not_retry_a_failed_workspace_pin() {
+        let parent = tempfile::tempdir().unwrap();
+        let link = parent.path().join("link");
+        std::os::unix::fs::symlink(parent.path(), &link).unwrap();
+        let executor = test_executor(true, Some(&link));
+        std::fs::remove_file(&link).unwrap();
+        std::fs::create_dir(&link).unwrap();
+        assert!(
+            matches!(executor.exec(sftp_spec()).await, Err(BackendError::Process(message))
+            if message.contains("open SFTP workspace"))
+        );
+    }
+
+    fn sftp_workspace_fixture() -> tempfile::TempDir {
+        let parent = tempfile::tempdir().unwrap();
+        for (name, contents) in [("workspace", "original"), ("other", "other")] {
+            let dir = parent.path().join(name);
+            std::fs::create_dir(&dir).unwrap();
+            std::fs::write(dir.join("file"), contents).unwrap();
+        }
+        parent
+    }
+
+    async fn connect_sftp(
+        executor: &LocalBoundaryExec,
+    ) -> (russh_sftp::client::SftpSession, Arc<dyn BoundaryProcess>) {
+        let mut session = executor.exec(sftp_spec()).await.unwrap();
+        let stream = tokio::io::join(session.stdout, session.stdin.take().unwrap());
+        let client = russh_sftp::client::SftpSession::new(stream).await.unwrap();
+        (client, session.process)
+    }
+
+    #[tokio::test]
+    async fn sftp_keeps_the_original_workspace_across_sessions() {
+        let parent = sftp_workspace_fixture();
+        let root = parent.path().join("workspace");
+        let saved = parent.path().join("saved");
+        let other = parent.path().join("other");
+        let executor = test_executor(true, Some(&root));
+        std::fs::rename(&root, &saved).unwrap();
+        std::os::unix::fs::symlink(&other, &root).unwrap();
+
+        for expected in [b"original", b"modified"] {
+            let (client, _process) = connect_sftp(&executor).await;
+            assert_eq!(client.read("/file").await.unwrap(), expected);
+            client.write("file", b"modified").await.unwrap();
+            client.close().await.unwrap();
+        }
+        assert_eq!(std::fs::read(saved.join("file")).unwrap(), b"modified");
+        assert_eq!(std::fs::read(other.join("file")).unwrap(), b"other");
+    }
+
+    #[tokio::test]
+    async fn sftp_absolute_paths_stay_in_the_original_workspace_after_reconnect() {
+        let parent = sftp_workspace_fixture();
+        let root = parent.path().join("workspace");
+        let saved = parent.path().join("saved");
+        let other = parent.path().join("other");
+        let executor = test_executor(true, Some(&root));
+        let absolute = root.join("file");
+        let path = absolute.to_str().unwrap();
+
+        let (client, process) = connect_sftp(&executor).await;
+        assert_eq!(client.read(path).await.unwrap(), b"original");
+        client.close().await.unwrap();
+        drop(client);
+        tokio::time::timeout(std::time::Duration::from_secs(2), process.wait())
+            .await
+            .expect("first SFTP helper exits before reconnect")
+            .unwrap();
+
+        std::fs::rename(&root, &saved).unwrap();
+        std::os::unix::fs::symlink(&other, &root).unwrap();
+
+        let (client, _process) = connect_sftp(&executor).await;
+        assert_eq!(client.read(path).await.unwrap(), b"original");
+        client.write(path, b"modified").await.unwrap();
+        client.close().await.unwrap();
+        assert_eq!(std::fs::read(saved.join("file")).unwrap(), b"modified");
+        assert_eq!(std::fs::read(other.join("file")).unwrap(), b"other");
+    }
+
     #[tokio::test]
     async fn trusted_sftp_helper_round_trips_through_boundary_streams() {
         let root = tempfile::tempdir().unwrap();
-        let mut executor = executor();
-        executor.base_workdir = Some(root.path().to_string_lossy().into_owned());
-        let mut session = executor
-            .exec(ExecSpec {
-                program: String::new(),
-                args: Vec::new(),
-                shell: None,
-                runtime_helper: Some(openshell_isolation_interface::contract::RuntimeHelper::Sftp),
-                env: Vec::new(),
-                workdir: None,
-                pty: false,
-            })
-            .await
-            .expect("start SFTP helper");
+        let executor = test_executor(true, Some(root.path()));
+        let mut session = executor.exec(sftp_spec()).await.expect("start SFTP helper");
         let process = session.process.clone();
         let stream = tokio::io::join(
             session.stdout,
@@ -1142,20 +1250,8 @@ mod tests {
     #[tokio::test]
     async fn sftp_helper_output_reaches_eof_after_normal_exit() {
         let root = tempfile::tempdir().unwrap();
-        let mut executor = executor();
-        executor.base_workdir = Some(root.path().to_string_lossy().into_owned());
-        let mut session = executor
-            .exec(ExecSpec {
-                program: String::new(),
-                args: Vec::new(),
-                shell: None,
-                runtime_helper: Some(openshell_isolation_interface::contract::RuntimeHelper::Sftp),
-                env: Vec::new(),
-                workdir: None,
-                pty: false,
-            })
-            .await
-            .expect("start SFTP helper");
+        let executor = test_executor(true, Some(root.path()));
+        let mut session = executor.exec(sftp_spec()).await.expect("start SFTP helper");
         let process = session.process.clone();
         let stdout = session.stdout;
         let stdin = session.stdin.take().expect("SFTP input stream");
@@ -1217,20 +1313,8 @@ mod tests {
     #[tokio::test]
     async fn cancelling_sftp_helper_closes_protocol_stream() {
         let root = tempfile::tempdir().unwrap();
-        let mut executor = executor();
-        executor.base_workdir = Some(root.path().to_string_lossy().into_owned());
-        let mut session = executor
-            .exec(ExecSpec {
-                program: String::new(),
-                args: Vec::new(),
-                shell: None,
-                runtime_helper: Some(openshell_isolation_interface::contract::RuntimeHelper::Sftp),
-                env: Vec::new(),
-                workdir: None,
-                pty: false,
-            })
-            .await
-            .expect("start SFTP helper");
+        let executor = test_executor(true, Some(root.path()));
+        let mut session = executor.exec(sftp_spec()).await.expect("start SFTP helper");
         let process = session.process.clone();
         let stream = tokio::io::join(
             session.stdout,

@@ -80,6 +80,8 @@ brew services list
 brew services restart openshell
 ```
 
+Homebrew writes the gateway logs to `$(brew --prefix)/var/log/openshell`.
+
 The gateway reads `~/.config/openshell/gateway.toml` if it exists, otherwise the Homebrew config at `$(brew --prefix)/var/openshell/gateway.toml`.
 
 ## Linux
@@ -262,10 +264,31 @@ Preflight never changes the file. If the gateway reports a legacy schema, follow
 
 Homebrew:
 
+Stop the service and uninstall the formula. Stop here to keep your gateway data.
+
 ```shell
-brew services stop nvidia/openshell/openshell
-brew uninstall nvidia/openshell/openshell
-rm -rf "$(brew --prefix)/var/openshell"
+brew services stop nvidia/openshell/openshell &&
+  brew uninstall nvidia/openshell/openshell
+```
+
+<Warning>
+  The optional cleanup permanently deletes everything in all three directories, including the gateway database, credential encryption key, TLS and JWT private keys, configuration, and logs.
+  Check that the paths, including any symbolic links, belong only to this installation. Skip cleanup if another user or installation shares them. Back up anything you need first.
+</Warning>
+
+If you set `XDG_STATE_HOME` for the service, check `$XDG_STATE_HOME/openshell/gateway` separately for the database and credential key. Homebrew still copies private keys to `~/.local/state/openshell/homebrew/tls`.
+
+After both uninstall commands succeed, run the following as the service user to remove the default Homebrew data.
+
+```shell
+(
+  prefix=$(brew --prefix) || exit 1
+  for dir in "$prefix" "${HOME:-}"; do
+    case "$dir" in /*) ;; *) exit 1 ;; esac
+    [ -d "$dir" ] && [ ! "$dir" -ef / ] || exit 1
+  done
+  rm -rf "$prefix/var/openshell" "$prefix/var/log/openshell" "$HOME/.local/state/openshell"
+)
 ```
 
 Snap:

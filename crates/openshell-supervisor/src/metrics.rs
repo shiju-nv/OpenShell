@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Process metrics for shared supervisors.
+//! Process metrics for supervisors.
 
 use std::net::SocketAddr;
 
@@ -148,12 +148,12 @@ pub struct Exporters {
     otlp: Option<SdkMeterProvider>,
 }
 
-/// Direct OTLP export configuration for a shared supervisor.
+/// Direct OTLP export configuration for a supervisor.
 pub struct OtlpMetricsConfig<'a> {
     pub endpoint: &'a str,
     pub transport: CollectorTransport,
     pub gateway_name: Option<&'a str>,
-    pub instance_id: &'a str,
+    pub instance_id: String,
 }
 
 impl Exporters {
@@ -272,7 +272,7 @@ fn meter_provider(
     let mut attributes = openshell_otel::gateway_resource_attributes(config.gateway_name, None);
     attributes.push(KeyValue::new(
         "service.instance.id",
-        config.instance_id.to_owned(),
+        config.instance_id.clone(),
     ));
     OtlpTarget::new(&OtlpExportConfig {
         endpoint: config.endpoint,
@@ -290,7 +290,7 @@ mod tests {
     use http_body_util::{BodyExt as _, Empty};
     use hyper::client::conn::http1;
     use hyper_util::rt::TokioIo;
-    use openshell_otel_test_support::{OtlpHttpTestServer, OtlpTestServer, ServerTls, TestPki};
+    use openshell_otel_test_support::{OtlpHttpTestServer, OtlpTestCollector, ServerTls, TestPki};
     use opentelemetry_proto::tonic::{
         collector::metrics::v1::ExportMetricsServiceRequest,
         common::v1::any_value,
@@ -336,14 +336,17 @@ mod tests {
                 let tls = openshell_otel::OtlpTls::from_files(Some(&ca), Some(&cert), Some(&key))
                     .unwrap();
 
-                let grpc = OtlpTestServer::start_with_tls(&server_tls).await;
-                let mut http = OtlpHttpTestServer::start_with_tls(&server_tls).await;
-                for (endpoint, protocol) in [
-                    (grpc.endpoint(), openshell_otel::Protocol::Grpc),
-                    (http.endpoint(), openshell_otel::Protocol::HttpProtobuf),
+                for protocol in [
+                    openshell_otel::Protocol::Grpc,
+                    openshell_otel::Protocol::HttpProtobuf,
                 ] {
+                    let collector = OtlpTestCollector::start_with_tls(
+                        &server_tls,
+                        protocol == openshell_otel::Protocol::HttpProtobuf,
+                    )
+                    .await;
                     let provider = meter_provider(&OtlpMetricsConfig {
-                        endpoint,
+                        endpoint: collector.endpoint(),
                         transport: CollectorTransport {
                             protocol,
                             headers: openshell_otel::parse_otlp_headers(
@@ -352,7 +355,7 @@ mod tests {
                             tls: tls.clone().into(),
                         },
                         gateway_name: None,
-                        instance_id: "test-member",
+                        instance_id: "test-member".to_owned(),
                     })
                     .unwrap();
                     provider
@@ -366,12 +369,18 @@ mod tests {
                     })
                     .await
                     .unwrap();
+                    match collector {
+                        OtlpTestCollector::Grpc(collector) => {
+                            let received = collector.shutdown().await;
+                            assert_eq!(received.metric_authorizations[0], "Bearer metrics");
+                        }
+                        OtlpTestCollector::Http(mut collector) => {
+                            let request = collector.next_export().await;
+                            assert_eq!(request.headers["authorization"], "Bearer metrics");
+                            assert_eq!(request.path, "/v1/metrics");
+                        }
+                    }
                 }
-                let received = grpc.shutdown().await;
-                assert_eq!(received.metric_authorizations[0], "Bearer metrics");
-                let request = http.next_export().await;
-                assert_eq!(request.headers["authorization"], "Bearer metrics");
-                assert_eq!(request.path, "/v1/metrics");
             })
             .await;
     }
@@ -396,7 +405,7 @@ mod tests {
                             ..CollectorTransport::default()
                         },
                         gateway_name: Some("metrics-test-gateway"),
-                        instance_id: "metrics-test-member",
+                        instance_id: "metrics-test-member".to_owned(),
                     });
                     let exporters = Exporters::start_with_listener(listener, config.as_ref()).unwrap();
 

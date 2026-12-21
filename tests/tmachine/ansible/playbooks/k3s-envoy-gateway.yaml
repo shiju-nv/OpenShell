@@ -1,0 +1,74 @@
+# SPDX-License-Identifier: Apache-2.0
+
+---
+# The cached K3s setup layer stages this pinned manifest and its images.
+# OpenShell's Helm chart, not this fixture, creates the application Gateway
+# and TLSRoute. No legacy Ingress resources or external load balancer are used.
+- name: Install the Gateway API implementation for service router tests
+  hosts: all
+  become: true
+  gather_facts: false
+  tasks:
+    - name: Install Envoy Gateway and its CRDs
+      ansible.builtin.command:
+        argv:
+          - /usr/local/bin/k3s
+          - kubectl
+          - apply
+          - --server-side
+          - --filename=/var/lib/openshell/k3s/envoy-gateway-install.yaml
+      changed_when: true
+
+    - name: Wait for Gateway API and EnvoyProxy CRDs
+      ansible.builtin.command:
+        argv:
+          - /usr/local/bin/k3s
+          - kubectl
+          - wait
+          - --for=condition=Established
+          - crd/gatewayclasses.gateway.networking.k8s.io
+          - crd/gateways.gateway.networking.k8s.io
+          - crd/tlsroutes.gateway.networking.k8s.io
+          - crd/envoyproxies.gateway.envoyproxy.io
+          - --timeout=120s
+      register: gateway_crds
+      until: gateway_crds.rc == 0
+      retries: 5
+      delay: 2
+      changed_when: false
+
+    - name: Wait for Envoy Gateway
+      ansible.builtin.command:
+        argv:
+          - /usr/local/bin/k3s
+          - kubectl
+          - --namespace=envoy-gateway-system
+          - rollout
+          - status
+          - deployment/envoy-gateway
+          - --timeout=300s
+      changed_when: false
+
+    - name: Configure an internal GatewayClass for the chart-created Gateway
+      ansible.builtin.command:
+        argv:
+          - /usr/local/bin/k3s
+          - kubectl
+          - apply
+          - --filename=/var/lib/openshell/k3s/envoy-gateway.yaml
+      changed_when: true
+
+    - name: Wait for GatewayClass acceptance
+      ansible.builtin.command:
+        argv:
+          - /usr/local/bin/k3s
+          - kubectl
+          - wait
+          - --for=condition=Accepted
+          - gatewayclass/eg
+          - --timeout=120s
+      register: gateway_class
+      until: gateway_class.rc == 0
+      retries: 5
+      delay: 2
+      changed_when: false

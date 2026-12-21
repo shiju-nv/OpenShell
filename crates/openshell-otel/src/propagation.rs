@@ -126,6 +126,11 @@ pub fn set_parent_from_environment(span: &tracing::Span) {
     );
 }
 
+/// Parent `span` under the W3C trace context in HTTP headers, if valid.
+pub fn set_parent_from_headers(span: &tracing::Span, headers: &HeaderMap) {
+    set_parent_if_valid(span, context_from(&HeaderMapExtractor::new(headers)));
+}
+
 /// Parent `span` under an explicit W3C `traceparent` and `tracestate`.
 ///
 /// A process supervising several sandboxes receives each launch's context
@@ -136,31 +141,16 @@ pub fn set_parent_from_trace_context(
     traceparent: Option<&str>,
     tracestate: Option<&str>,
 ) {
-    let carrier = [("traceparent", traceparent), ("tracestate", tracestate)]
-        .into_iter()
-        .filter_map(|(field, value)| value.map(|value| (field.to_string(), value.to_string())))
-        .collect::<BTreeMap<_, _>>();
-    set_parent_from_carrier(span, &carrier);
+    let fields = TraceContextFields {
+        traceparent,
+        tracestate,
+    };
+    set_parent_if_valid(span, TraceContextPropagator::new().extract(&fields));
 }
 
-fn set_parent_from_carrier(span: &tracing::Span, carrier: &BTreeMap<String, String>) {
-    use opentelemetry::trace::TraceContextExt as _;
-
-    let parent = TraceContextPropagator::new().extract(&TraceContextMapExtractor(carrier));
-    if parent.span().span_context().is_valid() {
+fn set_parent_if_valid(span: &tracing::Span, parent: Context) {
+    if span_context_is_valid(&parent) {
         let _ = span.set_parent(parent);
-    }
-}
-
-struct TraceContextMapExtractor<'a>(&'a BTreeMap<String, String>);
-
-impl Extractor for TraceContextMapExtractor<'_> {
-    fn get(&self, key: &str) -> Option<&str> {
-        self.0.get(key).map(String::as_str)
-    }
-
-    fn keys(&self) -> Vec<&str> {
-        self.0.keys().map(String::as_str).collect()
     }
 }
 
@@ -184,19 +174,13 @@ impl tonic::service::Interceptor for TraceContextInterceptor {
     }
 }
 
-/// Reads W3C trace-context propagation fields from process environment
-/// variables (`TRACEPARENT` and `TRACESTATE`).
-///
-/// OpenTelemetry integrations in CI systems (for example the Jenkins
-/// OpenTelemetry plugin or an OpenTelemetry GitHub Action) export these
-/// variables to propagate the pipeline trace to child processes.
-/// Both upper-case and lower-case spellings are accepted; blank values are
-/// treated as unset.
-#[derive(Debug, Clone, Default)]
-struct EnvTraceContext {
-    traceparent: Option<String>,
-    tracestate: Option<String>,
+#[derive(Default)]
+struct TraceContextFields<T> {
+    traceparent: Option<T>,
+    tracestate: Option<T>,
 }
+
+type EnvTraceContext = TraceContextFields<String>;
 
 impl EnvTraceContext {
     fn from_env() -> Self {
@@ -224,11 +208,11 @@ fn read_env(upper: &str) -> Option<String> {
     read_one(upper).or_else(|| read_one(&upper.to_ascii_lowercase()))
 }
 
-impl Extractor for EnvTraceContext {
+impl<T: AsRef<str>> Extractor for TraceContextFields<T> {
     fn get(&self, key: &str) -> Option<&str> {
         match key {
-            "traceparent" => self.traceparent.as_deref(),
-            "tracestate" => self.tracestate.as_deref(),
+            "traceparent" => self.traceparent.as_ref().map(AsRef::as_ref),
+            "tracestate" => self.tracestate.as_ref().map(AsRef::as_ref),
             _ => None,
         }
     }
@@ -302,25 +286,20 @@ impl tonic::service::Interceptor for EnvTraceContextInterceptor {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_environment::Environment;
+    use openshell_otel_test_support::InMemorySpans;
     use tonic::service::Interceptor as _;
 
-    fn env_test_exporter() -> (
-        opentelemetry_sdk::trace::SdkTracerProvider,
-        opentelemetry_sdk::trace::InMemorySpanExporter,
-        impl tracing::Subscriber + Send + Sync,
-    ) {
+    fn env_test_exporter() -> (InMemorySpans, impl tracing::Subscriber + Send + Sync) {
         use opentelemetry::trace::TracerProvider as _;
         use tracing_subscriber::layer::SubscriberExt as _;
 
-        let exporter = opentelemetry_sdk::trace::InMemorySpanExporterBuilder::new().build();
-        let provider = opentelemetry_sdk::trace::SdkTracerProvider::builder()
-            .with_simple_exporter(exporter.clone())
-            .build();
+        let spans = InMemorySpans::default();
         // Built directly from `tracing_opentelemetry` so the test runs even
         // without the `export` feature.
         let subscriber = tracing_subscriber::registry()
-            .with(tracing_opentelemetry::layer().with_tracer(provider.tracer("env-test")));
-        (provider, exporter, subscriber)
+            .with(tracing_opentelemetry::layer().with_tracer(spans.provider().tracer("env-test")));
+        (spans, subscriber)
     }
 
     #[test]
@@ -328,87 +307,57 @@ mod tests {
         use opentelemetry::trace::TraceContextExt as _;
 
         let _tracing_lock = crate::test_lock();
-        let (_provider, exporter, subscriber) = env_test_exporter();
+        let (spans, subscriber) = env_test_exporter();
 
-        let (parent, environment) = tracing::subscriber::with_default(subscriber, || {
+        let parent = tracing::subscriber::with_default(subscriber, || {
             let parent = tracing::info_span!("parent");
-            let environment = parent
-                .in_scope(|| trace_context_environment(&current_trace_context_carrier().unwrap()));
+            let environment = parent.in_scope(current_trace_context_environment);
+            assert_eq!(environment.len(), 1, "empty tracestate is omitted");
+            let (name, traceparent) = &environment[0];
+            assert_eq!(*name, TRACEPARENT_ENV);
             let child = tracing::info_span!("child");
-            let carrier = environment
-                .iter()
-                .map(|(name, value)| {
-                    let field = if *name == TRACEPARENT_ENV {
-                        "traceparent"
-                    } else {
-                        "tracestate"
-                    };
-                    (field.to_string(), value.clone())
-                })
-                .collect();
-            set_parent_from_carrier(&child, &carrier);
-            drop(child);
-            (parent.context().span().span_context().clone(), environment)
+            set_parent_from_trace_context(&child, Some(traceparent), None);
+            parent.context().span().span_context().clone()
         });
 
-        assert_eq!(environment.len(), 1, "empty tracestate is omitted");
-        assert_eq!(environment[0].0, TRACEPARENT_ENV);
-        let spans = exporter.get_finished_spans().unwrap();
+        let spans = spans.finished();
         let child = spans.iter().find(|span| span.name == "child").unwrap();
         assert_eq!(child.span_context.trace_id(), parent.trace_id());
         assert_eq!(child.parent_span_id, parent.span_id());
     }
 
     #[test]
-    #[allow(unsafe_code)]
     fn environment_traceparent_parents_a_span() {
-        let _tracing_lock = crate::test_lock();
-        let (_provider, exporter, subscriber) = env_test_exporter();
         let trace_id = "4bf92f3577b34da6a3ce929d0e0e4736";
         let span_id = "00f067aa0ba902b7";
-        let original = std::env::var(TRACEPARENT_ENV).ok();
-        unsafe {
-            std::env::set_var(TRACEPARENT_ENV, format!("00-{trace_id}-{span_id}-01"));
-        }
+        Environment::new()
+            .set(TRACEPARENT_ENV, format!("00-{trace_id}-{span_id}-01"))
+            .run(|| {
+                let (spans, subscriber) = env_test_exporter();
+                tracing::subscriber::with_default(subscriber, || {
+                    let span = tracing::info_span!("child");
+                    set_parent_from_environment(&span);
+                });
 
-        tracing::subscriber::with_default(subscriber, || {
-            let span = tracing::info_span!("child");
-            set_parent_from_environment(&span);
-        });
-
-        unsafe {
-            match original {
-                Some(value) => std::env::set_var(TRACEPARENT_ENV, value),
-                None => std::env::remove_var(TRACEPARENT_ENV),
-            }
-        }
-        let spans = exporter.get_finished_spans().unwrap();
-        let child = spans.iter().find(|span| span.name == "child").unwrap();
-        assert_eq!(child.span_context.trace_id().to_string(), trace_id);
-        assert_eq!(child.parent_span_id.to_string(), span_id);
+                let child = spans.only_finished();
+                assert_eq!(child.name, "child");
+                assert_eq!(child.span_context.trace_id().to_string(), trace_id);
+                assert_eq!(child.parent_span_id.to_string(), span_id);
+            });
     }
 
     #[test]
     fn invalid_environment_carrier_leaves_the_span_unparented() {
-        use opentelemetry::trace::TracerProvider as _;
-        use tracing_subscriber::layer::SubscriberExt as _;
-
         let _tracing_lock = crate::test_lock();
-        let exporter = opentelemetry_sdk::trace::InMemorySpanExporterBuilder::new().build();
-        let provider = opentelemetry_sdk::trace::SdkTracerProvider::builder()
-            .with_simple_exporter(exporter.clone())
-            .build();
-        let subscriber = tracing_subscriber::registry()
-            .with(tracing_opentelemetry::layer().with_tracer(provider.tracer("env-test")));
+        let (spans, subscriber) = env_test_exporter();
 
         tracing::subscriber::with_default(subscriber, || {
             let span = tracing::info_span!("orphan");
-            let carrier = BTreeMap::from([("traceparent".to_string(), "invalid".to_string())]);
-            set_parent_from_carrier(&span, &carrier);
+            set_parent_from_trace_context(&span, Some("invalid"), None);
         });
 
-        let spans = exporter.get_finished_spans().unwrap();
-        let orphan = spans.iter().find(|span| span.name == "orphan").unwrap();
+        let orphan = spans.only_finished();
+        assert_eq!(orphan.name, "orphan");
         assert_eq!(orphan.parent_span_id, opentelemetry::trace::SpanId::INVALID);
     }
 
@@ -468,59 +417,28 @@ mod tests {
         }
     }
 
-    /// Restores snapshotted environment variables when dropped, so a failed
-    /// assertion cannot leak them into later tests sharing the process.
-    struct EnvRestore(Vec<(&'static str, Option<String>)>);
-
-    impl EnvRestore {
-        fn snapshot(names: &[&'static str]) -> Self {
-            Self(
-                names
-                    .iter()
-                    .map(|name| (*name, std::env::var(name).ok()))
-                    .collect(),
-            )
-        }
-    }
-
-    impl Drop for EnvRestore {
-        #[allow(unsafe_code)]
-        fn drop(&mut self) {
-            for (name, value) in &self.0 {
-                unsafe {
-                    match value {
-                        Some(value) => std::env::set_var(name, value),
-                        None => std::env::remove_var(name),
-                    }
-                }
-            }
-        }
-    }
-
     #[test]
-    #[allow(unsafe_code)]
     fn env_trace_context_from_env_trims_and_skips_blanks() {
-        let _tracing_lock = crate::test_lock();
-        let _restore = EnvRestore::snapshot(&[TRACEPARENT_ENV, TRACESTATE_ENV]);
         let traceparent = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
 
-        // Upper-case spelling with surrounding whitespace.
-        unsafe {
-            std::env::set_var(TRACEPARENT_ENV, format!("  {traceparent}  "));
-            std::env::set_var(TRACESTATE_ENV, " vendor=value ");
-        }
-        let padded = EnvTraceContext::from_env();
-        assert_eq!(padded.traceparent.as_deref(), Some(traceparent));
-        assert_eq!(padded.tracestate.as_deref(), Some("vendor=value"));
-
-        // Blank values are treated as unset.
-        unsafe {
-            std::env::set_var(TRACEPARENT_ENV, "   ");
-            std::env::set_var(TRACESTATE_ENV, "");
-        }
-        let blank = EnvTraceContext::from_env();
-        assert_eq!(blank.traceparent, None);
-        assert_eq!(blank.tracestate, None);
+        Environment::new()
+            .set(TRACEPARENT_ENV, format!("  {traceparent}  "))
+            .set(TRACESTATE_ENV, " vendor=value ")
+            .run(|| {
+                let padded = EnvTraceContext::from_env();
+                assert_eq!(padded.traceparent.as_deref(), Some(traceparent));
+                assert_eq!(padded.tracestate.as_deref(), Some("vendor=value"));
+            });
+        Environment::new()
+            .remove("traceparent")
+            .remove("tracestate")
+            .set(TRACEPARENT_ENV, "   ")
+            .set(TRACESTATE_ENV, "")
+            .run(|| {
+                let blank = EnvTraceContext::from_env();
+                assert_eq!(blank.traceparent, None);
+                assert_eq!(blank.tracestate, None);
+            });
     }
 
     /// Windows treats environment names case-insensitively, so the lower-case
@@ -528,32 +446,27 @@ mod tests {
     /// are the same variable.
     #[test]
     #[cfg(not(windows))]
-    #[allow(unsafe_code)]
     fn env_trace_context_from_env_reads_lower_case_spelling() {
-        let _tracing_lock = crate::test_lock();
-        let _restore =
-            EnvRestore::snapshot(&[TRACEPARENT_ENV, "traceparent", TRACESTATE_ENV, "tracestate"]);
         let traceparent = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
-
-        // Lower-case-only spelling.
-        unsafe {
-            std::env::remove_var(TRACEPARENT_ENV);
-            std::env::remove_var(TRACESTATE_ENV);
-            std::env::set_var("traceparent", traceparent);
-            std::env::set_var("tracestate", "vendor=value");
-        }
-        let lower = EnvTraceContext::from_env();
-        assert_eq!(lower.traceparent.as_deref(), Some(traceparent));
-        assert_eq!(lower.tracestate.as_deref(), Some("vendor=value"));
-
-        // A blank upper-case value must not shadow a valid lower-case one.
-        unsafe {
-            std::env::set_var(TRACEPARENT_ENV, "   ");
-            std::env::remove_var("tracestate");
-        }
-        let shadowed = EnvTraceContext::from_env();
-        assert_eq!(shadowed.traceparent.as_deref(), Some(traceparent));
-        assert_eq!(shadowed.tracestate, None);
+        let lower_case = || {
+            Environment::new()
+                .remove(TRACEPARENT_ENV)
+                .remove(TRACESTATE_ENV)
+                .set("traceparent", traceparent)
+        };
+        lower_case().set("tracestate", "vendor=value").run(|| {
+            let lower = EnvTraceContext::from_env();
+            assert_eq!(lower.traceparent.as_deref(), Some(traceparent));
+            assert_eq!(lower.tracestate.as_deref(), Some("vendor=value"));
+        });
+        lower_case()
+            .set(TRACEPARENT_ENV, "   ")
+            .remove("tracestate")
+            .run(|| {
+                let shadowed = EnvTraceContext::from_env();
+                assert_eq!(shadowed.traceparent.as_deref(), Some(traceparent));
+                assert_eq!(shadowed.tracestate, None);
+            });
     }
 
     #[test]

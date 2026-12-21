@@ -12,6 +12,7 @@ pub mod prepared_runtime;
 mod resource_admission;
 mod sandbox_runtime;
 mod shared_supervisor;
+mod sidecar_admission;
 
 pub use config::{
     DEFAULT_GATEWAY_ID, DEFAULT_SANDBOX_SERVICE_ACCOUNT_NAME, DEFAULT_WORKSPACE_MAX_STORAGE_SIZE,

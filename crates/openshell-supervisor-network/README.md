@@ -72,6 +72,26 @@ for the life of the agent, and one event per retry would flood the OCSF log.
 The supervisor installs its OTLP relay receiver as the handler while the agent
 trace relay is active.
 
+## Gateway MCP door
+
+`openshell.local` shares the sandbox-local address with `policy.local`; only
+the Host header tells them apart. The proxy serves `http://openshell.local/mcp`
+(`gateway_mcp_door`) only while the door switch is on. The supervisor sets the
+switch from `child_sandboxes_enabled` in the gateway's sandbox configuration,
+at startup and on every configuration it receives, applied or not. The switch
+is off until the gateway says otherwise, so it stays off with an older gateway
+and inside a child sandbox.
+
+While the switch is off, the name gets no reserved DNS answer and no special
+handling in the proxy: it is a host like any other, and network policy
+decides. While it is on, the door answers before network policy applies. It
+accepts a POST to `/mcp` on port 80 with a JSON body and a `Content-Length`,
+forwards the body to the gateway's `/mcp` over one reused gateway connection
+with the sandbox's own credential, and always sends `application/json`. Only
+`Accept` and `MCP-Protocol-Version` are copied from the workload. A sandbox
+has eight request slots; the request body is limited to 1 MiB and the reply
+to 4 MiB. Each request the door answers emits one HTTP Activity event.
+
 ## Static credential placement
 
 Substitution checks the declared request location before writing upstream.

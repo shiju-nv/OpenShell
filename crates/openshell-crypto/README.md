@@ -310,7 +310,9 @@ default development shell. CI uses this native toolchain for both OpenSSL-only
 and dual-backend checks. The default shell's release toolchains supply an
 unprefixed system AWS-LC whose `libcrypto`/`libssl` names and symbols collide with
 OpenSSL. The crypto shell selects Nix OpenSSL explicitly and lets Cargo build
-symbol-prefixed AWS-LC for the dual-backend tests.
+symbol-prefixed AWS-LC for the dual-backend tests. It builds in `target/crypto`
+(or `$CARGO_TARGET_DIR/crypto`) so its differently linked artifacts do not make
+the default shell rebuild dependencies.
 
 Tests cover known answers, tampering, chunked AEAD, PKI/CA import, JWT algorithms
 and claims, TLS 1.2/1.3 mutual authentication and rejected peers, and AWS-LC/OpenSSL
