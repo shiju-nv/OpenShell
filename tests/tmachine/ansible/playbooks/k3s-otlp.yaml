@@ -2,8 +2,9 @@
 
 # A k3s installer fixture: an OpenTelemetry Collector the gateway exports
 # traces to (deploy/helm/openshell/ci/values-otlp.yaml), writing what it receives to a log on
-# the node that tests read (tests/support/otlp). The setup layer (k3s.yaml)
-# staged the manifest and its image.
+# the node that tests read (tests/support/otlp). The environment's baseK3s
+# layer (tests/tmachine/runtimes/k3s.nix) staged the manifest, and the k3s inputs
+# disk carries its image.
 ---
 - name: Stage an OTLP collector for the gateway
   hosts: all

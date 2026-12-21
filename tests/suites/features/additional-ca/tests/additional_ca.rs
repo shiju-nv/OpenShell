@@ -7,9 +7,9 @@
 //! certificate and key (see `TestCa::from_env` in `host-server-support`). The
 //! test signs a certificate for its own TLS server with it.
 //!
-//! Ported from `e2e/rust/tests/additional_ca.rs`. The checks that tamper with
-//! the gateway's staged CA or remove it and restart the gateway were dropped
-//! (#5917). The driver suites check how the CA reaches the supervisor.
+//! The driver suites check CA delivery. The destructive
+//! `kubernetes-additional-ca` suite checks retirement across gateway restart
+//! and sandbox stop/start without disrupting other tests.
 
 use host_server_support::{HttpRecorder, TEST_HOST, TestCa, allow_host};
 use testkit::policy::{self, Access, Endpoint as _};
@@ -66,8 +66,8 @@ sys.exit(f"the handshake as {server_name} succeeded")
 "#;
 
 /// The workload trusts a server whose certificate the additional CA signed,
-/// still rejects that server under a name its certificate doesn't cover, and
-/// still trusts public hosts through the system roots.
+/// rejects a name its certificate does not cover and an unrelated issuer,
+/// and still trusts public hosts through the system roots.
 #[testkit::test]
 async fn additional_ca_trusts_matching_and_public_hosts_and_rejects_mismatch(
     cx: &mut Context,
@@ -75,8 +75,15 @@ async fn additional_ca_trusts_matching_and_public_hosts_and_rejects_mismatch(
     let identity = TestCa::from_env()?.leaf(&[TEST_HOST])?;
     let server = HttpRecorder::start_tls(&identity, BODY).await?;
 
+    let untrusted_identity = TestCa::new()?.leaf(&[TEST_HOST])?;
+    let untrusted = HttpRecorder::start_tls(&untrusted_identity, BODY).await?;
+
     let mut policy = policy::base();
     allow_host(&mut policy, "additional_ca", server.port)
+        .rest(Access::Full)
+        .enforce()
+        .path("/**");
+    allow_host(&mut policy, "untrusted_issuer", untrusted.port)
         .rest(Access::Full)
         .enforce()
         .path("/**");
@@ -119,6 +126,13 @@ async fn additional_ca_trusts_matching_and_public_hosts_and_rejects_mismatch(
         "a handshake with {TEST_HOST}'s server as {MISMATCH_HOST} should fail the hostname \
          check, not: {rejected}"
     );
+
+    let untrusted_url = format!("https://{TEST_HOST}:{}/", untrusted.port);
+    sandbox
+        .exec(["python3", "-c", FETCH, untrusted_url.as_str()])
+        .await?
+        .failure()
+        .context("a policy-permitted host signed by an unrelated CA must be rejected")?;
 
     sandbox
         .run_python(FETCH, &[&format!("https://{PUBLIC_HOST}/")])

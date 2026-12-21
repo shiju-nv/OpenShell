@@ -256,13 +256,13 @@ mod tests {
     // The unused legacy lease message and envelope field are deprecated.
     // Peer discovery notifications now carry an explicit workspace selector.
     const PUBLIC_RPC_SCHEMA_SHA256: &str =
-        "96fb6db1940940014421958e0936f496a0ff118b0c7e7a2af1283b6ec7479806";
+        "1480f838b240f48cfa1b7a53b4438c9f554db4dbb7ae8bdeb1af55f6a436afac";
     // The storage.v2 refresh root adds retired handles and the first mint's
     // provider revision. All fields from the prior root retain their wire tags.
     const DURABLE_SCHEMA_SHA256: &str =
-        "124aabb3b06bda5a35d247d0d052a6ff9204eda6affb281e19cd2548ff2cdf63";
+        "d3e71c165a719efc14c5b013d75288a9bd0afd53943374f52c4362734f41ae22";
     const PUBLIC_DURABLE_OVERLAP_SHA256: &str =
-        "d0eead2cd403f6f52ecd9b7df73ca7db15e84dd847e11bc9d50469970204e589";
+        "36719727c7cb1c9fdfbd3d1db627414063faa4d28f36542b83a370476f874919";
     // Encoded with the schema that omitted stable_placeholder. Keep these
     // bytes fixed so the current encoder cannot hide a compatibility change.
     const LEGACY_STATIC_PROFILE: &str = "0a240a116c65676163792d70726f66696c652d6964120d6c65676163792d737461746963280712510a0d6c65676163792d73746174696312184c6567616379207374617469632063726564656e7469616c2a260a076170695f6b65791a1153594e5448455449435f4150495f4b455920012a06626561726572";
@@ -824,9 +824,9 @@ mod tests {
                 overlap_hash.as_str(),
             ),
             (
-                (373, 32),
-                (104, 23),
-                (88, 23),
+                (374, 32),
+                (105, 23),
+                (89, 23),
                 PUBLIC_RPC_SCHEMA_SHA256,
                 DURABLE_SCHEMA_SHA256,
                 PUBLIC_DURABLE_OVERLAP_SHA256
@@ -929,6 +929,15 @@ mod tests {
         assert!(credential.required);
         assert_eq!(credential.auth_style, "bearer");
         assert!(!credential.stable_placeholder);
+    }
+
+    #[test]
+    fn sandbox_payload_without_parent_decodes_as_root() {
+        use openshell_core::proto::Sandbox;
+
+        let sandbox = Sandbox::decode(legacy_bytes(SANDBOX_WITHOUT_ENDPOINT_STATUS).as_slice())
+            .expect("stored sandbox without a parent must decode");
+        assert!(sandbox.parent.is_none());
     }
 
     #[test]

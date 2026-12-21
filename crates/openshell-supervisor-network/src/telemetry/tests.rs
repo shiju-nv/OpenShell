@@ -3,7 +3,9 @@
 
 use std::sync::{Arc, LazyLock, Mutex};
 
-use openshell_otel_test_support::{OtlpTestServer, ReceivedTraces, tracing_test_lock};
+use openshell_otel_test_support::{
+    InMemorySpans, OtlpTestServer, ReceivedTraces, tracing_test_lock,
+};
 use opentelemetry_proto::tonic::common::v1::any_value::Value;
 use opentelemetry_proto::tonic::trace::v1::Span;
 use tracing_subscriber::prelude::*;
@@ -29,19 +31,10 @@ pub async fn exported(
     let _lock = tracing_test_lock().await;
     LazyLock::force(&REGISTER);
     super::reset_deny_span_limiter();
-    let exporter = opentelemetry_sdk::trace::InMemorySpanExporter::default();
-    let provider = opentelemetry_sdk::trace::SdkTracerProvider::builder()
-        .with_simple_exporter(exporter.clone())
-        .build();
-    let events = capture(log_level, &provider, emit);
-    provider.force_flush().unwrap();
-    let spans = exporter
-        .get_finished_spans()
-        .unwrap()
-        .into_iter()
-        .map(Into::into)
-        .collect();
-    provider.shutdown().unwrap();
+    let in_memory = InMemorySpans::default();
+    let events = capture(log_level, in_memory.provider(), emit);
+    let spans = in_memory.finished().into_iter().map(Into::into).collect();
+    in_memory.provider().shutdown().unwrap();
     (
         events,
         ReceivedTraces {
@@ -611,18 +604,13 @@ async fn inspected_audit_records_do_not_depend_on_sampling_or_create_deny_spans(
     LazyLock::force(&REGISTER);
     for sampled in [false, true] {
         super::reset_deny_span_limiter();
-        let exporter = opentelemetry_sdk::trace::InMemorySpanExporter::default();
-        let sampler = if sampled {
+        let in_memory = InMemorySpans::with_sampler(if sampled {
             opentelemetry_sdk::trace::Sampler::AlwaysOn
         } else {
             opentelemetry_sdk::trace::Sampler::AlwaysOff
-        };
-        let provider = opentelemetry_sdk::trace::SdkTracerProvider::builder()
-            .with_sampler(sampler)
-            .with_simple_exporter(exporter.clone())
-            .build();
+        });
         let request_id = uuid::Uuid::new_v4().to_string();
-        let events = capture("warn", &provider, || {
+        let events = capture("warn", in_memory.provider(), || {
             let request = tracing::info_span!(parent: None, "openshell.http.request");
             let mut denied = http_deny("blocked.example", "middleware_blocked");
             let openshell_ocsf::OcsfEvent::HttpActivity(event) = &mut denied else {
@@ -631,8 +619,7 @@ async fn inspected_audit_records_do_not_depend_on_sampling_or_create_deny_spans(
             event.base.metadata.correlation_uid = Some(request_id.clone());
             super::emit_inspected_decision([denied], Some(&request));
         });
-        provider.force_flush().unwrap();
-        let spans = exporter.get_finished_spans().unwrap();
+        let spans = in_memory.finished();
         assert_eq!(spans.len(), usize::from(sampled));
         assert!(
             spans
@@ -652,7 +639,7 @@ async fn inspected_audit_records_do_not_depend_on_sampling_or_create_deny_spans(
         }
         assert!(super::LIMITER.lock().unwrap().buckets.is_empty());
         assert!(super::LIMITER.lock().unwrap().global.is_none());
-        provider.shutdown().unwrap();
+        in_memory.provider().shutdown().unwrap();
     }
 }
 

@@ -9,6 +9,7 @@ depends = [
   "build:docker:gateway",
   "build:docker:sandbox",
   "build:docker:supervisor",
+  "build:docker:service-router-envoy",
 ]
 hide = true
 
@@ -37,6 +38,11 @@ description = "Build the supervisor image"
 run = "tasks/scripts/docker-build-image.sh supervisor"
 hide = true
 
+["build:docker:service-router-envoy"]
+description = "Build the Envoy service router image"
+run = "tasks/scripts/docker-build-image.sh service-router-envoy"
+hide = true
+
 ["docker:build:gateway"]
 description = "Alias for build:docker:gateway"
 depends = ["build:docker:gateway"]
@@ -53,7 +59,7 @@ depends = ["build:docker:supervisor"]
 hide = true
 
 ["build:docker:multiarch"]
-description = "Build multi-arch gateway, sandbox, and supervisor images and push to a registry"
+description = "Build multi-arch OpenShell images and push to a registry"
 run = "tasks/scripts/docker-publish-multiarch.sh"
 hide = true
 

@@ -104,6 +104,60 @@ async fn agent_span_reaches_collector_with_attribution(cx: &mut Context) -> test
     Ok(())
 }
 
+/// Sends the gRPC request in `GRPC_FRAME_B64` to the relay address over
+/// HTTP/2 with prior knowledge, as an exporter fixed to OTLP/gRPC does, and
+/// prints the response headers and trailers.
+const GRPC_EXPORT_SCRIPT: &str = r#"printf %s "$GRPC_FRAME_B64" | base64 -d | curl -sS --http2-prior-knowledge \
+  -H 'content-type: application/grpc' -H 'te: trailers' --data-binary @- -D - -o /dev/null \
+  "$OTEL_EXPORTER_OTLP_ENDPOINT/opentelemetry.proto.collector.trace.v1.TraceService/Export""#;
+
+/// A span exported over OTLP/gRPC to the same relay address reaches the
+/// collector with attribution.
+#[testkit::test]
+async fn grpc_span_reaches_collector_with_attribution(cx: &mut Context) -> testkit::Result {
+    let collector = Collector::from_env()?;
+    let span = cx.name("grpc-span");
+    let message = otlp_support::encoded_trace_request(
+        &span,
+        &[
+            ("service.name", "e2e-agent"),
+            (SANDBOX_ID_KEY, "spoofed"),
+            (SOURCE_KEY, "infrastructure"),
+        ],
+    );
+    let mut frame = vec![0u8];
+    frame.extend_from_slice(
+        &u32::try_from(message.len())
+            .map_err(|error| Error::msg(error.to_string()))?
+            .to_be_bytes(),
+    );
+    frame.extend_from_slice(&message);
+    let env = format!(
+        "GRPC_FRAME_B64={}",
+        base64::engine::general_purpose::STANDARD.encode(frame)
+    );
+    let (run, sandbox) = cx
+        .cli_sandbox("otlpgrpc")
+        .image(testkit::python_image())
+        .args(["--env", &env, "--no-auto-providers"])
+        .command(["bash", "-c", GRPC_EXPORT_SCRIPT])
+        .run_sandbox()
+        .await?;
+    let output = run.success()?.output();
+    testkit::ensure!(
+        output.lines().any(|line| line.trim() == "grpc-status: 0"),
+        "the relay did not accept the gRPC export:\n{output}"
+    );
+
+    let spans = collector
+        .wait_for_spans(&[&span], Duration::from_secs(5))
+        .await?;
+    for received in &spans[&span] {
+        expect_attribution(received, sandbox.id())?;
+    }
+    Ok(())
+}
+
 /// A main process that exports a span and exits at once still delivers it:
 /// the supervisor flushes before it reports the exit, so the span is at the
 /// collector by the time the sandbox is Completed. Five sandboxes in a row.

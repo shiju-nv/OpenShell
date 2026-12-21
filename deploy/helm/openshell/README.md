@@ -271,6 +271,154 @@ The core runtime continues to default gateway routing to enabled, preserving
 Docker, Podman, and VM deployments outside this chart. Gateway service
 authentication remains independently opt-in.
 
+### API TLS passthrough
+
+To preserve client-certificate authentication through a Kubernetes Gateway, use
+TLS passthrough for API ingress. The OpenShell gateway terminates TLS and must
+serve a certificate covering the configured hostnames:
+
+```yaml
+grpcRoute:
+  enabled: true
+  hostnames: [openshell.example.com]
+  gateway:
+    create: true
+    name: openshell-ingress
+    className: eg
+    listener:
+      protocol: TLS
+      port: 443
+```
+
+This creates a TLS passthrough Gateway and a TLSRoute to the OpenShell Service.
+For an existing Gateway, use `create: false`, its name and namespace, and
+`sectionName` for its TLS passthrough listener; keep `listener.protocol: TLS` to
+select TLSRoute. Requires TLSRoute support, `server.disableTls=false`, and
+explicit hostnames. Do not enable `grpcRoute.backendTLSPolicy` or
+`grpcRoute.replicaRouting`: ingress cannot inspect encrypted request headers.
+TLS credentials and authentication settings remain on the OpenShell gateway.
+HTTP and HTTPS listener modes continue to use GRPCRoute.
+
+### Envoy application proxy
+
+See the [service router guide](https://docs.nvidia.com/openshell/latest/how-it-works/gateways/service-router)
+for certificate provisioning, Gateway API setup, and verification.
+
+Enable the discovery-driven proxy alongside the dedicated or shared supervisor application
+listener. The gateway, supervisor, sandbox, and proxy images must use matching
+versions. Provision the application TLS Secret with a wildcard certificate for
+the `base_url` domain before installing:
+
+```yaml
+gatewayConfig:
+  openshell.drivers.kubernetes:
+    supervisor_topology: gateway
+  openshell.supervisor.app_listener:
+    enabled: true
+    port: 9443
+    base_url: https://services.example.com
+  openshell.drivers.kubernetes.sandbox_runtime.app_listener:
+    tls_secret_name: openshell-app-tls
+proxy:
+  enabled: true
+  discovery:
+    clientTlsSecretName: openshell-proxy-client-tls
+    workspaces: [default]
+  gateway:
+    enabled: true
+    create: true
+    className: envoy
+```
+
+Omit `supervisor_topology` to use one dedicated supervisor per sandbox, as in
+[`ci/values-proxy-dedicated.yaml`](ci/values-proxy-dedicated.yaml). The proxy uses
+the same discovery API and application URLs for both topologies. Dedicated
+supervisors register their driver-verified Pod IP after binding the app listener;
+registration does not change their launch credentials or renewal.
+The chart grants proxy access in the configured sandbox namespace. For dedicated
+supervisors in managed or operator workspace namespaces, also allow ingress from
+the proxy Pods in those namespaces' NetworkPolicies on the application port.
+
+Install a Gateway API implementation with TLS passthrough and the TLSRoute CRD
+(Standard v1.5 or later, or an older experimental bundle serving `v1alpha2`),
+and set `className` to its GatewayClass. The chart creates a separate application
+Gateway and a wildcard TLSRoute pointing to one proxy Service. To attach to an
+existing Gateway, set `create: false`, `name`, optional `namespace`, and
+`sectionName` to its TLS passthrough listener. That Gateway must allow routes from
+the release namespace. Configure `*.services.example.com` DNS to its public
+address. The chart does not install a Gateway controller or create DNS records.
+For chart-created Gateways, `proxy.gateway.infrastructure` and
+`grpcRoute.gateway.infrastructure` pass through the standard Gateway API
+`spec.infrastructure` field. Use `parametersRef` to select platform-managed
+provider configuration for settings such as static IPs and source ranges; the
+chart does not create the referenced resource.
+The listener port defaults to the port in `app_listener.base_url`, or 443 when
+omitted. Set `proxy.gateway.port` only when external port mapping requires a
+different listener port; it does not change advertised URLs or the backend
+Service port. The chart prefers TLSRoute `v1`, falling back to `v1alpha2` only
+when cluster API discovery advertises that version alone. Offline rendering
+defaults to `v1`; pass `--api-versions gateway.networking.k8s.io/v1alpha2/TLSRoute`
+to render for an older cluster.
+
+```mermaid
+flowchart LR
+    Client[Application client] --> Gateway[Kubernetes Gateway: TLS passthrough]
+    Gateway -->|TLSRoute| Proxy[Envoy discovery proxy Service]
+    Proxy -->|Application TLS| Supervisor[Owning supervisor app listener]
+    Supervisor --> App[Sandbox service]
+    Control[OpenShell gateway] -. Authenticated discovery .-> Proxy
+```
+
+Application TLS terminates on supervisors; the proxy uses exact discovery SNI
+hostnames and does not process application HTTP. Application or ingress-provider
+authentication remains the operator's responsibility. Gateway-mediated routing
+keeps its independent chart default of disabled. The NetworkPolicies allow proxy
+discovery and supervisor app-port access. Restrict `proxy.networkPolicy.ingressFrom`
+to your Gateway implementation's data-plane pods when needed; its default accepts
+application traffic from cluster namespaces. Use `extraEgress` for a custom
+discovery endpoint or collector outside the chart's gateway/supervisor Pods.
+
+`proxy.discovery.workspaces` selects one or several workspaces. Set it to `[]`
+with `allWorkspaces: true` to include all current and future workspaces. These
+are consumer filters. The chart enables
+`openshell.gateway.mtls_auth.discovery_enabled`; the discovery identity may read
+snapshots and watches across the installation, with no user, operator, or
+application authority. Each replica uses one watch per selected workspace, or
+one all-workspaces watch. Size `gatewayConfig.openshell.gateway.auth.discovery`
+watch budgets for the consumer count.
+
+Supply `proxy.discovery.clientTlsSecretName`, containing `tls.crt` and `tls.key`
+for a client-authentication certificate with `OU=discovery`, signed by the
+gateway's trusted client CA. Issue and renew it using the existing
+[operator certificate process](https://docs.nvidia.com/openshell/latest/kubernetes/managing-certificates#issue-an-operator-client-certificate),
+replacing the operator OU with discovery. For cert-manager, apply the standalone
+Certificate manifest before installing the release; it can wait for the chart's
+CA Issuer to become ready. With another issuer, provision a matching trusted
+client CA using the chart's existing TLS configuration.
+
+The chart mounts the supplied Secret without `subPath`. The proxy reloads
+certificate/key files when its bounded discovery watch reconnects. Certificate
+issuance and renewal belong to cert-manager or another external issuer; the
+chart creates no discovery issuer, renewal Jobs, fingerprint grants, or extra
+gateway trust bundle. Proxy Pods have no Kubernetes API token or RBAC binding.
+
+Set `proxy.autoscaling.enabled=true` to enable the CPU HPA (requires Metrics
+Server). Set `proxy.resources.requests.cpu` explicitly, then size the bounds,
+CPU target, and resources together. Proxy resources are unset by default; the
+values comments suggest initial requests to tune from measurements. Proxy
+replicas have independent discovery caches. `proxy.routing` bounds routes and
+per-host connections; `proxy.maxConnections` bounds total connections per replica.
+`retainStaleRoutes: true` keeps accepted installations during transient discovery
+outages; explicit withdrawal and active authorization failures still revoke them.
+
+The generated bootstrap limits TLS inspection to five seconds and application
+TCP idleness to five minutes. For different timeouts, custom listeners, metrics,
+or other operational settings, provide a ConfigMap
+with an `envoy.yaml` key through `proxy.bootstrapConfigMapName`. Preserve the
+configured application/readiness ports and the credential paths shown in the
+generated bootstrap. Envoy's default admin port stays on loopback and is not
+published by the Service.
+
 ### Additional destination CAs
 
 Create an operator-owned ConfigMap with a `ca.crt` key when sandboxes must reach
@@ -296,6 +444,9 @@ driver creates a separate managed ConfigMap in each target sandbox namespace
 and mounts it only in the dedicated supervisor Pod at
 `/etc/openshell/tls/additional/ca-bundle.pem`. That supervisor receives the
 path through `--additional-ca-bundle` and folds the bundle into system roots.
+With the shared supervisor topology, the driver creates no ConfigMap; each
+sandbox generation's launch material carries the bundle to the shared
+supervisor.
 The configured roots augment default destination trust. They do not configure
 the corporate proxy, OIDC, or gateway callback mTLS trust.
 
@@ -671,17 +822,18 @@ for peer identity policies, multi-node registrations, and authorization.
 | grpcRoute.backendTLSPolicy.caCertificateConfigMapName | string | `""` | Name of the ConfigMap containing the CA certificate (key: ca.crt) used to validate the gateway pod's TLS certificate. Defaults to `<fullname>-backend-ca` when empty. The certgen hook auto-creates this: with pkiInitJob (default), immediately on install/upgrade; with cert-manager, the hook polls for pkiInitJob.timeoutSeconds seconds waiting for cert-manager to issue the server certificate, then creates the ConfigMap. A single install usually succeeds; if cert-manager takes longer, increase pkiInitJob.timeoutSeconds. By default (pkiInitJob.failOnTimeout=true), the install fails if the timeout is reached; set failOnTimeout=false to allow the install to succeed and run `helm upgrade` after the certificate is issued. |
 | grpcRoute.backendTLSPolicy.enabled | bool | `false` | Create a BackendTLSPolicy resource for end-to-end TLS between the Gateway proxy and the OpenShell gateway pod. The traffic flow is: client → HTTPS → Gateway (terminate) → TLS (re-encrypt) → gateway pod. Requires server.disableTls=false and server.tls.enableMtls=false. The certgen hook auto-creates the backend CA ConfigMap. |
 | grpcRoute.backendTLSPolicy.hostname | string | `""` | Hostname the Gateway proxy validates against the backend's TLS certificate SAN. Defaults to the service FQDN (`<fullname>.<namespace>.svc.cluster.local`) when empty, which matches the SAN included by both cert-manager and the pkiInitJob. |
-| grpcRoute.enabled | bool | `false` | Create a Gateway API GRPCRoute for the gateway service. |
+| grpcRoute.enabled | bool | `false` | Create a Gateway API route for the gateway service: GRPCRoute by default, or TLSRoute when gateway.listener.protocol=TLS. |
 | grpcRoute.gateway.className | string | `"eg"` | GatewayClass for a chart-created Gateway. Set this to the name exposed by your Gateway API implementation. Envoy Gateway uses "eg" in the OpenShell examples. Ignored when gateway.create is false. |
 | grpcRoute.gateway.create | bool | `false` | When true, a Gateway resource is created in the release namespace. Set to false and provide name/namespace to attach to a pre-existing Gateway. Use sectionName to select a specific listener when needed. |
+| grpcRoute.gateway.infrastructure | object | `{}` | Standard Gateway infrastructure settings, such as parametersRef to platform-managed provider configuration. Used only when creating the Gateway; the chart does not create the referenced resource. |
 | grpcRoute.gateway.listener.allowedRoutes | string | `"Same"` | "Same" restricts attached routes to the release namespace; "All" allows any namespace. |
-| grpcRoute.gateway.listener.port | int | `80` | Listener port for the generated Gateway resource. Use 443 with protocol HTTPS. |
-| grpcRoute.gateway.listener.protocol | string | `"HTTP"` | Listener protocol for the generated Gateway resource: HTTP or HTTPS. HTTPS terminates TLS at the Gateway listener; pair it with server.disableTls=true so the proxy forwards plaintext to the gateway pod, and use OIDC for client identity (the gateway never sees the client certificate). |
+| grpcRoute.gateway.listener.port | int | `80` | Listener port for the generated Gateway resource. Use 443 with protocol HTTPS or TLS. |
+| grpcRoute.gateway.listener.protocol | string | `"HTTP"` | API listener protocol: HTTP or HTTPS creates a GRPCRoute; TLS creates a TLSRoute with passthrough to the OpenShell gateway, preserving client certificates. HTTPS terminates TLS at the Gateway listener; pair it with server.disableTls=true so the proxy forwards plaintext to the gateway pod, and use OIDC for client identity (the gateway never sees the client certificate). TLS requires server.disableTls=false, explicit hostnames, and a server certificate covering those hostnames. BackendTLSPolicy and header-based replicaRouting cannot be combined with TLS passthrough. |
 | grpcRoute.gateway.listener.tls.certificateRefs | list | `[]` | certificateRefs for the HTTPS listener. Required when protocol is HTTPS. Each entry needs a `name` pointing at a kubernetes.io/tls Secret in the Gateway's namespace. May reference a cert-manager-issued Secret or the existing openshell-server-tls Secret (its SANs must include the external hostname). |
 | grpcRoute.gateway.name | string | `""` | Name of the Gateway resource. Defaults to `<fullname>`. Set a distinct name when the selected controller creates a proxy Service with the Gateway name. When gateway.create is false, set this to the name of the existing Gateway. |
 | grpcRoute.gateway.namespace | string | `""` | Namespace of the Gateway referenced by the GRPCRoute parentRef. Defaults to the release namespace. A chart-created Gateway always resides in the release namespace. |
 | grpcRoute.gateway.sectionName | string | `""` | Listener name on an existing Gateway. Leave empty to let Gateway API listener matching select compatible listeners. |
-| grpcRoute.hostnames | list | `[]` | Hostnames the GRPCRoute matches on. Leave empty to match all hosts. |
+| grpcRoute.hostnames | list | `[]` | Hostnames the API route matches on. Required for TLS passthrough; otherwise leave empty to match all hosts. |
 | grpcRoute.replicaRouting.enabled | bool | `false` | Route requests carrying an `x-openshell-replica` header straight to that gateway replica. The CLI sets the header on long-lived sandbox connections (SSH, port forwards, exec) using the owner the gateway reports, so they skip the relay through a peer replica. Renders one Service per replica. Requires workload.kind=statefulset, workload.allowMultiReplicaStatefulSet=true, and at most 15 replicas. |
 | imagePullSecrets | list | `[]` | Image pull secrets attached to gateway and helper pods. |
 | metrics.enabled | bool | `true` | Enable the dedicated Prometheus metrics listener and its container and Service ports. |
@@ -722,6 +874,55 @@ for peer identity policies, multi-node registrations, and authorization.
 | probes.startup.failureThreshold | int | `30` | Startup probe failure threshold before the container is killed. |
 | probes.startup.periodSeconds | int | `2` | Startup probe period, in seconds. |
 | probes.startup.timeoutSeconds | int | `1` | Startup probe timeout, in seconds. |
+| proxy.affinity | object | `{}` |  |
+| proxy.autoscaling.enabled | bool | `false` | Enable CPU-based proxy HPA (requires metrics-server). |
+| proxy.autoscaling.maxReplicas | int | `10` |  |
+| proxy.autoscaling.minReplicas | int | `2` |  |
+| proxy.autoscaling.targetCPUUtilizationPercentage | int | `70` |  |
+| proxy.bootstrapConfigMapName | string | `""` | Existing bootstrap ConfigMap with envoy.yaml, using the chart's ports and mounted credential paths. Empty generates the bootstrap. |
+| proxy.concurrency | int | `2` | Envoy worker threads; size alongside the CPU limit. |
+| proxy.discovery.allWorkspaces | bool | `false` | Watch all current and future workspaces; requires workspaces=[]. |
+| proxy.discovery.clientTlsSecretName | string | `""` | Existing TLS Secret (tls.crt/tls.key) containing a trusted OU=discovery client certificate. Required when the proxy is enabled; issuance/renewal follows the operator certificate pattern. |
+| proxy.discovery.gatewayCaSecretKey | string | `"ca.crt"` | Public gateway CA bundle key in that Secret. |
+| proxy.discovery.gatewayCaSecretName | string | `""` | Public gateway trust Secret override; defaults to server.tls.certSecretName. Only the selected public CA key is mounted. |
+| proxy.discovery.gatewayEndpoint | string | `""` | Gateway HTTPS endpoint override; defaults to the in-cluster gateway Service. |
+| proxy.discovery.workspaces | list | `["default"]` | Selected workspaces. Set [] when allWorkspaces is true. |
+| proxy.enabled | bool | `false` | Deploy the Envoy discovery proxy with dedicated or shared supervisors. Requires an enabled application listener with HTTPS base_url and TLS Secret. |
+| proxy.extraEnv | list | `[]` | Additional proxy environment variables for a custom Envoy bootstrap. |
+| proxy.gateway.annotations | object | `{}` | Annotations on a chart-created Gateway. |
+| proxy.gateway.className | string | `"envoy"` | GatewayClass for a chart-created Gateway. |
+| proxy.gateway.create | bool | `false` | Create a separate application Gateway with a TLS passthrough listener. |
+| proxy.gateway.enabled | bool | `false` | Create a wildcard TLSRoute to an existing or chart-created application Gateway. Requires Gateway API TLSRoute support. |
+| proxy.gateway.infrastructure | object | `{}` | Standard Gateway infrastructure settings, such as parametersRef to platform-managed provider configuration. Used only when creating the Gateway; the chart does not create the referenced resource. |
+| proxy.gateway.name | string | `""` | Parent Gateway name; required when create=false, otherwise defaults to `<fullname>-apps`. |
+| proxy.gateway.namespace | string | `""` | Existing Gateway namespace; defaults to the release namespace. |
+| proxy.gateway.port | string | `nil` | Application Gateway TLS listener port; null derives it from app_listener.base_url (443 for HTTPS without a port). Override for external port mapping. |
+| proxy.gateway.sectionName | string | `"apps"` | TLS passthrough listener section name. |
+| proxy.image.digest | string | `""` | Immutable image digest override. |
+| proxy.image.pullPolicy | string | `""` | Image pull policy override. |
+| proxy.image.registry | string | `""` | Image registry override; defaults to global.image.registry. |
+| proxy.image.repository | string | `"ai-openshell/service-router-envoy"` | Release-matched multi-architecture Envoy/module image. |
+| proxy.image.tag | string | `""` | Image tag override; defaults to global.image.tag or Chart.appVersion. |
+| proxy.listenPort | int | `18443` | Unprivileged application TLS listen port. |
+| proxy.maxConnections | int | `16384` | Global concurrent downstream connection limit per proxy replica. |
+| proxy.networkPolicy.enabled | bool | `true` | Create proxy policies when networkPolicy.enabled is also true. |
+| proxy.networkPolicy.extraEgress | list | `[]` | Additional egress rules, for example a collector used by a custom bootstrap. |
+| proxy.networkPolicy.ingressFrom | list | `[{"namespaceSelector":{}}]` | Application ingress peers. Default accepts traffic from cluster namespaces; restrict to the Gateway implementation's data-plane pods as needed. An empty list grants no ingress through this policy. |
+| proxy.nodeSelector | object | `{}` | Proxy node placement. |
+| proxy.podAnnotations | object | `{}` | Proxy pod annotations. |
+| proxy.podLabels | object | `{}` | Additional proxy pod labels; selectors remain chart-owned. |
+| proxy.podSecurityContext | object | `{"runAsNonRoot":true,"seccompProfile":{"type":"RuntimeDefault"}}` | Proxy pod security context. The image defaults to a non-root UID and also permits OpenShift-assigned UIDs. |
+| proxy.readinessPort | int | `19091` | Private discovery-readiness HTTP port. |
+| proxy.replicas | int | `2` | Proxy replicas when autoscaling is disabled. |
+| proxy.resources | object | `{}` | Proxy container resources, unset by default. Size for application traffic, connections, and route count. An initial deployment can start with these requests, then tune from measurements: requests:   cpu: 500m   memory: 256Mi Set limits to suit the deployment. CPU autoscaling requires requests.cpu. |
+| proxy.routing.maxConnectionsPerHost | int | `64` | Maximum concurrent application connections per hostname. |
+| proxy.routing.maxLeaseSecs | int | `15` | Local upper bound for fresh discovery expiry hints, in seconds. |
+| proxy.routing.maxRoutes | int | `4096` | Maximum combined discovered routes per replica. |
+| proxy.routing.retainStaleRoutes | bool | `true` | Retain accepted routes during transient discovery outages. Explicit withdrawals and authorization failures still revoke routes. |
+| proxy.securityContext | object | `{"allowPrivilegeEscalation":false,"capabilities":{"drop":["ALL"]},"readOnlyRootFilesystem":true}` | Proxy container security context. |
+| proxy.service.port | int | `443` | ClusterIP Service port forwarding to the proxy TLS listener. |
+| proxy.tolerations | list | `[]` |  |
+| proxy.topologySpreadConstraints | list | `[]` |  |
 | rbac.clusterScoped.clusterRoleBindingName | string | `""` | Name for the ClusterRoleBinding. Empty uses the `<fullname>-node-reader-<release namespace>` default. |
 | rbac.clusterScoped.clusterRoleName | string | `""` | Name for the ClusterRole. Empty uses the `<fullname>-node-reader-<release namespace>` default. |
 | rbac.clusterScoped.create | bool | `true` | Create the cluster-scoped ClusterRole and ClusterRoleBinding. Disable for a namespace-admin install where a cluster-admin applies them separately; the gateway ServiceAccount name and namespace are unchanged, so a pre-created ClusterRoleBinding still matches. |
@@ -826,10 +1027,14 @@ for peer identity policies, multi-node registrations, and authorization.
 | server.tls.enableMtls | bool | `true` | Enable mTLS client certificate authentication. When false, the gateway runs HTTPS-only without requiring client certificates (use OIDC for auth instead). Must be false when using BackendTLSPolicy because ingress proxies cannot present client certificates to the backend. |
 | server.workspaceDefaultStorageSize | string | `""` | Default storage size for the workspace PVC in sandbox pods. Uses Kubernetes quantity syntax (e.g. "2Gi", "10Gi", "500Mi"). Empty = built-in default (2Gi). |
 | server.workspaceStorageClass | string | `""` | Kubernetes StorageClass for the workspace PVC in sandbox pods. Empty (default) = omit storageClassName, using the cluster's default StorageClass. Set this on clusters with no default StorageClass, otherwise the workspace PVC stays Pending and the sandbox never starts. |
+| service.annotations | object | `{}` | Annotations for the gateway Service, such as cloud load balancer settings. |
 | service.appProtocol | string | `"grpc"` | appProtocol on the gateway and per-replica Service gRPC ports. Gateway API implementations read it to pick the backend protocol. Envoy Gateway accepts `grpc`. Traefik needs `kubernetes.io/h2c` when the pod serves plaintext (server.disableTls=true) and `https` when the pod serves TLS. Set to "" to omit the field. |
 | service.healthPort | int | `8081` | Gateway health service port. |
+| service.loadBalancerClass | string | `""` | Load balancer implementation (spec.loadBalancerClass). Requires service.type=LoadBalancer. Immutable while the Service remains a LoadBalancer, including an unset class; choose at creation or when converting another Service type. |
+| service.loadBalancerSourceRanges | list | `[]` | Client CIDR ranges for the load balancer. Requires service.type=LoadBalancer. Enforcement depends on the controller and does not restrict allocated node ports. |
 | service.metricsPort | int | `9090` | Gateway metrics service port (1-65535). Disable the endpoint with metrics.enabled, not port 0 or false. |
-| service.port | int | `8080` | Gateway gRPC/HTTP service port. |
+| service.port | int | `8080` | Gateway gRPC/HTTP listener port. The Service exposes this port unless service.servicePort is set. |
+| service.servicePort | int | `nil` | Gateway Service port. Null exposes service.port. Set before creating sandboxes; changing it requires recreating existing sandboxes to update their callback endpoint. |
 | service.type | string | `"ClusterIP"` | Kubernetes Service type for the gateway. |
 | serviceAccount.annotations | object | `{}` | Annotations to add to the generated service account. |
 | serviceAccount.create | bool | `true` | Create a service account for the gateway. |

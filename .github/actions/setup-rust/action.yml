@@ -12,6 +12,10 @@ inputs:
     description: Whether this job writes the Rust target cache when it runs on main
     required: false
     default: "false"
+  workspaces:
+    description: Cargo workspace and target directory mappings
+    required: false
+    default: ". -> target"
 
 outputs:
   cache-hit:
@@ -36,6 +40,7 @@ runs:
       uses: Swatinem/rust-cache@6a7bc3ebce750e0a16a430dd57485acfdb38b05f
       with:
         shared-key: ${{ inputs.cache-key }}-${{ steps.dev-shell.outputs.hash }}
+        workspaces: ${{ inputs.workspaces }}
         save-if: "true"
         cache-bin: "false"
         cmd-format: nix develop -c {0}
@@ -46,6 +51,7 @@ runs:
       uses: Swatinem/rust-cache@6a7bc3ebce750e0a16a430dd57485acfdb38b05f
       with:
         shared-key: ${{ inputs.cache-key }}-${{ steps.dev-shell.outputs.hash }}
+        workspaces: ${{ inputs.workspaces }}
         save-if: "false"
         cache-bin: "false"
         cmd-format: nix develop -c {0}

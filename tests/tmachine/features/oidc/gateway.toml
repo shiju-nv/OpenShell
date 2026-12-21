@@ -1,0 +1,19 @@
+# SPDX-License-Identifier: Apache-2.0
+
+[openshell.gateway.oidc]
+issuer = "http://127.0.0.1:8180/realms/openshell"
+dangerously_allow_insecure_http = true
+audience = "openshell-cli"
+jwks_ttl_secs = 60
+roles_claim = "realm_access.roles"
+admin_role = "openshell-admin"
+user_role = "openshell-user"
+scopes_claim = "scope"
+
+[openshell.gateway.mtls_auth]
+operator_enabled = true
+
+[openshell.gateway.tls]
+cert_path = "/home/tmachine/.local/state/openshell/tls/server/tls.crt"
+key_path = "/home/tmachine/.local/state/openshell/tls/server/tls.key"
+client_ca_path = "/home/tmachine/.local/state/openshell/tls/ca.crt"

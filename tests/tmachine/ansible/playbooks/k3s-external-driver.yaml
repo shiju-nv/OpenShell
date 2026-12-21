@@ -34,7 +34,7 @@
 
     # The driver refuses to start without the Agent Sandbox API, which
     # openshell-k3s.yaml installs only after the fixtures. Applying the
-    # staged manifest (k3s.yaml) here first is idempotent.
+    # manifest the baseK3s layer staged here first is idempotent.
     - name: Install Agent Sandbox
       ansible.builtin.command:
         argv: [/usr/local/bin/k3s, kubectl, apply, --filename, /var/lib/openshell/k3s/agent-sandbox.yaml]

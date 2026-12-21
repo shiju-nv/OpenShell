@@ -33,6 +33,7 @@ pub use crate::commands::provider::{
     provider_refresh_inline_secrets, provider_refresh_status, provider_rotate, provider_update,
     sandbox_provider_attach, sandbox_provider_detach, sandbox_provider_list,
 };
+pub use crate::commands::provider::{ProviderRefreshAuthorizeArgs, provider_refresh_authorize};
 pub use crate::commands::provider_readiness::{ProviderWaitOptions, sandbox_provider_status};
 pub use crate::commands::secret::{
     SecretCreateInput, SecretEndpointsInput, SecretUpdateInput, SecretValueSource, secret_create,
@@ -78,7 +79,7 @@ use openshell_core::settings;
 use openshell_core::{ObjectId, ObjectName, ObjectWorkspace};
 use prost::Message;
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{ErrorKind, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -447,6 +448,7 @@ async fn finalize_sandbox_create_session(
 pub struct SandboxCreateConfig<'a> {
     pub name: Option<&'a str>,
     pub template: Option<&'a str>,
+    pub parent: Option<&'a str>,
     pub from: Option<&'a str>,
     pub uploads: &'a [(String, Option<String>, bool)],
     pub keep: bool,
@@ -483,6 +485,7 @@ impl Default for SandboxCreateConfig<'_> {
         Self {
             name: None,
             template: None,
+            parent: None,
             from: None,
             uploads: &[],
             keep: false,
@@ -1026,9 +1029,28 @@ pub async fn sandbox_create(
     workspace: &str,
     tls: &TlsOptions,
 ) -> Result<i32> {
+    // Boxed so callers do not hold the whole create flow inline.
+    Box::pin(sandbox_create_boxed(
+        server,
+        gateway_name,
+        config,
+        workspace,
+        tls,
+    ))
+    .await
+}
+
+async fn sandbox_create_boxed(
+    server: &str,
+    gateway_name: &str,
+    config: SandboxCreateConfig<'_>,
+    workspace: &str,
+    tls: &TlsOptions,
+) -> Result<i32> {
     let SandboxCreateConfig {
         name,
         template,
+        parent,
         from,
         uploads,
         keep,
@@ -1075,6 +1097,11 @@ pub async fn sandbox_create(
     if expose == Some(0) {
         return Err(miette::miette!("--expose port must be in 1..=65535"));
     }
+    if parent.is_some() && policy.is_some() {
+        return Err(miette::miette!(
+            "child sandboxes use their parent's policy; omit --policy"
+        ));
+    }
 
     // Plan every upload before provisioning so a rejected one leaves no sandbox.
     let upload_plans = uploads
@@ -1097,6 +1124,11 @@ pub async fn sandbox_create(
     })?;
     let effective_server = server.to_string();
     let effective_tls = tls.clone();
+
+    // Before anything is staged or created for a child.
+    if let Some(parent) = parent {
+        ensure_gateway_supports_parent(&mut client, parent, workspace).await?;
+    }
 
     // Provider profiles are import-only, so the catalog lives on the gateway.
     // Its only consumer is the credential warning, which is advisory: an
@@ -1141,11 +1173,23 @@ pub async fn sandbox_create(
             None => (None, None),
         }
     };
-    let configured_providers =
+    // A child's providers must already be on its parent, which the gateway
+    // checks, so `--parent` never creates one from local credentials.
+    let configured_providers = if parent.is_some() {
+        child_provider_names(providers)
+    } else {
         ensure_required_providers(&mut client, providers, auto_providers_override, workspace)
-            .await?;
+            .await?
+    };
 
-    let policy = load_sandbox_policy(policy)?;
+    let (policy, policy_note) = create_request_policy(
+        parent,
+        policy,
+        std::env::var("OPENSHELL_SANDBOX_POLICY").ok().as_deref(),
+    )?;
+    if let Some(note) = policy_note {
+        eprintln!("{note}");
+    }
     let resource_limits = if template.is_none() {
         build_sandbox_resource_limits(cpu, memory)?
     } else {
@@ -1200,6 +1244,7 @@ pub async fn sandbox_create(
         );
     }
     let request = CreateSandboxRequest {
+        parent: parent.unwrap_or_default().to_string(),
         request_id: String::new(),
         spec: Some(SandboxSpec {
             resource_requirements,
@@ -2070,6 +2115,43 @@ fn merge_rootfs_tar_driver_config(
 /// validates it.
 fn load_sandbox_policy(cli_path: Option<&str>) -> Result<Option<SandboxPolicy>> {
     openshell_policy::load_sandbox_policy(cli_path)
+}
+
+/// A child's `--provider` names as given, each once, like a root's.
+fn child_provider_names(providers: &[String]) -> Vec<String> {
+    let mut names = Vec::with_capacity(providers.len());
+    for name in providers {
+        if !names.contains(name) {
+            names.push(name.clone());
+        }
+    }
+    names
+}
+
+const IGNORED_POLICY_ENV_NOTE: &str =
+    "note: OPENSHELL_SANDBOX_POLICY is ignored; child sandboxes use their parent's policy";
+
+/// The policy a create request sends, from `--policy` or else the
+/// `OPENSHELL_SANDBOX_POLICY` value. A child uses its parent's policy, so with
+/// `--parent` no source is read; the note says so when the variable is set.
+/// A Cedar file is carried as-is; the gateway validates it.
+fn create_request_policy(
+    parent: Option<&str>,
+    cli_path: Option<&str>,
+    env_path: Option<&str>,
+) -> Result<(Option<SandboxPolicy>, Option<&'static str>)> {
+    if parent.is_some() {
+        return Ok((None, env_path.map(|_| IGNORED_POLICY_ENV_NOTE)));
+    }
+    let Some(path) = cli_path.or(env_path) else {
+        return Ok((None, None));
+    };
+    Ok((
+        Some(openshell_policy::parse_sandbox_policy_file_auto(
+            Path::new(path),
+        )?),
+        None,
+    ))
 }
 
 /// Sync files to or from a sandbox.
@@ -3415,6 +3497,7 @@ pub async fn sandbox_list(
     ids_only: bool,
     names_only: bool,
     label_selector: Option<&str>,
+    parent: Option<&str>,
     output: &str,
     workspace: &str,
     all_workspaces: bool,
@@ -3427,6 +3510,7 @@ pub async fn sandbox_list(
             page_size,
             page_token: page_token.to_string(),
             label_selector: label_selector.unwrap_or("").to_string(),
+            parent: parent.unwrap_or_default().to_string(),
             workspace_scope: Some(if all_workspaces {
                 openshell_core::proto::all_workspaces_selector()
             } else {
@@ -3437,6 +3521,9 @@ pub async fn sandbox_list(
         .into_diagnostic()?;
 
     let response = response.into_inner();
+    if parent.is_some() {
+        ensure_parent_filter_was_applied(&response)?;
+    }
     let next_page_token = response.next_page_token;
     let sandboxes = response.sandboxes;
 
@@ -3495,26 +3582,53 @@ pub async fn sandbox_list(
         0
     };
 
-    // Print header
-    if all_workspaces {
-        println!(
-            "{:<ws_width$}  {:<name_width$}  {:<created_width$}  {}",
-            "WORKSPACE".bold(),
-            "NAME".bold(),
-            "CREATED".bold(),
-            "PHASE".bold(),
-        );
+    // A PARENT column only when the page holds a child, so lists without
+    // children look as before.
+    let parent_labels = if sandboxes.iter().any(|s| s.parent.is_some()) {
+        Some(parent_column_labels(&mut client, &sandboxes).await)
     } else {
-        println!(
-            "{:<name_width$}  {:<created_width$}  {}",
-            "NAME".bold(),
-            "CREATED".bold(),
-            "PHASE".bold(),
-        );
-    }
+        None
+    };
+    let parent_cell = |sandbox: &Sandbox| -> String {
+        sandbox.parent.as_ref().map_or_else(
+            || "-".to_string(),
+            |parent| {
+                parent_labels
+                    .as_ref()
+                    .and_then(|labels| labels.get(&parent.id).cloned())
+                    .unwrap_or_else(|| parent.name.clone())
+            },
+        )
+    };
+    let parent_width = parent_labels.as_ref().map_or(0, |_| {
+        sandboxes
+            .iter()
+            .map(|s| parent_cell(s).len())
+            .max()
+            .unwrap_or(6)
+            .max(6)
+    });
+
+    // Print header
+    let ws_header = if all_workspaces {
+        format!("{:<ws_width$}  ", "WORKSPACE".bold())
+    } else {
+        String::new()
+    };
+    let parent_header = if parent_labels.is_some() {
+        format!("{:<parent_width$}  ", "PARENT".bold())
+    } else {
+        String::new()
+    };
+    println!(
+        "{ws_header}{:<name_width$}  {parent_header}{:<created_width$}  {}",
+        "NAME".bold(),
+        "CREATED".bold(),
+        "PHASE".bold(),
+    );
 
     // Print rows
-    for sandbox in sandboxes {
+    for sandbox in &sandboxes {
         let phase = phase_name(sandbox.phase());
         let phase_colored = match SandboxPhase::try_from(sandbox.phase()) {
             Ok(SandboxPhase::Ready | SandboxPhase::Completed) => phase.green().to_string(),
@@ -3537,22 +3651,22 @@ pub async fn sandbox_list(
                 .as_ref()
                 .map_or(0, |m| proto_timestamp_ms(m.created_time.as_ref())),
         );
-        if all_workspaces {
-            println!(
-                "{:<ws_width$}  {:<name_width$}  {:<created_width$}  {}",
-                sandbox.object_workspace().to_string(),
-                sandbox.object_name().to_string(),
-                created,
-                phase_colored,
-            );
+        let ws_cell = if all_workspaces {
+            format!("{:<ws_width$}  ", sandbox.object_workspace())
         } else {
-            println!(
-                "{:<name_width$}  {:<created_width$}  {}",
-                sandbox.object_name().to_string(),
-                created,
-                phase_colored,
-            );
-        }
+            String::new()
+        };
+        let parent_cell = if parent_labels.is_some() {
+            format!("{:<parent_width$}  ", parent_cell(sandbox))
+        } else {
+            String::new()
+        };
+        println!(
+            "{ws_cell}{:<name_width$}  {parent_cell}{:<created_width$}  {}",
+            sandbox.object_name(),
+            created,
+            phase_colored,
+        );
     }
 
     Ok(())
@@ -3682,7 +3796,107 @@ fn sandbox_to_json(sandbox: &Sandbox) -> serde_json::Value {
         "configuration_admission": admission,
         "provisioning": provisioning,
         "created_from_workload_template": created_from_workload_template,
+        "parent": sandbox.parent.as_ref().map(|parent| serde_json::json!({
+            "name": parent.name,
+            "id": parent.id,
+        })),
     })
+}
+
+/// The PARENT column for one parent id, given the sandbox currently holding
+/// the parent's name, or the error from looking it up. Only "not found" or a
+/// different id means the parent was deleted; any other error keeps the
+/// recorded name.
+fn parent_column_label(
+    parent: &openshell_core::proto::SandboxParent,
+    lookup: Result<Option<&str>, Code>,
+) -> String {
+    match lookup {
+        Ok(Some(id)) if id == parent.id => parent.name.clone(),
+        Ok(_) | Err(Code::NotFound) => format!("deleted ({})", parent.id),
+        Err(_) => parent.name.clone(),
+    }
+}
+
+/// Check that a list by parent was filtered. A gateway that supports child
+/// sandboxes names the parent it listed in its reply. One that predates them
+/// ignores the filter, returns the workspace's sandboxes, and names none.
+fn ensure_parent_filter_was_applied(
+    response: &openshell_core::proto::ListSandboxesResponse,
+) -> Result<()> {
+    if response.parent.is_some() {
+        return Ok(());
+    }
+    Err(miette::miette!(
+        "this gateway does not support child sandboxes: it ignored `--parent`. Upgrade the gateway, then try again"
+    ))
+}
+
+/// Check that the gateway knows about parents before a create names one. A
+/// gateway that predates child sandboxes ignores the field and would create
+/// an independent sandbox under the ordinary rules, so nothing is sent to it.
+/// A gateway that supports them also says here when the parent is missing,
+/// before anything is staged.
+async fn ensure_gateway_supports_parent(
+    client: &mut GrpcClient,
+    parent: &str,
+    workspace: &str,
+) -> Result<()> {
+    let response = client
+        .list_sandboxes(ListSandboxesRequest {
+            page_size: 1,
+            parent: parent.to_string(),
+            workspace_scope: Some(openshell_core::proto::workspace_selector(workspace)),
+            ..Default::default()
+        })
+        .await
+        .map_err(|status| {
+            if status.code() == Code::NotFound {
+                miette::miette!("parent sandbox '{parent}' not found")
+            } else {
+                miette::miette!("failed to look up parent sandbox '{parent}': {status}")
+            }
+        })?
+        .into_inner();
+    ensure_parent_filter_was_applied(&response)
+}
+
+/// PARENT column labels by parent id. A parent listed in the same response
+/// needs no lookup; any other is looked up once by name.
+async fn parent_column_labels(
+    client: &mut GrpcClient,
+    sandboxes: &[Sandbox],
+) -> HashMap<String, String> {
+    let mut labels = HashMap::new();
+    for sandbox in sandboxes {
+        let Some(parent) = sandbox.parent.as_ref() else {
+            continue;
+        };
+        if labels.contains_key(&parent.id) {
+            continue;
+        }
+        let label = if sandboxes.iter().any(|s| s.object_id() == parent.id) {
+            parent.name.clone()
+        } else {
+            let lookup = client
+                .get_sandbox(GetSandboxRequest {
+                    name: parent.name.clone(),
+                    workspace_scope: Some(openshell_core::proto::workspace_selector(
+                        sandbox.object_workspace(),
+                    )),
+                })
+                .await;
+            match lookup {
+                Ok(response) => {
+                    let current = response.into_inner().sandbox;
+                    parent_column_label(parent, Ok(current.as_ref().map(ObjectId::object_id)))
+                }
+                Err(status) => parent_column_label(parent, Err(status.code())),
+            }
+        };
+        labels.insert(parent.id.clone(), label);
+    }
+    labels
 }
 
 fn sandbox_condition_to_json(condition: &SandboxCondition) -> serde_json::Value {
@@ -4552,6 +4766,9 @@ pub async fn sandbox_delete(
 ) -> Result<()> {
     let mut client = grpc_client(server, tls).await?;
 
+    // Roots that had a child in the `--all` listing. Their children are
+    // deleted first, and the gateway refuses a root until those deletes finish.
+    let mut roots_with_children = HashSet::new();
     let names_to_delete: Vec<String> = if all {
         let mut page_token = String::new();
         let mut sandboxes = Vec::new();
@@ -4561,6 +4778,7 @@ pub async fn sandbox_delete(
                     page_size: 1000,
                     page_token,
                     label_selector: String::new(),
+                    parent: String::new(),
                     workspace_scope: Some(openshell_core::proto::workspace_selector(workspace)),
                 })
                 .await
@@ -4576,6 +4794,14 @@ pub async fn sandbox_delete(
             println!("No sandboxes to delete.");
             return Ok(());
         }
+        // A root cannot be deleted while it has children.
+        sandboxes.sort_by_key(|sandbox| sandbox.parent.is_none());
+        roots_with_children.extend(
+            sandboxes
+                .iter()
+                .filter_map(|sandbox| sandbox.parent.as_ref())
+                .map(|parent| parent.name.clone()),
+        );
         sandboxes
             .into_iter()
             .map(|s| s.object_name().to_string())
@@ -4596,6 +4822,9 @@ pub async fn sandbox_delete(
             }
         }
 
+        if roots_with_children.contains(name) {
+            wait_for_child_deletes(&mut client, workspace, name).await;
+        }
         let response = match client
             .delete_sandbox(DeleteSandboxRequest {
                 request_id: String::new(),
@@ -4640,6 +4869,54 @@ pub async fn sandbox_delete(
     }
 
     aggregate_delete_failures("sandbox", &failures)
+}
+
+/// How long `sandbox delete --all` waits for a root's children to finish
+/// deleting.
+const CHILD_DELETE_WAIT: Duration = Duration::from_mins(2);
+
+/// Wait until a root has no children left whose delete has started, since the
+/// gateway refuses to delete a root while any child remains. Only `--all`
+/// waits, and only on a root whose children it just deleted. Returns at once
+/// when a child is not being deleted or the children cannot be listed, and
+/// after [`CHILD_DELETE_WAIT`]; the delete then reports why it is refused.
+async fn wait_for_child_deletes(client: &mut GrpcClient, workspace: &str, name: &str) {
+    let deadline = Instant::now() + CHILD_DELETE_WAIT;
+    let mut announced = false;
+    loop {
+        let Ok(response) = client
+            .list_sandboxes(ListSandboxesRequest {
+                page_size: 1000,
+                page_token: String::new(),
+                label_selector: String::new(),
+                parent: name.to_string(),
+                workspace_scope: Some(openshell_core::proto::workspace_selector(workspace)),
+            })
+            .await
+        else {
+            return;
+        };
+        let children = response.into_inner().sandboxes;
+        let all_deleting = children
+            .iter()
+            .all(|child| child.phase() == SandboxPhase::Deleting as i32);
+        if children.is_empty() || !all_deleting || Instant::now() >= deadline {
+            return;
+        }
+        if !announced {
+            let noun = if children.len() == 1 {
+                "child sandbox"
+            } else {
+                "child sandboxes"
+            };
+            eprintln!(
+                "Waiting for {} {noun} of {name} to finish deleting",
+                children.len()
+            );
+            announced = true;
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
 }
 
 /// Stop a sandbox while retaining its persistent workspace.
@@ -7936,6 +8213,78 @@ mod tests {
         let expected = update.clone();
         keep_policy_api_configuration(&mut update, yaml);
         assert_eq!(update, expected);
+    }
+
+    #[test]
+    fn the_parent_column_shows_deleted_only_when_the_parent_is_gone() {
+        use super::parent_column_label;
+        use tonic::Code;
+
+        let parent = openshell_core::proto::SandboxParent {
+            name: "lead".to_string(),
+            id: "lead-id".to_string(),
+        };
+        assert_eq!(parent_column_label(&parent, Ok(Some("lead-id"))), "lead");
+        // A new root under the old name is not this child's parent.
+        assert_eq!(
+            parent_column_label(&parent, Ok(Some("new-id"))),
+            "deleted (lead-id)"
+        );
+        assert_eq!(
+            parent_column_label(&parent, Err(Code::NotFound)),
+            "deleted (lead-id)"
+        );
+        assert_eq!(parent_column_label(&parent, Err(Code::Unavailable)), "lead");
+        assert_eq!(
+            parent_column_label(&parent, Err(Code::PermissionDenied)),
+            "lead"
+        );
+    }
+
+    #[test]
+    fn sandbox_json_includes_the_parent() {
+        use openshell_core::proto::{Sandbox, SandboxParent};
+
+        let root = Sandbox::default();
+        assert!(super::sandbox_to_json(&root)["parent"].is_null());
+
+        let child = Sandbox {
+            parent: Some(SandboxParent {
+                name: "lead".to_string(),
+                id: "lead-id".to_string(),
+            }),
+            ..Default::default()
+        };
+        let json = super::sandbox_to_json(&child);
+        assert_eq!(json["parent"]["name"], "lead");
+        assert_eq!(json["parent"]["id"], "lead-id");
+    }
+
+    #[test]
+    fn a_child_create_ignores_the_policy_env_var_with_a_note() {
+        use super::{IGNORED_POLICY_ENV_NOTE, create_request_policy};
+
+        // The path does not exist, so any attempt to read it fails.
+        let missing = "/nonexistent/openshell-policy.yaml";
+        let (policy, note) = create_request_policy(Some("lead"), None, Some(missing))
+            .expect("a child create never reads the env policy");
+        assert!(policy.is_none());
+        assert_eq!(note, Some(IGNORED_POLICY_ENV_NOTE));
+
+        assert!(create_request_policy(None, None, Some(missing)).is_err());
+        assert_eq!(
+            create_request_policy(Some("lead"), None, None).unwrap().1,
+            None
+        );
+    }
+
+    #[test]
+    fn a_child_create_sends_each_provider_once() {
+        let names = |list: &[&str]| list.iter().map(ToString::to_string).collect::<Vec<_>>();
+        assert_eq!(
+            super::child_provider_names(&names(&["github", "slack", "github"])),
+            names(&["github", "slack"])
+        );
     }
 
     #[test]

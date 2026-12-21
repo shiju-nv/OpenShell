@@ -53,6 +53,14 @@ rec {
         -p openshell-supervisor \
         -p openshell-driver-kubernetes
 
+      cargo build --locked --target ${gnuToolchain.target} \
+        --target-dir "$root/crates/openshell-service-router-envoy/target" \
+        --manifest-path crates/openshell-service-router-envoy/Cargo.toml --lib
+
+      install -D -m 0755 \
+        crates/openshell-service-router-envoy/target/${gnuToolchain.target}/debug/libopenshell_service_router_envoy.so \
+        artifacts/binaries/${gnuToolchain.target}/libopenshell_service_router_envoy.so
+
       install -D -m 0755 \
         target/${muslToolchain.target}/debug/openshell \
         artifacts/binaries/${muslToolchain.target}/openshell
@@ -106,6 +114,8 @@ rec {
       pkgs.coreutils
       pkgs.docker-client
       pkgs.git
+      pkgs.gnutar
+      pkgs.gzip
     ];
     text = ''
       root=$(git rev-parse --show-toplevel)
@@ -118,10 +128,34 @@ rec {
         --tag openshell/e2e-python:dev \
         tests/workload
 
+      docker build \
+        --platform linux/${dockerArch} \
+        --tag openshell/e2e-mcp-conformance:dev \
+        tests/suites/features/mcp-conformance/image
+
       mkdir -p artifacts/images
       docker save \
         --output artifacts/images/openshell-e2e-python-dev.tar \
         openshell/e2e-python:dev
+      docker save \
+        --output artifacts/images/openshell-e2e-mcp-conformance-dev.tar \
+        openshell/e2e-mcp-conformance:dev
+
+      # The mcp-conformance suite runs the upstream runner on the test host,
+      # from the layout its README describes: the image's Node (Debian
+      # bookworm's glibc, which the Ubuntu test host's glibc runs), the built
+      # runner and the suite's files.
+      runner=$(mktemp -d)
+      container=$(docker create openshell/e2e-mcp-conformance:dev)
+      trap 'docker rm "$container" >/dev/null; rm -rf "$runner"' EXIT
+      mkdir -p "$runner/bin"
+      docker cp "$container:/usr/local/bin/node" "$runner/bin/node"
+      docker cp "$container:/opt/mcp-conformance" "$runner/conformance"
+      docker cp "$container:/opt/openshell" "$runner/openshell"
+      # The test user runs it: mktemp's directory is private.
+      chmod -R u+rwX,go+rX "$runner"
+      mkdir -p artifacts/test-fixtures
+      tar -C "$runner" -czf artifacts/test-fixtures/mcp-conformance-runner.tar.gz .
     '';
   };
 
@@ -149,6 +183,10 @@ rec {
         artifacts/binaries/${muslToolchain.target}/openshell-sandbox \
         deploy/docker/.build/prebuilt-binaries/${dockerArch}/openshell-sandbox
 
+      install -D -m 0755 \
+        artifacts/binaries/${gnuToolchain.target}/libopenshell_service_router_envoy.so \
+        deploy/docker/.build/prebuilt-binaries/${dockerArch}/libopenshell_service_router_envoy.so
+
       docker build \
         --platform linux/${dockerArch} \
         --file deploy/docker/Dockerfile.gateway \
@@ -170,6 +208,13 @@ rec {
         --tag openshell/sandbox:tmachine \
         .
 
+      docker build \
+        --platform linux/${dockerArch} \
+        --file deploy/docker/Dockerfile.service-router-envoy \
+        --target service-router-envoy \
+        --tag quay.io/ai-openshell/service-router-envoy:tmachine \
+        .
+
       mkdir -p artifacts/images
 
       docker save \
@@ -183,6 +228,10 @@ rec {
       docker save \
         --output artifacts/images/openshell-sandbox-tmachine.tar \
         openshell/sandbox:tmachine
+
+      docker save \
+        --output artifacts/images/openshell-service-router-envoy-tmachine.tar \
+        quay.io/ai-openshell/service-router-envoy:tmachine
 
       build-artifacts-test-images
     '';

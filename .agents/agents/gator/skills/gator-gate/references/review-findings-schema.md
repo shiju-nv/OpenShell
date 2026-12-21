@@ -92,3 +92,9 @@ entry for every unresolved Gator finding in the ledger:
 reviewer treats a fix as new code and checks it against the finding's
 invariant for every case the invariant covers. `regressed` means the fix
 introduced a new defect; `new_finding` names that finding in the same envelope.
+
+Use `waived` when a verified maintainer accepts the finding's behavior, even
+when they are the PR author and the thread is still open. Consult the ledger's
+`actor_permissions` (`write`, `maintain`, or `admin`); unknown authority needs
+verification by Gator. Include the accepting reply's URL and authority in
+`note`. A waiver accepts the behavior without requiring a technical fix.

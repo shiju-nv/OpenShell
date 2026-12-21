@@ -1,41 +1,57 @@
 // SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! OTLP/HTTP receiver served on supervisor-mediated streams.
+//! OTLP receiver served on supervisor-mediated streams.
 //!
 //! The agent exports to the reserved relay address. The sandbox's seccomp
 //! broker stages that connect for the supervisor, whose proxy hands the
 //! resulting duplex stream to [`OtlpConnectionServer::serve`] instead of
-//! dialing upstream. The server speaks HTTP/1.1 on that stream and accepts
-//! `POST /v1/traces` with an uncompressed protobuf body. No socket is ever
-//! bound.
+//! dialing upstream. The server detects HTTP/1.1 or HTTP/2 on that stream and
+//! accepts OTLP/HTTP `POST /v1/traces` and OTLP/gRPC `TraceService/Export`,
+//! both with uncompressed protobuf. No socket is ever bound.
 
 use std::convert::Infallible;
+use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 use bytes::Bytes;
 use http::header::{CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, RETRY_AFTER};
-use http_body_util::{BodyExt as _, Full};
-use hyper::body::Incoming;
-use hyper::server::conn::http1;
+use http::{HeaderMap, HeaderValue, Version};
+use http_body_util::combinators::BoxBody;
+use http_body_util::{BodyExt, Full, StreamBody};
+use hyper::body::{Frame, Incoming};
 use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
-use hyper_util::rt::{TokioIo, TokioTimer};
-use hyper_util::server::graceful::{GracefulShutdown, Watcher};
+use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
+use hyper_util::server::conn::auto;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
+use tokio::time::Instant;
 use tracing::{debug, warn};
 
 use super::buffer::{BatchSender, SendError};
 use prost::Message as _;
-use tonic_types::Status as RpcStatus;
+use tonic_types::{ErrorDetails, Status as RpcStatus, StatusExt as _};
 
 use super::{
-    BODY_READ_TIMEOUT, ENRICHMENT_CONCURRENCY, HEADER_READ_TIMEOUT, MAX_BODY_BYTES,
+    BODY_READ_TIMEOUT, ENRICHMENT_CONCURRENCY, HEADER_READ_TIMEOUT, IDLE_TIMEOUT, MAX_BODY_BYTES,
     MAX_CONCURRENT_CONNECTIONS, MAX_ENRICHED_BYTES, RECEIVER_SHUTDOWN_TIMEOUT, RETRY_AFTER_SECS,
     RelayCounters, enrichment,
 };
+
+const GRPC_TRACE_EXPORT: &str = "/opentelemetry.proto.collector.trace.v1.TraceService/Export";
+/// A gRPC message prefix: the compressed flag and a big-endian `u32` length.
+const GRPC_PREFIX_LEN: usize = 5;
+/// An empty export response, framed as one gRPC message.
+const GRPC_EMPTY_RESPONSE: [u8; GRPC_PREFIX_LEN] = [0; GRPC_PREFIX_LEN];
+/// Bound on the header block of one HTTP/2 request.
+const MAX_HEADER_LIST_BYTES: u32 = 16 * 1024;
+const COMPRESSION_REFUSED: &str =
+    "compression is not supported; send uncompressed messages with grpc-encoding identity";
+
+type ResponseBody = BoxBody<Bytes, Infallible>;
 
 /// Reservation for one relay connection.
 ///
@@ -45,7 +61,7 @@ pub struct ConnectionPermit {
     _permit: OwnedSemaphorePermit,
 }
 
-/// Serves OTLP/HTTP on streams handed over by the mediation path.
+/// Serves OTLP on streams handed over by the mediation path.
 ///
 /// One instance lives for the sandbox lifetime. Each stream is served on the
 /// caller's task through [`OtlpConnectionServer::serve`]; the paired
@@ -59,9 +75,10 @@ pub struct OtlpConnectionServer {
     /// Bounds how many bodies are being enriched at once.
     enrichment_slots: Semaphore,
     accepting: AtomicBool,
-    /// `None` once shutdown has started. Watchers are minted under this lock,
-    /// so none can be created after the shutdown signal is sent.
-    graceful: Mutex<Option<GracefulShutdown>>,
+    /// Set once shutdown starts; every connection then closes gracefully.
+    shutdown_tx: watch::Sender<bool>,
+    /// Number of streams inside [`Self::serve`].
+    serving: Arc<watch::Sender<usize>>,
     abort_rx: watch::Receiver<bool>,
 }
 
@@ -73,6 +90,43 @@ pub struct ReceiverHandle {
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Counts one unit of `count` until dropped.
+struct Counted(Arc<watch::Sender<usize>>);
+
+impl Counted {
+    fn enter(count: &Arc<watch::Sender<usize>>) -> Self {
+        count.send_modify(|n| *n += 1);
+        Self(Arc::clone(count))
+    }
+}
+
+impl Drop for Counted {
+    fn drop(&mut self) {
+        self.0.send_modify(|n| *n -= 1);
+    }
+}
+
+/// A stream being served: releases its slot before it stops counting, so
+/// a finished shutdown never sees a slot still held.
+struct Serving {
+    permit: Option<ConnectionPermit>,
+    _counted: Counted,
+}
+
+impl Drop for Serving {
+    fn drop(&mut self) {
+        self.permit.take();
+    }
+}
+
+/// Why an export body was refused after it was read.
+enum Refusal {
+    Malformed(String),
+    TooLarge(String),
+    BufferFull,
+    Closed,
 }
 
 impl OtlpConnectionServer {
@@ -90,7 +144,8 @@ impl OtlpConnectionServer {
             connections: Arc::new(Semaphore::new(MAX_CONCURRENT_CONNECTIONS)),
             enrichment_slots: Semaphore::new(ENRICHMENT_CONCURRENCY),
             accepting: AtomicBool::new(true),
-            graceful: Mutex::new(Some(GracefulShutdown::new())),
+            shutdown_tx: watch::Sender::new(false),
+            serving: Arc::new(watch::Sender::new(0)),
             abort_rx,
         });
         let handle = ReceiverHandle {
@@ -132,55 +187,100 @@ impl OtlpConnectionServer {
         self.enrichment_slots.available_permits()
     }
 
-    fn watcher(&self) -> Option<Watcher> {
-        lock(&self.graceful).as_ref().map(GracefulShutdown::watcher)
-    }
-
-    /// Serves one HTTP/1.1 connection on `stream` until the peer closes it,
-    /// the header-read timeout fires, graceful shutdown drains it, or the
-    /// abort deadline cuts it. Runs on the caller's task and releases
-    /// `permit` when it returns.
+    /// Serves one HTTP/1.1 or HTTP/2 connection on `stream` until the peer
+    /// closes it, it idles for [`IDLE_TIMEOUT`], graceful shutdown drains
+    /// it, or the abort deadline cuts it. A connection that has not closed
+    /// [`RECEIVER_SHUTDOWN_TIMEOUT`] after it was asked to is dropped. HTTP/2
+    /// serves one request at a time, so each connection holds at most one
+    /// body. Runs on the caller's task and releases `permit` when it returns.
     pub async fn serve<S>(self: &Arc<Self>, permit: ConnectionPermit, stream: S)
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
-        let Some(watcher) = self.watcher() else {
+        let _serving = Serving {
+            permit: Some(permit),
+            _counted: Counted::enter(&self.serving),
+        };
+        let mut shutdown_rx = self.shutdown_tx.subscribe();
+        if *shutdown_rx.borrow_and_update() {
             debug!("OTLP relay: stream arrived during shutdown, dropping");
             return;
-        };
+        }
 
+        let in_flight = Arc::new(watch::Sender::new(0usize));
+        let mut in_flight_rx = in_flight.subscribe();
         let server = Arc::clone(self);
         let service = service_fn(move |request| {
             let server = Arc::clone(&server);
-            async move { server.handle_request(request).await }
+            let active = Counted::enter(&in_flight);
+            async move {
+                let response = server.handle_request(request).await;
+                drop(active);
+                response
+            }
         });
 
-        let mut builder = http1::Builder::new();
+        let mut builder = auto::Builder::new(TokioExecutor::new());
         // A timer is mandatory once any timeout is configured; hyper panics in
         // `serve_connection` otherwise.
         builder
+            .http1()
             .timer(TokioTimer::new())
             .header_read_timeout(HEADER_READ_TIMEOUT);
-        let connection = watcher.watch(builder.serve_connection(TokioIo::new(stream), service));
+        builder
+            .http2()
+            .timer(TokioTimer::new())
+            .max_concurrent_streams(1)
+            .max_header_list_size(MAX_HEADER_LIST_BYTES);
+        let connection = builder.serve_connection(TokioIo::new(stream), service);
+        tokio::pin!(connection);
 
         let mut abort_rx = self.abort_rx.clone();
-        tokio::select! {
-            result = connection => {
-                if let Err(error) = result {
-                    debug!(%error, "OTLP relay connection ended with an error");
+        // A graceful HTTP/2 close waits for the peer to acknowledge it, so
+        // each close is bounded.
+        let mut close_by: Option<Instant> = None;
+        loop {
+            tokio::select! {
+                result = connection.as_mut() => {
+                    if let Err(error) = result {
+                        debug!(%error, "OTLP relay connection ended with an error");
+                    }
+                    break;
+                }
+                _ = shutdown_rx.wait_for(|stopping| *stopping), if close_by.is_none() => {
+                    close_by = Some(Instant::now() + RECEIVER_SHUTDOWN_TIMEOUT);
+                    connection.as_mut().graceful_shutdown();
+                }
+                () = idle(&mut in_flight_rx), if close_by.is_none() => {
+                    debug!("OTLP relay: closing idle connection");
+                    close_by = Some(Instant::now() + RECEIVER_SHUTDOWN_TIMEOUT);
+                    connection.as_mut().graceful_shutdown();
+                }
+                () = tokio::time::sleep_until(close_by.unwrap_or_else(Instant::now)),
+                    if close_by.is_some() =>
+                {
+                    debug!("OTLP relay: dropping connection that did not close in time");
+                    break;
+                }
+                _ = abort_rx.wait_for(|aborted| *aborted) => {
+                    debug!("OTLP relay: aborting connection after graceful timeout");
+                    break;
                 }
             }
-            _ = abort_rx.wait_for(|aborted| *aborted) => {
-                debug!("OTLP relay: aborting connection after graceful timeout");
-            }
         }
-        drop(permit);
     }
 
     async fn handle_request(
         &self,
         request: Request<Incoming>,
-    ) -> Result<Response<Full<Bytes>>, Infallible> {
+    ) -> Result<Response<ResponseBody>, Infallible> {
+        if is_grpc(&request) {
+            return Ok(self.handle_grpc(request).await);
+        }
+        Ok(self.handle_http(request).await.map(BodyExt::boxed))
+    }
+
+    async fn handle_http(&self, request: Request<Incoming>) -> Response<Full<Bytes>> {
         // The relay forwards traces only. Agents whose SDK also exports
         // metrics or logs to the generic endpoint get an OTLP success, so they
         // do not retry forever, and the body is drained without being kept.
@@ -191,53 +291,35 @@ impl OtlpConnectionServer {
             // the connection because the request was not consumed.
             let _ = tokio::time::timeout(BODY_READ_TIMEOUT, drain_body(request.into_body())).await;
             self.counters.record_discarded_signal(signal);
-            return Ok(Response::builder()
+            return Response::builder()
                 .status(StatusCode::OK)
                 .header(CONTENT_TYPE, "application/x-protobuf")
                 .body(Full::new(Bytes::new()))
-                .expect("static response builds"));
+                .expect("static response builds");
         }
         if request.method() != Method::POST || request.uri().path() != "/v1/traces" {
-            return Ok(rejected(
+            return rejected(
                 StatusCode::NOT_FOUND,
                 "not found",
                 "not found; the relay serves POST /v1/traces only",
-            ));
+            );
         }
         // `identity` declares an uncompressed body; every other coding is
         // refused rather than decoded.
-        let compressed = request
-            .headers()
-            .get(CONTENT_ENCODING)
-            .is_some_and(|value| {
-                !value
-                    .to_str()
-                    .is_ok_and(|coding| coding.trim().eq_ignore_ascii_case("identity"))
-            });
-        if compressed {
-            return Ok(rejected(
+        if !is_identity(request.headers().get(CONTENT_ENCODING)) {
+            return rejected(
                 StatusCode::UNSUPPORTED_MEDIA_TYPE,
                 "compressed body",
                 "compression is not supported; send an uncompressed application/x-protobuf body",
-            ));
+            );
         }
         // Media types are case-insensitive and may carry parameters.
-        let protobuf = request
-            .headers()
-            .get(CONTENT_TYPE)
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| value.split(';').next())
-            .is_some_and(|media_type| {
-                media_type
-                    .trim()
-                    .eq_ignore_ascii_case("application/x-protobuf")
-            });
-        if !protobuf {
-            return Ok(rejected(
+        if !media_type(&request).eq_ignore_ascii_case("application/x-protobuf") {
+            return rejected(
                 StatusCode::UNSUPPORTED_MEDIA_TYPE,
                 "unsupported content type",
                 "unsupported content type; send application/x-protobuf",
-            ));
+            );
         }
         let declared_length = request
             .headers()
@@ -247,37 +329,128 @@ impl OtlpConnectionServer {
 
         let body = match tokio::time::timeout(
             BODY_READ_TIMEOUT,
-            read_body(request.into_body(), declared_length),
+            read_body(request.into_body(), declared_length, MAX_BODY_BYTES),
         )
         .await
         {
             Ok(BodyRead::Complete(body)) => body,
             Ok(BodyRead::TooLarge) => {
-                return Ok(rejected(
+                return rejected(
                     StatusCode::PAYLOAD_TOO_LARGE,
                     "body exceeds limit",
                     "request body exceeds the 2 MiB limit",
-                ));
+                );
             }
             Ok(BodyRead::Failed(error)) => {
                 debug!(%error, "OTLP relay failed to read a request body");
-                return Ok(rejected(
+                return rejected(
                     StatusCode::BAD_REQUEST,
                     "unreadable body",
                     "failed to read request body",
-                ));
+                );
             }
             // Returning drops the half-read body; hyper closes the connection
             // because the request was not consumed, which frees the slot.
             Err(_) => {
-                return Ok(rejected(
+                return rejected(
                     StatusCode::REQUEST_TIMEOUT,
                     "body read timed out",
+                    "request body was not received in time",
+                );
+            }
+        };
+
+        match self.accept(body).await {
+            Ok(()) => Response::builder()
+                .status(StatusCode::OK)
+                .header(CONTENT_TYPE, "application/x-protobuf")
+                .body(Full::new(Bytes::new()))
+                .expect("static response builds"),
+            Err(Refusal::Malformed(message)) => {
+                rejected(StatusCode::BAD_REQUEST, "protobuf decode failed", &message)
+            }
+            Err(Refusal::TooLarge(message)) => rejected(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "request exceeds limits",
+                &message,
+            ),
+            Err(Refusal::BufferFull) => {
+                unavailable("relay buffer is full; retry after the Retry-After interval")
+            }
+            Err(Refusal::Closed) => unavailable("relay is shutting down"),
+        }
+    }
+
+    async fn handle_grpc(&self, request: Request<Incoming>) -> Response<ResponseBody> {
+        let path = request.uri().path();
+        if request.method() == Method::POST
+            && let Some(signal) = discarded_grpc_signal(path)
+        {
+            let _ = tokio::time::timeout(BODY_READ_TIMEOUT, drain_body(request.into_body())).await;
+            self.counters.record_discarded_signal(signal);
+            return grpc_ok();
+        }
+        if request.method() != Method::POST || path != GRPC_TRACE_EXPORT {
+            return grpc_error(tonic::Status::unimplemented(
+                "the relay serves TraceService/Export only",
+            ));
+        }
+        if !is_identity(request.headers().get("grpc-encoding")) {
+            return grpc_error(tonic::Status::unimplemented(COMPRESSION_REFUSED));
+        }
+
+        let body = match tokio::time::timeout(
+            BODY_READ_TIMEOUT,
+            read_body(request.into_body(), None, GRPC_PREFIX_LEN + MAX_BODY_BYTES),
+        )
+        .await
+        {
+            Ok(BodyRead::Complete(body)) => body,
+            Ok(BodyRead::TooLarge) => {
+                return grpc_error(tonic::Status::resource_exhausted(
+                    "request message exceeds the 2 MiB limit",
+                ));
+            }
+            Ok(BodyRead::Failed(error)) => {
+                debug!(%error, "OTLP relay failed to read a gRPC request body");
+                return grpc_error(tonic::Status::invalid_argument(
+                    "failed to read request body",
+                ));
+            }
+            Err(_) => {
+                return grpc_error(tonic::Status::deadline_exceeded(
                     "request body was not received in time",
                 ));
             }
         };
+        let message = match grpc_message(&body) {
+            Ok(range) => body.slice(range),
+            Err(status) => return grpc_error(status),
+        };
+        drop(body);
 
+        match self.accept(message).await {
+            Ok(()) => grpc_ok(),
+            Err(Refusal::Malformed(message)) => {
+                grpc_error(tonic::Status::invalid_argument(message))
+            }
+            Err(Refusal::TooLarge(message)) => {
+                grpc_error(tonic::Status::resource_exhausted(message))
+            }
+            // OTLP exporters retry UNAVAILABLE, after the RetryInfo delay.
+            Err(Refusal::BufferFull) => grpc_error(tonic::Status::with_error_details(
+                tonic::Code::Unavailable,
+                "relay buffer is full; retry after the RetryInfo delay",
+                ErrorDetails::with_retry_info(Some(Duration::from_secs(RETRY_AFTER_SECS))),
+            )),
+            Err(Refusal::Closed) => {
+                grpc_error(tonic::Status::unavailable("relay is shutting down"))
+            }
+        }
+    }
+
+    /// Enriches one export body and hands it to the buffer.
+    async fn accept(&self, body: Bytes) -> Result<(), Refusal> {
         let enriched = {
             let _slot = self
                 .enrichment_slots
@@ -288,36 +461,19 @@ impl OtlpConnectionServer {
         };
         // The raw body is no longer needed once the enriched copy exists.
         drop(body);
-        let enriched = match enriched {
-            Ok(enriched) => enriched,
-            Err(error @ enrichment::EnrichError::Malformed(_)) => {
-                return Ok(rejected(
-                    StatusCode::BAD_REQUEST,
-                    "protobuf decode failed",
-                    &error.to_string(),
-                ));
-            }
-            Err(
-                error @ (enrichment::EnrichError::TooManyResourceSpans
-                | enrichment::EnrichError::TooManyResourceAttributes
-                | enrichment::EnrichError::ResourceTooLarge),
-            ) => {
-                return Ok(rejected(
-                    StatusCode::PAYLOAD_TOO_LARGE,
-                    "request exceeds structural limits",
-                    &error.to_string(),
-                ));
-            }
-        };
+        let enriched = enriched.map_err(|error| match error {
+            enrichment::EnrichError::Malformed(_) => Refusal::Malformed(error.to_string()),
+            enrichment::EnrichError::TooManyResourceSpans
+            | enrichment::EnrichError::TooManyResourceAttributes
+            | enrichment::EnrichError::ResourceTooLarge => Refusal::TooLarge(error.to_string()),
+        })?;
         // The buffer bound is sized for MAX_ENRICHED_BYTES per batch. The
         // structural limits above keep every request under it for the sandbox
         // id lengths the attribution budget assumes; this guards that
         // assumption.
         if enriched.len() > MAX_ENRICHED_BYTES {
-            return Ok(rejected(
-                StatusCode::PAYLOAD_TOO_LARGE,
-                "enriched body exceeds limit",
-                "request exceeds the relay's batch limit after attribution",
+            return Err(Refusal::TooLarge(
+                "request exceeds the relay's batch limit after attribution".to_string(),
             ));
         }
 
@@ -327,24 +483,124 @@ impl OtlpConnectionServer {
         match sent {
             Ok(()) => {
                 self.counters.record_accepted();
-                Ok(Response::builder()
-                    .status(StatusCode::OK)
-                    .header(CONTENT_TYPE, "application/x-protobuf")
-                    .body(Full::new(Bytes::new()))
-                    .expect("static response builds"))
+                Ok(())
             }
             Err(SendError::BufferFull) => {
                 self.counters.record_rejection();
-                Ok(unavailable(
-                    "relay buffer is full; retry after the Retry-After interval",
-                ))
+                Err(Refusal::BufferFull)
             }
             Err(SendError::BufferClosed) => {
                 debug!("OTLP relay refused an export: relay is shutting down");
-                Ok(unavailable("relay is shutting down"))
+                Err(Refusal::Closed)
             }
         }
     }
+}
+
+/// Completes once no request has been in progress for [`IDLE_TIMEOUT`].
+async fn idle(in_flight: &mut watch::Receiver<usize>) {
+    loop {
+        if in_flight.wait_for(|count| *count == 0).await.is_err() {
+            return std::future::pending().await;
+        }
+        if tokio::time::timeout(IDLE_TIMEOUT, in_flight.changed())
+            .await
+            .is_err()
+        {
+            return;
+        }
+    }
+}
+
+/// The request's media type, without parameters.
+fn media_type(request: &Request<Incoming>) -> &str {
+    request
+        .headers()
+        .get(CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(';').next())
+        .map_or("", str::trim)
+}
+
+/// A gRPC call: HTTP/2 with an `application/grpc` media type, optionally
+/// with a `+format` suffix.
+fn is_grpc(request: &Request<Incoming>) -> bool {
+    if request.version() != Version::HTTP_2 {
+        return false;
+    }
+    let media_type = media_type(request).to_ascii_lowercase();
+    media_type == "application/grpc" || media_type.starts_with("application/grpc+")
+}
+
+/// Whether an encoding header is absent or names `identity`.
+fn is_identity(value: Option<&HeaderValue>) -> bool {
+    value.is_none_or(|value| {
+        value
+            .to_str()
+            .is_ok_and(|coding| coding.trim().eq_ignore_ascii_case("identity"))
+    })
+}
+
+/// The range of the one uncompressed message a gRPC request body holds.
+fn grpc_message(body: &[u8]) -> Result<Range<usize>, tonic::Status> {
+    let Some((prefix, message)) = body.split_first_chunk::<GRPC_PREFIX_LEN>() else {
+        return Err(tonic::Status::invalid_argument(
+            "request body is not a gRPC message",
+        ));
+    };
+    match prefix[0] {
+        0 => {}
+        1 => return Err(tonic::Status::unimplemented(COMPRESSION_REFUSED)),
+        _ => {
+            return Err(tonic::Status::invalid_argument("invalid gRPC message flag"));
+        }
+    }
+    let length = u32::from_be_bytes([prefix[1], prefix[2], prefix[3], prefix[4]]);
+    if usize::try_from(length).ok() != Some(message.len()) {
+        return Err(tonic::Status::invalid_argument(
+            "request body must hold exactly one complete gRPC message",
+        ));
+    }
+    Ok(GRPC_PREFIX_LEN..body.len())
+}
+
+/// The OTLP signal a gRPC method exports when the relay accepts and
+/// discards it.
+fn discarded_grpc_signal(path: &str) -> Option<&'static str> {
+    match path {
+        "/opentelemetry.proto.collector.metrics.v1.MetricsService/Export" => Some("metrics"),
+        "/opentelemetry.proto.collector.logs.v1.LogsService/Export" => Some("logs"),
+        _ => None,
+    }
+}
+
+/// A successful export: an empty response message, then `grpc-status: 0`.
+///
+/// The body has no exact size, so hyper adds no `content-length`; gRPC
+/// servers don't send one. Clients such as curl 8.5 stop reading at
+/// `content-length` bytes and miss the trailers.
+fn grpc_ok() -> Response<ResponseBody> {
+    let mut trailers = HeaderMap::new();
+    trailers.insert("grpc-status", HeaderValue::from_static("0"));
+    let body = StreamBody::new(futures::stream::iter([
+        Ok(Frame::data(Bytes::from_static(&GRPC_EMPTY_RESPONSE))),
+        Ok(Frame::trailers(trailers)),
+    ]));
+    let mut response = Response::new(body.boxed());
+    let headers = response.headers_mut();
+    headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/grpc"));
+    headers.insert("grpc-accept-encoding", HeaderValue::from_static("identity"));
+    response
+}
+
+/// A trailers-only error reply.
+fn grpc_error(status: tonic::Status) -> Response<ResponseBody> {
+    debug!(code = ?status.code(), message = status.message(), "OTLP relay rejected gRPC request");
+    let mut response = status.into_http::<Full<Bytes>>().map(BodyExt::boxed);
+    response
+        .headers_mut()
+        .insert("grpc-accept-encoding", HeaderValue::from_static("identity"));
+    response
 }
 
 /// Bytes of an oversize body the receiver reads and discards so the 413
@@ -382,12 +638,12 @@ async fn drain_body(mut body: Incoming) {
     }
 }
 
-/// Reads the body up to [`MAX_BODY_BYTES`]. Once the limit is crossed, or
-/// when the declared length already exceeds it, the rest is discarded up
-/// to [`OVERSIZE_DRAIN_CAP`] so the response can be delivered on a
-/// connection the client has finished writing to.
-async fn read_body(mut body: Incoming, declared_length: Option<usize>) -> BodyRead {
-    let mut too_large = declared_length.is_some_and(|length| length > MAX_BODY_BYTES);
+/// Reads the body up to `limit` bytes. Once the limit is crossed, or when
+/// the declared length already exceeds it, the rest is discarded up to
+/// [`OVERSIZE_DRAIN_CAP`] so the response can be delivered on a connection
+/// the client has finished writing to.
+async fn read_body(mut body: Incoming, declared_length: Option<usize>, limit: usize) -> BodyRead {
+    let mut too_large = declared_length.is_some_and(|length| length > limit);
     // Size the buffer once from the declared length when the first bytes
     // arrive, so growth never leaves a body-sized slack behind and a client
     // that declares a length but sends nothing reserves nothing; chunked
@@ -415,20 +671,20 @@ async fn read_body(mut body: Incoming, declared_length: Option<usize>) -> BodyRe
             }
             continue;
         }
-        if total > MAX_BODY_BYTES {
+        if total > limit {
             too_large = true;
             buffered = Vec::new();
             continue;
         }
-        // Grow in doubling steps capped at the body limit, so a chunked body
-        // that stalls mid-way never holds more than MAX_BODY_BYTES of
-        // capacity; declared lengths are reserved exactly on the first frame.
+        // Grow in doubling steps capped at the limit, so a chunked body that
+        // stalls mid-way never holds more than `limit` bytes of capacity;
+        // declared lengths are reserved exactly on the first frame.
         let needed = buffered.len() + data.len();
         if needed > buffered.capacity() {
             let target = if buffered.capacity() == 0 {
                 reserve.max(data.len())
             } else {
-                (buffered.capacity() * 2).min(MAX_BODY_BYTES).max(needed)
+                (buffered.capacity() * 2).min(limit).max(needed)
             };
             buffered.reserve_exact(target - buffered.len());
         }
@@ -487,19 +743,22 @@ fn status_response(status: StatusCode, code: tonic::Code, message: &str) -> Resp
 }
 
 impl ReceiverHandle {
-    /// Stops accepting new streams, disables keep-alive on every open
-    /// connection, waits up to [`RECEIVER_SHUTDOWN_TIMEOUT`] for in-flight
-    /// requests, then cuts stragglers. Always returns within roughly the
-    /// timeout. Consumes the handle, so it runs exactly once.
+    /// Stops accepting new streams, asks every open connection to close once
+    /// its in-flight requests finish, waits up to
+    /// [`RECEIVER_SHUTDOWN_TIMEOUT`] for them, then cuts stragglers. Always
+    /// returns within roughly the timeout. Consumes the handle, so it runs
+    /// exactly once.
     pub async fn shutdown(self) {
         self.server.stop_accepting();
-        let graceful = lock(&self.server.graceful)
-            .take()
-            .expect("graceful shutdown is taken exactly once, by this method");
-        if tokio::time::timeout(RECEIVER_SHUTDOWN_TIMEOUT, graceful.shutdown())
-            .await
-            .is_err()
-        {
+        self.server.shutdown_tx.send_replace(true);
+        let mut serving = self.server.serving.subscribe();
+        let drained = tokio::time::timeout(
+            RECEIVER_SHUTDOWN_TIMEOUT,
+            serving.wait_for(|count| *count == 0),
+        )
+        .await
+        .is_ok();
+        if !drained {
             warn!(
                 open_connections = self.server.open_connections(),
                 "OTLP relay: aborting connections still open after graceful timeout"
@@ -514,10 +773,17 @@ impl ReceiverHandle {
 /// production.
 #[cfg(test)]
 pub mod test_util {
+    use std::convert::Infallible;
     use std::fmt::Write as _;
     use std::sync::Arc;
     use std::time::Duration;
 
+    use bytes::Bytes;
+    use http::HeaderMap;
+    use http_body_util::combinators::BoxBody;
+    use http_body_util::{BodyExt as _, Full};
+    use hyper::client::conn::http2::{self, SendRequest};
+    use hyper_util::rt::{TokioExecutor, TokioIo};
     use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream};
 
     use super::OtlpConnectionServer;
@@ -551,6 +817,79 @@ pub mod test_util {
         let server = Arc::clone(server);
         tokio::spawn(async move { server.serve(permit, server_half).await });
         client
+    }
+
+    /// Request body of the HTTP/2 test client.
+    pub type GrpcRequestBody = BoxBody<Bytes, Infallible>;
+
+    /// An HTTP/2 client on a fresh relay stream, dialing with prior
+    /// knowledge the way a gRPC exporter does.
+    pub async fn connect_h2(server: &Arc<OtlpConnectionServer>) -> SendRequest<GrpcRequestBody> {
+        let io = TokioIo::new(connect(server));
+        let (sender, connection) = http2::handshake(TokioExecutor::new(), io)
+            .await
+            .expect("HTTP/2 handshake");
+        tokio::spawn(connection);
+        sender
+    }
+
+    /// `message` as one uncompressed gRPC length-prefixed message.
+    pub fn grpc_frame(message: &[u8]) -> Vec<u8> {
+        let mut frame = vec![0u8];
+        frame.extend_from_slice(&u32::try_from(message.len()).unwrap().to_be_bytes());
+        frame.extend_from_slice(message);
+        frame
+    }
+
+    pub fn grpc_body(bytes: Vec<u8>) -> GrpcRequestBody {
+        Full::new(Bytes::from(bytes)).boxed()
+    }
+
+    /// A gRPC reply: headers, the response message bytes, and trailers.
+    pub struct GrpcReply {
+        pub headers: HeaderMap,
+        pub message: Bytes,
+        pub trailers: Option<HeaderMap>,
+    }
+
+    impl GrpcReply {
+        /// The call's status, from the trailers or, in a trailers-only
+        /// reply, from the headers.
+        pub fn status(&self) -> tonic::Status {
+            let map = self.trailers.as_ref().unwrap_or(&self.headers);
+            tonic::Status::from_header_map(map).expect("reply carries grpc-status")
+        }
+    }
+
+    /// Sends one gRPC call with `body` as the request body and collects the
+    /// reply.
+    pub async fn grpc_call(
+        sender: &mut SendRequest<GrpcRequestBody>,
+        path: &str,
+        headers: &[(&str, &str)],
+        body: GrpcRequestBody,
+    ) -> GrpcReply {
+        let mut request = http::Request::post(format!("http://relay{path}"))
+            .header("content-type", "application/grpc")
+            .header("te", "trailers");
+        for (name, value) in headers {
+            request = request.header(*name, *value);
+        }
+        let request = request.body(body).expect("request builds");
+        sender.ready().await.expect("HTTP/2 connection ready");
+        let response = tokio::time::timeout(Duration::from_secs(5), sender.send_request(request))
+            .await
+            .expect("reply within 5s")
+            .expect("reply");
+        assert_eq!(response.status(), 200, "gRPC replies use HTTP 200");
+        let (parts, body) = response.into_parts();
+        let collected = body.collect().await.expect("reply body");
+        let trailers = collected.trailers().cloned();
+        GrpcReply {
+            headers: parts.headers,
+            message: collected.to_bytes(),
+            trailers,
+        }
     }
 
     /// Parsed response head: status code and headers.
@@ -647,8 +986,15 @@ mod tests {
     use super::super::enrichment::test_util::{
         encoded_request, encoded_request_with_large_span, resource_attributes,
     };
-    use super::super::{BUFFER_CAPACITY, enrichment};
-    use super::test_util::{connect, read_head, request, request_with_headers, send};
+    use futures::StreamExt as _;
+    use http_body_util::{BodyExt, StreamBody};
+    use hyper::body::Frame;
+
+    use super::super::{BUFFER_CAPACITY, IDLE_TIMEOUT, enrichment};
+    use super::test_util::{
+        connect, connect_h2, grpc_body, grpc_call, grpc_frame, read_head, request,
+        request_with_headers, send,
+    };
     use super::*;
 
     const PROTOBUF: &str = "application/x-protobuf";
@@ -1260,5 +1606,404 @@ mod tests {
         assert_eq!(head.rpc_status().message, "relay is shutting down");
         let rejections = server.counters.snapshot().rejected;
         assert_eq!(rejections, 0, "shutdown refusals are not back-pressure");
+    }
+
+    const TRACE_EXPORT: &str = "/opentelemetry.proto.collector.trace.v1.TraceService/Export";
+
+    fn assert_attributed(batch: &[u8]) {
+        let attributes = resource_attributes(batch);
+        assert!(attributes.contains(&("service.name".to_string(), "unit-agent".to_string())));
+        assert!(attributes.contains(&(
+            enrichment::SANDBOX_ID_KEY.to_string(),
+            "sb-test".to_string()
+        )));
+    }
+
+    #[tokio::test]
+    async fn grpc_export_is_accepted_and_enriched() {
+        let (server, _handle, mut rx) = start(BUFFER_CAPACITY);
+        let mut sender = connect_h2(&server).await;
+        let reply = grpc_call(
+            &mut sender,
+            TRACE_EXPORT,
+            &[],
+            grpc_body(grpc_frame(&body())),
+        )
+        .await;
+        assert_eq!(reply.status().code(), tonic::Code::Ok);
+        assert_eq!(
+            reply.headers.get("content-type").unwrap(),
+            "application/grpc"
+        );
+        assert!(
+            reply.headers.get(CONTENT_LENGTH).is_none(),
+            "a gRPC reply with content-length hides its trailers from clients such as curl 8.5"
+        );
+        assert_eq!(
+            reply
+                .trailers
+                .as_ref()
+                .and_then(|trailers| trailers.get("grpc-status"))
+                .expect("grpc-status trailer"),
+            "0",
+            "a successful export ends with a grpc-status trailer"
+        );
+        assert_eq!(
+            reply.message.as_ref(),
+            grpc_frame(&[]).as_slice(),
+            "an empty ExportTraceServiceResponse"
+        );
+        assert_attributed(&rx.recv().await.expect("one batch buffered"));
+        assert_eq!(server.counters.accepted.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn grpc_export_from_a_tonic_client_is_accepted() {
+        let (server, _handle, mut rx) = start(BUFFER_CAPACITY);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let accepting = Arc::clone(&server);
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                openshell_core::net::set_tcp_nodelay_best_effort(&stream);
+                let permit = accepting.try_reserve().expect("connection slot");
+                let server = Arc::clone(&accepting);
+                tokio::spawn(async move { server.serve(permit, stream).await });
+            }
+        });
+        let exporter = super::super::exporter::Exporter::new(
+            &endpoint,
+            openshell_core::sandbox_env::OtlpProtocol::Grpc,
+            HeaderMap::new(),
+            None,
+        )
+        .unwrap();
+        exporter
+            .export(Bytes::from(body()))
+            .await
+            .expect("the relay accepts a tonic gRPC export");
+        assert_attributed(&rx.recv().await.expect("one batch buffered"));
+    }
+
+    #[tokio::test]
+    async fn grpc_metrics_and_logs_are_acknowledged_and_discarded() {
+        let (server, _handle, mut rx) = start(BUFFER_CAPACITY);
+        let mut sender = connect_h2(&server).await;
+        for path in [
+            "/opentelemetry.proto.collector.metrics.v1.MetricsService/Export",
+            "/opentelemetry.proto.collector.logs.v1.LogsService/Export",
+        ] {
+            let reply = grpc_call(&mut sender, path, &[], grpc_body(grpc_frame(&[1, 2, 3]))).await;
+            assert_eq!(reply.status().code(), tonic::Code::Ok, "{path}");
+            assert_eq!(reply.message.as_ref(), grpc_frame(&[]).as_slice());
+        }
+        assert_eq!(server.counters.discarded_signals(), 2);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), rx.recv())
+                .await
+                .is_err(),
+            "metrics and logs are not buffered"
+        );
+    }
+
+    #[tokio::test]
+    async fn grpc_unknown_method_is_unimplemented() {
+        let (server, _handle, _rx) = start(BUFFER_CAPACITY);
+        let mut sender = connect_h2(&server).await;
+        let reply = grpc_call(
+            &mut sender,
+            "/opentelemetry.proto.collector.profiles.v1development.ProfilesService/Export",
+            &[],
+            grpc_body(grpc_frame(&body())),
+        )
+        .await;
+        assert_eq!(reply.status().code(), tonic::Code::Unimplemented);
+    }
+
+    #[tokio::test]
+    async fn grpc_compression_is_unimplemented_and_advertises_identity() {
+        let (server, _handle, _rx) = start(BUFFER_CAPACITY);
+        let mut sender = connect_h2(&server).await;
+        let reply = grpc_call(
+            &mut sender,
+            TRACE_EXPORT,
+            &[("grpc-encoding", "gzip")],
+            grpc_body(grpc_frame(&body())),
+        )
+        .await;
+        assert_eq!(reply.status().code(), tonic::Code::Unimplemented);
+        assert_eq!(
+            reply.headers.get("grpc-accept-encoding").unwrap(),
+            "identity"
+        );
+
+        // A message flagged as compressed is refused the same way.
+        let mut flagged = grpc_frame(&body());
+        flagged[0] = 1;
+        let reply = grpc_call(&mut sender, TRACE_EXPORT, &[], grpc_body(flagged)).await;
+        assert_eq!(reply.status().code(), tonic::Code::Unimplemented);
+    }
+
+    #[tokio::test]
+    async fn grpc_identity_encoding_is_accepted() {
+        let (server, _handle, mut rx) = start(BUFFER_CAPACITY);
+        let mut sender = connect_h2(&server).await;
+        let reply = grpc_call(
+            &mut sender,
+            TRACE_EXPORT,
+            &[("grpc-encoding", "identity")],
+            grpc_body(grpc_frame(&body())),
+        )
+        .await;
+        assert_eq!(reply.status().code(), tonic::Code::Ok);
+        assert!(rx.recv().await.is_some());
+    }
+
+    #[tokio::test]
+    async fn grpc_malformed_requests_are_invalid_arguments() {
+        let (server, _handle, mut rx) = start(BUFFER_CAPACITY);
+        let mut sender = connect_h2(&server).await;
+        let valid = grpc_frame(&body());
+        let mut truncated = valid.clone();
+        truncated.pop();
+        let mut two_messages = valid.clone();
+        two_messages.extend_from_slice(&valid);
+        for (case, request) in [
+            ("short prefix", vec![0, 0, 0]),
+            ("truncated message", truncated),
+            ("two messages", two_messages),
+            ("garbage protobuf", grpc_frame(&[0xff, 0xfe, 0xfd])),
+        ] {
+            let reply = grpc_call(&mut sender, TRACE_EXPORT, &[], grpc_body(request)).await;
+            assert_eq!(
+                reply.status().code(),
+                tonic::Code::InvalidArgument,
+                "{case}"
+            );
+        }
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), rx.recv())
+                .await
+                .is_err(),
+            "malformed requests were buffered"
+        );
+    }
+
+    #[tokio::test]
+    async fn grpc_oversize_requests_are_resource_exhausted_without_retry() {
+        use tonic_types::StatusExt as _;
+
+        let (server, _handle, mut rx) = start(BUFFER_CAPACITY);
+        let mut sender = connect_h2(&server).await;
+        let oversize = grpc_frame(&vec![0u8; MAX_BODY_BYTES + 1]);
+        let many_entries = grpc_frame(&[0x0a, 0x00].repeat(enrichment::MAX_RESOURCE_SPANS + 1));
+        for (case, request) in [("wire size", oversize), ("structure", many_entries)] {
+            let reply = grpc_call(&mut sender, TRACE_EXPORT, &[], grpc_body(request)).await;
+            let status = reply.status();
+            assert_eq!(status.code(), tonic::Code::ResourceExhausted, "{case}");
+            assert!(
+                status.get_details_retry_info().is_none(),
+                "{case}: without RetryInfo, OTLP exporters do not retry"
+            );
+        }
+        // A message of exactly the limit is accepted.
+        let at_limit = encoded_request_with_large_span("limit", MAX_BODY_BYTES - 1024);
+        assert!(at_limit.len() <= MAX_BODY_BYTES);
+        let reply = grpc_call(
+            &mut sender,
+            TRACE_EXPORT,
+            &[],
+            grpc_body(grpc_frame(&at_limit)),
+        )
+        .await;
+        assert_eq!(reply.status().code(), tonic::Code::Ok);
+        assert!(rx.recv().await.is_some());
+        assert_eq!(server.counters.snapshot().rejected, 0);
+    }
+
+    #[tokio::test]
+    async fn grpc_full_buffer_is_unavailable_with_retry_info() {
+        use tonic_types::StatusExt as _;
+
+        let (server, _handle, mut rx) = start(1);
+        let mut sender = connect_h2(&server).await;
+        let export = || grpc_body(grpc_frame(&body()));
+        let reply = grpc_call(&mut sender, TRACE_EXPORT, &[], export()).await;
+        assert_eq!(reply.status().code(), tonic::Code::Ok);
+
+        let reply = grpc_call(&mut sender, TRACE_EXPORT, &[], export()).await;
+        let status = reply.status();
+        assert_eq!(status.code(), tonic::Code::Unavailable);
+        let retry = status
+            .get_details_retry_info()
+            .expect("back-pressure carries RetryInfo");
+        assert_eq!(
+            retry.retry_delay,
+            Some(Duration::from_secs(RETRY_AFTER_SECS))
+        );
+        assert_eq!(server.counters.snapshot().rejected, 1);
+
+        assert!(rx.recv().await.is_some());
+        let reply = grpc_call(&mut sender, TRACE_EXPORT, &[], export()).await;
+        assert_eq!(reply.status().code(), tonic::Code::Ok);
+    }
+
+    #[tokio::test]
+    async fn grpc_closed_buffer_is_unavailable() {
+        let (server, _handle, _rx) = start(BUFFER_CAPACITY);
+        server.close_buffer();
+        let mut sender = connect_h2(&server).await;
+        let reply = grpc_call(
+            &mut sender,
+            TRACE_EXPORT,
+            &[],
+            grpc_body(grpc_frame(&body())),
+        )
+        .await;
+        let status = reply.status();
+        assert_eq!(status.code(), tonic::Code::Unavailable);
+        assert_eq!(status.message(), "relay is shutting down");
+        assert_eq!(server.counters.snapshot().rejected, 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn grpc_stalled_body_is_deadline_exceeded() {
+        let (server, _handle, _rx) = start(BUFFER_CAPACITY);
+        let mut sender = connect_h2(&server).await;
+        // Part of the message, then nothing more.
+        let frame = grpc_frame(&body());
+        let stalled = futures::stream::iter([Ok::<_, Infallible>(Frame::data(
+            Bytes::copy_from_slice(&frame[..10]),
+        ))])
+        .chain(futures::stream::pending());
+        let request = Request::post(format!("http://relay{TRACE_EXPORT}"))
+            .header("content-type", "application/grpc")
+            .body(BodyExt::boxed(StreamBody::new(stalled)))
+            .unwrap();
+        // Paused time advances straight to the body deadline.
+        let response = sender.send_request(request).await.expect("reply");
+        let status = tonic::Status::from_header_map(response.headers()).expect("trailers-only");
+        assert_eq!(status.code(), tonic::Code::DeadlineExceeded);
+    }
+
+    #[tokio::test]
+    async fn http2_connection_serves_one_export_at_a_time() {
+        let (server, _handle, mut rx) = start(BUFFER_CAPACITY);
+        let sender = connect_h2(&server).await;
+        let frame = grpc_frame(&body());
+        let (first_tx, first_rx) =
+            futures::channel::mpsc::unbounded::<Result<Frame<Bytes>, Infallible>>();
+        first_tx
+            .unbounded_send(Ok(Frame::data(Bytes::copy_from_slice(&frame[..10]))))
+            .unwrap();
+        let mut first_sender = sender.clone();
+        let first = tokio::spawn(async move {
+            grpc_call(
+                &mut first_sender,
+                TRACE_EXPORT,
+                &[],
+                BodyExt::boxed(StreamBody::new(first_rx)),
+            )
+            .await
+            .status()
+            .code()
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        let mut second_sender = sender.clone();
+        let second_frame = frame.clone();
+        let second = tokio::spawn(async move {
+            grpc_call(
+                &mut second_sender,
+                TRACE_EXPORT,
+                &[],
+                grpc_body(second_frame),
+            )
+            .await
+            .status()
+            .code()
+        });
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(
+            !second.is_finished(),
+            "a second export is served while the first is still open"
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), rx.recv())
+                .await
+                .is_err()
+        );
+
+        first_tx
+            .unbounded_send(Ok(Frame::data(Bytes::copy_from_slice(&frame[10..]))))
+            .unwrap();
+        drop(first_tx);
+        assert_eq!(first.await.unwrap(), tonic::Code::Ok);
+        assert_eq!(second.await.unwrap(), tonic::Code::Ok);
+        assert!(rx.recv().await.is_some());
+        assert!(rx.recv().await.is_some());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn idle_http2_connection_is_closed_and_frees_its_slot() {
+        let (server, _handle, mut rx) = start(BUFFER_CAPACITY);
+        let mut sender = connect_h2(&server).await;
+        let reply = grpc_call(
+            &mut sender,
+            TRACE_EXPORT,
+            &[],
+            grpc_body(grpc_frame(&body())),
+        )
+        .await;
+        assert_eq!(reply.status().code(), tonic::Code::Ok);
+        assert!(rx.recv().await.is_some());
+        assert_eq!(server.open_connections(), 1);
+
+        tokio::time::sleep(IDLE_TIMEOUT + Duration::from_secs(1)).await;
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        assert!(sender.is_closed(), "the client sees the connection close");
+        assert_eq!(server.open_connections(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn idle_http2_peer_that_never_acknowledges_close_frees_its_slot() {
+        let (server, _handle, _rx) = start(BUFFER_CAPACITY);
+        let mut client = connect(&server);
+        // The connection preface and an empty SETTINGS frame, then silence:
+        // the peer never reads the server's frames or acknowledges its PING.
+        client
+            .write_all(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\0\0\0\x04\0\0\0\0\0")
+            .await
+            .unwrap();
+        assert_eq!(server.open_connections(), 1);
+
+        tokio::time::sleep(IDLE_TIMEOUT + RECEIVER_SHUTDOWN_TIMEOUT + Duration::from_secs(1)).await;
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(server.open_connections(), 0);
+        drop(client);
+    }
+
+    #[tokio::test]
+    async fn shutdown_completes_with_open_http2_connection() {
+        let (server, handle, _rx) = start(BUFFER_CAPACITY);
+        let mut sender = connect_h2(&server).await;
+        let reply = grpc_call(
+            &mut sender,
+            TRACE_EXPORT,
+            &[],
+            grpc_body(grpc_frame(&body())),
+        )
+        .await;
+        assert_eq!(reply.status().code(), tonic::Code::Ok);
+
+        let deadline = RECEIVER_SHUTDOWN_TIMEOUT + Duration::from_secs(1);
+        tokio::time::timeout(deadline, handle.shutdown())
+            .await
+            .expect("shutdown completes despite an open HTTP/2 connection");
+        assert_eq!(server.open_connections(), 0);
     }
 }

@@ -166,6 +166,16 @@ message AuthenticateSandboxResponse {
   // Present only for supervisor_registration requests. No sandbox authority
   // is granted by this binding, even after the physical runtime is claimed.
   SupervisorRegistrationIdentity supervisor_registration = 3;
+  // Optional dedicated-supervisor application listener, observed by the driver
+  // while authenticating the physical supervisor. Never a workload endpoint.
+  // The gateway binds it to the recorded runtime identity during bootstrap.
+  SupervisorApplicationEndpoint application_endpoint = 4;
+}
+
+message SupervisorApplicationEndpoint {
+  // Routable supervisor IP; DNS names and workload-supplied addresses are forbidden.
+  string host = 1;
+  uint32 port = 2;
 }
 
 message SupervisorRegistrationIdentity {

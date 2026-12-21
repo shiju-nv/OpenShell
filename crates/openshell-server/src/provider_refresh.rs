@@ -2044,7 +2044,9 @@ mod tests {
         Box::pin(run_refresh_worker_tick(&store, None, None))
             .await
             .unwrap();
-        test_exporter::assert_is_root(&traced.wait_for_span("refresh.provider_credentials").await);
+        openshell_otel_test_support::assert_is_root(
+            &traced.wait_for_span("refresh.provider_credentials").await,
+        );
     }
 
     #[tokio::test]

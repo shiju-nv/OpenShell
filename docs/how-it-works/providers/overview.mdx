@@ -184,9 +184,14 @@ change and an empty target list.
 
 [Provider readiness](/how-it-works/providers/profiles#inspect-provider-readiness)
 reports whether the sandbox applied the update for new processes, not whether a
-backend accepts the token. After an ordinary static credential update, launch a
-new process to use the new credential reference. For long-running clients, see
-[Stable Placeholders](/how-it-works/providers/profiles#keep-an-externally-updated-placeholder-stable).
+backend accepts the token. Running processes keep their ordinary static
+credential references, even with `--wait`. After readiness, start new clients
+with `openshell sandbox exec`, or restart the sandbox's main process with
+`openshell sandbox stop` and `openshell sandbox start`. The default table output
+repeats this reminder when a credential update reaches attached sandboxes. For
+long-running clients that must switch without a restart, use
+[Stable Placeholders](/how-it-works/providers/profiles#keep-an-externally-updated-placeholder-stable)
+or [gateway-managed refresh](/how-it-works/providers/profiles#configure-credential-refresh).
 
 To record when a token expires, pass an RFC3339 timestamp or Unix epoch
 milliseconds:

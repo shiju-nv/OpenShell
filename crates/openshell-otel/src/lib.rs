@@ -5,9 +5,9 @@
 //!
 //! The crate has two tiers:
 //!
-//! - Trace-context propagation, always compiled in: W3C `traceparent` /
-//!   `tracestate` extraction and injection for HTTP headers, tonic metadata,
-//!   and process environments.
+//! - Trace-context propagation and span status, always compiled in: W3C
+//!   `traceparent` / `tracestate` extraction and injection for HTTP headers,
+//!   tonic metadata, and process environments, and marking failed spans.
 //! - The `export` feature (on by default): OTLP tracer and meter providers, tracing
 //!   layers, compute-driver and gRPC tracing machinery, and the OCSF log
 //!   bridge. Services that report to a collector keep the default; clients
@@ -16,12 +16,15 @@
 //!   binaries.
 
 mod propagation;
+mod span_status;
+
+pub use span_status::{ErrorStatusGuard, mark_error, record_error_result};
 
 pub use propagation::{
     EnvTraceContextInterceptor, HeaderMapExtractor, MetadataMapInjector, TRACEPARENT_ENV,
     TRACESTATE_ENV, TraceContextInterceptor, current_trace_context_carrier,
-    current_trace_context_environment, set_parent_from_environment, set_parent_from_trace_context,
-    trace_context_environment,
+    current_trace_context_environment, set_parent_from_environment, set_parent_from_headers,
+    set_parent_from_trace_context, trace_context_environment,
 };
 
 #[cfg(feature = "export")]
@@ -58,8 +61,8 @@ pub use correlation::current_ocsf_trace_correlation;
 
 #[cfg(feature = "export")]
 pub use driver::{
-    ComputeDriverTracing, DeferredDriverTracing, DeferredExportConfig, DriverTracingConfig,
-    DriverTracingHandle, IN_PROCESS_COMPUTE_DRIVER_TARGET, InProcessRpcTracer,
+    ComputeDriverTracing, DeferredDriverTracing, DeferredExportConfig, DriverProviderConfig,
+    DriverTracingConfig, DriverTracingHandle, IN_PROCESS_COMPUTE_DRIVER_TARGET, InProcessRpcTracer,
     install_deferred_driver_tracing, install_driver_tracing,
 };
 #[cfg(feature = "export")]
@@ -86,6 +89,11 @@ pub use transport::{OtlpHttpClient, grpc_channel, signal_url};
 
 #[cfg(feature = "export")]
 pub use setup::*;
+
+#[cfg(feature = "export")]
+fn is_exportable_span(metadata: &tracing::Metadata<'_>) -> bool {
+    metadata.is_span() && !metadata.target().starts_with("opentelemetry")
+}
 
 #[cfg(test)]
 pub(crate) fn test_lock() -> std::sync::MutexGuard<'static, ()> {

@@ -180,6 +180,16 @@ cert-manager renews the Kubernetes Secret according to the Certificate's
 `duration` and `renewBefore`. Refresh any exported certificate and key files
 after renewal and reconnect the application with the updated pair.
 
+### Discovery client certificates
+
+Use the same issuance process for discovery consumers, with `OU=discovery`
+instead of `OU=operator`, a dedicated Certificate/Secret name, and
+`gatewayConfig."openshell.gateway.mtls_auth".discovery_enabled=true` instead of
+`operator_enabled`. These certificates may read discovery snapshots and watches
+across all workspaces; they have no user or operator authority. Certificate
+renewal follows the same cert-manager lifecycle. See the
+[discovery configuration](/how-it-works/gateways/configuration#discovery-reader-certificates).
+
 ## Using a real Issuer for the server certificate
 
 By default, cert-manager issues both the server and client certificates from

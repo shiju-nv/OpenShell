@@ -84,7 +84,11 @@ fn reference(refs: &mut BTreeSet<Reference>, kind: &'static str, name: Option<&s
     }
 }
 
-fn inventory(spec: &Value, private_secret: &str) -> Result<BTreeSet<Reference>, Status> {
+fn inventory(
+    spec: &Value,
+    private_secret: &str,
+    gateway_pull_secrets: &BTreeSet<String>,
+) -> Result<BTreeSet<Reference>, Status> {
     let deny = || {
         Status::failed_precondition("workload contains an unsupported external resource attachment")
     };
@@ -110,9 +114,17 @@ fn inventory(spec: &Value, private_secret: &str) -> Result<BTreeSet<Reference>, 
     {
         return Err(deny());
     }
-    // Image-pull Secrets are selected by gateway configuration rather than by
-    // the sandbox caller. The kubelet resolves them; they are not workload data
-    // attachments and do not participate in caller resource admission.
+    // Gateway-wide image-pull Secrets are selected by operator configuration;
+    // the kubelet resolves them and they are not caller data attachments. A
+    // caller-selected pull Secret (a name not in the gateway-wide set) is a
+    // workspace-scoped reference admitted like a caller PVC.
+    for entry in spec["imagePullSecrets"].as_array().into_iter().flatten() {
+        let name = entry["name"].as_str();
+        if name.is_some_and(|name| gateway_pull_secrets.contains(name)) {
+            continue;
+        }
+        reference(&mut refs, "Secret", name, Scope::Workspace);
+    }
     for volume in spec["volumes"].as_array().into_iter().flatten() {
         let object = volume.as_object().ok_or_else(deny)?;
         let sources: Vec<_> = object.keys().filter(|key| key.as_str() != "name").collect();
@@ -175,15 +187,17 @@ pub async fn admit(
     namespace: &str,
     spec: &Value,
     private_secret: &str,
+    gateway_pull_secrets: &BTreeSet<String>,
 ) -> Result<Identities, Status> {
     policy.validate().map_err(Status::failed_precondition)?;
     if !policy.enabled {
         return Ok(BTreeMap::new());
     }
     let mut identities = BTreeMap::new();
-    for reference in inventory(spec, private_secret)? {
+    for reference in inventory(spec, private_secret, gateway_pull_secrets)? {
         let (group, version, plural, cluster) = match reference.kind {
             "PersistentVolumeClaim" => ("", "v1", "persistentvolumeclaims", false),
+            "Secret" => ("", "v1", "secrets", false),
             "RuntimeClass" => ("node.k8s.io", "v1", "runtimeclasses", true),
             "PriorityClass" => ("scheduling.k8s.io", "v1", "priorityclasses", true),
             _ => unreachable!("closed resource inventory"),
@@ -325,6 +339,7 @@ mod tests {
                     "shared",
                     &spec,
                     "private",
+                    &BTreeSet::new(),
                 )
                 .await;
                 assert_eq!(result.is_ok(), allowed, "{result:?}");
@@ -392,6 +407,7 @@ mod tests {
                 "shared",
                 &spec,
                 "private",
+                &BTreeSet::new(),
             )
             .await
             .expect_err("lookup must fail");
@@ -442,6 +458,7 @@ mod tests {
             "shared",
             &spec,
             "private",
+            &BTreeSet::new(),
         )
         .await
         .expect_err("unlabelled RuntimeClass must be denied");
@@ -453,12 +470,110 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn caller_image_pull_secret_admitted_by_workspace_labels() {
+        for (labels, allowed) in [
+            (serde_json::json!({}), false),
+            (
+                serde_json::json!({"openshell.ai/sandbox-attachable":"true","openshell.ai/sandbox-attachable-workspace":"other"}),
+                false,
+            ),
+            (
+                serde_json::json!({"openshell.ai/sandbox-attachable":"true","openshell.ai/sandbox-attachable-workspace":"team-a"}),
+                true,
+            ),
+        ] {
+            let labels = labels.clone();
+            let service = tower::service_fn(move |request: http::Request<kube::client::Body>| {
+                assert_eq!(request.method(), http::Method::GET);
+                assert_eq!(
+                    request.uri().path(),
+                    "/api/v1/namespaces/shared/secrets/acme-registry"
+                );
+                let labels = labels.clone();
+                async move {
+                    let body = serde_json::json!({"apiVersion":"meta.k8s.io/v1","kind":"PartialObjectMetadata",
+                            "metadata":{"name":"acme-registry","namespace":"shared","uid":"fixture-secret","labels":labels}});
+                    Ok::<_, std::convert::Infallible>(
+                        http::Response::builder()
+                            .header("content-type", "application/json")
+                            .body(kube::client::Body::from(body.to_string().into_bytes()))
+                            .unwrap(),
+                    )
+                }
+            });
+            let client = Client::new(service, "shared");
+            let spec = serde_json::json!({"automountServiceAccountToken":false,
+                "imagePullSecrets":[{"name":"gateway-wide"},{"name":"acme-registry"}]});
+            let gateway = BTreeSet::from(["gateway-wide".to_string()]);
+            let result = admit(
+                &client,
+                &ResourceAdmissionConfig::default(),
+                "team-a",
+                "shared",
+                &spec,
+                "private",
+                &gateway,
+            )
+            .await;
+            assert_eq!(result.is_ok(), allowed, "{result:?}");
+            if let Ok(identities) = result {
+                assert_eq!(identities.len(), 1);
+                assert!(identities.contains_key("Secret/shared/acme-registry"));
+            } else {
+                assert_eq!(result.unwrap_err().code(), tonic::Code::FailedPrecondition);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn missing_caller_image_pull_secret_rejects_like_unapproved() {
+        let service = tower::service_fn(|_request: http::Request<kube::client::Body>| async move {
+            let body = serde_json::json!({
+                "apiVersion": "v1", "kind": "Status", "status": "Failure",
+                "message": "secrets \"acme-registry\" not found", "reason": "NotFound", "code": 404,
+            });
+            Ok::<_, std::convert::Infallible>(
+                http::Response::builder()
+                    .status(404)
+                    .header("content-type", "application/json")
+                    .body(kube::client::Body::from(body.to_string().into_bytes()))
+                    .unwrap(),
+            )
+        });
+        let client = Client::new(service, "shared");
+        let spec = serde_json::json!({"automountServiceAccountToken":false,
+            "imagePullSecrets":[{"name":"acme-registry"}]});
+        let error = admit(
+            &client,
+            &ResourceAdmissionConfig::default(),
+            "team-a",
+            "shared",
+            &spec,
+            "private",
+            &BTreeSet::new(),
+        )
+        .await
+        .expect_err("missing Secret must be rejected");
+        // A missing Secret and an unapproved Secret both surface as
+        // FailedPrecondition, but with different messages: a missing Secret
+        // reports "does not exist" while an unapproved one reports the label
+        // admission failure. This test pins the missing-Secret path.
+        assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+        assert!(
+            error.message().contains("Secret 'shared/acme-registry'"),
+            "{error}"
+        );
+    }
+
     #[test]
     fn inventories_supported_external_resources() {
         let pod = serde_json::json!({"automountServiceAccountToken":false,"runtimeClassName":"r","priorityClassName":"p",
             "volumes":[{"name":"data","persistentVolumeClaim":{"claimName":"gateway-db","readOnly":true}}],
             "imagePullSecrets":[{"name":"regcred"}]});
-        let refs = inventory(&pod, "private").unwrap();
+        // regcred is gateway-wide, so it is skipped: RuntimeClass, PriorityClass, PVC.
+        let gateway = BTreeSet::from(["regcred".to_string()]);
+        let refs = inventory(&pod, "private", &gateway).unwrap();
         assert_eq!(refs.len(), 3);
         assert!(
             refs.iter()
@@ -468,17 +583,51 @@ mod tests {
             refs.iter()
                 .any(|r| r.name == "r" && r.scope == Scope::Shared)
         );
+        assert!(refs.iter().all(|r| r.kind != "Secret"));
     }
+
+    #[test]
+    fn inventories_caller_image_pull_secrets_as_workspace_secrets() {
+        let pod = serde_json::json!({"automountServiceAccountToken":false,
+            "imagePullSecrets":[{"name":"gateway-wide"},{"name":"acme-registry"}]});
+        let gateway = BTreeSet::from(["gateway-wide".to_string()]);
+        let refs = inventory(&pod, "private", &gateway).unwrap();
+        // Only the caller name becomes a workspace-scoped Secret reference.
+        assert_eq!(refs.len(), 1);
+        let secret = refs.iter().next().unwrap();
+        assert_eq!(secret.kind, "Secret");
+        assert_eq!(secret.name, "acme-registry");
+        assert_eq!(secret.scope, Scope::Workspace);
+    }
+
+    #[test]
+    fn normalized_gateway_pull_secret_is_not_inventoried_as_caller() {
+        // Regression: the Pod renderer trims names, so a gateway-wide Secret
+        // configured as " regcred " renders as "regcred". Once the configured
+        // names are normalized the exemption set matches, so the rendered name
+        // is recognized as gateway-owned and inventory requests no Secret
+        // lookup — a gateway-only, feature-disabled config keeps working.
+        let pod = serde_json::json!({"automountServiceAccountToken":false,
+            "imagePullSecrets":[{"name":"regcred"}]});
+        let gateway = BTreeSet::from(["regcred".to_string()]);
+        let refs = inventory(&pod, "private", &gateway).unwrap();
+        assert!(
+            refs.iter().all(|r| r.kind != "Secret"),
+            "a trimmed gateway-wide name must not be inventoried as a caller Secret: {refs:?}"
+        );
+    }
+
     #[test]
     fn rejects_unsupported_volume_sources_but_allows_gpu() {
+        let gateway = BTreeSet::new();
         for kind in ["hostPath", "csi", "projected", "image", "configMap"] {
-            assert!(inventory(&serde_json::json!({"automountServiceAccountToken":false,"volumes":[{"name":"x",kind:{}}]}), "private").is_err());
+            assert!(inventory(&serde_json::json!({"automountServiceAccountToken":false,"volumes":[{"name":"x",kind:{}}]}), "private", &gateway).is_err());
         }
-        assert!(inventory(&serde_json::json!({"automountServiceAccountToken":false,"volumes":[{"name":"x","secret":{"secretName":"external"}}]}), "private").is_err());
-        assert!(inventory(&serde_json::json!({"automountServiceAccountToken":false,"volumes":[{"name":"x","secret":{"secretName":"private"}}]}), "private").is_ok());
-        assert!(inventory(&serde_json::json!({"automountServiceAccountToken":false,"containers":[{"envFrom":[{"secretRef":{"name":"external"}}]}]}), "private").is_err());
-        assert!(inventory(&serde_json::json!({"automountServiceAccountToken":false,"containers":[{"env":[{"valueFrom":{"configMapKeyRef":{"name":"external"}}}]}]}), "private").is_err());
-        assert!(inventory(&serde_json::json!({"automountServiceAccountToken":false,"containers":[{"resources":{"limits":{"nvidia.com/gpu":"1"}}}]}), "private").is_ok());
+        assert!(inventory(&serde_json::json!({"automountServiceAccountToken":false,"volumes":[{"name":"x","secret":{"secretName":"external"}}]}), "private", &gateway).is_err());
+        assert!(inventory(&serde_json::json!({"automountServiceAccountToken":false,"volumes":[{"name":"x","secret":{"secretName":"private"}}]}), "private", &gateway).is_ok());
+        assert!(inventory(&serde_json::json!({"automountServiceAccountToken":false,"containers":[{"envFrom":[{"secretRef":{"name":"external"}}]}]}), "private", &gateway).is_err());
+        assert!(inventory(&serde_json::json!({"automountServiceAccountToken":false,"containers":[{"env":[{"valueFrom":{"configMapKeyRef":{"name":"external"}}}]}]}), "private", &gateway).is_err());
+        assert!(inventory(&serde_json::json!({"automountServiceAccountToken":false,"containers":[{"resources":{"limits":{"nvidia.com/gpu":"1"}}}]}), "private", &gateway).is_ok());
     }
     #[test]
     fn legacy_and_forbidden_config_records_fail_closed() {

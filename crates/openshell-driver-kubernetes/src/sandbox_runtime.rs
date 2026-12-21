@@ -237,7 +237,10 @@ pub fn boundary_service(
         spec: Some(ServiceSpec {
             selector: Some(pair_labels(sandbox_id, boundary_service_role(mode))),
             ports: Some(vec![ServicePort {
-                name: Some("boundary".to_string()),
+                // The runtime dials TCP but acts as the TLS server, waiting for
+                // the supervisor's ClientHello. Declare opaque TCP so Istio
+                // does not wait for protocol bytes from the TCP initiator.
+                name: Some("tcp-boundary".to_string()),
                 protocol: Some("TCP".to_string()),
                 port: i32::from(boundary_port),
                 target_port: Some(IntOrString::Int(i32::from(boundary_port))),
@@ -956,6 +959,10 @@ mod tests {
             Some(true)
         );
         let spec = runtime_initiated.spec.unwrap();
+        assert_eq!(
+            spec.ports.as_ref().unwrap()[0].name.as_deref(),
+            Some("tcp-boundary")
+        );
         assert_eq!(spec.selector.unwrap()[BOUNDARY_ROLE_LABEL], "supervisor");
         assert_eq!(spec.publish_not_ready_addresses, Some(true));
     }

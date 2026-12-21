@@ -1565,6 +1565,37 @@ fn claim_lookup(
 }
 
 #[tokio::test]
+async fn dedicated_reservation_leaves_cold_launch_available_when_reissued_tokens_overflow() {
+    let (_fixture, pool, prepared) = dedicated_setup().await;
+    let mut intent = claim_intent(&prepared, "sandbox-a");
+    let limit = openshell_supervisor_control::MAX_LAUNCH_MATERIAL_BYTES;
+    intent.registration.additional_ca_bundle = Some(String::new());
+    let padding = limit - serde_json::to_vec(&intent).unwrap().len();
+    intent.registration.additional_ca_bundle = Some("x".repeat(padding));
+    assert_eq!(serde_json::to_vec(&intent).unwrap().len(), limit);
+    assert!(intent.registration.to_assignment().is_ok());
+
+    assert!(matches!(
+        pool.reserve_warm_claim("default", intent.clone())
+            .await
+            .unwrap(),
+        openshell_supervisor_control::WarmClaimReservation::Unavailable
+    ));
+    assert!(
+        pool.warm_claim_for_launch(claim_lookup(&intent))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        pool.choose_cold_launch(claim_lookup(&intent))
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[tokio::test]
 async fn committed_intent_owns_the_preparation_before_infrastructure_binding() {
     let (fixture, pool, prepared) = setup().await;
     let mut sandbox = pool

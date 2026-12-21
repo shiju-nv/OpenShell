@@ -53,7 +53,8 @@ helm install openshell oci://quay.io/ai-openshell/charts/openshell \
 
 The driver reads the namespace's `openshift.io/sa.scc.uid-range` annotation and
 uses the resulting UID/GID for the sandbox, agent, trusted init containers, and
-supervisor. Each container sets `allowPrivilegeEscalation: false`, drops all
+supervisor. The `workspace-init` container uses the sandbox UID with group 0
+to read the image's `/sandbox` directory. Each container sets `allowPrivilegeEscalation: false`, drops all
 Linux capabilities, and uses `RuntimeDefault` seccomp.
 
 Wait for the gateway:

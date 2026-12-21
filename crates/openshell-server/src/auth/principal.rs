@@ -23,7 +23,7 @@ use openshell_core::jwt::CredentialEpoch;
 /// retrieve it via `req.extensions().get::<Principal>()`.
 #[derive(Debug, Clone)]
 pub enum Principal {
-    /// Restricted verified certificate; authority is reloaded from an administrator grant.
+    /// Verified discovery-only certificate, enabled by gateway mTLS policy.
     Discovery(DiscoveryPrincipal),
     /// Human caller authenticated via OIDC (Keycloak, Entra ID, Okta, etc.).
     User(UserPrincipal),
@@ -146,6 +146,8 @@ pub enum SandboxIdentitySource {
     ComputeDriver {
         driver_name: String,
         runtime_identity: String,
+        application_endpoint:
+            Option<openshell_core::proto::compute::v1::SupervisorApplicationEndpoint>,
     },
 }
 

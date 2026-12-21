@@ -22,6 +22,12 @@ use crate::proto::SandboxInstanceAssignment;
 
 /// Largest launch material one assignment may carry.
 pub const MAX_LAUNCH_MATERIAL_BYTES: usize = 256 * 1024;
+/// Largest gateway-wide trust and telemetry data in shared launch material.
+///
+/// Counts the JSON-encoded additional CA bundle and supervisor OTLP headers and
+/// TLS files, leaving the rest of [`MAX_LAUNCH_MATERIAL_BYTES`] to the launch
+/// credentials.
+pub const MAX_SHARED_TRUST_MATERIAL_BYTES: usize = 192 * 1024;
 /// Time a shared supervisor gives a withdrawn sandbox instance's workload to
 /// stop before cancelling the instance.
 pub const INSTANCE_REMOVAL_GRACE: Duration = Duration::from_secs(20);
@@ -117,6 +123,11 @@ pub struct SandboxInstanceRegistration {
     #[serde(default)]
     pub container_image: String,
     pub proxy_ca: ProxyCaMaterial,
+    /// Operator destination CA bundle (PEM) the instance appends to its
+    /// sandbox trust bundle. Omitted when unset so supervisors that refuse it
+    /// still accept the material.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub additional_ca_bundle: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trace_context: Option<RegistrationTraceContext>,
 }

@@ -107,17 +107,6 @@ _ce_auto_detect_engine() {
   exit 1
 }
 
-_ce_required_engine_from_e2e_driver() {
-  local driver
-  driver="$(_ce_lower "${OPENSHELL_E2E_DRIVER:-}")"
-
-  case "${driver}" in
-    docker|podman)
-      echo "${driver}"
-      ;;
-  esac
-}
-
 _ce_required_engine_from_local_cluster() {
   local explicit_engine=$1
 
@@ -178,32 +167,17 @@ _detect_container_engine() {
     _ce_validate_engine_value "CONTAINER_ENGINE" "${explicit_engine}"
   fi
 
-  local e2e_required=""
-  if ! e2e_required="$(_ce_required_engine_from_e2e_driver)"; then
-    exit 1
-  fi
-
   local local_cluster_required=""
   if ! local_cluster_required="$(_ce_required_engine_from_local_cluster "${explicit_engine}")"; then
     exit 1
   fi
 
-  if [[ -n "${e2e_required}" && -n "${local_cluster_required}" && "${e2e_required}" != "${local_cluster_required}" ]]; then
-    _ce_error "OPENSHELL_E2E_DRIVER=${OPENSHELL_E2E_DRIVER} requires ${e2e_required}, but CONTAINER_ENGINE_TARGET=local-k8s-cluster requires ${local_cluster_required}"
-  fi
-
   if [[ -n "${explicit_engine}" ]]; then
-    if [[ -n "${e2e_required}" && "${explicit_engine}" != "${e2e_required}" ]]; then
-      _ce_error "CONTAINER_ENGINE=${explicit_engine} conflicts with OPENSHELL_E2E_DRIVER=${OPENSHELL_E2E_DRIVER}; use CONTAINER_ENGINE=${e2e_required} or unset CONTAINER_ENGINE"
-    fi
     if [[ -n "${local_cluster_required}" && "${explicit_engine}" != "${local_cluster_required}" ]]; then
       _ce_error "CONTAINER_ENGINE=${explicit_engine} conflicts with CONTAINER_ENGINE_TARGET=local-k8s-cluster; active local cluster requires ${local_cluster_required}"
     fi
     CONTAINER_ENGINE="${explicit_engine}"
     _CE_SELECTION_REASON=explicit
-  elif [[ -n "${e2e_required}" ]]; then
-    CONTAINER_ENGINE="${e2e_required}"
-    _CE_SELECTION_REASON=e2e-driver
   elif [[ -n "${local_cluster_required}" ]]; then
     CONTAINER_ENGINE="${local_cluster_required}"
     _CE_SELECTION_REASON=local-k8s-cluster
@@ -521,9 +495,6 @@ _ce_log_detected() {
   case "${_CE_SELECTION_REASON:-auto}" in
     explicit)
       echo "[container-engine] using ${CONTAINER_ENGINE} (set via CONTAINER_ENGINE env)" >&2
-      ;;
-    e2e-driver)
-      echo "[container-engine] using ${CONTAINER_ENGINE} (required by OPENSHELL_E2E_DRIVER=${OPENSHELL_E2E_DRIVER})" >&2
       ;;
     local-k8s-cluster)
       echo "[container-engine] using ${CONTAINER_ENGINE} (required by CONTAINER_ENGINE_TARGET=local-k8s-cluster)" >&2

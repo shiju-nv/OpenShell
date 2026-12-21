@@ -51,6 +51,7 @@ pub(crate) struct PolicyDnsRuntimeConfig {
     pools: SyntheticPools,
     ipv6_egress: bool,
     trusted_resolver: Option<SocketAddr>,
+    mcp_door: crate::gateway_mcp_door::DoorSwitch,
 }
 
 impl PolicyDnsRuntimeConfig {
@@ -86,6 +87,7 @@ impl PolicyDnsRuntimeConfig {
             pools,
             ipv6_egress: false,
             trusted_resolver: None,
+            mcp_door: crate::gateway_mcp_door::DoorSwitch::default(),
         })
     }
 
@@ -94,6 +96,13 @@ impl PolicyDnsRuntimeConfig {
     #[must_use]
     pub(crate) fn with_ipv6_egress(mut self, enabled: bool) -> Self {
         self.ipv6_egress = enabled;
+        self
+    }
+
+    /// Answer `openshell.local` while the sandbox's door `switch` is on.
+    #[must_use]
+    pub(crate) fn with_mcp_door(mut self, switch: crate::gateway_mcp_door::DoorSwitch) -> Self {
+        self.mcp_door = switch;
         self
     }
 
@@ -130,12 +139,15 @@ impl PolicyDnsRuntime {
             StoreConfig::new(config.pools, MAX_MAPPINGS)
                 .map_err(|error| miette::miette!(error.to_string()))?,
         ));
-        let service = Arc::new(PolicyDnsService::new(
-            policy,
-            SocketTrustedResolver::new(upstream),
-            store.clone(),
-            trusted_host_gateway,
-        ));
+        let service = Arc::new(
+            PolicyDnsService::new(
+                policy,
+                SocketTrustedResolver::new(upstream),
+                store.clone(),
+                trusted_host_gateway,
+            )
+            .with_mcp_door(config.mcp_door),
+        );
         let dns_service = service.clone();
         let task = tokio::spawn(async move {
             if engine_ready.wait_for(|ready| *ready).await.is_err() {
@@ -228,12 +240,15 @@ impl PolicyDnsRuntime {
             StoreConfig::new(config.pools, MAX_MAPPINGS)
                 .map_err(|error| miette::miette!(error.to_string()))?,
         ));
-        let service = Arc::new(PolicyDnsService::new(
-            policy,
-            SocketTrustedResolver::new(upstream),
-            store.clone(),
-            trusted_host_gateway,
-        ));
+        let service = Arc::new(
+            PolicyDnsService::new(
+                policy,
+                SocketTrustedResolver::new(upstream),
+                store.clone(),
+                trusted_host_gateway,
+            )
+            .with_mcp_door(config.mcp_door),
+        );
         let address = udp.local_addr().into_diagnostic()?;
 
         let udp_service = service.clone();

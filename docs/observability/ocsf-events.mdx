@@ -281,7 +281,7 @@ kubectl -n <sandbox-namespace> logs <supervisor-pod> -c supervisor --follow
 
 JSON stderr output works independently of writable log storage and the diagnostic log filter. Disabling the setting stops new JSON records. The console writer uses a bounded queue of 1,024 complete lines shared by diagnostics, shorthand, and JSON; when the queue is full, new lines are dropped rather than blocking enforcement. Delivery is best-effort, and retention depends on your runtime and external collector. The gateway log API and `openshell logs` continue to return shorthand.
 
-When file logging is available, supervisors also write plain JSONL to `/var/log/openshell-ocsf.YYYY-MM-DD.jsonl` in their own filesystem, separate from the workload. `openshell sandbox exec` cannot read those files. File output requires a writable `/var/log`; a missing file sink does not disable JSON stderr output.
+When file logging is available, supervisors also write plain JSONL to `openshell-ocsf.YYYY-MM-DD.jsonl` in their log directory (`/var/log` unless the driver sets another), in their own filesystem, separate from the workload. `openshell sandbox exec` cannot read those files. File output requires a writable log directory; a missing file sink does not disable JSON stderr output.
 
 This file contains supervisor-originated events, not the [sandbox-runtime events](/observability/logs#main-process-output) emitted into workload container logs. For where it is stored on each compute driver, its rotation, and how to copy it, refer to [Supervisor Files](/observability/logs#supervisor-files).
 
@@ -395,6 +395,16 @@ When the gateway [captures sandbox labels](/how-it-works/gateways/configuration#
 For a direct SSH connection, the `ForwardTcp` event records the sandbox ID and a `forward` resource with the channel ID, `target: "ssh"` and `admission: "gateway_principal"`. The caller authenticates with its gateway credential.
 
 Records never include credentials, tokens, environment variables, or standard input. Setting values, exec command arguments, and sandbox labels appear only when [enabled](/how-it-works/gateways/configuration#gateway-mutation-records).
+
+### MCP Tool Call Records
+
+With [child sandboxes](/how-it-works/sandboxes/child-sandboxes) enabled, the gateway emits one API Activity event for each [MCP tool](/how-it-works/sandboxes/mcp-tools) call it runs at `/mcp`. This is in addition to any record of the RPC the tool invokes, such as a mutation record for a user's call. `api.service.name` is `mcp`, `api.operation` is the tool name, and `actor.user` and `src_endpoint` name the caller.
+
+`unmapped` holds the call's main fields. `target` is the sandbox the tool acts on. Depending on the tool, it also holds `parent`, `template`, `image`, `providers`, `sandbox_id`, `already_existed`, `count`, `lines`, `workdir`, `timeout_s`, `exit_code`, and `timed_out`. A call that failed with an internal error, or because the gateway was unavailable, holds `request_id`, which the caller's error message also names, and `error_detail`, which the caller is not shown.
+
+An allowed call is Informational. A refused or failed call is Low, with the tool's error code in `status_detail`.
+
+Records never include tokens, standard input, command output, or log lines. An `exec` call's command arguments appear as `argv`, cut to 1024 bytes, only when `capture_exec_command` is [enabled](/how-it-works/gateways/configuration#gateway-mutation-records).
 
 ## Policy Attribution
 

@@ -10,7 +10,7 @@
 //! to a JSONL log, one OTLP/JSON `ExportTraceServiceRequest` per line, as the
 //! OpenTelemetry Collector's file exporter writes it. Under
 //! `openshell-test-runner`, the tmachine `<podman base>-otlp` environments
-//! (`tests/tmachine/ansible/playbooks/otlp.yaml`) and the `k3s-otlp` installer
+//! (`tests/tmachine/features/otlp/default.nix`) and the `k3s-otlp` installer
 //! (`k3s-otlp.yaml`) do that; against your own
 //! deployment, set them yourself:
 //!

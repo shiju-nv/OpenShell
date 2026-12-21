@@ -19,6 +19,8 @@ use crate::compute::{COMPUTE_RUNTIME_IDENTITY_ANNOTATION, MutationScope};
 use crate::persistence::{ObjectCursor, ObjectRecord, ObjectType, WriteCondition, current_time_ms};
 use crate::supervisor_owner::{OWNER_TTL, OwnerGuard, SupervisorOwnerIndex};
 
+pub mod dedicated;
+
 pub const OBJECT_TYPE: &str = "supervisor_service_installation";
 const MAX_ROUTES: usize = 1024;
 
@@ -122,6 +124,12 @@ async fn endpoint_authority_current(
     {
         return Ok(false);
     }
+    if endpoint.pool_route.is_empty() {
+        return Ok(
+            dedicated::endpoint(sandbox, state.config.supervisor_app_listener.port)?.as_ref()
+                == Some(endpoint),
+        );
+    }
     if owner
         .auth_epoch
         .map_or(0, openshell_core::jwt::CredentialEpoch::get)
@@ -140,8 +148,13 @@ async fn current_endpoint(
     sandbox: &Sandbox,
     owner: &OwnerGuard,
 ) -> Result<Option<crate::supervisor_pool::app_registration::ApplicationAttachment>, Status> {
-    let endpoint =
-        crate::supervisor_pool::app_registration::endpoint(&state.store, sandbox).await?;
+    let endpoint = if let Some(endpoint) =
+        dedicated::endpoint(sandbox, state.config.supervisor_app_listener.port)?
+    {
+        Some(endpoint)
+    } else {
+        crate::supervisor_pool::app_registration::endpoint(&state.store, sandbox).await?
+    };
     let Some(endpoint) = endpoint else {
         return Ok(None);
     };
@@ -347,7 +360,6 @@ pub(super) async fn current_sandbox_from(
     if !state.config.supervisor_app_listener.enabled
         || record.service_domain != state.config.supervisor_app_listener.domain()
         || record.routes.is_empty()
-        || record.pool_route.is_empty()
     {
         return Ok(None);
     }
@@ -409,10 +421,15 @@ pub(super) async fn current_sandbox_from(
         pool_route: record.pool_route.clone(),
         ownership_epoch: record.ownership_epoch,
     };
-    if !crate::supervisor_pool::app_endpoint_attached_from(reader, &sandbox, &endpoint)
-        .await
-        .map_err(|_| Status::unavailable("pool application authority unavailable"))?
-    {
+    let attached = if endpoint.pool_route.is_empty() {
+        dedicated::endpoint(&sandbox, state.config.supervisor_app_listener.port)?.as_ref()
+            == Some(&endpoint)
+    } else {
+        crate::supervisor_pool::app_endpoint_attached_from(reader, &sandbox, &endpoint)
+            .await
+            .map_err(|_| Status::unavailable("pool application authority unavailable"))?
+    };
+    if !attached {
         return Ok(None);
     }
     Ok(Some(sandbox))

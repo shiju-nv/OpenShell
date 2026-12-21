@@ -645,6 +645,46 @@ OPENSHELL_BROWSER_E2E_CHROME='/Applications/Google Chrome.app/Contents/MacOS/Goo
   mise run test:gateway-service-auth:browser
 ```
 
+## Child sandboxes and `/mcp`
+
+Experimental, behind `experimental_enable_child_sandboxes`. With the setting
+off the gateway routes no `/mcp`, builds no MCP connection state, runs no child
+sync, refuses a list by parent, and a delete or a provider detach takes no
+extra lock and reads nothing extra.
+
+A list by parent names that parent in its reply (`ListSandboxesResponse.parent`),
+which a gateway without child sandboxes cannot do, so the CLI uses it to
+tell a filtered list from an unfiltered one.
+
+A child records its parent's name and id, copies its parent's latest policy
+when it is created, and may use only providers its parent has. Creating a
+child, or attaching a provider to one, takes the parent's sandbox key with the
+child's (`MutationScope::ChildSandbox`), so the per-parent child limit holds
+across replicas. A parent's delete takes the same key and is refused while a
+child exists or is still being deleted. A parent's policy commit copies the new
+revision into every child; the same pass runs at startup and every 30 seconds.
+Detaching a provider from a parent removes it from its children in the same
+store write, under the workspace key, so a later attach does not return it to
+them and a refused detach changes none of them. Each record is written at the
+version that was read, so a child whose delete has started is left alone.
+Configuration, readiness and provider token requests all treat a child's
+provider as attached only while its parent has it.
+
+`/mcp` (`mcp.rs`) is plain HTTP JSON-RPC. Each tool call is rebuilt as a gRPC
+request and sent through the connection's own gRPC stack, so authentication,
+authorization, rate limits and interceptors apply as for any caller. A sandbox
+caller reaches six methods (create, list, list templates, exec, delete, logs),
+only on requests that carry the in-process `McpOrigin` marker, and only for its
+own children. A user's request names its workspace in the
+`x-openshell-workspace` header, which `openshell mcp serve` sends. Every `/mcp`
+request that passes the Origin and protocol-version checks takes one unit of a
+counter of its own, with the gRPC rate limit's count and window, before it is
+authenticated, and answers 429 when that is used up; each RPC a tool call makes
+takes one unit of the gRPC rate limit. A request body must arrive within 30
+seconds or the request answers 408. Each tool call the endpoint runs emits one
+API Activity event, besides any record of the RPC it invokes; an exec's
+arguments are recorded only with `capture_exec_command`.
+
 ## Application URL publication
 
 See [Supervisor application listener](../../docs/how-it-works/gateways/configuration.mdx#supervisor-application-listener)
@@ -658,14 +698,15 @@ until the supervisor acknowledges the replacement. Hash inputs and encoding are
 shared with gateway-mediated routing in `openshell-core::app_listener`.
 
 Discovery accepts an explicit workspace or the existing all-workspaces selector;
-omission fails. Consumers of a finite grant open one watch per granted workspace
-and combine the resulting views, replacing only the updated workspace's routes.
-Workspace users retain role/scope/membership authorization for every requested
-workspace; all-workspaces access requires platform administration or a dedicated
-certificate grant. Discovery certificates carry `OU=discovery`, use the configured
-TLS client CA, and receive authority only through the operator-managed fingerprint
-mapping at `gateway.auth.discovery_grants_file`. They never become user/operator
-principals. Certificate expiry and grant removal are rechecked on active watches.
+omission fails. Consumers may combine separate workspace watches as query filters.
+Workspace users retain role/scope/membership authorization; all-workspaces access
+requires platform administration or a dedicated discovery identity.
+`gateway.mtls_auth.discovery_enabled` defaults to false. When enabled, verified
+client certificates with `OU=discovery` may read snapshots and watches across
+all workspaces, using the configured TLS client CA. They never become user/operator
+principals, even when discovery authentication is disabled. Active watches recheck
+certificate expiry. Certificate issuance and renewal use the same external
+management process as operator certificates.
 
 `gateway.auth.discovery.max_watches` (128) and `max_watches_per_principal` (64)
 bound concurrent watches per gateway process. Size these for the number of

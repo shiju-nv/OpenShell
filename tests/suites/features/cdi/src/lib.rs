@@ -3,10 +3,10 @@
 
 //! Scenario support for the CDI injection tests.
 //!
-//! The `cdi_fixtures` role in the tmachine Docker and Podman environments
-//! creates one CDI device per scenario, together with the host files it
-//! references, and publishes each scenario's expectations as `scenarios.json`
-//! (see `vars/scenarios.yaml` in the role). The document names the device kind
+//! The `feature-cdi` tmachine layer (`tests/tmachine/features/cdi/default.nix`, from
+//! the scenarios in `tests/tmachine/features/cdi/scenarios.nix`) creates one
+//! CDI device per scenario, together with the host files it references, and
+//! publishes each scenario's expectations as `scenarios.json`. The document names the device kind
 //! the devices belong to, so the suite assumes no kind of its own. [`scenario`]
 //! creates a sandbox that selects one scenario device, runs a probe in it, and
 //! compares what the workload observed with the published expectations. The
@@ -17,10 +17,10 @@
 //! specification of what CDI should do, so a change in behavior updates them.
 //!
 //! The probes run in the workload image with `sh`, and `echo-socket` also needs
-//! `perl` there. The default workload image has both.
+//! `perl` or `python3` there. The default workload image has them.
 //!
 //! The environment variable [`SCENARIOS_ENV`] holds the path of that document.
-//! The role publishes it through `playbooks/test-env.yaml`, and any other
+//! The layer publishes it under `/etc/openshell-test/env.d/`, and any other
 //! environment that creates matching devices can set it the same way. The tests
 //! fail when it is unset.
 
@@ -87,12 +87,13 @@ enum Check {
     /// Whether the workload's groups include the group that owns `path`.
     InGroupOf { path: String, expect: bool },
     /// Connecting to the unix socket at `path` works and it echoes what is
-    /// sent. The probe needs `perl`, which the default workload image has.
+    /// sent. The probe needs `perl` or `python3`, which the default workload
+    /// image has.
     EchoSocket { path: String, expect: Access },
 }
 
 impl Check {
-    /// Parse a check as written in `scenarios.yaml`.
+    /// Parse a check as written in `scenarios.nix`.
     fn from_json(value: &Value) -> Result<Self> {
         let text = |key: &str| {
             value[key]
@@ -220,10 +221,10 @@ impl Check {
                 r#"set -- $(ls -ln '{path}' 2>/dev/null); case " $(id -G) " in *" $4 "*) printf ok ;; *) printf missing-group ;; esac"#
             ),
             // `no-client` and `no-echo` are not expected by any scenario, so a
-            // workload without perl or a socket that does not echo fails the
-            // check with a result that says why.
+            // workload without perl/python3 or a socket that does not echo fails
+            // the check with a result that says why.
             Self::EchoSocket { path, .. } => format!(
-                r#"if command -v perl >/dev/null 2>&1; then perl -MIO::Socket::UNIX -e '$s = IO::Socket::UNIX->new(Peer => $ARGV[0]) or print("denied") and exit; print $s "ping\n"; $s->shutdown(1); $r = <$s>; print((defined $r && $r eq "ping\n") ? "ok" : "no-echo")' '{path}'; else printf no-client; fi"#
+                r#"if command -v perl >/dev/null 2>&1; then perl -MIO::Socket::UNIX -e '$s = IO::Socket::UNIX->new(Peer => $ARGV[0]) or print("denied") and exit; print $s "ping\n"; $s->shutdown(1); $r = <$s>; print((defined $r && $r eq "ping\n") ? "ok" : "no-echo")' '{path}'; elif command -v python3 >/dev/null 2>&1; then python3 -c 'import socket, sys; s = socket.socket(socket.AF_UNIX); s.connect_ex(sys.argv[1]) == 0 and (s.sendall(b"ping\n"), s.shutdown(socket.SHUT_WR), sys.stdout.write("ok" if s.makefile("rb").readline() == b"ping\n" else "no-echo")) or sys.stdout.write("denied")' '{path}'; else printf no-client; fi"#
             ),
         }
     }

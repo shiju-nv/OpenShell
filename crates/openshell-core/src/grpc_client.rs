@@ -25,19 +25,25 @@ use std::sync::{Arc, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::endpoint_status::{EndpointResult, EndpointStatusSnapshot};
+#[cfg(feature = "otel")]
 use crate::proto::{
-    ConfigurationAdmissionState, DenialSummary, EndpointObservation as ProtoEndpointObservation,
-    EndpointResult as ProtoEndpointResult, ExchangeProviderSubjectTokenRequest,
-    GetDraftPolicyRequest, GetSandboxConfigRequest, GetSandboxProviderEnvironmentRequest,
+    ConfigurationAdmissionState, ExchangeProviderSubjectTokenRequest,
+    GetSandboxProviderEnvironmentRequest, ReportSandboxConfigurationRequest,
+    SandboxConfigurationAdmission,
+};
+use crate::proto::{
+    DenialSummary, EndpointObservation as ProtoEndpointObservation,
+    EndpointResult as ProtoEndpointResult, GetDraftPolicyRequest, GetSandboxConfigRequest,
     GetSandboxProviderEnvironmentResponse, IssueSandboxTokenRequest, NetworkActivitySummary,
     PolicyChunk, PolicySource, PolicyStatus, RefreshSandboxTokenRequest,
-    ReportEndpointStatusRequest, ReportPolicyStatusRequest, ReportSandboxConfigurationRequest,
-    SandboxConfigurationAdmission, SandboxPolicy as ProtoSandboxPolicy,
+    ReportEndpointStatusRequest, ReportPolicyStatusRequest, SandboxPolicy as ProtoSandboxPolicy,
     SubmitPolicyAnalysisRequest, SubmitPolicyAnalysisResponse, UpdateConfigRequest,
     open_shell_client::OpenShellClient,
 };
 use crate::sandbox_env;
-use crate::startup_policy::{AttachPolicyRefusal, POLICY_REVISION_CREATED_HEADER};
+#[cfg(feature = "otel")]
+use crate::startup_policy::AttachPolicyRefusal;
+use crate::startup_policy::POLICY_REVISION_CREATED_HEADER;
 use crate::time::{duration_to_std, timestamp_to_millis};
 use crate::token_grant_failure::{TokenGrantFailure, TokenGrantFailureKind, TokenGrantStage};
 use miette::{IntoDiagnostic, Result, WrapErr};
@@ -64,6 +70,11 @@ pub type AuthedChannel = InterceptedService<Channel, AuthInterceptor>;
 /// Largest gateway message a supervisor accepts on its `ConnectSupervisor`
 /// stream. The gateway keeps configuration updates below it.
 pub const MAX_SUPERVISOR_STREAM_MESSAGE_BYTES: usize = 9 * 1024 * 1024;
+
+/// Bootstrap response metadata confirming the optional dedicated app endpoint write.
+/// Token issuance itself does not depend on that write succeeding.
+pub const APPLICATION_ENDPOINT_REGISTERED_HEADER: &str =
+    "x-openshell-application-endpoint-registered";
 
 /// Shared, refreshable Bearer header. All [`AuthInterceptor`] clones read
 /// the same slot, so the renewal task can replace the token in place without
@@ -455,34 +466,6 @@ async fn build_plain_channel(endpoint: &str) -> Result<Channel> {
         .wrap_err("failed to connect to OpenShell server")
 }
 
-/// Marks the current client span failed unless the call finishes successfully.
-struct ClientSpanStatus {
-    span: tracing::Span,
-    finished: bool,
-}
-
-impl ClientSpanStatus {
-    fn current() -> Self {
-        Self {
-            span: tracing::Span::current(),
-            finished: false,
-        }
-    }
-
-    fn finish<T, E>(mut self, result: std::result::Result<T, E>) -> std::result::Result<T, E> {
-        self.finished = result.is_ok();
-        result
-    }
-}
-
-impl Drop for ClientSpanStatus {
-    fn drop(&mut self) {
-        if !self.finished {
-            self.span.record("otel.status_code", "ERROR");
-        }
-    }
-}
-
 #[cfg(test)]
 mod gateway_tls_isolation_tests {
     use super::*;
@@ -671,11 +654,44 @@ async fn acquire_sandbox_token(endpoint: &str, plain_channel: &Channel) -> Resul
     ))
 }
 
+/// Revalidate a dedicated supervisor's driver-native identity after its listener binds.
+///
+/// The gateway records driver-observed application coordinates during
+/// this exchange. Existing launch credentials and their renewal remain unchanged.
+pub async fn register_compute_application_endpoint(
+    endpoint: &str,
+    credential_path: &str,
+) -> Result<()> {
+    let channel = build_plain_channel(endpoint).await?;
+    let response = exchange_k8s_sandbox_token(endpoint, &channel, credential_path).await?;
+    if response
+        .metadata()
+        .get(APPLICATION_ENDPOINT_REGISTERED_HEADER)
+        .is_none_or(|registered| registered != "true")
+    {
+        return Err(miette::miette!(
+            "dedicated application endpoint is not registered"
+        ));
+    }
+    Ok(())
+}
+
 async fn acquire_k8s_sandbox_token(
     endpoint: &str,
     plain_channel: &Channel,
     sa_path: &str,
 ) -> Result<String> {
+    Ok(exchange_k8s_sandbox_token(endpoint, plain_channel, sa_path)
+        .await?
+        .into_inner()
+        .token)
+}
+
+async fn exchange_k8s_sandbox_token(
+    endpoint: &str,
+    plain_channel: &Channel,
+    sa_path: &str,
+) -> Result<tonic::Response<crate::proto::IssueSandboxTokenResponse>> {
     let sa_token = std::fs::read_to_string(sa_path)
         .into_diagnostic()
         .wrap_err_with(|| format!("failed to read K8s SA token from {sa_path}"))?
@@ -697,7 +713,86 @@ async fn acquire_k8s_sandbox_token(
         .await
         .into_diagnostic()
         .wrap_err("IssueSandboxToken bootstrap exchange failed")?;
-    Ok(resp.into_inner().token)
+    Ok(resp)
+}
+
+#[cfg(test)]
+mod application_registration_tests {
+    use super::*;
+    use prost::Message as _;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tonic::codegen::http;
+
+    #[tokio::test]
+    async fn bootstrap_token_success_does_not_acknowledge_a_failed_endpoint_registration() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let registered = Arc::new(AtomicBool::new(false));
+        let status = registered.clone();
+        let server = tokio::spawn(async move {
+            let mut connections = tokio::task::JoinSet::new();
+            loop {
+                let (stream, _) = listener.accept().await.unwrap();
+                crate::net::set_tcp_nodelay_best_effort(&stream);
+                let status = status.clone();
+                connections.spawn(async move {
+                    let mut connection = h2::server::handshake(stream).await.unwrap();
+                    while let Some(Ok((mut request, mut response))) = connection.accept().await {
+                        assert_eq!(
+                            request.uri().path(),
+                            "/openshell.v1.OpenShell/IssueSandboxToken"
+                        );
+                        while let Some(chunk) = request.body_mut().data().await {
+                            chunk.unwrap();
+                        }
+                        let mut headers =
+                            http::Response::builder().header("content-type", "application/grpc");
+                        if status.load(Ordering::SeqCst) {
+                            headers =
+                                headers.header(APPLICATION_ENDPOINT_REGISTERED_HEADER, "true");
+                        }
+                        let mut body = response
+                            .send_response(headers.body(()).unwrap(), false)
+                            .unwrap();
+                        let message = crate::proto::IssueSandboxTokenResponse {
+                            token: "test-gateway-token".into(),
+                            expiration_time: None,
+                        }
+                        .encode_to_vec();
+                        let mut frame = vec![0];
+                        frame.extend_from_slice(
+                            &u32::try_from(message.len()).unwrap().to_be_bytes(),
+                        );
+                        frame.extend_from_slice(&message);
+                        body.send_data(frame.into(), false).unwrap();
+                        let mut trailers = http::HeaderMap::new();
+                        trailers.insert("grpc-status", "0".parse().unwrap());
+                        body.send_trailers(trailers).unwrap();
+                    }
+                });
+            }
+        });
+        let credential = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(credential.path(), "test-service-account-token").unwrap();
+        let credential_path = credential.path().to_str().unwrap();
+        let channel = build_plain_channel(&endpoint).await.unwrap();
+        assert_eq!(
+            acquire_k8s_sandbox_token(&endpoint, &channel, credential_path)
+                .await
+                .unwrap(),
+            "test-gateway-token"
+        );
+        assert!(
+            register_compute_application_endpoint(&endpoint, credential_path)
+                .await
+                .is_err()
+        );
+        registered.store(true, Ordering::SeqCst);
+        register_compute_application_endpoint(&endpoint, credential_path)
+            .await
+            .unwrap();
+        server.abort();
+    }
 }
 
 /// Build an authenticated channel for direct external use (e.g. the
@@ -1252,6 +1347,7 @@ pub async fn fetch_policy(
 /// this snapshot instead of re-fetching metadata after policy construction.
 /// The snapshot also carries the external middleware registrations required
 /// by the policy. Pass the workspace once it is known.
+#[cfg(feature = "otel")]
 #[tracing::instrument(
     name = "supervisor.gateway.fetch_settings_snapshot",
     skip_all,
@@ -1262,7 +1358,7 @@ pub async fn fetch_settings_snapshot(
     sandbox_name: &str,
     workspace: Option<&str>,
 ) -> Result<SettingsPollResult> {
-    let status = ClientSpanStatus::current();
+    let status = openshell_otel::ErrorStatusGuard::current();
     debug!(endpoint = %gateway.url(), sandbox_name = %sandbox_name, "Connecting to fetch OpenShell settings snapshot");
     let mut client = connect(gateway).await?;
     status.finish(
@@ -1318,35 +1414,24 @@ async fn fetch_policy_with_client(
     })?))
 }
 
-/// Sync a policy to the gateway and return the revision it confirms this call created.
-///
-/// An older gateway or a deduplicated write returns no creation receipt.
-#[tracing::instrument(
-    name = "supervisor.gateway.sync_startup_policy",
-    skip_all,
-    fields(otel.kind = "client", otel.status_code = tracing::field::Empty)
-)]
-pub async fn sync_policy(
-    gateway: &GatewayEndpoint,
+/// Sync a locally-discovered policy using an existing client connection.
+async fn sync_policy_with_client(
+    client: &mut OpenShellClient<AuthedChannel>,
     sandbox: &str,
     policy: &ProtoSandboxPolicy,
     workspace: &str,
 ) -> Result<Option<u32>> {
-    let status = ClientSpanStatus::current();
-    debug!(endpoint = %gateway.url(), sandbox = %sandbox, "Syncing policy to gateway");
-    let mut client = connect(gateway).await?;
-    let response = status.finish(
-        client
-            .update_config(UpdateConfigRequest {
-                sandbox: sandbox.to_string(),
-                workspace_scope: Some(crate::proto::workspace_selector(workspace)),
-                policy: Some(policy.clone()),
-                ..Default::default()
-            })
-            .await
-            .map_err(grpc_status_error)
-            .wrap_err("failed to sync policy to server"),
-    )?;
+    let response = client
+        .update_config(UpdateConfigRequest {
+            sandbox: sandbox.to_string(),
+            workspace_scope: Some(crate::proto::workspace_selector(workspace)),
+            policy: Some(policy.clone()),
+            ..Default::default()
+        })
+        .await
+        .map_err(grpc_status_error)
+        .wrap_err("failed to sync policy to server")?;
+
     let created = response
         .metadata()
         .get(POLICY_REVISION_CREATED_HEADER)
@@ -1355,8 +1440,96 @@ pub async fn sync_policy(
     Ok((created && version > 0).then_some(version))
 }
 
+/// Discover and sync policy using a single gRPC connection.
+///
+/// Performs the full discovery flow (fetch → sync → re-fetch) over one
+/// channel instead of establishing three separate connections.
+pub async fn discover_and_sync_policy(
+    gateway: &GatewayEndpoint,
+    sandbox: &str,
+    discovered_policy: &ProtoSandboxPolicy,
+    workspace: &str,
+) -> Result<ProtoSandboxPolicy> {
+    debug!(
+        endpoint = %gateway.url(),
+        sandbox = %sandbox,
+        "Syncing discovered policy and re-fetching canonical version"
+    );
+
+    let mut client = connect(gateway).await?;
+
+    // Sync the discovered policy to the gateway.
+    sync_policy_with_client(&mut client, sandbox, discovered_policy, workspace).await?;
+
+    // Re-fetch from the gateway to get the canonical version/hash.
+    fetch_settings_snapshot_with_client(
+        &mut client,
+        sandbox,
+        Some(workspace),
+        gateway.supported_capabilities.clone(),
+    )
+    .await?
+    .policy
+    .ok_or_else(|| miette::miette!("Server still returned no policy after sync — this is a bug"))
+}
+
+/// Sync a policy to the gateway and return the revision it confirms this call created.
+///
+/// An older gateway or a deduplicated write returns no creation receipt.
+#[cfg_attr(
+    feature = "otel",
+    tracing::instrument(
+        name = "supervisor.gateway.sync_startup_policy",
+        skip_all,
+        fields(otel.kind = "client", otel.status_code = tracing::field::Empty)
+    )
+)]
+pub async fn sync_policy(
+    gateway: &GatewayEndpoint,
+    sandbox: &str,
+    policy: &ProtoSandboxPolicy,
+    workspace: &str,
+) -> Result<Option<u32>> {
+    #[cfg(feature = "otel")]
+    let status = openshell_otel::ErrorStatusGuard::current();
+    debug!(endpoint = %gateway.url(), sandbox = %sandbox, "Syncing policy to gateway");
+    let mut client = connect(gateway).await?;
+    let result = sync_policy_with_client(&mut client, sandbox, policy, workspace).await;
+    #[cfg(feature = "otel")]
+    let result = status.finish(result);
+    result
+}
+
+/// Sync an enriched policy and return the authoritative revision snapshot.
+#[cfg(feature = "otel")]
+#[tracing::instrument(
+    name = "supervisor.gateway.sync_policy_and_fetch_snapshot",
+    skip_all,
+    fields(otel.kind = "client", otel.status_code = tracing::field::Empty)
+)]
+pub async fn sync_policy_and_fetch_snapshot(
+    gateway: &GatewayEndpoint,
+    sandbox: &str,
+    policy: &ProtoSandboxPolicy,
+    workspace: &str,
+) -> Result<SettingsPollResult> {
+    let status = openshell_otel::ErrorStatusGuard::current();
+    let mut client = connect(gateway).await?;
+    sync_policy_with_client(&mut client, sandbox, policy, workspace).await?;
+    status.finish(
+        fetch_settings_snapshot_with_client(
+            &mut client,
+            sandbox,
+            Some(workspace),
+            gateway.supported_capabilities.clone(),
+        )
+        .await,
+    )
+}
+
 /// Report an exact runtime configuration generation. Pending registration uses
 /// the snapshot's instance fence; retain that snapshot across registration retries.
+#[cfg(feature = "otel")]
 pub async fn report_sandbox_configuration(
     gateway: &GatewayEndpoint,
     sandbox_id: &str,
@@ -1389,6 +1562,7 @@ pub async fn report_sandbox_configuration(
 }
 
 /// Report that Attach refused the configuration this supervisor accepted at startup.
+#[cfg(feature = "otel")]
 pub async fn report_attach_policy_refusal(
     gateway: &GatewayEndpoint,
     sandbox_id: &str,
@@ -1406,6 +1580,7 @@ pub async fn report_attach_policy_refusal(
     send_sandbox_configuration_report(gateway, request).await
 }
 
+#[cfg(feature = "otel")]
 #[tracing::instrument(
     name = "supervisor.gateway.report_sandbox_configuration",
     skip_all,
@@ -1415,7 +1590,7 @@ async fn send_sandbox_configuration_report(
     gateway: &GatewayEndpoint,
     request: tonic::Request<ReportSandboxConfigurationRequest>,
 ) -> Result<()> {
-    let status = ClientSpanStatus::current();
+    let status = openshell_otel::ErrorStatusGuard::current();
     let mut client = connect(gateway).await?;
     client
         .report_sandbox_configuration(request)
@@ -1429,6 +1604,7 @@ async fn send_sandbox_configuration_report(
 /// Returns the credential snapshot and its exact readiness identity. An empty
 /// environment represents a sandbox without provider credentials. Transport
 /// failure returns an error so callers can revoke credentials and retry.
+#[cfg(feature = "otel")]
 pub async fn fetch_provider_environment(
     gateway: &GatewayEndpoint,
     sandbox_id: &str,
@@ -1441,6 +1617,7 @@ pub async fn fetch_provider_environment(
 /// Ordinary credentials remain compatible with gateways predating stable delivery.
 /// Callers retain the requirement across refresh failures until an acknowledged
 /// snapshot removes the last external stable credential.
+#[cfg(feature = "otel")]
 #[tracing::instrument(
     name = "supervisor.gateway.fetch_provider_environment",
     skip_all,
@@ -1451,7 +1628,7 @@ pub async fn fetch_provider_environment_with_stable_placeholders(
     sandbox_id: &str,
     requires_stable_placeholders: bool,
 ) -> Result<ProviderEnvironmentResult> {
-    let status = ClientSpanStatus::current();
+    let status = openshell_otel::ErrorStatusGuard::current();
     debug!(endpoint = %gateway.url(), sandbox_id = %sandbox_id, "Fetching provider environment");
 
     let mut client = connect(gateway).await?;
@@ -1672,6 +1849,7 @@ mod provider_environment_tests {
 /// grant classification. Plaintext responses remain safe unknown failures.
 /// A `request_id` travels as `x-request-id` metadata, which the gateway keeps
 /// on its request span and failure log line.
+#[cfg(feature = "otel")]
 #[tracing::instrument(
     name = "supervisor.gateway.exchange_provider_subject_token",
     skip_all,
@@ -1685,7 +1863,7 @@ pub async fn exchange_provider_subject_token(
     supervisor_jwt_svid: &str,
     request_id: Option<&str>,
 ) -> std::result::Result<ProviderSubjectTokenExchangeResult, TokenGrantFailure> {
-    let status = ClientSpanStatus::current();
+    let status = openshell_otel::ErrorStatusGuard::current();
     let endpoint = token_grant_gateway_endpoint(gateway.url())?;
     if sandbox_id.is_empty() || provider.is_empty() || credential_key.is_empty() {
         return Err(gateway_grant_failure(TokenGrantFailureKind::Configuration));
@@ -1824,6 +2002,7 @@ impl SandboxProviderTokenClient {
 /// Attach the exchange's request ID as `x-request-id` gRPC metadata.
 ///
 /// A value that is not valid metadata is omitted, never rewritten.
+#[cfg(feature = "otel")]
 fn provider_subject_token_exchange_request(
     body: ExchangeProviderSubjectTokenRequest,
     request_id: Option<&str>,
@@ -1916,6 +2095,7 @@ mod token_grant_exchange_tests {
         );
     }
 
+    #[cfg(feature = "otel")]
     #[test]
     fn exchange_request_carries_only_a_valid_request_id() {
         let request_id = "5c4b3a29-1807-4f6e-8d5c-4b3a29180716";
@@ -2057,6 +2237,9 @@ pub struct SettingsPollResult {
     pub policy_validation_failure_mode: crate::PolicyValidationFailureMode,
     /// Whether the gateway can mint authenticated extension credentials.
     pub extension_authentication_enabled: bool,
+    /// Whether this sandbox may have children: the gateway has child sandboxes
+    /// on and this sandbox is not a child.
+    pub child_sandboxes_enabled: bool,
     /// Sandbox labels recorded as tags of the sandbox container.
     pub captured_labels: HashMap<String, String>,
 }
@@ -2085,6 +2268,7 @@ fn settings_poll_result(inner: crate::proto::GetSandboxConfigResponse) -> Settin
             .parse()
             .unwrap_or_default(),
         extension_authentication_enabled: inner.extension_authentication_enabled,
+        child_sandboxes_enabled: inner.child_sandboxes_enabled,
         captured_labels: inner.captured_labels,
     }
 }
@@ -2108,6 +2292,7 @@ impl From<crate::proto::SandboxConfigSnapshot> for SettingsPollResult {
             workspace: snapshot.workspace,
             policy_validation_failure_mode: snapshot.policy_validation_failure_mode,
             extension_authentication_enabled: snapshot.extension_authentication_enabled,
+            child_sandboxes_enabled: snapshot.child_sandboxes_enabled,
             configuration_admitted: snapshot.configuration_admitted,
             provider_attachment_epoch: snapshot.provider_attachment_epoch,
             configuration_instance_id: snapshot.configuration_instance_id,
