@@ -70,6 +70,11 @@ struct RunArgs {
     /// The tmachine environment to boot, e.g. `ubuntu-k3s`.
     #[arg(long)]
     environment: String,
+    /// The environment's boot files. Without it, the program named by
+    /// TMACHINE_RESOLVE_ENVIRONMENT prints them (the `nix run
+    /// .#openshell-test-runner` wrapper sets it).
+    #[arg(long, value_name = "DIR")]
+    environment_dir: Option<PathBuf>,
     /// The tmachine installer that installs OpenShell, e.g. `k3s`.
     #[arg(long)]
     installer: String,
@@ -268,7 +273,6 @@ async fn run(args: RunArgs) -> Result<ExitCode> {
     let family = args.family.as_deref().context("--family is required")?;
     let packages = &args.packages;
     family_workspace(&root, family)?;
-    // Absolute, because `load_tmachine` changes the working directory.
     let results = std::path::absolute(&args.results)
         .with_context(|| format!("resolve {}", args.results.display()))?;
 
@@ -292,11 +296,12 @@ async fn run(args: RunArgs) -> Result<ExitCode> {
         .context("build task panicked")??
     };
 
-    let tmachine = load_tmachine(&root)?;
+    let tmachine = load_tmachine()?;
     let status = execute::run(
         &tmachine,
         &Run {
             environment: &args.environment,
+            environment_dir: args.environment_dir.as_deref(),
             installer: &args.installer,
             gateway: &args.gateway,
             bundle: &bundle,
@@ -350,17 +355,13 @@ fn annotate(title: &str, message: &str) {
     println!("::error title={title}::{message}");
 }
 
-/// Load the tmachine configuration and enter `tests/tmachine/`, which its
-/// playbook and input paths are relative to.
-fn load_tmachine(root: &Path) -> Result<tmachine::config::Config> {
+/// Load the tmachine configuration. Its playbooks are store paths, and its
+/// relative inputs resolve against TMACHINE_ARTIFACTS.
+fn load_tmachine() -> Result<tmachine::config::Config> {
     let path = std::env::var_os("TMACHINE_CONFIG").context(
         "TMACHINE_CONFIG is not set; run through `nix run .#openshell-test-runner`, which provides it",
     )?;
-    let config = tmachine::config::Config::load(Path::new(&path))?;
-    let tmachine_dir = root.join("tests/tmachine");
-    std::env::set_current_dir(&tmachine_dir)
-        .with_context(|| format!("enter {}", tmachine_dir.display()))?;
-    Ok(config)
+    tmachine::config::Config::load(Path::new(&path))
 }
 
 fn repo_root() -> Result<PathBuf> {

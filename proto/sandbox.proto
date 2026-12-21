@@ -471,6 +471,10 @@ message SandboxConfigSnapshot {
   // Explicit application ingress allowlist. Absent means no app routes.
   repeated SandboxServiceRoute service_routes = 18;
   map<string, string> captured_labels = 19;
+  // EXPERIMENTAL: Whether this sandbox may have child sandboxes. See
+  // `GetSandboxConfigResponse.child_sandboxes_enabled`. This field and its
+  // behavior may change or be removed.
+  bool child_sandboxes_enabled = 20;
 }
 
 // Response containing effective sandbox settings and policy, projected from
@@ -526,6 +530,12 @@ message GetSandboxConfigResponse {
   // supervisor records as tags of the sandbox container. Empty when it
   // captures none.
   map<string, string> captured_labels = 19;
+  // EXPERIMENTAL: Whether this sandbox may have child sandboxes: the gateway
+  // has child sandboxes on and this sandbox is not itself a child. The
+  // supervisor serves `openshell.local/mcp` only while this is true, and
+  // otherwise treats that name like any other host. False also covers older
+  // gateways. This field and its behavior may change or be removed.
+  bool child_sandboxes_enabled = 20;
 }
 
 // Experimental: gateway-declared service installed by a supervisor; this does

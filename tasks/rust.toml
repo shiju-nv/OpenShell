@@ -33,7 +33,6 @@ run = [
   # Rust 1.95 can ICE in Clippy's future_not_send check when reusing this crate's incremental state.
   "cargo clippy --workspace --all-targets --features experimental --config 'profile.dev.package.openshell-supervisor-network.incremental=false' -- -D warnings",
   "cargo clippy -p openshell-sandbox --all-targets --features perf-harness -- -D warnings",
-  "cargo clippy --manifest-path e2e/rust/Cargo.toml --all-targets -- -D warnings",
   "cargo clippy --manifest-path examples/governance-interceptor/Cargo.toml --all-targets -- -D warnings",
   "cargo clippy --manifest-path examples/supervisor-middleware-content-guard/Cargo.toml --all-targets -- -D warnings",
   "cargo clippy --manifest-path examples/isolation-backend-v8/Cargo.toml --all-targets -- -D warnings",
@@ -54,7 +53,7 @@ hide = true
 description = "Format Rust code"
 run = [
   "cargo fmt --all",
-  "cargo fmt --manifest-path e2e/rust/Cargo.toml --all",
+  "cargo fmt --manifest-path crates/openshell-service-router-envoy/Cargo.toml --all",
   "cargo fmt --manifest-path examples/governance-interceptor/Cargo.toml --all",
   "cargo fmt --manifest-path examples/supervisor-middleware-content-guard/Cargo.toml --all",
   "cargo fmt --manifest-path examples/isolation-backend-v8/Cargo.toml --all",
@@ -74,7 +73,7 @@ hide = true
 description = "Check Rust formatting"
 run = [
   "cargo fmt --all -- --check",
-  "cargo fmt --manifest-path e2e/rust/Cargo.toml --all -- --check",
+  "cargo fmt --manifest-path crates/openshell-service-router-envoy/Cargo.toml --all -- --check",
   "cargo fmt --manifest-path examples/governance-interceptor/Cargo.toml --all -- --check",
   "cargo fmt --manifest-path examples/supervisor-middleware-content-guard/Cargo.toml --all -- --check",
   "cargo fmt --manifest-path examples/isolation-backend-v8/Cargo.toml --all -- --check",

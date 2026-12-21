@@ -25,8 +25,21 @@ pub use analysis::{AnalysisWarning, L7Endpoint, L7Enforcement, L7Protocol, Netwo
 pub use error::CedarEngineError;
 pub use limits::{
     MAX_POLICY_EXPRESSION_DEPTH, MAX_POLICY_NESTING, MAX_POLICY_SOURCE_BYTES,
-    MAX_REQUEST_FIELD_BYTES,
+    MAX_REQUEST_FIELD_BYTES, with_stack,
 };
+
+/// The stack that loading `src` needs, after checking its source bounds.
+///
+/// Callers that parse or compile policy text outside the engine run that work
+/// with at least this much stack; see [`with_stack`].
+///
+/// # Errors
+///
+/// Returns an error if `src` is over [`MAX_POLICY_SOURCE_BYTES`],
+/// [`MAX_POLICY_NESTING`], or [`MAX_POLICY_EXPRESSION_DEPTH`].
+pub fn load_stack_for(src: &str) -> Result<usize, CedarEngineError> {
+    Ok(limits::check_policy_source(src)?.load_stack())
+}
 pub use token_grants::{
     Handling, ProviderEndpoint, ProviderPolicy, RuleLocation, RuleMatcher,
     TOKEN_GRANT_OWNER_ANNOTATION, TokenGrantRules, UntranslatedRule, ValueMatcher,
@@ -394,7 +407,7 @@ impl CedarEngine {
         // Bounded before parsing, so every recursion below fits the stack
         // sized from the bound, which is grown when the caller's is smaller.
         let shape = limits::check_policy_source(policy_src)?;
-        limits::with_stack(shape.load_stack(), || Self::load(policy_src, shape))
+        with_stack(shape.load_stack(), || Self::load(policy_src, shape))
     }
 
     fn load(policy_src: &str, shape: SourceShape) -> Result<Self, CedarEngineError> {
@@ -607,7 +620,7 @@ impl CedarEngine {
                 names_endpoint: false,
             });
         }
-        limits::with_stack(self.shape.eval_stack(longest), || {
+        with_stack(self.shape.eval_stack(longest), || {
             self.authorize_network_unchecked(request)
         })
     }
@@ -732,7 +745,7 @@ impl CedarEngine {
                 staged: None,
             });
         }
-        limits::with_stack(self.shape.eval_stack(longest), || {
+        with_stack(self.shape.eval_stack(longest), || {
             self.evaluate_l7_unchecked(request)
         })
     }

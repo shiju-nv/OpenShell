@@ -440,12 +440,11 @@ mod tests {
         authorize_with_chain(&state, &HeaderMap::new(), &peer, "default", None)
             .await
             .expect_err("discovery identity must not fall back to an ordinary mTLS user");
-        let directory = tempfile::tempdir().unwrap();
         Arc::get_mut(&mut state)
             .unwrap()
             .config
-            .auth
-            .discovery_grants_file = Some(directory.path().join("missing-grants.json"));
+            .mtls_auth
+            .discovery_enabled = true;
         assert_eq!(
             authorize_with_chain(&state, &HeaderMap::new(), &peer, "default", None)
                 .await

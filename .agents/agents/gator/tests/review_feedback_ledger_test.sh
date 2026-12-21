@@ -419,6 +419,16 @@ case "$*" in
   *compare/*) echo "$LEDGER_TEST_BASE" ;;
   *reviews\?*) cat "$LEDGER_TEST_TMP/reviews.json" ;;
   *comments\?*) cat "$LEDGER_TEST_TMP/issue-comments.json" ;;
+  *collaborators/*/permission*)
+    actor="${2%/permission}"
+    actor="${actor##*/}"
+    echo "$actor" >> "$LEDGER_TEST_TMP/permission-queries"
+    [[ "${LEDGER_TEST_PERMISSION_FAIL:-0}" != 1 ]] || exit 1
+    case "$actor" in
+      drew) echo "${LEDGER_TEST_AUTHOR_PERMISSION:-write}" ;;
+      outsider) echo read ;;
+      *) exit 1 ;;
+    esac ;;
   *) echo 'unexpected GitHub request (full diffs unavailable)' >&2; exit 1 ;;
 esac
 SH
@@ -457,6 +467,47 @@ jq -e '
   (.threads | length) > 0
 ' "$tmp/no-patch-ledger.json" >/dev/null
 
+# Maintainer-authors retain repository authority on unresolved threads.
+# Keep the reply verbatim: authority is verified mechanically, but acceptance
+# must be interpreted in context rather than by a waiver keyword regex.
+jq '
+  .data.repository.pullRequest.reviewThreads.nodes[0] |= (
+    .isResolved = false |
+    .comments.nodes[1].body = "\"First result wins\" is intentional in the simplified design." |
+    .comments.nodes += [.comments.nodes[1] | .author.login = "outsider"]
+  )
+' "$tmp/live-threads.json" > "$tmp/waiver-threads.json"
+mv "$tmp/waiver-threads.json" "$tmp/live-threads.json"
+for permission in write maintain admin; do
+  : > "$tmp/permission-queries"
+  OPENSHELL_AGENT_OPTION_GITHUB=app LEDGER_TEST_AUTHOR_PERMISSION="$permission" \
+    PATH="$tmp/mock-bin:$PATH" "$LEDGER" --skip-patch-identity \
+    ai-openshell openshell 4288 > "$tmp/waiver-ledger.json"
+  jq -e --arg permission "$permission" '
+    .pr_author == "drew" and
+    .actor_permissions.drew == $permission and
+    .actor_permissions.outsider == "read" and
+    (.threads[] | select(.thread_id == "resolved-gator-thread") |
+      .is_resolved == false and
+      .comments[1].author == "drew" and
+      .comments[1].body == "\"First result wins\" is intentional in the simplified design." and
+      .comments[2].author == "outsider")
+  ' "$tmp/waiver-ledger.json" >/dev/null
+  [[ "$(grep -cx drew "$tmp/permission-queries")" == 1 ]]
+done
+# The same author reply grants no authority when permission is read-only.
+OPENSHELL_AGENT_OPTION_GITHUB=app LEDGER_TEST_AUTHOR_PERMISSION=read \
+  PATH="$tmp/mock-bin:$PATH" "$LEDGER" --skip-patch-identity \
+  ai-openshell openshell 4288 > "$tmp/nonmaintainer-ledger.json"
+jq -e '.actor_permissions.drew == "read"' "$tmp/nonmaintainer-ledger.json" >/dev/null
+# Failed verification is unknown, not authority inferred from MEMBER or author.
+OPENSHELL_AGENT_OPTION_GITHUB=app LEDGER_TEST_PERMISSION_FAIL=1 \
+  PATH="$tmp/mock-bin:$PATH" "$LEDGER" --skip-patch-identity \
+  ai-openshell openshell 4288 > "$tmp/unknown-authority-ledger.json" 2>"$tmp/authority-errors"
+jq -e '.actor_permissions | has("drew") and .drew == null' \
+  "$tmp/unknown-authority-ledger.json" >/dev/null
+grep -q 'waiver authority needs verification' "$tmp/authority-errors"
+
 jq '
   .review_pages = [] |
   .thread_pages[0].data.repository.pullRequest.reviewThreads.nodes = [] |
@@ -475,6 +526,24 @@ jq -e '
   .review_scope.mode == "initial"
 ' "$tmp/process-ledger.json" >/dev/null
 
+# Status acknowledgements preserve history but are not new review rounds or
+# repeated findings, even when they mention the original finding ID.
+jq '
+  .issue_comment_pages[0] += [{
+    id: 9901, user: {id: 42},
+    body: "> **gator-agent**\n\n## Gator Status Update\n\nResolved GATOR-11111111-01.\nHead SHA: `2222222222222222222222222222222222222222`\nGator payload: `31`",
+    created_at: "2026-12-11T00:00:00Z"
+  }]
+' "$tmp/raw-ledger-input.json" > "$tmp/status-input.json"
+"$LEDGER" --input "$tmp/status-input.json" > "$tmp/status-ledger.json"
+jq -e --slurpfile before "$tmp/ledger.json" '
+  any(.issue_comments[]; .is_status_update == true and .is_code_review == false) and
+  .last_reviewed_sha == $before[0].last_reviewed_sha and
+  .review_telemetry == $before[0].review_telemetry and
+  .review_scope == $before[0].review_scope and
+  .finding_history == $before[0].finding_history
+' "$tmp/status-ledger.json" >/dev/null
+
 rg -q 'COPY bin/review-feedback-ledger /usr/local/bin/review-feedback-ledger' \
   "$GATOR_DIR/Dockerfile"
 rg -q 'COPY bin/resolve-gator-review-threads /usr/local/bin/resolve-gator-review-threads' \
@@ -485,7 +554,7 @@ rg -q 'COPY bin/review-team /usr/local/bin/review-team' \
   "$GATOR_DIR/Dockerfile"
 ruby -ryaml -e '
   manifest = YAML.load_file(ARGV.fetch(0))
-   abort unless manifest.fetch("payload_version") == 30
+  abort unless manifest.fetch("payload_version") == 35
   resource = manifest.fetch("resources").find {
     |entry| entry.fetch("id") == "gator-review-findings-schema"
   }
@@ -495,11 +564,30 @@ ruby -ryaml -e '
 rg -Fq 'manifest.fetch("resources", [])' "$ROOT_DIR/scripts/agents/run.sh"
 rg -Fq 'Gator payload version: {{PAYLOAD_VERSION}}' \
     "$GATOR_DIR/prompts/gator.md"
+rg -Fq 'Do not compare its' "$GATOR_DIR/prompts/gator.md"
+rg -Fq 'Payload upgrades require an operator restart.' "$GATOR_DIR/prompts/gator.md"
+if rg -q 'stale_gator_payload|If the published integer is greater' \
+    "$GATOR_DIR/prompts/gator.md"; then
+    echo "FAIL: Gator must not self-exit when a newer payload is published" >&2
+    exit 1
+fi
+for profile in github-gator github-app-gator; do
+    if rg -Fq '/repos/ai-openshell/openshell/contents/.agents/agents/gator/agent.yaml' \
+        "$GATOR_DIR/providers/$profile.yaml"; then
+        echo "FAIL: obsolete cross-repository payload lookup rule" >&2
+        exit 1
+    fi
+done
 rg -Fq 'review-feedback-ledger "${REPO%/*}" "${REPO#*/}" <pr-number>' \
     "$GATOR_DIR/skills/gator-gate/SKILL.md"
 rg -q 'Keep the same GitHub identity for the life of a watcher' \
     "$GATOR_DIR/skills/gator-gate/SKILL.md"
 rg -q 'review feedback ledger' "$GATOR_DIR/prompts/gator.md"
+rg -Fq 'Reconcile maintainer waivers before requesting a convergence decision' \
+    "$GATOR_DIR/prompts/gator.md"
+rg -Fq 'even when the commenter is the PR author' "$GATOR_DIR/skills/gator-gate/SKILL.md"
+rg -Fq 'including replies on an already-reviewed head' "$GATOR_DIR/skills/gator-gate/SKILL.md"
+rg -Fq 'saying a fix is intentional, quoting someone else' "$GATOR_DIR/skills/gator-gate/SKILL.md"
 rg -Fq 'gh pr checks <pr-number> --required' "$GATOR_DIR/skills/gator-gate/SKILL.md"
 rg -Fq 'Non-required' "$GATOR_DIR/skills/gator-gate/SKILL.md"
 rg -Fq 'checks, including advisory compatibility review, never block review' \

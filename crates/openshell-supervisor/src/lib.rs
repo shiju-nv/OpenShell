@@ -1016,19 +1016,23 @@ pub struct SandboxInstanceBindings {
 
 impl SandboxInstanceBindings {
     /// Bindings of a process dedicated to the instance `config` launches. Its
-    /// process-wide log push and shorthand log files serve the instance.
+    /// process-wide log push and the shorthand log files in `log_dir` serve
+    /// the instance.
     #[must_use]
     pub fn dedicated(
         config: &SandboxInstanceConfig,
         gateway_credentials: openshell_core::grpc_client::GatewayCredentials,
         ocsf_json: openshell_ocsf::OcsfJsonSettings,
+        log_dir: std::path::PathBuf,
     ) -> Self {
         Self {
             gateway_credentials,
             event_context: Arc::new(config.event_context()),
             ocsf_json,
             log_sink: None,
-            denial_log: openshell_supervisor_network::policy_local::DenialLogSource::default(),
+            denial_log: openshell_supervisor_network::policy_local::DenialLogSource::ShorthandFiles(
+                log_dir,
+            ),
         }
     }
 }
@@ -1265,6 +1269,7 @@ pub async fn run_sandbox_instance(
         origin: loaded_policy_origin,
         agent_proposals_enabled: initial_agent_proposals_enabled,
         extension_authentication_enabled: initial_extension_authentication_enabled,
+        child_sandboxes_enabled: initial_child_sandboxes_enabled,
         captured_provider_environment,
     } = load_policy_with_gateway(
         sandbox_id.clone(),
@@ -1540,12 +1545,33 @@ pub async fn run_sandbox_instance(
     // confirmation resumes a frozen workload, whose network opens then wait
     // for this supervisor's mediation rather than for nothing. Mediation
     // accepts start once the boundary is confirmed.
+    // The startup configuration already says whether this sandbox may have
+    // children, so the door follows it before the workload's first request:
+    // before a takeover's confirmation resumes a frozen workload, too.
+    let startup_config_revision = match &loaded_policy_origin {
+        LoadedPolicyOrigin::Gateway {
+            revision: Some(revision),
+            ..
+        } => Some(revision.config_revision),
+        _ => None,
+    };
+    let open_mcp_door = |networking: &openshell_supervisor_network::run::Networking| {
+        config_runtime::set_mcp_door(
+            &networking.policy_local_ctx,
+            initial_child_sandboxes_enabled,
+            "startup configuration",
+            startup_config_revision,
+        );
+    };
     let (remote_ready, networking) = if takeover_attach {
         let networking = start_networking.await?;
+        open_mcp_door(&networking);
         (confirm.await?, networking)
     } else {
         let ready = confirm.await?;
-        (ready, start_networking.await?)
+        let networking = start_networking.await?;
+        open_mcp_door(&networking);
+        (ready, networking)
     };
     let mut networking = Some(networking);
     if takeover_attach {
@@ -2960,6 +2986,9 @@ struct LoadedPolicy {
     origin: LoadedPolicyOrigin,
     agent_proposals_enabled: bool,
     extension_authentication_enabled: bool,
+    /// Whether this sandbox may have children: the gateway has child sandboxes
+    /// on and this sandbox is not a child. False without a gateway.
+    child_sandboxes_enabled: bool,
     captured_provider_environment: Option<CapturedProviderEnvironment>,
 }
 
@@ -3069,6 +3098,7 @@ async fn load_policy_with_gateway(
             origin: LoadedPolicyOrigin::LocalOverride,
             agent_proposals_enabled: false,
             extension_authentication_enabled: false,
+            child_sandboxes_enabled: false,
             captured_provider_environment: None,
         });
     }
@@ -3453,6 +3483,7 @@ async fn load_policy_with_gateway(
                 },
                 agent_proposals_enabled: agent_proposals_enabled_from_settings(&snapshot.settings),
                 extension_authentication_enabled: snapshot.extension_authentication_enabled,
+                child_sandboxes_enabled: snapshot.child_sandboxes_enabled,
                 captured_provider_environment: Some(CapturedProviderEnvironment::new(
                     captured_provider_credentials,
                     &provider,
@@ -4904,6 +4935,7 @@ mod tests {
             traces_otlp_tls: None,
             ocsf_otlp_tls: None,
             agent_otlp_tls: None,
+            metrics: None,
         };
         let config = SandboxInstanceConfig {
             app_router: None,
@@ -4949,6 +4981,7 @@ mod tests {
             openshell_core::grpc_client::GatewayCredentials::from_auth_bundle(&config.auth_bundle)
                 .expect("credentials"),
             openshell_ocsf::OcsfJsonSettings::default(),
+            std::path::PathBuf::from(openshell_core::sandbox_env::DEFAULT_LOG_DIR),
         );
         let image = bindings.event_context.container().unwrap().image.unwrap();
         assert_eq!(image.uid, "sha256:workload");
@@ -5474,6 +5507,7 @@ network_policies:
             workspace: String::new(),
             policy_validation_failure_mode: PolicyValidationFailureMode::default(),
             extension_authentication_enabled: false,
+            child_sandboxes_enabled: false,
             configuration_admitted: true,
             configuration_error: String::new(),
             configuration_instance_id: String::new(),

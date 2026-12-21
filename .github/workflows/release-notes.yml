@@ -28,7 +28,10 @@ on:
     secrets:
       LLM_INFERENCE_API_KEY:
         description: NVIDIA Inference Hub API key
-        required: true
+        required: false
+      LLM_INFERENCE_OAUTH_TOKEN:
+        description: Subscription token for direct access to Anthropic; takes precedence over the Hub key
+        required: false
 
 permissions:
   actions: read
@@ -44,8 +47,8 @@ jobs:
     timeout-minutes: 30
     continue-on-error: ${{ inputs.advisory }}
     env:
-      ANTHROPIC_BASE_URL: ${{ vars.ANTHROPIC_BASE_URL }}
-      ANTHROPIC_MODEL: ${{ vars.ANTHROPIC_MODEL }}
+      ANTHROPIC_BASE_URL: ${{ secrets.LLM_INFERENCE_OAUTH_TOKEN && 'https://api.anthropic.com' || vars.ANTHROPIC_BASE_URL }}
+      ANTHROPIC_MODEL: ${{ secrets.LLM_INFERENCE_OAUTH_TOKEN && 'opus' || vars.ANTHROPIC_MODEL }}
     steps:
       # Without a preview (missing or expired), the notes are generated instead.
       - name: Reuse the prerelease notes preview
@@ -84,11 +87,14 @@ jobs:
         env:
           RELEASE_TAG: ${{ inputs.release-tag }}
           BASE_TAG: ${{ inputs.previous-stable-tag }}
-          LLM_INFERENCE_API_KEY: ${{ secrets.LLM_INFERENCE_API_KEY }}
+          HAS_CREDENTIAL: ${{ secrets.LLM_INFERENCE_OAUTH_TOKEN != '' || secrets.LLM_INFERENCE_API_KEY != '' }}
         run: |
+          if [[ "$HAS_CREDENTIAL" != true ]]; then
+            echo "::error::Set LLM_INFERENCE_OAUTH_TOKEN or LLM_INFERENCE_API_KEY to generate release notes."
+            exit 1
+          fi
           : "${ANTHROPIC_BASE_URL:?Set the ANTHROPIC_BASE_URL repository Actions variable}"
           : "${ANTHROPIC_MODEL:?Set the ANTHROPIC_MODEL repository Actions variable}"
-          : "${LLM_INFERENCE_API_KEY:?Set the LLM_INFERENCE_API_KEY repository Actions secret}"
           if [[ -z "${BASE_TAG}" ]]; then
             BASE_TAG=$(git tag --merged HEAD --sort=-version:refname |
               awk -v current="${RELEASE_TAG}" '$0 ~ /^v[0-9]+\.[0-9]+\.[0-9]+$/ && $0 != current && !found { print; found=1 }')
@@ -102,14 +108,16 @@ jobs:
         uses: anthropics/claude-code-action@374f254f5efaf968abfe15d399fd90972e8138b9 # v1
         env:
           GH_TOKEN: ${{ github.token }}
-          ANTHROPIC_AUTH_TOKEN: ${{ secrets.LLM_INFERENCE_API_KEY }}
+          ANTHROPIC_AUTH_TOKEN: ${{ !secrets.LLM_INFERENCE_OAUTH_TOKEN && secrets.LLM_INFERENCE_API_KEY || '' }}
           CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1"
           CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS: "1"
           ENABLE_TOOL_SEARCH: "true"
           CLAUDE_CODE_ATTRIBUTION_HEADER: "0"
         with:
-          # The action requires this input even when the Hub uses bearer auth.
-          anthropic_api_key: ${{ secrets.LLM_INFERENCE_API_KEY }}
+          show_full_output: ${{ runner.debug == '1' }}
+          claude_code_oauth_token: ${{ secrets.LLM_INFERENCE_OAUTH_TOKEN }}
+          # The Hub uses bearer auth, but the action also requires the key input in this mode.
+          anthropic_api_key: ${{ !secrets.LLM_INFERENCE_OAUTH_TOKEN && secrets.LLM_INFERENCE_API_KEY || '' }}
           # Use this job's read-only token; the notes stay as an artifact.
           github_token: ${{ github.token }}
           allowed_bots: github-actions[bot]

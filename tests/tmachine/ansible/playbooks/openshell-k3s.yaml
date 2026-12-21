@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 ---
-# The installer's inputs (tests/tmachine/config.nix, k3sInstaller) shape the
+# The installer's inputs (tests/tmachine/installers.nix, k3sInstaller) shape the
 # install:
 #
 # - openshell_k3s_values_<NN>: Helm values files, applied in order after the
@@ -71,6 +71,25 @@
         - supervisor
         - e2e-python
 
+    # Keep the chart's default image names while sharing archives with the
+    # native Docker and Podman installers.
+    - name: Tag OpenShell images with the chart's default image names
+      ansible.builtin.command:
+        argv:
+          - /usr/local/bin/k3s
+          - ctr
+          - --namespace
+          - k8s.io
+          - images
+          - tag
+          - --force
+          - "docker.io/openshell/{{ item }}:tmachine"
+          - "quay.io/ai-openshell/{{ item }}:tmachine"
+      loop:
+        - gateway
+        - sandbox
+        - supervisor
+
     - name: Copy OpenShell Helm chart
       ansible.builtin.copy:
         src: "{{ openshell_helm_chart }}"
@@ -84,7 +103,7 @@
     # networking gives every boot the same guest address (10.0.2.15), so the
     # value stays valid when the disk is reused.
     # The first address is IPv4, or IPv6 on an IPv6-only cluster
-    # (playbooks/k3s-ipv6.yaml).
+    # (the k3s-ipv6 feature layer).
     - name: Discover the K3s node address
       ansible.builtin.command:
         argv:
@@ -119,24 +138,18 @@
         dest: /var/lib/openshell/artifacts/values.yaml
         mode: "0600"
         content: |
-          global:
-            image:
-              registry: ""
           gateway:
             listenAddress: "{{ '::' if k3s_ipv6 else '0.0.0.0' }}"
             image:
-              repository: openshell/gateway
               tag: tmachine
               pullPolicy: Never
           sandboxRuntime:
             image:
-              repository: openshell/sandbox
               tag: tmachine
               pullPolicy: never
           supervisor:
             listenAddress: "{{ '::' if k3s_ipv6 else '0.0.0.0' }}"
             image:
-              repository: openshell/supervisor
               tag: tmachine
               pullPolicy: never
           networkPolicy:
@@ -155,7 +168,7 @@
         mode: "0600"
       loop: "{{ k3s_values }}"
 
-    # Staged by the setup layer (k3s.yaml).
+    # Staged by baseK3s in tests/tmachine/runtimes/k3s.nix.
     - name: Install Agent Sandbox
       ansible.builtin.command:
         argv:

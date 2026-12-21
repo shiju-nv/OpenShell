@@ -3,9 +3,7 @@
 
 {
   lib,
-  OVMF,
   rustPlatform,
-  stdenv,
 }:
 
 rustPlatform.buildRustPackage {
@@ -23,9 +21,6 @@ rustPlatform.buildRustPackage {
     ];
   };
   cargoLock.lockFile = ./Cargo.lock;
-
-  env = lib.optionalAttrs stdenv.hostPlatform.isAarch64 {
-    TMACHINE_FIRMWARE_CODE = OVMF.firmware;
-    TMACHINE_FIRMWARE_VARS = OVMF.variables;
-  };
+  # `qemu::cleanup::tests` sends SIGHUP to the test process.
+  checkFlags = [ "--test-threads=1" ];
 }

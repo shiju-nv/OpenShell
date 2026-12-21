@@ -29,7 +29,8 @@ pub enum SdkError {
         status: Option<Box<tonic::Status>>,
     },
 
-    /// TLS material parse or rustls config build failure.
+    /// Invalid TLS material/configuration or definitive certificate rejection
+    /// during connection establishment. The message preserves the underlying reason.
     #[error("TLS error: {message}")]
     #[diagnostic(code(openshell::sdk::tls))]
     Tls {
@@ -37,8 +38,8 @@ pub enum SdkError {
         message: String,
     },
 
-    /// Failed to establish a connection to the gateway (TCP, TLS handshake,
-    /// HTTP/2, WebSocket upgrade).
+    /// Failed to establish a connection to the gateway (TCP, retryable TLS
+    /// handshake interruption, HTTP/2, or WebSocket upgrade).
     #[error("connect error: {message}")]
     #[diagnostic(code(openshell::sdk::connect))]
     Connect {
@@ -184,6 +185,17 @@ impl SdkError {
                 status,
             },
         }
+    }
+
+    /// Whether this error reports invalid TLS credentials or definitive transport data.
+    ///
+    /// Transient TLS alerts and corrupted records remain retryable. Untyped
+    /// `InvalidData` errors are definitive when HTTP/2 erased the TLS cause.
+    pub fn is_definitive_transport_error(&self) -> bool {
+        matches!(self, Self::Tls { .. })
+            || self
+                .grpc_status()
+                .is_some_and(|status| crate::transport::is_definitive_transport_error(status))
     }
 
     /// Complete original status, including unrecognized details and metadata.

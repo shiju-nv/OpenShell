@@ -91,6 +91,7 @@ impl Authenticator for ComputeDriverAuthenticator {
                 source: SandboxIdentitySource::ComputeDriver {
                     driver_name: self.compute.configured_driver_name().to_string(),
                     runtime_identity: authenticated.runtime_identity,
+                    application_endpoint: authenticated.application_endpoint,
                 },
                 trust_domain: Some("openshell".to_string()),
             },
@@ -159,6 +160,7 @@ mod tests {
             SandboxIdentitySource::ComputeDriver {
                 ref driver_name,
                 ref runtime_identity,
+                ..
             }
                 if driver_name == "external-kubernetes"
                     && runtime_identity == "test-runtime"

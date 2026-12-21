@@ -34,7 +34,6 @@ WORKSPACE_CRATES = frozenset(
         "openshell-sandbox",
         "openshell-server",
         "openshell-tui",
-        "openshell-e2e",
     }
 )
 

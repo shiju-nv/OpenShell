@@ -6,3 +6,15 @@
 # the header lives in /usr/include/z3/ rather than /usr/include/. The extra -I
 # is harmless on systems where the path doesn't exist.
 BINDGEN_EXTRA_CLANG_ARGS = "-I/usr/include/z3"
+
+# Here rather than in Cargo.toml so every workspace under the repository root,
+# including the test and example workspaces that share target/ in CI, builds
+# with the same dev profile and reuses the same dependency artifacts.
+[profile.dev]
+# Faster compile times for dev builds
+debug = 1
+
+# Executable identity hashes the (100+ MiB) test binary. Unoptimized SHA-256
+# is ~10x slower, which times out broker tests.
+[profile.dev.package.sha2]
+opt-level = 3

@@ -31,6 +31,8 @@ navigation:
       path: how-it-works/gateways/authentication.mdx
     - page: "Configuration"
       path: how-it-works/gateways/configuration.mdx
+    - page: "Service Router"
+      path: how-it-works/gateways/service-router.mdx
     - page: "Container Deployment"
       path: how-it-works/gateways/container-deployment.mdx
   - page: "Workspaces"
@@ -42,6 +44,10 @@ navigation:
       path: how-it-works/sandboxes/overview.mdx
     - page: "Templates"
       path: how-it-works/sandboxes/templates.mdx
+    - page: "Child Sandboxes"
+      path: how-it-works/sandboxes/child-sandboxes.mdx
+    - page: "MCP Tools"
+      path: how-it-works/sandboxes/mcp-tools.mdx
     - page: "Runtimes"
       path: how-it-works/sandboxes/runtimes.mdx
   - section: "Providers"

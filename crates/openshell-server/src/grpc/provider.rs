@@ -243,7 +243,8 @@ async fn create_provider_record_validating(
     }
 
     // Validate field sizes before any I/O.
-    validate_provider_fields(&provider)?;
+    let broker_keys = broker_only_provider_credential_keys_for_provider(catalog, &provider);
+    validate_provider_fields(&provider, &broker_keys)?;
 
     // Generate UUID for database row and update metadata.id to match
     let provider_id = uuid::Uuid::new_v4().to_string();
@@ -260,7 +261,7 @@ async fn create_provider_record_validating(
         &HashMap::new(),
     )
     .await?;
-    validate_provider_fields(&provider)?;
+    validate_provider_fields(&provider, &broker_keys)?;
 
     // Create with MustCreate condition to prevent duplicate creation race
     let labels_map = provider.object_labels();
@@ -586,7 +587,8 @@ async fn update_provider_record_validating(
         .extend(credential_update.pre_stored_handles.clone());
 
     let cas_result = async {
-        validate_provider_mutable_fields(&candidate)?;
+        let broker_keys = broker_only_provider_credential_keys_for_provider(catalog, &candidate);
+        validate_provider_mutable_fields(&candidate, &broker_keys)?;
         if let Some(profile) = get_provider_type_profile_for_scope(
             catalog,
             &candidate.r#type,
@@ -4858,14 +4860,14 @@ async fn exchange_provider_subject_token_inner(
         .map_err(|_| token_grant_store_status())?
         .ok_or_else(|| token_grant_configuration_status(tonic::Code::NotFound))?;
     let workspace = sandbox.object_workspace().to_string();
-    let spec = sandbox
+    sandbox
         .spec
         .as_ref()
         .ok_or_else(|| token_grant_configuration_status(tonic::Code::Internal))?;
-    if !spec
-        .providers
-        .iter()
-        .any(|provider| provider == &req.provider)
+    // For a child, the provider must still be attached to its parent too.
+    if !super::sandbox::provider_attached_for_delivery(state, &sandbox, &req.provider)
+        .await
+        .map_err(|_| token_grant_store_status())?
     {
         return Err(token_grant_configuration_status(
             tonic::Code::PermissionDenied,
@@ -5543,9 +5545,12 @@ pub(super) async fn handle_configure_provider_refresh(
     )
     .await?;
     let credential_key = resolved_key.as_str();
-    if !is_valid_env_key(credential_key) {
+    if !is_valid_env_key(credential_key)
+        && !broker_only_provider_credential_keys_for_provider(&catalog, &provider)
+            .contains(credential_key)
+    {
         return Err(Status::invalid_argument(
-            "credential_key must resolve to a valid environment variable name",
+            "credential_key must resolve to a valid environment variable name or a declared broker-only subject",
         ));
     }
     validate_provider_credential_key_available_for_attached_sandboxes_with_catalog(
@@ -13270,22 +13275,19 @@ pub(super) mod tests {
     }
 
     #[tokio::test]
-    async fn handle_create_provider_accepts_broker_only_subject_token() {
-        let mut state = test_server_state().await;
-        let config = state
-            .config
-            .clone()
-            .with_credential_drivers(["test-static"]);
-        let credentials = crate::credentials::CredentialRuntime::from_config(&config).unwrap();
-        let state_mut = Arc::get_mut(&mut state).unwrap();
-        state_mut.config = config;
-        state_mut.credentials = credentials;
+    async fn broker_only_subject_accepts_logical_key_for_storage_and_refresh() {
+        let issuer = wiremock::MockServer::start().await;
+        let state = test_server_state().await;
 
         let mut profile = custom_profile("spiffe-token-exchange-demo");
         profile.credentials = vec![
             ProviderProfileCredential {
-                name: "subject_token".to_string(),
-                description: "Broker-only subject token".to_string(),
+                name: "user-token".to_string(),
+                refresh: Some(ProviderCredentialRefresh {
+                    strategy: ProviderCredentialRefreshStrategy::Oauth2RefreshToken as i32,
+                    token_url: format!("{}/token", issuer.uri()),
+                    ..Default::default()
+                }),
                 required: true,
                 ..Default::default()
             },
@@ -13302,7 +13304,7 @@ pub(super) mod tests {
                         .to_string(),
                     subject_token: Some(ProviderCredentialTokenGrantSubjectToken {
                         source: "provider_credential".to_string(),
-                        credential: "subject_token".to_string(),
+                        credential: "user-token".to_string(),
                         subject_token_type: "urn:ietf:params:oauth:token-type:access_token"
                             .to_string(),
                     }),
@@ -13342,7 +13344,7 @@ pub(super) mod tests {
                 provider: Some(provider_with_credential_value(
                     "exchange",
                     "spiffe-token-exchange-demo",
-                    "subject_token",
+                    "user-token",
                     "test-token",
                 )),
                 workspace_scope: Some(openshell_core::proto::workspace_selector(
@@ -13360,7 +13362,69 @@ pub(super) mod tests {
             .unwrap()
             .unwrap();
         assert!(stored.credentials.is_empty());
-        assert!(stored.credential_handles.contains_key("subject_token"));
+        assert!(stored.credential_handles.contains_key("user-token"));
+
+        let mut request = ConfigureProviderRefreshRequest {
+            provider: "exchange".into(),
+            credential_key: "other-token".into(),
+            strategy: ProviderCredentialRefreshStrategy::Oauth2RefreshToken as i32,
+            material: HashMap::from([
+                ("client_id".into(), "client".into()),
+                ("refresh_token".into(), "refresh".into()),
+            ]),
+            workspace_scope: Some(openshell_core::proto::workspace_selector(
+                "default".to_string(),
+            )),
+            expiration_time: Some(prost_types::Timestamp {
+                seconds: 1,
+                nanos: 0,
+            }),
+            ..Default::default()
+        };
+        let error = handle_configure_provider_refresh(&state, authed_request(request.clone()))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), Code::InvalidArgument);
+        request.credential_key = "user-token".into();
+        let status = handle_configure_provider_refresh(&state, authed_request(request))
+            .await
+            .unwrap()
+            .into_inner()
+            .status
+            .unwrap();
+        assert_eq!(status.credential_key, "user-token");
+        wiremock::Mock::given(wiremock::matchers::path("/token"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "access_token": "renewed", "expires_in": 3600
+                })),
+            )
+            .expect(1)
+            .mount(&issuer)
+            .await;
+        handle_rotate_provider_credential(
+            &state,
+            authed_request(RotateProviderCredentialRequest {
+                provider: "exchange".into(),
+                credential_key: "user-token".into(),
+                workspace_scope: Some(openshell_core::proto::workspace_selector("default")),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        let provider = state
+            .store
+            .get_message_by_name::<Provider>("default", "exchange")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            resolve_subject_token_credential(&state.credentials, &provider, "user-token")
+                .await
+                .unwrap(),
+            "renewed"
+        );
     }
 
     #[tokio::test]

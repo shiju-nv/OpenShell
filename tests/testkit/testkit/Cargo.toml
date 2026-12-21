@@ -27,7 +27,7 @@ futures = "0.3"
 libtest-mimic = "0.8"
 linkme = "0.3"
 prost-types = "0.14"
-quick-junit = "0.8"
+quick-junit = "0.9"
 rand = "0.9"
 # Service requests use a rustls configuration from openshell-crypto, so
 # reqwest brings no crypto provider or root store of its own.

@@ -12,7 +12,7 @@ impl OtlpTarget {
     /// Build a meter provider that periodically exports to this collector.
     pub fn meter_provider(&self) -> Result<SdkMeterProvider, SetupError> {
         self.check_tls()?;
-        let exporter = match self.protocol {
+        let exporter = match self.protocol() {
             Protocol::Grpc => self
                 .configure(
                     MetricExporter::builder().with_tonic(),
@@ -36,7 +36,7 @@ impl OtlpTarget {
 
 #[cfg(test)]
 mod tests {
-    use openshell_otel_test_support::{OtlpHttpTestServer, OtlpTestServer, ServerTls, TestPki};
+    use openshell_otel_test_support::{OtlpHttpTestServer, OtlpTestCollector, ServerTls, TestPki};
     use opentelemetry::{KeyValue, metrics::MeterProvider as _};
     use opentelemetry_proto::tonic::collector::metrics::v1::ExportMetricsServiceRequest;
     use opentelemetry_proto::tonic::metrics::v1::{metric, number_data_point};
@@ -89,23 +89,16 @@ mod tests {
             .run_async(async {
                 let pki = TestPki::generate();
                 let server_tls = ServerTls::mutual(&pki);
-                let tls = OtlpTls::from_pem(
-                    Some(pki.ca_pem.as_bytes()),
-                    Some((
-                        pki.client.cert_pem.as_bytes(),
-                        pki.client.key_pem.as_bytes(),
-                    )),
-                )
-                .unwrap();
+                let tls =
+                    OtlpTls::from_pem(Some(pki.ca_pem.as_bytes()), Some(pki.client.as_pem_bytes()))
+                        .unwrap();
                 for protocol in [Protocol::Grpc, Protocol::HttpProtobuf] {
-                    let grpc = OtlpTestServer::start_with_tls(&server_tls).await;
-                    let mut http = OtlpHttpTestServer::start_with_tls(&server_tls).await;
-                    let endpoint = if protocol == Protocol::Grpc {
-                        grpc.endpoint()
-                    } else {
-                        http.endpoint()
-                    };
-                    let provider = target(endpoint, protocol)
+                    let collector = OtlpTestCollector::start_with_tls(
+                        &server_tls,
+                        protocol == Protocol::HttpProtobuf,
+                    )
+                    .await;
+                    let provider = target(collector.endpoint(), protocol)
                         .with_tls(tls.clone())
                         .with_headers(crate::parse_otlp_headers("authorization=Bearer%20metrics"))
                         .meter_provider()
@@ -115,25 +108,26 @@ mod tests {
                         .u64_counter("requests_total")
                         .build()
                         .add(7, &[KeyValue::new("method", "GET")]);
-                    let flush = {
-                        let provider = provider.clone();
-                        tokio::task::spawn_blocking(move || provider.force_flush())
-                    };
-                    flush.await.unwrap().unwrap();
-                    tokio::task::spawn_blocking(move || provider.shutdown())
-                        .await
-                        .unwrap()
-                        .unwrap();
-                    if protocol == Protocol::Grpc {
-                        let received = grpc.shutdown().await;
-                        assert_eq!(received.metric_authorizations[0], "Bearer metrics");
-                        assert_counter(&received.metric_exports[0]);
-                    } else {
-                        let export = http.next_export().await;
-                        assert_eq!(export.path, "/v1/metrics");
-                        assert_eq!(export.headers["authorization"], "Bearer metrics");
-                        assert_counter(&ExportMetricsServiceRequest::decode(export.body).unwrap());
-                        grpc.shutdown().await;
+                    tokio::task::spawn_blocking(move || {
+                        provider.force_flush().expect("flush metrics");
+                        provider.shutdown().expect("shut down metrics");
+                    })
+                    .await
+                    .unwrap();
+                    match collector {
+                        OtlpTestCollector::Grpc(collector) => {
+                            let received = collector.shutdown().await;
+                            assert_eq!(received.metric_authorizations[0], "Bearer metrics");
+                            assert_counter(&received.metric_exports[0]);
+                        }
+                        OtlpTestCollector::Http(mut collector) => {
+                            let export = collector.next_export().await;
+                            assert_eq!(export.path, "/v1/metrics");
+                            assert_eq!(export.headers["authorization"], "Bearer metrics");
+                            assert_counter(
+                                &ExportMetricsServiceRequest::decode(export.body).unwrap(),
+                            );
+                        }
                     }
                 }
             })

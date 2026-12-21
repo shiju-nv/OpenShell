@@ -341,8 +341,9 @@ mod linux {
             | BoundaryListenerConfig::RuntimeInitiatedUnix { .. }
             | BoundaryListenerConfig::RuntimeInitiatedVsock { .. } => None,
         };
-        let network_broker = NetworkBroker::start(listener, protected_control_port)
-            .map_err(|error| format!("start sandbox network broker: {error}"))?;
+        let network_broker =
+            NetworkBroker::start(listener, protected_control_port, &config.protected_ports)
+                .map_err(|error| format!("start sandbox network broker: {error}"))?;
         let process_runtime = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()
@@ -425,6 +426,9 @@ mod linux {
     }
 
     fn validate_config(config: &BoundaryConfig) -> Result<(), String> {
+        openshell_sandbox_backend::boundary_protocol::validate_protected_ports(
+            &config.protected_ports,
+        )?;
         if config.boundary_id.is_empty() && config.resource_claims.is_empty() {
             return Err("unassigned boundary requires physical resource claims".to_string());
         }
@@ -5815,6 +5819,7 @@ mod linux {
                 resource_claim_files: std::collections::BTreeMap::new(),
                 workload_identity: test_workload_identity(),
                 provisioning_evidence: test_provisioning_evidence(),
+                protected_ports: Vec::new(),
                 child_env: std::collections::HashMap::new(),
             };
             let debug = format!("{config:?}");
@@ -5957,6 +5962,7 @@ mod linux {
                 resource_claim_files: std::collections::BTreeMap::new(),
                 workload_identity: test_workload_identity(),
                 provisioning_evidence: test_provisioning_evidence(),
+                protected_ports: Vec::new(),
                 child_env: std::collections::HashMap::new(),
             };
             assert!(allows_runtime_supplementary_groups(&config));
@@ -6041,6 +6047,7 @@ mod linux {
                     resource_claim_files: std::collections::BTreeMap::new(),
                     workload_identity: test_workload_identity(),
                     provisioning_evidence: test_provisioning_evidence(),
+                    protected_ports: Vec::new(),
                     child_env: std::collections::HashMap::new(),
                 },
                 tokio::runtime::Handle::current(),
@@ -6514,6 +6521,7 @@ mod linux {
                             resource_claim_files: std::collections::BTreeMap::new(),
                             workload_identity: test_workload_identity(),
                             provisioning_evidence: test_provisioning_evidence(),
+                            protected_ports: Vec::new(),
                             child_env: std::collections::HashMap::new(),
                         },
                         process_runtime.handle().clone(),
@@ -7034,6 +7042,7 @@ mod linux {
                 resource_claim_files: std::collections::BTreeMap::new(),
                 workload_identity: test_workload_identity(),
                 provisioning_evidence: test_provisioning_evidence(),
+                protected_ports: Vec::new(),
                 child_env: std::collections::HashMap::new(),
             };
 
@@ -7214,6 +7223,7 @@ mod linux {
                 resource_claim_files: std::collections::BTreeMap::new(),
                 workload_identity: test_workload_identity(),
                 provisioning_evidence: test_provisioning_evidence(),
+                protected_ports: Vec::new(),
                 child_env: std::collections::HashMap::new(),
             };
             for address in [
@@ -8038,6 +8048,7 @@ mod linux {
                 )]),
                 workload_identity: test_workload_identity(),
                 provisioning_evidence: test_provisioning_evidence(),
+                protected_ports: Vec::new(),
                 child_env: std::collections::HashMap::new(),
             };
 
@@ -8335,6 +8346,7 @@ mod linux {
                         resource_claim_files: std::collections::BTreeMap::new(),
                         workload_identity: test_workload_identity(),
                         provisioning_evidence: test_provisioning_evidence(),
+                        protected_ports: Vec::new(),
                         child_env: std::collections::HashMap::new(),
                     },
                     tokio::runtime::Handle::current(),
@@ -8644,6 +8656,7 @@ mod linux {
                         resource_claim_files: std::collections::BTreeMap::new(),
                         workload_identity: test_workload_identity(),
                         provisioning_evidence: test_provisioning_evidence(),
+                        protected_ports: Vec::new(),
                         child_env: std::collections::HashMap::new(),
                     },
                     process_runtime.handle().clone(),
@@ -9062,6 +9075,7 @@ mod linux {
                     resource_claim_files: std::collections::BTreeMap::new(),
                     workload_identity: test_workload_identity(),
                     provisioning_evidence: test_provisioning_evidence(),
+                    protected_ports: Vec::new(),
                     child_env: std::collections::HashMap::new(),
                 },
                 process_runtime.handle().clone(),
@@ -9289,6 +9303,7 @@ mod linux {
                     resource_claim_files: std::collections::BTreeMap::new(),
                     workload_identity: test_workload_identity(),
                     provisioning_evidence: test_provisioning_evidence(),
+                    protected_ports: Vec::new(),
                     child_env: std::collections::HashMap::new(),
                 },
                 process_runtime.handle().clone(),
@@ -10736,6 +10751,7 @@ mod linux {
                         resource_claim_files: std::collections::BTreeMap::new(),
                         workload_identity: test_workload_identity(),
                         provisioning_evidence: test_provisioning_evidence(),
+                        protected_ports: Vec::new(),
                         child_env: std::collections::HashMap::new(),
                     },
                     process_runtime.handle().clone(),
@@ -11166,6 +11182,7 @@ mod linux {
                         resource_claim_files: std::collections::BTreeMap::new(),
                         workload_identity: test_workload_identity(),
                         provisioning_evidence: test_provisioning_evidence(),
+                        protected_ports: Vec::new(),
                         child_env: std::collections::HashMap::new(),
                     },
                     process_runtime.handle().clone(),

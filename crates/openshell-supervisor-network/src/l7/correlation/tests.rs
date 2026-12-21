@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::*;
-use crate::test_support::request_tracing::{RequestTracing, span_attribute};
+use crate::test_support::request_tracing::{request_tracing, span_attribute};
 use openshell_ocsf::test_support::OcsfCapture;
 use openshell_ocsf::{
     ActionId, ActivityId, DetectionFindingBuilder, DispositionId, HttpActivityBuilder, HttpRequest,
@@ -123,7 +123,7 @@ fn request_join_does_not_depend_on_export_and_never_creates_denial_spans() {
     use opentelemetry_sdk::trace::Sampler;
     for sampler in [Some(Sampler::AlwaysOn), Some(Sampler::AlwaysOff), None] {
         let sampled = matches!(sampler, Some(Sampler::AlwaysOn));
-        let capture = RequestTracing::new(sampler);
+        let capture = request_tracing(sampler);
         tracing::subscriber::with_default(capture.subscriber(), || {
             let correlation = RequestCorrelation::new(&request(), &context());
             correlation.emit(allowed());
@@ -150,7 +150,7 @@ fn request_join_does_not_depend_on_export_and_never_creates_denial_spans() {
 
 #[test]
 fn audit_events_do_not_override_the_actual_response_outcome() {
-    let capture = RequestTracing::new(Some(opentelemetry_sdk::trace::Sampler::AlwaysOn));
+    let capture = request_tracing(Some(opentelemetry_sdk::trace::Sampler::AlwaysOn));
     tracing::subscriber::with_default(capture.subscriber(), || {
         let correlation = RequestCorrelation::new(&request(), &context());
         correlation.record_response_status(200);
@@ -348,7 +348,7 @@ async fn finishing_http_restores_the_previous_scope_before_protocol_relay() {
 
 #[tokio::test]
 async fn detached_handoff_preserves_only_its_explicit_record_and_ends_before_frames() {
-    let capture = RequestTracing::new(Some(opentelemetry_sdk::trace::Sampler::AlwaysOn));
+    let capture = request_tracing(Some(opentelemetry_sdk::trace::Sampler::AlwaysOn));
     scope_connection(async {
         let correlation =
             RequestCorrelation::with_request_id(&request(), &context(), "handshake".into());
@@ -401,7 +401,7 @@ async fn detached_handoff_preserves_only_its_explicit_record_and_ends_before_fra
 
 #[tokio::test]
 async fn cancelling_a_detached_handoff_ends_the_root_without_emitting_or_leaking() {
-    let capture = RequestTracing::new(Some(opentelemetry_sdk::trace::Sampler::AlwaysOn));
+    let capture = request_tracing(Some(opentelemetry_sdk::trace::Sampler::AlwaysOn));
     let mut pending = Box::pin(
         scope_connection(async {
             let correlation = RequestCorrelation::new(&request(), &context());
@@ -452,7 +452,7 @@ async fn stage_results_record_bounded_errors_and_preserve_a_failed_root() {
     use opentelemetry::trace::Status;
     use opentelemetry_sdk::trace::Sampler;
 
-    let capture = RequestTracing::new(Some(Sampler::AlwaysOn));
+    let capture = request_tracing(Some(Sampler::AlwaysOn));
     scope_connection(async {
         let correlation = RequestCorrelation::new_http(
             "POST",
@@ -538,7 +538,7 @@ async fn a_cancelled_stage_drops_its_future_and_closes_with_a_bounded_reason() {
     }
 
     let dropped = Arc::new(AtomicBool::new(false));
-    let capture = RequestTracing::new(Some(Sampler::AlwaysOn));
+    let capture = request_tracing(Some(Sampler::AlwaysOn));
     scope_connection(async {
         let correlation = RequestCorrelation::new(&request(), &context());
         let mut pending = Box::pin(correlation.run_stage(
@@ -590,7 +590,7 @@ async fn captured_terminal_errors_keep_request_attribution_after_the_guard_drops
 
     for sampler in [Some(Sampler::AlwaysOn), Some(Sampler::AlwaysOff), None] {
         let sampled = matches!(sampler, Some(Sampler::AlwaysOn));
-        let capture = RequestTracing::new(sampler);
+        let capture = request_tracing(sampler);
         scope_connection(async {
             let correlation = RequestCorrelation::with_request_id(
                 &request(),
@@ -671,7 +671,7 @@ async fn captured_terminal_errors_keep_request_attribution_after_the_guard_drops
 
 #[test]
 fn failed_denial_delivery_marks_the_root_failed_without_replacing_the_reason() {
-    let capture = RequestTracing::new(Some(opentelemetry_sdk::trace::Sampler::AlwaysOn));
+    let capture = request_tracing(Some(opentelemetry_sdk::trace::Sampler::AlwaysOn));
     tracing::subscriber::with_default(capture.subscriber(), || {
         let correlation = RequestCorrelation::new(&request(), &context());
         correlation.record_failure(HttpOutcome::Denied, "request_middleware_denied");

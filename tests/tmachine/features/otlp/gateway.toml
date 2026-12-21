@@ -1,0 +1,7 @@
+# SPDX-License-Identifier: Apache-2.0
+
+[openshell.gateway.otlp]
+endpoint = "http://host.containers.internal:4317"
+
+[openshell.gateway.otlp.agent]
+enabled = true

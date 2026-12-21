@@ -2,13 +2,13 @@
 
 //! The gateway's additional destination CA
 //! (`supervisor.network.additionalCaConfigMapName`) reaches a sandbox's
-//! dedicated supervisor, and only it, through a ConfigMap the gateway
-//! manages.
+//! supervisor. Dedicated supervisors mount a managed ConfigMap; shared
+//! supervisors receive the bundle in each generation's launch material.
 //!
 //! `features/additional-ca` checks that sandbox egress trusts the CA. Ported
-//! from the Kubernetes branch of `e2e/rust/tests/additional_ca.rs`. Its checks
-//! that tamper with the staged CA or remove it and restart the gateway were
-//! dropped (#5917).
+//! from the Kubernetes branch of `e2e/rust/tests/additional_ca.rs`. The
+//! destructive `kubernetes-additional-ca` suite checks CA retirement across
+//! gateway restart and sandbox stop/start.
 
 use k8s_openapi::api::core::v1::{ConfigMap, Container, Pod};
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
@@ -32,10 +32,9 @@ const GATEWAY_ID: &str = "openshell.ai/gateway-id";
 /// immutable ConfigMap the gateway owns and labels, whose generation is the
 /// digest of its data, and passes it to `--additional-ca-bundle`. The
 /// workload Pod, including its bootstrap init container, never sees it.
+/// Shared supervisors receive launch material without a CA ConfigMap or mount.
 #[testkit::test]
-async fn additional_ca_is_mounted_only_in_the_dedicated_supervisor(
-    cx: &mut Context,
-) -> testkit::Result {
+async fn additional_ca_reaches_only_the_supervisor(cx: &mut Context) -> testkit::Result {
     cx.expect_compute_driver("kubernetes").await?;
     let cluster = Cluster::from_env().await?;
     let sandbox = cx
@@ -55,6 +54,18 @@ async fn additional_ca_is_mounted_only_in_the_dedicated_supervisor(
         .await
         .kube_context(format!("list the Pods in {namespace}"))?
         .items;
+    let shared = cluster
+        .api_in::<Pod>(cluster.namespace())
+        .list(&ListParams::default().labels(&format!(
+            "app.kubernetes.io/component=supervisor,app.kubernetes.io/instance={}",
+            cluster.release()
+        )))
+        .await
+        .kube_context("list shared supervisor Pods")?
+        .items;
+    if !shared.is_empty() {
+        return expect_shared_delivery(&cluster, &namespace, &pods, &shared).await;
+    }
     // The driver labels the supervisor Pod with the sandbox ID. The Agent
     // Sandbox controller creates the workload Pod, named after and owned by
     // the Sandbox object.
@@ -84,6 +95,44 @@ async fn additional_ca_is_mounted_only_in_the_dedicated_supervisor(
     let gateway = label(&supervisor.metadata, GATEWAY_ID)
         .ok_or_else(|| Error::msg("the supervisor Pod has no gateway label"))?;
     expect_managed(&config_map, gateway)
+}
+
+/// Shared supervision delivers trust per generation, without a managed CA
+/// ConfigMap or a volume on either the workload or shared supervisor Pods.
+async fn expect_shared_delivery(
+    cluster: &Cluster,
+    namespace: &str,
+    workloads: &[Pod],
+    supervisors: &[Pod],
+) -> Result {
+    let config_maps = cluster
+        .api_in::<ConfigMap>(namespace)
+        .list(&ListParams::default())
+        .await
+        .kube_context("list sandbox namespace ConfigMaps")?;
+    testkit::ensure!(
+        !config_maps.items.iter().any(|config_map| config_map
+            .metadata
+            .name
+            .as_deref()
+            .is_some_and(|name| name.starts_with(MANAGED_PREFIX))),
+        "shared supervision must not create managed destination CA ConfigMaps"
+    );
+    for pod in workloads.iter().chain(supervisors) {
+        expect_absent_from_workload(pod)?;
+        let volumes = pod
+            .spec
+            .as_ref()
+            .into_iter()
+            .flat_map(|spec| spec.volumes.iter().flatten());
+        testkit::ensure!(
+            !volumes
+                .filter_map(|volume| volume.config_map.as_ref())
+                .any(|source| { source.name.starts_with(MANAGED_PREFIX) }),
+            "shared supervision must not mount a managed destination CA ConfigMap"
+        );
+    }
+    Ok(())
 }
 
 fn label<'a>(metadata: &'a ObjectMeta, key: &str) -> Option<&'a str> {

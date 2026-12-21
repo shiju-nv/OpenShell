@@ -22,3 +22,12 @@
         src: "{{ openshell_gateway_binary }}"
         dest: /usr/local/bin/openshell-gateway
         mode: "0755"
+
+    # The Docker and Podman drivers start sandboxes with it
+    # (sandbox_runtime_path in the gateway's driver settings).
+    - name: Install the OpenShell sandbox
+      become: true
+      ansible.builtin.copy:
+        src: "{{ openshell_sandbox_binary }}"
+        dest: /usr/local/bin/openshell-sandbox
+        mode: "0755"

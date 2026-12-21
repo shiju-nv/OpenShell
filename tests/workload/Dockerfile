@@ -10,8 +10,7 @@ COPY --from=uv /uv /uvx /usr/local/bin/
 # from this uv interpreter and the venv in front of it, and some tests run the
 # system /usr/bin/python3 directly, so both stay.
 ARG PYTHON_VERSION
-# curl and openssl also support the Rust Docker tests sharing this fixture, and
-# the e2e/rust OTLP relay tests export spans with requests. The provider-refresh
+# The otlp-relay feature suite exports spans with requests. The provider-refresh
 # suite's GitHub App test runs gh and git.
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \

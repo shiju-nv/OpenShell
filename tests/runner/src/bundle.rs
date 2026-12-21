@@ -130,8 +130,7 @@ pub fn program(program: &Path) -> Result<Bundle> {
     Ok(Bundle(dir, Kind::Program))
 }
 
-/// The nextest configuration for a program bundle, shared with the
-/// host-lane wrapper (`e2e/support/conformance.sh`).
+/// The nextest configuration for a program bundle.
 const PROGRAM_CONFIG: &str = include_str!("program-nextest.toml");
 
 /// The Rust target for guests. tmachine only boots guests of the host's

@@ -6,8 +6,9 @@
 # ConfigMap openbao-ca, and lets ServiceAccount openshell/openshell log in with
 # role openshell-gateway. Tests boot the disk cached after this runs, so the
 # server keeps its data on the node and unseals itself (see
-# tests/support/kube/fixtures/openbao-values.yaml). The setup layer (k3s.yaml)
-# staged the chart, its values and its image.
+# tests/support/kube/fixtures/openbao-values.yaml). baseK3s stages the chart
+# and values, and the k3s inputs disk (k3sImages) carries its image
+# (tests/tmachine/runtimes/k3s.nix).
 ---
 - name: Stage OpenBao for the Vault credential driver
   hosts: all

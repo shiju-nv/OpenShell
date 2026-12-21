@@ -2,17 +2,21 @@
 # SPDX-License-Identifier: Apache-2.0
 title: "Supervisor Metrics"
 sidebar-title: "Supervisor Metrics"
-description: "Collect OpenShell shared supervisor egress latency, app-listener, and discovery metrics with Prometheus or OTLP."
+description: "Collect OpenShell supervisor egress latency, app-listener, and discovery metrics with Prometheus or OTLP."
 position: 4
 ---
 
-Each shared supervisor reports egress latency, app-listener inventory, registration changes, and discovery report outcomes across its assignments. Metric labels contain no service, hostname, sandbox, or workspace identifiers.
+Each supervisor reports egress latency, app-listener inventory, registration changes, and discovery report outcomes across its assignments. Metric labels contain no service, hostname, sandbox, or workspace identifiers.
 
 ## Configure Collection
 
-Prometheus scraping and OTLP export are independently opt-in. When launching a supervisor with `--mode=shared`, set `--metrics-port` or `OPENSHELL_METRICS_PORT` to serve `GET /metrics` on the `--runtime-listen` IP address. The default port is `0`, which disables scraping. Set `--metrics-bind-address` or `OPENSHELL_METRICS_BIND_ADDRESS` to override both the IP and port. For local collection, use `--metrics-bind-address 127.0.0.1:9090`.
+Prometheus scraping and OTLP export are independently opt-in for both dedicated and shared supervisors. For gateway-managed dedicated supervisors, configure both exporters in [Dedicated Supervisor Metrics](/how-it-works/gateways/configuration#dedicated-supervisor-metrics). When launching a supervisor directly, set the flags or environment variables on the process.
 
-In Kubernetes, add these Helm values to a release using `supervisor_topology = "gateway"`. The gateway and shared supervisors each use port `9090` on their own Pod IPs by default. The chart declares a Pod port named `metrics`. Set `supervisor.metrics.port` to select a different port. The chart reserves `OPENSHELL_METRICS_PORT` and `OPENSHELL_METRICS_BIND_ADDRESS` in `supervisor.extraEnv`.
+On Kubernetes, discover dedicated supervisor pods by the `openshell.ai/boundary-role=supervisor` label in the sandbox namespaces. Scrape each pod on the configured numeric port and allow metrics ingress from your monitoring system with NetworkPolicy.
+
+Set `--metrics-port` or `OPENSHELL_METRICS_PORT` to serve `GET /metrics` on the `--runtime-listen` IP address, or on `127.0.0.1` when no runtime listener address is configured. The default port is `0`, which disables scraping. Set `--metrics-bind-address` or `OPENSHELL_METRICS_BIND_ADDRESS` to override the IP and port. The endpoint serves unauthenticated HTTP. Restrict access to your monitoring system.
+
+In Kubernetes, add these Helm values to a release with `supervisor_topology` set to `gateway` or `node`. The gateway and shared supervisors each use port `9090` on their own Pod IPs by default. The chart declares a Pod port named `metrics`. Set `supervisor.metrics.port` to select a different port. The chart reserves `OPENSHELL_METRICS_PORT` and `OPENSHELL_METRICS_BIND_ADDRESS` in `supervisor.extraEnv`.
 
 ```yaml
 supervisor:
@@ -20,7 +24,7 @@ supervisor:
     enabled: true
 ```
 
-The metrics port serves plaintext HTTP without authentication. The chart's default supervisor NetworkPolicy permits workload traffic on the runtime port. Add a policy that allows the scraper to reach the `metrics` port. This example allows Pods in `monitoring` to scrape a release named `openshell` in the `openshell` namespace.
+The chart's default supervisor NetworkPolicy permits workload traffic on the runtime port. Add a policy that allows the scraper to reach the `metrics` port. This example allows Pods in `monitoring` to scrape a release named `openshell` in the `openshell` namespace.
 
 ```yaml
 apiVersion: networking.k8s.io/v1
@@ -60,7 +64,7 @@ scrape_configs:
         regex: supervisor;metrics
 ```
 
-To push metrics, set `OPENSHELL_OTLP_METRICS_ENDPOINT` in the shared supervisor process environment. The default protocol is `grpc`. In Helm, use `supervisor.extraEnv` to configure the collector. This example uses OTLP/HTTP.
+To push metrics, set `OPENSHELL_OTLP_METRICS_ENDPOINT` in the supervisor process environment. The default protocol is `grpc`. In Helm, use `supervisor.extraEnv` to configure the collector. This example uses OTLP/HTTP.
 
 ```yaml
 supervisor:
@@ -71,7 +75,7 @@ supervisor:
       value: http/protobuf
 ```
 
-Entries can use Kubernetes `valueFrom` to read from a Secret. Direct launches can also use `--otlp-metrics-endpoint` and `--otlp-metrics-protocol`.
+Entries can use Kubernetes `valueFrom` to read from a Secret. Direct launches can also use `--otlp-metrics-endpoint` and `--otlp-metrics-protocol`. The Helm settings above configure the shared supervisor pods.
 
 For an authenticated collector, set `OPENSHELL_OTLP_METRICS_HEADERS` to a comma-separated list of OTLP `key=value` pairs. An `https://` endpoint uses platform trust by default. Set `OPENSHELL_OTLP_METRICS_CA_FILE` to trust a private CA. For mutual TLS, set `OPENSHELL_OTLP_METRICS_CERT_FILE` and `OPENSHELL_OTLP_METRICS_KEY_FILE` to the PEM files for the client identity. Make the configured files available to the supervisor process. The supervisor fails to start if it cannot configure TLS with those files.
 
@@ -99,7 +103,7 @@ spec:
 
 Use `supervisor.extraEnv` to point the file settings at the mounted paths, such as `/etc/openshell/collector-tls/ca.crt`. For mutual TLS, set both client identity paths, such as `/etc/openshell/collector-tls/tls.crt` and `/etc/openshell/collector-tls/tls.key`.
 
-Shared supervisors export with `service.name=openshell-supervisor`. Helm uses the Pod UID for `service.instance.id`, which stays stable across container restarts. Direct launches derive the ID from the gateway host and port and the supervisor's pool member ID. Set `OPENSHELL_OTLP_METRICS_INSTANCE_ID` or `--otlp-metrics-instance-id` to assign a unique, stable ID when deployments reuse those values.
+Supervisors export with `service.name=openshell-supervisor`. Dedicated supervisors generate a unique `service.instance.id` per process. Shared supervisors derive it from the gateway host and port and the pool member ID. Helm uses the Pod UID. Set `OPENSHELL_OTLP_METRICS_INSTANCE_ID` or `--otlp-metrics-instance-id` to override the ID.
 
 ## Metric Catalog
 
@@ -127,7 +131,7 @@ Use `openshell_server_service_discovery_report_failures_total` to identify gatew
 
 ### Egress Latency
 
-Egress latency metrics are available on shared supervisors when either exporter is enabled. The policy evaluation histogram's `_count` counts evaluations. Middleware can cause a request to be evaluated again after transforming its body.
+Egress latency metrics are available when either exporter is enabled. The policy evaluation histogram's `_count` counts evaluations. Middleware can cause a request to be evaluated again after transforming its body.
 
 | Suffix | Type | Measures |
 | --- | --- | --- |

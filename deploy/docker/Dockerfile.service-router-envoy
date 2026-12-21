@@ -1,0 +1,11 @@
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Keep the module SDK revision in crates/openshell-service-router-envoy/Cargo.toml in
+# lockstep with this image's dynamic module ABI. The digest covers both arches.
+FROM envoyproxy/envoy:v1.40.0@sha256:459f2a6404c340fe6afccd69d85527012d47f3c036765493e6f8f3113fa384de AS service-router-envoy
+ARG TARGETARCH
+COPY deploy/docker/.build/prebuilt-binaries/${TARGETARCH}/libopenshell_service_router_envoy.so /usr/local/lib/libopenshell_service_router_envoy.so
+ENV ENVOY_DYNAMIC_MODULES_SEARCH_PATH=/usr/local/lib
+USER 65532:65532
+ENTRYPOINT ["/usr/local/bin/envoy"]

@@ -215,7 +215,15 @@ fix_check_section() {
     cat <<'SECTION'
 ## Fix checks
 
-Gator resolves an open finding only when your fix check says it is fixed.
+Gator resolves a fixed finding only when your fix check says it is fixed.
+First check replies for a verified maintainer accepting the finding's behavior,
+including a maintainer who is also the PR author. The ledger's
+`actor_permissions` records repository permissions; `write`, `maintain`, and
+`admin` verify maintainer authority, while null or missing entries do not.
+An explicit acceptance such as "this behavior is intentional" is a waiver,
+not a claim that the code was fixed. Return `waived` with the reply URL and
+authority in `note`, rather than `not_fixed` for the accepted behavior. Do not
+infer acceptance from isolated keywords or require a second maintainer.
 Treat each change that addresses an open finding as new code: check it against
 the finding's invariant for every case the invariant covers, not only the
 example in the finding, and check that it introduces no new defect. A defect

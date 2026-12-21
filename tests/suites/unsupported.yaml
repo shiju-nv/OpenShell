@@ -53,23 +53,10 @@
   environments:
     - ubuntu-k3s/k3s-shared-supervisor-node
 
-# A direct SSH relay cut off by a gateway Pod roll is treated as a refusal, so
-# sandbox download stops instead of retrying.
-- test: kubernetes_ha::sandbox_file_sync_survives_gateway_pod_rolls
-  issue: https://github.com/ai-openshell/openshell/issues/6306
-  environments:
-    - ubuntu-k3s/k3s-ha
-
-# A warm supervisor treats a registration stream cut off by a restarting
-# gateway as a refusal and exits, so the spare does not survive the restart.
-- test: kubernetes_warm_pool::claims_existing_pod_refills_pool_and_restarts_with_fresh_identity
-  issue: https://github.com/ai-openshell/openshell/issues/6324
-  environments:
-    - ubuntu-k3s/k3s-warm-pool
-
-# With a shared supervisor, a create right after a gateway restart can
-# cold-start instead of claiming the ready spare.
+# A create right after a gateway restart can cold-start with either supervisor
+# topology while the ready spare reconnects.
 - test: kubernetes_warm_pool::claims_existing_pod_refills_pool_and_restarts_with_fresh_identity
   issue: https://github.com/ai-openshell/openshell/issues/6502
   environments:
+    - ubuntu-k3s/k3s-warm-pool
     - ubuntu-k3s/k3s-warm-pool-shared-supervisor
