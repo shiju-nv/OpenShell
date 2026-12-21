@@ -286,6 +286,7 @@ impl SandboxSessionJwtAuthority {
                 traces_otlp_tls: None,
                 ocsf_otlp_tls: None,
                 agent_otlp_tls: None,
+                metrics: None,
             },
             gateway_id: self.gateway_id.clone(),
             verification_keys: self.verification_keys.clone(),

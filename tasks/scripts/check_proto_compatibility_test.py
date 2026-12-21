@@ -11,16 +11,14 @@ import pytest
 @pytest.mark.parametrize(
     ("extra_change", "expected"),
     [
-        ("", 0),
+        ("", 100),
         ("public deletion", 100),
         ("unapproved endpoint deletion", 100),
         ("endpoint wire type", 100),
         ("invalid schema", None),
     ],
 )
-def test_only_accepted_endpoint_migration_is_exempt(
-    monkeypatch, extra_change, expected
-):
+def test_endpoint_migration_is_rejected(monkeypatch, extra_change, expected):
     before = """syntax = "proto3";
 package openshell.compute.v1;
 message ResolveSupervisorAppEndpointRequest {
@@ -93,9 +91,7 @@ message GetSandboxResponse { string sandbox_id = 1; }
 
 @pytest.mark.skipif(shutil.which("buf") is None, reason="requires Buf")
 @pytest.mark.parametrize("baseline_change", ["", "message", "service"])
-def test_endpoint_extension_retirement_preserves_baseline_checks(
-    monkeypatch, baseline_change
-):
+def test_endpoint_extension_retirement_is_rejected(monkeypatch, baseline_change):
     baseline = """syntax = "proto3";
 package openshell.compute.v1;
 message GetSandboxRequest { string sandbox_id = 1; }
@@ -134,6 +130,4 @@ service ComputeDriverAppEndpoints {
         )
 
     monkeypatch.setattr(checker, "export_proto", export)
-    assert checker.compare("candidate", "baseline", False) == (
-        100 if baseline_change else 0
-    )
+    assert checker.compare("candidate", "baseline", False) == 100

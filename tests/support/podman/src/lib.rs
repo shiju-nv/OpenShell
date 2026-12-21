@@ -19,7 +19,7 @@
 //!
 //! Under `openshell-test-runner`, the tmachine
 //! `fedora-podman-*-userns-*` environments set the mode and publish it
-//! (`tests/tmachine/ansible/playbooks/drivers/podman/userns.yaml`). A
+//! (`tests/tmachine/features/podman-userns/default.nix`). A
 //! missing or unknown value fails the test; it never skips it.
 //!
 //! [`reference_uid_map`] runs a container with the same mode through Podman

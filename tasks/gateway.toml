@@ -1,0 +1,8 @@
+# SPDX-License-Identifier: Apache-2.0
+
+# Development gateway on this worktree's local k3s cluster
+
+["gateway"]
+description = "Deploy a development gateway to a local k3s cluster and forward it to 127.0.0.1:8090"
+run = [{ task = "helm:k3s:create" }, "tasks/scripts/helm-k3s-local.sh deploy", { task = "helm:k3s:forward" }]
+run_windows = "echo Skipping gateway: the local k3s gateway is not supported on native Windows. See WINDOWS.md."

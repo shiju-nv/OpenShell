@@ -3,6 +3,7 @@
 
 use std::path::{Path, PathBuf};
 
+use anyhow::{Context, Result, ensure};
 use tokio::process::Command;
 
 pub(super) struct QemuImage {
@@ -10,27 +11,25 @@ pub(super) struct QemuImage {
 }
 
 impl QemuImage {
-    pub(super) async fn create(base_image: &Path, path: PathBuf) -> Self {
-        if path.exists() {
-            return Self { path };
-        }
-
-        let base_image = std::fs::canonicalize(base_image).unwrap();
+    pub(super) async fn create(base_image: &Path, path: PathBuf) -> Result<Self> {
+        let base_image = std::fs::canonicalize(base_image)
+            .with_context(|| format!("canonicalize backing disk {}", base_image.display()))?;
         let status = Command::new("qemu-img")
-            .arg("create")
-            .arg("-f")
-            .arg("qcow2")
-            .arg("-F")
-            .arg("qcow2")
-            .arg("-b")
-            .arg(base_image)
+            .kill_on_drop(true)
+            .args(["create", "-f", "qcow2", "-F", "qcow2", "-b"])
+            .arg(&base_image)
             .arg(&path)
             .status()
             .await
-            .unwrap();
+            .context("run qemu-img create")?;
 
-        assert!(status.success());
-        Self { path }
+        ensure!(
+            status.success(),
+            "qemu-img create failed for {} (backing {}): {status}",
+            path.display(),
+            base_image.display()
+        );
+        Ok(Self { path })
     }
 
     pub(super) fn path(&self) -> &Path {

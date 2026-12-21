@@ -4,8 +4,8 @@
 # SPDX-License-Identifier: Apache-2.0
 
 # Local k3s for Helm / Skaffold workflows using k3d. macOS gets k3d from mise;
-# Linux users should install k3d explicitly or point tests at a kind/existing cluster.
-# Requires Docker running. Writes merged kubeconfig to HELM_K3S_KUBECONFIG or $KUBECONFIG or ./kubeconfig.
+# Linux users should install k3d explicitly or point tests at an existing cluster.
+# Requires the docker CLI pointed at Docker or rootful Podman. Writes merged kubeconfig to HELM_K3S_KUBECONFIG or $KUBECONFIG or ./kubeconfig.
 #
 # Multi-worktree: the cluster name is derived from the last component of the current
 # git branch (e.g. branch "kube-support/local-dev/tmutch" → cluster "openshell-dev-tmutch").
@@ -67,7 +67,7 @@ fi
 
 usage() {
   cat >&2 <<EOF
-usage: $(basename "$0") <create|delete|start|stop|status|register|forward>
+usage: $(basename "$0") <create|delete|start|stop|status|register|forward|deploy>
 
 Environment:
   HELM_K3S_CLUSTER_NAME        k3d cluster name (default: openshell-dev-<branch-suffix>)
@@ -86,8 +86,8 @@ Environment:
   HELM_K3S_GATEWAY_NAME        CLI gateway registration name
                                (default: worktree-specific k3d cluster name)
 
-macOS uses k3d from mise (Docker required). Linux can use this flow only when
-k3d is installed explicitly; otherwise use kind or an existing cluster context.
+macOS uses k3d from mise (Docker or Podman required). Linux can use this flow only when
+k3d is installed explicitly; otherwise use an existing cluster context.
 Pair with: mise run helm:skaffold:dev
 EOF
 }
@@ -102,13 +102,15 @@ require_supported_os() {
   esac
 }
 
+# k3d and these scripts use the docker CLI's endpoint (DOCKER_HOST, DOCKER_CONTEXT,
+# or the current docker context), which can be Docker or rootful Podman.
 require_docker() {
   if ! command -v docker >/dev/null 2>&1; then
-    echo "error: Docker is required for k3d. Install Docker Desktop (macOS) or Docker Engine (Linux)." >&2
+    echo "error: k3d needs the docker CLI, pointed at Docker or Podman. Install Docker Desktop (macOS) or Docker Engine (Linux)." >&2
     exit 1
   fi
   if ! docker info >/dev/null 2>&1; then
-    echo "error: Docker does not appear to be running." >&2
+    echo "error: the docker CLI's endpoint is not responding. Start Docker, or for Podman run: docker context use podman" >&2
     exit 1
   fi
 }
@@ -117,7 +119,7 @@ require_k3d() {
   if ! command -v k3d >/dev/null 2>&1; then
     if [[ "$(uname -s)" == "Linux" ]]; then
       echo "error: k3d not found. This repo no longer installs k3d through mise on Linux." >&2
-      echo "Install k3d explicitly, or use kind/an existing cluster and set OPENSHELL_E2E_KUBE_CONTEXT." >&2
+      echo "Install k3d explicitly, or use an existing cluster." >&2
     else
       echo "error: k3d not found. Run: mise install" >&2
     fi
@@ -552,10 +554,20 @@ cmd_forward() {
   done
 }
 
+cmd_deploy() {
+  # Skaffold changes directories and invokes build scripts that use kubectl.
+  [[ "${KUBECONFIG_TARGET}" == /* ]] || KUBECONFIG_TARGET="${PWD}/${KUBECONFIG_TARGET}"
+  export KUBECONFIG="${KUBECONFIG_TARGET}"
+  (cd "${ROOT}/deploy/helm/openshell" && skaffold run \
+    --kubeconfig="${KUBECONFIG}" --kube-context="$(k3d_context_name)")
+  register_local_gateway
+}
+
 main() {
   local sub="${1:-}"
   case "${sub}" in
     create) cmd_create ;;
+    deploy) cmd_deploy ;;
     delete) cmd_delete ;;
     start) cmd_start ;;
     stop) cmd_stop ;;

@@ -2,21 +2,29 @@
 # SPDX-License-Identifier: Apache-2.0
 
 ---
-- name: Detect tmachine container runtime
-  ansible.builtin.include_role:
-    name: tmachine_container_runtime
+# The environment's base setup layer records its container runtime in
+# /etc/ansible/facts.d/tmachine.fact (tests/tmachine/layers.nix).
+- name: Read the tmachine container runtime fact
+  ansible.builtin.setup:
+    gather_subset: ["!all", "!min", "local"]
+    filter: ansible_local
+
+- name: Require the tmachine container runtime fact
+  ansible.builtin.assert:
+    that: ansible_local.tmachine is defined
+    fail_msg: >-
+      /etc/ansible/facts.d/tmachine.fact is missing; the environment's base
+      layer must declare its container runtime
 
 - name: Set OpenShell gateway runtime values
+  vars:
+    runtime: "{{ ansible_local.tmachine }}"
+    rootful_podman: "{{ runtime.name == 'podman' and not runtime.rootless }}"
   ansible.builtin.set_fact:
-    openshell_gateway_driver: "{{ tmachine_container_runtime_name }}"
-    openshell_gateway_user: >-
-      {{ 'root' if tmachine_container_runtime_name == 'podman'
-         and not tmachine_container_runtime_is_rootless else 'tmachine' }}
-    openshell_gateway_home: >-
-      {{ '/root' if tmachine_container_runtime_name == 'podman'
-         and not tmachine_container_runtime_is_rootless else '/home/tmachine' }}
-    openshell_gateway_uid: >-
-      {{ '0' if tmachine_container_runtime_name == 'podman'
-         and not tmachine_container_runtime_is_rootless else tmachine_container_runtime_tmachine_uid.stdout }}
-    openshell_gateway_bind_address: "{{ '127.0.0.1:17670' if tmachine_container_runtime_name == 'docker' else '0.0.0.0:17670' }}"
-    openshell_runtime_socket: "{{ tmachine_container_runtime_socket }}"
+    openshell_gateway_driver: "{{ runtime.name }}"
+    openshell_gateway_user: "{{ 'root' if rootful_podman else 'tmachine' }}"
+    openshell_gateway_home: "{{ '/root' if rootful_podman else '/home/tmachine' }}"
+    # tmachine is uid 1000 in every base image.
+    openshell_gateway_uid: "{{ '0' if rootful_podman else '1000' }}"
+    openshell_gateway_bind_address: "{{ '127.0.0.1:17670' if runtime.name == 'docker' else '0.0.0.0:17670' }}"
+    openshell_runtime_socket: "{{ runtime.socket }}"

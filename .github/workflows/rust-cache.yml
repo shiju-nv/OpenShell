@@ -28,6 +28,42 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  service-router-envoy:
+    name: Service router cache (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-nix
+        with:
+          prepare-shell: "true"
+          cachix-auth-token: ${{ secrets.CACHIX_AUTH_TOKEN }}
+      - id: rust
+        uses: ./.github/actions/setup-rust
+        with:
+          cache-key: service-router-envoy-v1
+          workspaces: crates/openshell-service-router-envoy -> target
+          save-cache: "true"
+      - uses: ./.github/actions/build-service-router-envoy
+        if: steps.rust.outputs.cache-hit != 'true'
+        with:
+          arch: ${{ matrix.arch }}
+          upload-artifact: "false"
+      - name: Build tests
+        if: steps.rust.outputs.cache-hit != 'true'
+        shell: nix develop -c bash -euo pipefail {0}
+        run: cargo test --locked --manifest-path crates/openshell-service-router-envoy/Cargo.toml --no-run
+
   rust-checks:
     name: Rust checks cache (${{ matrix.system }})
     strategy:

@@ -4,6 +4,7 @@
 [workspace]
 resolver = "2"
 members = ["crates/*", "tests/policy-conformance"]
+exclude = ["crates/openshell-service-router-envoy"]
 
 [workspace.package]
 version = "0.0.0"
@@ -32,7 +33,7 @@ prost-reflect = { version = "0.16.5", features = ["serde"] }
 axum = { version = "0.8", features = ["ws"] }
 tower = "0.5"
 tower-http = { version = "0.6", features = ["cors", "trace", "request-id"] }
-hyper = { version = "1.6", features = ["full"] }
+hyper = { version = "1.13.1", features = ["full"] }
 hyper-util = { version = "0.1", features = ["tokio", "server-auto"] }
 http = "1.2"
 http-body = "1.0"
@@ -45,6 +46,17 @@ rustls = { version = "0.23", default-features = false, features = ["std", "loggi
 rcgen = { version = "0.14.10", default-features = false, features = ["pem"] }
 webpki-roots = "1"
 rustls-native-certs = "0.8"
+
+# Pin russh for consumers with their own lockfiles. Revisit after reviewing
+# the direct ssh-key 0.7.0 dependency on curve25519-dalek in russh 0.66.2.
+# Keep the SSH algorithms from russh 0.65. The 0.66 defaults also enable
+# ML-DSA keys and ML-KEM with NIST curves.
+russh = { version = "=0.66.0", default-features = false, features = [
+    "aws-lc-rs", "flate2",
+    "cipher-aes-cbc", "cipher-aes-ctr", "cipher-aes-gcm",
+    "kex-dh", "kex-ecdh", "kex-mlkem",
+    "key-ecdsa", "key-rsa", "key-encryption", "hash-sha1",
+] }
 
 # CLI
 clap = { version = "4.5", features = ["derive", "env"] }
@@ -105,6 +117,7 @@ regex = "1"
 # cedar-policy/rfcs#115) are developed there with the Cedar team. The Lean
 # specification is ai-openshell/cedar-spec.
 cedar-policy = { git = "https://github.com/ai-openshell/cedar.git", rev = "3cba25c85a1aca0cfb74f9a59426122c11c18280" }
+cedar-policy-symcc = { git = "https://github.com/ai-openshell/cedar.git", rev = "3cba25c85a1aca0cfb74f9a59426122c11c18280" }
 # Runs Cedar parsing, analysis, and evaluation on a grown stack; Cedar
 # recurses once per expression level and per character of a delimited `like`.
 # Keep the version Cedar uses: its own stack checks read the same
@@ -200,11 +213,5 @@ missing_fields_in_debug = "allow"  # Manual Debug impls often intentionally omit
 [profile.release]
 strip = true
 
-[profile.dev]
-# Faster compile times for dev builds
-debug = 1
-
-# Executable identity hashes the (100+ MiB) test binary. Unoptimized SHA-256
-# is ~10x slower, which times out broker tests.
-[profile.dev.package.sha2]
-opt-level = 3
+# [profile.dev] lives in .cargo/config.toml, so the test and example workspaces
+# that share target/ with this one use the same dev profile.

@@ -3,9 +3,9 @@
 
 # GitHub accepts both COMMENT and APPROVE at the review creation endpoint;
 # the required maintainer approval check decides when an App approval counts.
-id: github-app-gator
+id: github-app-gator-{{OPTION_REPO_SLUG}}
 display_name: GitHub App Gator
-description: Repo-scoped GitHub App installation access for the OpenShell gator gate agent
+description: Repo-scoped GitHub App installation access for the Gator agent in {{OPTION_REPO}}
 category: source_control
 credentials:
   - name: api_token
@@ -49,21 +49,21 @@ endpoints:
           query:
             q:
               any:
-                - "*repo:ai-openshell/openshell*"
-      - allow: { method: GET, path: "/repos/{NVIDIA,ai-openshell}/{openshell,OpenShell-ghsa-*}" }
-      - allow: { method: GET, path: "/repos/{NVIDIA,ai-openshell}/{openshell,OpenShell-ghsa-*}/**" }
-      - allow: { method: POST, path: "/repos/{NVIDIA,ai-openshell}/{openshell,OpenShell-ghsa-*}/issues/*/comments" }
-      - allow: { method: PATCH, path: "/repos/{NVIDIA,ai-openshell}/{openshell,OpenShell-ghsa-*}/issues/comments/*" }
-      - allow: { method: POST, path: "/repos/{NVIDIA,ai-openshell}/{openshell,OpenShell-ghsa-*}/issues/*/labels" }
-      - allow: { method: PUT, path: "/repos/{NVIDIA,ai-openshell}/{openshell,OpenShell-ghsa-*}/issues/*/labels" }
-      - allow: { method: DELETE, path: "/repos/{NVIDIA,ai-openshell}/{openshell,OpenShell-ghsa-*}/issues/*/labels/*" }
-      - allow: { method: PATCH, path: "/repos/{NVIDIA,ai-openshell}/{openshell,OpenShell-ghsa-*}/issues/*" }
-      - allow: { method: POST, path: "/repos/{NVIDIA,ai-openshell}/{openshell,OpenShell-ghsa-*}/labels" }
-      - allow: { method: PATCH, path: "/repos/{NVIDIA,ai-openshell}/{openshell,OpenShell-ghsa-*}/labels/*" }
-      - allow: { method: POST, path: "/repos/{NVIDIA,ai-openshell}/{openshell,OpenShell-ghsa-*}/pulls/*/comments" }
-      - allow: { method: POST, path: "/repos/ai-openshell/openshell/pulls/*/reviews" }
-      - allow: { method: POST, path: "/repos/{NVIDIA,ai-openshell}/{openshell,OpenShell-ghsa-*}/statuses/*" }
-      - allow: { method: POST, path: "/repos/ai-openshell/openshell/actions/runs/*/approve" }
+                - "*repo:{{OPTION_REPO}}*"
+      - allow: { method: GET, path: "/repos/{{OPTION_REPO}}" }
+      - allow: { method: GET, path: "/repos/{{OPTION_REPO}}/**" }
+      - allow: { method: POST, path: "/repos/{{OPTION_REPO}}/issues/*/comments" }
+      - allow: { method: PATCH, path: "/repos/{{OPTION_REPO}}/issues/comments/*" }
+      - allow: { method: POST, path: "/repos/{{OPTION_REPO}}/issues/*/labels" }
+      - allow: { method: PUT, path: "/repos/{{OPTION_REPO}}/issues/*/labels" }
+      - allow: { method: DELETE, path: "/repos/{{OPTION_REPO}}/issues/*/labels/*" }
+      - allow: { method: PATCH, path: "/repos/{{OPTION_REPO}}/issues/*" }
+      - allow: { method: POST, path: "/repos/{{OPTION_REPO}}/labels" }
+      - allow: { method: PATCH, path: "/repos/{{OPTION_REPO}}/labels/*" }
+      - allow: { method: POST, path: "/repos/{{OPTION_REPO}}/pulls/*/comments" }
+      - allow: { method: POST, path: "/repos/{{OPTION_REPO}}/pulls/*/reviews" }
+      - allow: { method: POST, path: "/repos/{{OPTION_REPO}}/statuses/*" }
+      - allow: { method: POST, path: "/repos/{{OPTION_REPO}}/actions/runs/*/approve" }  # only-if OPTION_REPO=ai-openshell/openshell
   - host: api.github.com
     port: 443
     path: /graphql
@@ -81,17 +81,17 @@ endpoints:
     protocol: rest
     enforcement: enforce
     rules:
-      - allow: { method: GET, path: "/{NVIDIA,ai-openshell}/{openshell,OpenShell-ghsa-*}" }
-      - allow: { method: GET, path: "/{NVIDIA,ai-openshell}/{openshell,OpenShell-ghsa-*}/**" }
-      - allow: { method: GET, path: "/{NVIDIA,ai-openshell}/{openshell,OpenShell-ghsa-*}.git/**" }
-      - allow: { method: POST, path: "/{NVIDIA,ai-openshell}/{openshell,OpenShell-ghsa-*}/**/git-upload-pack" }
-      - allow: { method: POST, path: "/{NVIDIA,ai-openshell}/{openshell,OpenShell-ghsa-*}.git/**/git-upload-pack" }
+      - allow: { method: GET, path: "/{{OPTION_REPO}}" }
+      - allow: { method: GET, path: "/{{OPTION_REPO}}/**" }
+      - allow: { method: GET, path: "/{{OPTION_REPO}}.git/**" }
+      - allow: { method: POST, path: "/{{OPTION_REPO}}/**/git-upload-pack" }
+      - allow: { method: POST, path: "/{{OPTION_REPO}}.git/**/git-upload-pack" }
   - host: codeload.github.com
     port: 443
     protocol: rest
     enforcement: enforce
     rules:
-      - allow: { method: GET, path: "/{NVIDIA,ai-openshell}/{openshell,OpenShell-ghsa-*}/**" }
+      - allow: { method: GET, path: "/{{OPTION_REPO}}/**" }
   - host: results-receiver.actions.githubusercontent.com
     port: 443
     protocol: rest

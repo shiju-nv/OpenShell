@@ -61,80 +61,75 @@ where
     }
 }
 
+pub struct TracingConfig<'a> {
+    pub filter_directives: &'a str,
+    pub tracing_log_bus: &'a TracingLogBus,
+    pub ocsf_log: Option<&'a crate::ocsf_log::OcsfLog>,
+    pub otlp: Option<&'a OtlpExport>,
+    pub driver: Option<openshell_otel::ComputeDriverTracing>,
+    pub gateway: GatewayResourceAttributes<'a>,
+}
+
 pub fn install(
-    filter_directives: &str,
-    tracing_log_bus: &TracingLogBus,
-    ocsf_log: Option<&crate::ocsf_log::OcsfLog>,
-    otlp: Option<&OtlpExport>,
-    driver: Option<openshell_otel::ComputeDriverTracing>,
-    gateway: GatewayResourceAttributes<'_>,
+    TracingConfig {
+        filter_directives,
+        tracing_log_bus,
+        ocsf_log,
+        otlp,
+        driver,
+        gateway,
+    }: TracingConfig<'_>,
 ) -> (TracingHandle, Option<SetupError>) {
-    let driver_otlp = driver.is_some().then_some(otlp).flatten();
-    let driver_endpoint = driver_otlp.and_then(OtlpExport::traces_endpoint);
-    let driver_transport = driver_otlp
-        .map(OtlpExport::traces_transport)
-        .unwrap_or_default();
-    let (driver_tracer_provider, driver_setup_error) = driver.map_or_else(
-        || (None, None),
-        |descriptor| {
-            descriptor.provider_for(
-                driver_endpoint,
-                &driver_transport,
-                openshell_core::VERSION,
-                gateway.name(),
-                gateway.compute_driver(),
-            )
-        },
-    );
+    let (driver_tracer_provider, driver_setup_error) = match driver.zip(otlp) {
+        Some((descriptor, otlp)) => descriptor.provider_for_config(
+            otlp.traces_endpoint(),
+            openshell_otel::DriverProviderConfig {
+                transport: &otlp.traces_transport(),
+                service_version: openshell_core::VERSION,
+                gateway_name: gateway.name(),
+                compute_driver: gateway.compute_driver(),
+            },
+        ),
+        None => (None, None),
+    };
     let (jsonl_layer, jsonl_dir) = build_ocsf_jsonl_layer();
 
     // Keep the audit sink independent from the operator's diagnostic log
     // level. An explicit JSONL opt-in must keep every OCSF event even when the
     // console and routed diagnostic logs are restricted to `warn` or `error`.
+    let ocsf_only = || filter_fn(|metadata| metadata.target() == openshell_ocsf::OCSF_TARGET);
+    let audit_log = ocsf_log
+        .map(crate::ocsf_log::OcsfLog::layer)
+        .with_filter(ocsf_only());
+    let otlp_audit = otlp
+        .and_then(OtlpExport::ocsf)
+        .map(openshell_otel::OcsfOtlp::layer)
+        .with_filter(ocsf_only());
+    let console = tracing_subscriber::fmt::layer()
+        .event_format(GatewayEventFormat)
+        .with_ansi(openshell_core::color::stdout_ansi())
+        .with_filter(filter_from(filter_directives));
+    let routed_logs = tracing_log_bus
+        .layer()
+        .with_filter(filter_from(filter_directives).or(ocsf_only()));
+    let gateway_traces = otlp
+        .and_then(OtlpExport::tracer_provider)
+        .map(|provider| crate::otel_tracing::layer(provider, driver))
+        .with_filter(filter_from(filter_directives));
+    let driver_traces = driver_tracer_provider
+        .as_ref()
+        .zip(driver)
+        .map(|(provider, descriptor)| descriptor.in_process_layer(provider))
+        .with_filter(filter_from(filter_directives));
+
     tracing_subscriber::registry()
-        .with(
-            ocsf_log
-                .map(crate::ocsf_log::OcsfLog::layer)
-                .with_filter(filter_fn(|metadata| {
-                    metadata.target() == openshell_ocsf::OCSF_TARGET
-                })),
-        )
-        .with(
-            otlp.and_then(OtlpExport::ocsf)
-                .map(openshell_otel::OcsfOtlp::layer)
-                .with_filter(filter_fn(|metadata| {
-                    metadata.target() == openshell_ocsf::OCSF_TARGET
-                })),
-        )
-        .with(
-            tracing_subscriber::fmt::layer()
-                .event_format(GatewayEventFormat)
-                .with_ansi(openshell_core::color::stdout_ansi())
-                .with_filter(filter_from(filter_directives)),
-        )
-        .with(
-            tracing_log_bus
-                .layer()
-                .with_filter(filter_from(filter_directives).or(filter_fn(|metadata| {
-                    metadata.target() == openshell_ocsf::OCSF_TARGET
-                }))),
-        )
+        .with(audit_log)
+        .with(otlp_audit)
+        .with(console)
+        .with(routed_logs)
         .with(jsonl_layer)
-        .with(
-            otlp.and_then(OtlpExport::tracer_provider)
-                .map(|provider| crate::otel_tracing::layer(provider, driver))
-                .with_filter(filter_from(filter_directives)),
-        )
-        .with(
-            driver_tracer_provider
-                .as_ref()
-                .map(|provider| {
-                    driver
-                        .expect("a driver provider requires a selected driver")
-                        .in_process_layer(provider)
-                })
-                .with_filter(filter_from(filter_directives)),
-        )
+        .with(gateway_traces)
+        .with(driver_traces)
         .init();
 
     if let Some(dir) = jsonl_dir {

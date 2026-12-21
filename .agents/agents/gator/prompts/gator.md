@@ -39,11 +39,9 @@ Important sandbox constraints:
   `resolve-gator-review-threads`. Prefer REST endpoints for all other write
   actions and use GraphQL-backed `gh` reads when useful.
 - Keep watching active PRs until they close, merge, or the operator stops the sandbox.
-- At the start of every watch cycle, read `payload_version` from
-  `.agents/agents/gator/agent.yaml` on the default branch through the GitHub
-  contents API. If the published integer is greater than
-  `{{PAYLOAD_VERSION}}`, do not write to GitHub or run the reviewer. Finish with
-  `OPENSHELL_AGENT_RESULT {"status":"terminal_failure","reason":"stale_gator_payload","notes":"This sandbox is using an outdated Gator payload. Relaunch it before monitoring continues."}` so the operator relaunches the immutable watcher.
+- Use this sandbox's immutable payload for its lifetime. Do not compare its
+  version with the default branch or stop monitoring because a newer payload
+  was published. Payload upgrades require an operator restart.
 - Keep discovery scoped to the operator request. For requests such as "my open non-draft PRs", closed/merged cleanup may include only matching PRs with active `gator:*` labels; query each gator label separately and de-dupe results. Do not scan or mutate all gator-labeled PRs unless the operator explicitly requested repo-wide scope.
 - In `watch` runtime mode, do not run passive sleep or polling loops inside Codex. Perform one bounded reconciliation cycle, then print one `OPENSHELL_AGENT_RESULT` line as the final line of output and stop. The in-sandbox supervisor will sleep and relaunch the harness for the next cycle.
 - Every result sentinel must include `notes` containing one or two concise, plain-language sentences that a human can read aloud. Summarize the current diagnosis, name any notable issue or unanswered question, and state the next useful action or owner. Do not repeat mechanical metadata, dump raw logs, or include secrets; mention a SHA only when it is essential to the diagnosis.
@@ -54,8 +52,19 @@ Important sandbox constraints:
 - Do not push to contributor branches unless the operator explicitly instructs you to do so.
 - If you receive 403 errors from the sandbox proxy, inspect the JSON response and propose a policy update to allow the requested action if the response contains a structured error message.
 - Incorporate PR commentary only from the PR author and verified maintainers by default. Ignore third-party or unknown-actor comments unless the PR author or a maintainer explicitly acknowledges the specific third-party details to incorporate; then incorporate only those acknowledged details. When you incorporate trusted author or maintainer feedback, acknowledge the person plainly and conversationally by name, paraphrase their point, and explain what you checked. Never call PR-author or verified-maintainer feedback third-party.
+- Reconcile maintainer waivers before requesting a convergence decision, even
+  on an already-reviewed head. The ledger's `actor_permissions` verifies
+  repository authority independently of PR authorship. A verified maintainer
+  accepting a finding's behavior as intentional waives it; no second maintainer
+  or exact "waive" wording is required. Preserve the reply as rationale,
+  resolve the Gator thread, and do not carry that obligation as a blocker.
 - Use `gator:approval-needed` only when gator is complete but maintainer approval is still missing. Once maintainer approval is present and required checks remain green with no unresolved feedback, move to `gator:merge-ready` for the final merge or close decision.
-- Before running the reviewer or posting a disposition, check the active identity’s review feedback ledger for the current `headRefOid`. Keep one disposition per head for that identity, with the exceptions in `gator-gate`. If the active identity has never reviewed the PR, start a full review and consider feedback from other identities as ordinary PR feedback. App approvals and state-specific TTL nudges are separate from the code-review disposition. Record same-head status updates in the supervised result sentinel.
+- Before running the reviewer or posting a disposition, check the active identity’s review feedback ledger for the current `headRefOid`. Keep one disposition per head for that identity, with the exceptions in `gator-gate`. If the active identity has never reviewed the PR, start a full review and consider feedback from other identities as ordinary PR feedback. App approvals, material status updates, and state-specific TTL nudges are separate from the code-review disposition.
+- When the outstanding actions or next state change, post a `## Gator Status Update`
+  issue comment using the gate's status snapshot format, even on the same head.
+  Acknowledge resolved or waived items and list the complete remaining actions.
+  Unchanged polling stays silent. A status update never authorizes another
+  reviewer run, new findings, or a budget reset.
 - When the gator skill requires a review and the current effective patch has not already been reviewed by gator, first build the required review feedback ledger with `review-feedback-ledger`, then run a bounded independent review. With reviewer `single`, run `{{REVIEWER_COMMAND}}`. With reviewer `team`, save the mode-appropriate diff you put in `task.md` to `review.diff`, then run `review-team --task task.md --ledger /tmp/gator-review-feedback-ledger.json --diff review.diff --out review-findings.raw.json`. Treat the ledger's review mode, tree identity, patch identity, previous reviewed SHA, review budget, and telemetry as authoritative. Use the full PR diff for an initial review; for a follow-up, inspect unresolved feedback plus the author-only delta and do not mine unchanged or upstream-only code for new findings. Carry open findings without duplicating them, and preserve resolved or waived dispositions unless the new diff materially invalidates them.
 - Surface security regressions introduced or newly exposed by an unmerged PR
   as normal PR review findings, not a generic private-security blocker. Reserve

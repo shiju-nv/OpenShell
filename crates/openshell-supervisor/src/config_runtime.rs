@@ -913,6 +913,7 @@ impl ConfigRuntime {
         snapshot: openshell_core::grpc_client::SettingsPollResult,
         provider_environment: openshell_core::proto::ProviderEnvironmentSnapshot,
     ) -> DeliveredResult {
+        apply_child_sandboxes_enabled(ctx, &snapshot, "delivered configuration");
         let requested_revision = sandbox_config_revision(&snapshot);
         let desired_environment = EnvironmentIdentity::from_settings(&snapshot);
         let provider = if !snapshot.configuration_admitted {
@@ -1323,6 +1324,7 @@ async fn run_policy_poll_loop_with_client<C: PolicyGatewayClient>(
     match client.poll_settings(&ctx.sandbox).await {
         Ok(result) => {
             let _ = ctx.workspace_tx.send(client.workspace());
+            apply_child_sandboxes_enabled(&ctx, &result, "initial settings poll");
             match (
                 initial_poll_disposition(&ctx.loaded_policy_origin, &result),
                 initial_generation.as_ref(),
@@ -1474,6 +1476,7 @@ async fn run_policy_poll_loop_with_client<C: PolicyGatewayClient>(
             match client.poll_settings(&ctx.sandbox).await {
                 Ok(result) => {
                     let _ = ctx.workspace_tx.send(client.workspace());
+                    apply_child_sandboxes_enabled(&ctx, &result, "settings poll");
                     result
                 }
                 Err(e) => {
@@ -1605,6 +1608,73 @@ fn extract_string_setting(
             setting_value::Value::StringValue(value) => Some(value.clone()),
             _ => None,
         })
+}
+
+/// Follow the gateway's child sandbox setting on every configuration it
+/// sends, whether or not that configuration is then applied: the setting is
+/// the gateway's own, not part of the sandbox's policy or settings.
+fn apply_child_sandboxes_enabled(
+    ctx: &PolicyPollLoopContext,
+    result: &openshell_core::grpc_client::SettingsPollResult,
+    source: &'static str,
+) {
+    let Some(policy_local_ctx) = ctx.policy_local_ctx.as_ref() else {
+        return;
+    };
+    set_mcp_door(
+        policy_local_ctx,
+        result.child_sandboxes_enabled,
+        source,
+        Some(result.config_revision),
+    );
+}
+
+/// Open or close the `openshell.local/mcp` door. While it is open the
+/// supervisor answers that address before network policy applies, so every
+/// change, the first one at startup included, is an OCSF configuration change.
+pub fn set_mcp_door(
+    policy_local_ctx: &openshell_supervisor_network::policy_local::PolicyLocalContext,
+    enabled: bool,
+    source: &'static str,
+    config_revision: Option<u64>,
+) {
+    if let Some(event) = mcp_door_change(policy_local_ctx, enabled, source, config_revision) {
+        ocsf_emit!(event);
+    }
+}
+
+/// Set the door and return the event to record, or `None` when it already
+/// was as `enabled` says.
+fn mcp_door_change(
+    policy_local_ctx: &openshell_supervisor_network::policy_local::PolicyLocalContext,
+    enabled: bool,
+    source: &'static str,
+    config_revision: Option<u64>,
+) -> Option<openshell_ocsf::OcsfEvent> {
+    if policy_local_ctx.set_child_sandboxes_enabled(enabled) == enabled {
+        return None;
+    }
+    let (state, label) = if enabled {
+        (StateId::Enabled, "enabled")
+    } else {
+        (StateId::Disabled, "disabled")
+    };
+    let mut event = ConfigStateChangeBuilder::new(ocsf_ctx())
+        .severity(SeverityId::Informational)
+        .status(StatusId::Success)
+        .state(state, label)
+        .unmapped("setting", serde_json::json!("child_sandboxes_enabled"))
+        .unmapped("source", serde_json::json!(source));
+    if let Some(config_revision) = config_revision {
+        event = event.unmapped("config_revision", serde_json::json!(config_revision));
+    }
+    Some(
+        event
+            .message(format!(
+                "openshell.local/mcp door {label}: the gateway's child sandboxes setting [source:{source}]"
+            ))
+            .build(),
+    )
 }
 
 pub fn agent_proposals_enabled_from_settings(
@@ -3488,6 +3558,99 @@ mod tests {
         assert!(ctx.ocsf_enabled.load(Ordering::Relaxed));
         assert!(ctx.agent_proposals.enabled());
         assert_eq!(runtime.settings, initial.settings);
+    }
+
+    /// Whether the door is served is the gateway's own setting, not part of
+    /// the sandbox's policy, so a rejected configuration still carries it.
+    #[tokio::test]
+    async fn rejected_stream_snapshot_still_follows_the_gateways_child_sandbox_setting() {
+        use openshell_core::proto::{ConfigApplyOutcome, PolicySource};
+        use openshell_supervisor_network::policy_local::PolicyLocalContext;
+
+        let initial = settings_poll_result(Some(proto_policy_fixture()), 1, PolicySource::Sandbox);
+        let mut rejected = initial.clone();
+        rejected.version = 2;
+        rejected.config_revision = 200;
+        rejected.settings_revision = 2;
+        rejected.configuration_admitted = false;
+        rejected.configuration_error = "invalid policy".to_string();
+        rejected.policy_validation_failure_mode = PolicyValidationFailureMode::RetainLastValid;
+        rejected.child_sandboxes_enabled = true;
+
+        let engine =
+            Arc::new(OpaEngine::from_proto(&proto_policy_fixture()).expect("build OPA engine"));
+        let mut ctx = policy_poll_test_context(
+            engine,
+            LoadedPolicyOrigin::Gateway {
+                revision: Some(LoadedPolicyRevision::from_snapshot(&initial)),
+                has_last_valid_policy: true,
+            },
+            default_middleware_connector(),
+        );
+        let (_workspace_tx, workspace_rx) = tokio::sync::watch::channel(String::new());
+        let door = Arc::new(PolicyLocalContext::new(
+            None,
+            None,
+            None,
+            AgentProposals::default(),
+            workspace_rx,
+        ));
+        ctx.policy_local_ctx = Some(door.clone());
+        let (client, _polls, _reports) = scripted_policy_gateway();
+        let mut runtime = started_runtime(&ctx, &initial);
+        assert!(
+            !door.child_sandboxes_enabled(),
+            "off until the gateway says so"
+        );
+
+        let result = apply_with_provider(&mut runtime, &ctx, &client, &rejected).await;
+        assert_eq!(
+            result.outcome,
+            ConfigApplyOutcome::FailedRetainedLastKnownGood
+        );
+        assert!(door.child_sandboxes_enabled());
+
+        let mut turned_off = rejected.clone();
+        turned_off.config_revision = 201;
+        turned_off.child_sandboxes_enabled = false;
+        apply_with_provider(&mut runtime, &ctx, &client, &turned_off).await;
+        assert!(!door.child_sandboxes_enabled());
+    }
+
+    #[test]
+    fn opening_and_closing_the_door_are_ocsf_configuration_changes() {
+        use openshell_supervisor_network::policy_local::PolicyLocalContext;
+
+        let (_workspace_tx, workspace_rx) = tokio::sync::watch::channel(String::new());
+        let door =
+            PolicyLocalContext::new(None, None, None, AgentProposals::default(), workspace_rx);
+
+        // A sandbox that starts with the setting off records nothing; one
+        // that starts with it on records the door opening.
+        assert!(mcp_door_change(&door, false, "startup configuration", Some(7)).is_none());
+        let opened = mcp_door_change(&door, true, "startup configuration", Some(7));
+        assert!(door.child_sandboxes_enabled());
+        assert!(mcp_door_change(&door, true, "settings poll", Some(8)).is_none());
+        let closed = mcp_door_change(&door, false, "settings poll", None);
+        assert!(!door.child_sandboxes_enabled());
+
+        for (event, state, source, revision) in [
+            (opened, StateId::Enabled, "startup configuration", Some(7)),
+            (closed, StateId::Disabled, "settings poll", None),
+        ] {
+            let event = event.expect("a change is recorded").to_json().unwrap();
+            assert_eq!(event["class_uid"], 5019);
+            assert_eq!(event["state_id"], state as u8);
+            assert_eq!(event["severity_id"], SeverityId::Informational as u8);
+            assert_eq!(event["unmapped"]["setting"], "child_sandboxes_enabled");
+            assert_eq!(event["unmapped"]["source"], source);
+            assert_eq!(
+                event["unmapped"].get("config_revision"),
+                revision
+                    .map(|revision| serde_json::json!(revision))
+                    .as_ref()
+            );
+        }
     }
 
     /// One update carrying `snapshot` and the provider environment it names.

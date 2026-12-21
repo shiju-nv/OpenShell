@@ -26,6 +26,7 @@ installers:
   binaries:                   {}
   k3s:                        {}
   k3s-additional-ca:          {}
+  k3s-additional-ca-shared:   {}
   k3s-corporate-proxy:        {}
   k3s-agent-sandbox-v1:       {}
   k3s-agent-sandbox-v1alpha1: {}
@@ -34,6 +35,9 @@ installers:
   k3s-app-listener-disabled-shared: {}
   k3s-app-listener-push:      {}
   k3s-app-listener-shared:    {}
+  k3s-child-sandboxes:        {}
+  k3s-service-router-envoy:   {}
+  k3s-service-router-envoy-dedicated: {}
   k3s-credentials-secrets:    {}
   k3s-credentials-vault:      {}
   k3s-external-driver:        { kubernetes_driver: true }
@@ -56,6 +60,7 @@ suites:
   conformance:                        { family: conformance, test_threads: 4 }
   continuity/gateway-restart:         { family: continuity, disruption: gateway-restart }
   destructive/global-settings:        { family: destructive, package: global-settings, test_threads: 1 }
+  destructive/kubernetes-additional-ca: { family: destructive, package: kubernetes-additional-ca, test_threads: 1, test_timeout: 600 }
   destructive/kubernetes-ha:          { family: destructive, package: kubernetes-ha, test_threads: 1, test_timeout: 300 }
   destructive/kubernetes-shared-supervisor: { family: destructive, package: kubernetes-shared-supervisor, test_threads: 1, test_timeout: 300 }
   destructive/kubernetes-shared-supervisor-node: { family: destructive, package: kubernetes-shared-supervisor-node, test_threads: 1, test_timeout: 720 }
@@ -76,6 +81,7 @@ suites:
   drivers/kubernetes/workspace-operator: { family: drivers/kubernetes, package: workspace-operator }
   features/additional-ca:             { family: features, package: additional-ca }
   features/cdi:                       { family: features, package: cdi }
+  features/child-sandboxes:           { family: features, package: child-sandboxes, test_timeout: 300 }
   features/connect-ssh-supervision:   { family: features, package: connect-ssh-supervision }
   features/corporate-proxy:           { family: features, package: corporate-proxy }
   features/driver-config:             { family: features, package: driver-config }
@@ -85,6 +91,7 @@ suites:
   features/gpu:                       { family: features, package: gpu, test_timeout: 1200 }
   features/host-gateway:              { family: features, package: host-gateway }
   features/keycloak-provider-refresh: { family: features, package: keycloak-provider-refresh }
+  features/mcp-conformance:           { family: features, package: mcp-conformance, test_timeout: 600 }
   features/middleware-http-hooks:     { family: features, package: middleware-http-hooks }
   features/oci-image:                 { family: features, package: oci-image }
   features/ocsf:                      { family: features, package: ocsf }
@@ -98,6 +105,7 @@ suites:
   features/resource-limits:           { family: features, package: resource-limits }
   features/routable-host-ip:          { family: features, package: routable-host-ip }
   features/service-exposure:          { family: features, package: service-exposure }
+  features/service-router-envoy:      { family: features, package: service-router-envoy, test_threads: 1, test_timeout: 420 }
   features/transparent-tcp:           { family: features, package: transparent-tcp }
 
 rows:
@@ -111,6 +119,9 @@ rows:
   - { suite: features/routable-host-ip,          environment: ubuntu-k3s,                                  installer: k3s }
   - { suite: drivers/kubernetes/additional-ca,   environment: ubuntu-k3s,                                  installer: k3s-additional-ca }
   - { suite: features/additional-ca,             environment: ubuntu-k3s,                                  installer: k3s-additional-ca }
+  - { suite: destructive/kubernetes-additional-ca, environment: ubuntu-k3s,                                installer: k3s-additional-ca-shared }
+  - { suite: drivers/kubernetes/additional-ca,   environment: ubuntu-k3s,                                  installer: k3s-additional-ca-shared }
+  - { suite: features/additional-ca,             environment: ubuntu-k3s,                                  installer: k3s-additional-ca-shared }
   - { suite: features/corporate-proxy,           environment: ubuntu-k3s,                                  installer: k3s-corporate-proxy }
   # Agent Sandbox v0.5.0 is the baseline; these rows cover the newest v1
   # release and the driver's v1alpha1 fallback (v0.4.6).
@@ -123,6 +134,9 @@ rows:
   - { suite: drivers/kubernetes/app-listener-disabled, environment: ubuntu-k3s,                            installer: k3s-app-listener-disabled-shared }
   - { suite: drivers/kubernetes/app-listener,    environment: ubuntu-k3s,                                  installer: k3s-app-listener-push }
   - { suite: drivers/kubernetes/app-listener,    environment: ubuntu-k3s,                                  installer: k3s-app-listener-shared }
+  - { suite: features/child-sandboxes,           environment: ubuntu-k3s,                                  installer: k3s-child-sandboxes }
+  - { suite: features/service-router-envoy,      environment: ubuntu-k3s,                                  installer: k3s-service-router-envoy }
+  - { suite: features/service-router-envoy,      environment: ubuntu-k3s,                                  installer: k3s-service-router-envoy-dedicated }
   - { suite: drivers/kubernetes/credential-drivers, environment: ubuntu-k3s,                               installer: k3s-credentials-secrets }
   - { suite: drivers/kubernetes/credential-drivers, environment: ubuntu-k3s,                               installer: k3s-credentials-vault }
   - { suite: conformance,                        environment: ubuntu-k3s,                                  installer: k3s-external-driver }
@@ -137,7 +151,7 @@ rows:
   - { suite: destructive/kubernetes-shared-supervisor, environment: ubuntu-k3s,                            installer: k3s-shared-supervisor-ha }
   # The k3s-shared-supervisor-node, k3s-spire-node-local, k3s-warm-pool and
   # k3s-warm-pool-shared-supervisor rows run no tests until #6249 (several
-  # nodes), #6324 and #6502 are fixed, because unsupported.yaml skips their
+  # nodes) and #6502 are fixed, because unsupported.yaml skips their
   # tests. They stay so each installer still has to come up, and fixing an
   # issue only means dropping its skips.
   - { suite: destructive/kubernetes-shared-supervisor-node, environment: ubuntu-k3s,                       installer: k3s-shared-supervisor-node }
@@ -153,3 +167,4 @@ rows:
   - { suite: drivers/kubernetes/workspace-operator, environment: ubuntu-k3s,                               installer: k3s-workspace-operator }
   - { suite: conformance,                        environment: ubuntu-k3s-ipv6,                             installer: k3s-ha }
   - { suite: features/policy-dns-ipv6,           environment: ubuntu-k3s-ipv6,                             installer: k3s-ha }
+  - { suite: features/mcp-conformance,           environment: ubuntu-k3s-mcp-conformance,                  installer: k3s }

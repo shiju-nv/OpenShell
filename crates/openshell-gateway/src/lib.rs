@@ -269,23 +269,17 @@ impl openshell_server::ComputeDriverFactory for KubernetesFactory {
         config.supervisor_gateway_name = Some(context.gateway_name().to_string());
         // With the gateway supervisor topology, the gateway owns the shared
         // supervisor's assignments and token; the driver adapts them to
-        // Kubernetes objects. The experimental shared supervisor topology
-        // does not support the network supervisor additional destination CA;
-        // refuse the combination fail-closed rather than silently
-        // supervising generations without the operator's trust bundle.
+        // Kubernetes objects.
         let network_trust = context.network_trust_bundle().cloned();
         let driver = if config.shared_supervisor.is_some() {
-            if network_trust.is_some() {
-                return Err(openshell_core::Error::execution(
-                    "the experimental shared supervisor topology does not support the \
-                     network supervisor additional destination CA"
-                        .to_string(),
-                ));
-            }
             openshell_driver_kubernetes::KubernetesComputeDriver::with_shared_supervision(
                 config,
                 context.shutdown_receiver(),
                 context.shared_supervision(),
+                network_trust,
+                context
+                    .otlp_config()
+                    .map_or(0, OtlpConfig::supervisor_launch_bytes),
             )
             .await
         } else if context.gateway_tls_enabled() && context.gateway_launch_signing_enabled() {

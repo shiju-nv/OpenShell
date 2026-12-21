@@ -266,11 +266,14 @@ end
 def validate_option(name, spec, value)
   values = Array(spec.fetch("values", [])).map(&:to_s)
   minimum = spec["min_integer"]
+  pattern = spec["pattern"]
   return if values.include?(value)
   return if minimum && value.match?(/\A(?:0|-?[1-9][0-9]*)\z/) && value.to_i >= minimum
+  return if pattern && value.match?(/\A(?:#{pattern})\z/)
 
   supported = values.dup
   supported << "integer >= #{minimum}" if minimum
+  supported << "/#{pattern}/" if pattern
   abort "unsupported value '#{value}' for option '#{name}' (supported: #{supported.join(', ')})"
 end
 resolved_options = declared_options.to_h do |name, spec|
@@ -377,6 +380,36 @@ resolve_manifest_path() {
         /*) printf '%s' "$path" ;;
         *) printf '%s/%s' "$AGENT_DIR" "$path" ;;
     esac
+}
+
+# Fill {{OPTION_<NAME>}} and {{OPTION_<NAME>_SLUG}} (lowercase, each other
+# character as "-") in provider names and profiles.
+render_options() {
+    shopt -u patsub_replacement 2>/dev/null || true
+    local text="$1" option name value slug
+    for option in ${OPTION_ENV_ARGS[@]+"${OPTION_ENV_ARGS[@]}"}; do
+        name="${option%%=*}"
+        name="${name#OPENSHELL_AGENT_OPTION_}"
+        value="${option#*=}"
+        slug="$(printf '%s' "$value" | tr '[:upper:]' '[:lower:]' | sed -E 's/[^a-z0-9]/-/g')"
+        text="${text//"{{OPTION_${name}_SLUG}}"/$slug}"
+        text="${text//"{{OPTION_${name}}}"/$value}"
+    done
+    [[ "$text" != *"{{OPTION_"* ]] || fail "unknown option placeholder in provider name or profile"
+    printf '%s\n' "$text"
+}
+
+# Drop profile lines that end in "# only-if OPTION_<NAME>=<value>" unless that
+# runtime option has that value.
+drop_unselected_lines() {
+    local line var
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        if [[ "$line" =~ \#\ only-if\ (OPTION_[A-Z0-9_]+)=([^[:space:]]+)[[:space:]]*$ ]]; then
+            var="OPENSHELL_AGENT_${BASH_REMATCH[1]}"
+            [[ "${!var:-}" == "${BASH_REMATCH[2]}" ]] || continue
+        fi
+        printf '%s\n' "$line"
+    done
 }
 
 expand_home_path() {
@@ -658,8 +691,10 @@ for ((provider_index = 0; provider_index < PROVIDER_COUNT; provider_index++)); d
     profile_var="PROVIDER_${provider_index}_PROFILE"
     name_var="PROVIDER_${provider_index}_NAME"
     refresh_key_var="PROVIDER_${provider_index}_REFRESH_CREDENTIAL_KEY"
+    provider_name="$(render_options "${!name_var}")"
+    set_var "$name_var" "$provider_name"
     case "${!profile_var}" in
-        github-gator|github-app-gator)
+        github-gator*|github-app-gator*)
             [[ -z "$GITHUB_PROVIDER_OVERRIDE" ]] || set_var "$name_var" "$GITHUB_PROVIDER_OVERRIDE"
             ;;
         codex-gator)
@@ -681,6 +716,7 @@ trap 'cleanup_config; cleanup_payload' EXIT
 log "Preparing $AGENT_DISPLAY_NAME with harness '$HARNESS' in '$RUN_MODE' mode on gateway '$GATEWAY'."
 for option in ${OPTION_ENV_ARGS[@]+"${OPTION_ENV_ARGS[@]}"}; do
     log "Runtime option ${option#OPENSHELL_AGENT_OPTION_}."
+    export "$option" # for host_command sources and "# only-if" profile lines
 done
 source "$SCRIPT_DIR/image.sh"
 prepare_agent_image_transport
@@ -847,6 +883,9 @@ for ((provider_index = 0; provider_index < PROVIDER_COUNT; provider_index++)); d
         reset=1
     fi
     profile_file="$(resolve_profile_file "$profile_id")"
+    profile_id="$(render_options "$profile_id")"
+    render_options "$(drop_unselected_lines < "$profile_file")" > "$PAYLOAD_PARENT/$profile_id.yaml"
+    profile_file="$PAYLOAD_PARENT/$profile_id.yaml"
 
     log "Importing provider profile '$profile_id' for provider '$provider_name'."
     import_provider_profile "$profile_id" "$profile_file"

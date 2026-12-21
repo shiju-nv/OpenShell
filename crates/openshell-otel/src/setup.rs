@@ -5,6 +5,7 @@
 //!
 //! Compiled only with the `export` feature; see the crate-level documentation.
 
+use crate::is_exportable_span;
 use crate::reload::ReloadableTls;
 use crate::tls::{TlsError, TlsFileError};
 use crate::transport::{self, OtlpHttpClient, signal_url};
@@ -55,57 +56,6 @@ pub fn gateway_resource_attributes(
         ));
     }
     attributes
-}
-
-/// Mark `span` as failed.
-///
-/// The field must be declared on the span at creation because `tracing` drops
-/// records for fields a span does not have.
-pub fn mark_error(span: &tracing::Span) {
-    span.record("otel.status_code", "ERROR");
-}
-
-/// Marks the current span when an instrumented operation returns an error.
-pub fn record_error_result<T, E>(result: Result<T, E>) -> Result<T, E> {
-    if result.is_err() {
-        mark_error(&tracing::Span::current());
-    }
-    result
-}
-
-/// Marks an instrumented function's span when it exits before returning success.
-///
-/// Create the guard at the start of the instrumented function and return the
-/// successful result through [`Self::finish`]. An early `?` or error return
-/// drops the unfinished guard and marks the captured span as failed.
-#[must_use]
-pub struct ErrorStatusGuard {
-    span: tracing::Span,
-    finished: bool,
-}
-
-impl ErrorStatusGuard {
-    /// Captures the current instrumented span.
-    pub fn current() -> Self {
-        Self {
-            span: tracing::Span::current(),
-            finished: false,
-        }
-    }
-
-    /// Returns `result`, marking this guard complete when it is successful.
-    pub fn finish<T, E>(mut self, result: Result<T, E>) -> Result<T, E> {
-        self.finished = result.is_ok();
-        result
-    }
-}
-
-impl Drop for ErrorStatusGuard {
-    fn drop(&mut self) {
-        if !self.finished {
-            mark_error(&self.span);
-        }
-    }
 }
 
 /// How a process chooses its OpenTelemetry `service.name`.
@@ -268,12 +218,10 @@ pub fn validated_endpoint(endpoint: &str) -> Result<(&str, http::Uri), SetupErro
 /// exported to it describes.
 #[derive(Clone)]
 pub struct OtlpTarget {
-    pub(crate) endpoint: String,
-    pub(crate) tls: bool,
-    pub(crate) protocol: Protocol,
-    pub(crate) headers: http::HeaderMap,
-    pub(crate) tls_settings: ReloadableTls,
-    pub(crate) resource: Resource,
+    endpoint: String,
+    https: bool,
+    transport: CollectorTransport,
+    resource: Resource,
 }
 
 impl std::fmt::Debug for OtlpTarget {
@@ -281,10 +229,13 @@ impl std::fmt::Debug for OtlpTarget {
         formatter
             .debug_struct("OtlpTarget")
             .field("endpoint", &self.endpoint)
-            .field("tls", &self.tls)
-            .field("protocol", &self.protocol)
-            .field("header_names", &self.headers.keys().collect::<Vec<_>>())
-            .field("tls_settings", &self.tls_settings)
+            .field("tls", &self.https)
+            .field("protocol", &self.transport.protocol)
+            .field(
+                "header_names",
+                &self.transport.headers.keys().collect::<Vec<_>>(),
+            )
+            .field("tls_settings", &self.transport.tls)
             .field("resource", &self.resource)
             .finish()
     }
@@ -296,10 +247,8 @@ impl OtlpTarget {
         let (endpoint, uri) = validated_endpoint(config.endpoint)?;
         Ok(Self {
             endpoint: endpoint.to_string(),
-            tls: uri.scheme() == Some(&http::uri::Scheme::HTTPS),
-            protocol: Protocol::Grpc,
-            headers: http::HeaderMap::new(),
-            tls_settings: ReloadableTls::default(),
+            https: uri.scheme() == Some(&http::uri::Scheme::HTTPS),
+            transport: CollectorTransport::default(),
             resource: resource_for(config),
         })
     }
@@ -307,7 +256,7 @@ impl OtlpTarget {
     /// Export over `protocol` instead of gRPC.
     #[must_use]
     pub fn with_protocol(mut self, protocol: Protocol) -> Self {
-        self.protocol = protocol;
+        self.transport.protocol = protocol;
         self
     }
 
@@ -316,22 +265,21 @@ impl OtlpTarget {
     /// any of the same name.
     #[must_use]
     pub fn with_headers(mut self, headers: http::HeaderMap) -> Self {
-        self.headers = headers;
+        self.transport.headers = headers;
         self
     }
 
     /// Reach the collector the way `transport` describes.
     #[must_use]
-    pub fn with_transport(self, transport: &CollectorTransport) -> Self {
-        self.with_protocol(transport.protocol)
-            .with_headers(transport.headers.clone())
-            .with_tls(transport.tls.clone())
+    pub fn with_transport(mut self, transport: &CollectorTransport) -> Self {
+        self.transport = transport.clone();
+        self
     }
 
     /// Verify an `https://` collector and authenticate to it with `tls`.
     #[must_use]
     pub fn with_tls(mut self, tls: impl Into<ReloadableTls>) -> Self {
-        self.tls_settings = tls.into();
+        self.transport.tls = tls.into();
         self
     }
 
@@ -356,10 +304,10 @@ impl OtlpTarget {
         Ok(builder
             .with_channel(transport::grpc_channel(
                 &self.endpoint,
-                Some(&self.tls_settings),
+                Some(&self.transport.tls),
                 |endpoint| endpoint.timeout(timeout),
             )?)
-            .with_metadata(MetadataMap::from_headers(self.headers.clone())))
+            .with_metadata(MetadataMap::from_headers(self.transport.headers.clone())))
     }
 
     /// Point an OTLP/HTTP exporter builder at `signal_path` under this
@@ -375,6 +323,7 @@ impl OtlpTarget {
     {
         // The SDK percent-decodes these values again.
         let headers = self
+            .transport
             .headers
             .iter()
             .filter_map(|(name, value)| {
@@ -385,7 +334,7 @@ impl OtlpTarget {
             .with_protocol(opentelemetry_otlp::Protocol::HttpBinary)
             .with_endpoint(self.http_signal_url(signal_path)?)
             .with_http_client(OtlpHttpClient::new(
-                self.tls.then_some(&self.tls_settings),
+                self.https.then_some(&self.transport.tls),
                 transport::export_timeout(timeout_var),
             )?)
             .with_headers(headers))
@@ -401,9 +350,13 @@ impl OtlpTarget {
         &self.resource
     }
 
+    pub(crate) fn protocol(&self) -> Protocol {
+        self.transport.protocol
+    }
+
     /// Fails when TLS settings are given for a plaintext endpoint.
     pub(crate) fn check_tls(&self) -> Result<(), SetupError> {
-        if self.tls || self.tls_settings.current().is_default() {
+        if self.https || self.transport.tls.current().is_default() {
             Ok(())
         } else {
             Err(SetupError::TlsWithoutHttps {
@@ -415,7 +368,7 @@ impl OtlpTarget {
     /// Build a trace provider that exports spans to this target in batches.
     pub fn tracer_provider(&self) -> Result<SdkTracerProvider, SetupError> {
         self.check_tls()?;
-        let exporter = match self.protocol {
+        let exporter = match self.protocol() {
             Protocol::Grpc => self
                 .configure(
                     SpanExporter::builder().with_tonic(),
@@ -450,7 +403,16 @@ pub fn build_provider(config: &OtlpExportConfig<'_>) -> Result<SdkTracerProvider
 pub fn provider_for(
     config: Option<OtlpExportConfig<'_>>,
 ) -> (Option<SdkTracerProvider>, Option<SetupError>) {
-    match config.as_ref().map(build_provider) {
+    provider_for_target(config.as_ref().map(OtlpTarget::new))
+}
+
+/// Build a trace provider for an optional collector, keeping setup errors
+/// available to report after the tracing subscriber is installed.
+#[must_use]
+pub fn provider_for_target(
+    target: Option<Result<OtlpTarget, SetupError>>,
+) -> (Option<SdkTracerProvider>, Option<SetupError>) {
+    match target.map(|target| target?.tracer_provider()) {
         None => (None, None),
         Some(Ok(provider)) => (Some(provider), None),
         Some(Err(error)) => (None, Some(error)),
@@ -479,9 +441,7 @@ impl<S> Filter<S> for TargetPrefixFilter {
             .prefixes
             .iter()
             .any(|prefix| metadata.target().starts_with(prefix));
-        metadata.is_span()
-            && !metadata.target().starts_with("opentelemetry")
-            && (matches_prefix == self.include)
+        is_exportable_span(metadata) && (matches_prefix == self.include)
     }
 }
 
@@ -492,9 +452,7 @@ where
 {
     tracing_opentelemetry::layer()
         .with_tracer(provider.tracer(instrumentation_scope))
-        .with_filter(tracing_subscriber::filter::filter_fn(|metadata| {
-            metadata.is_span() && !metadata.target().starts_with("opentelemetry")
-        }))
+        .with_filter(tracing_subscriber::filter::filter_fn(is_exportable_span))
 }
 
 /// Build a tracing layer that exports only spans from `target_prefix`.
@@ -518,12 +476,7 @@ pub fn layer_for_target_prefixes<S>(
 where
     S: Subscriber + for<'span> LookupSpan<'span>,
 {
-    tracing_opentelemetry::layer()
-        .with_tracer(provider.tracer(instrumentation_scope))
-        .with_filter(TargetPrefixFilter {
-            prefixes: target_prefixes.into_iter().collect(),
-            include: true,
-        })
+    layer_with_prefix_filter(provider, instrumentation_scope, target_prefixes, true)
 }
 
 /// Build a tracing layer that excludes spans from `target_prefix`.
@@ -551,11 +504,23 @@ pub fn layer_excluding_target_prefixes<S>(
 where
     S: Subscriber + for<'span> LookupSpan<'span>,
 {
+    layer_with_prefix_filter(provider, instrumentation_scope, target_prefixes, false)
+}
+
+fn layer_with_prefix_filter<S>(
+    provider: &SdkTracerProvider,
+    instrumentation_scope: &'static str,
+    target_prefixes: impl IntoIterator<Item = &'static str>,
+    include: bool,
+) -> TargetOtlpLayer<S>
+where
+    S: Subscriber + for<'span> LookupSpan<'span>,
+{
     tracing_opentelemetry::layer()
         .with_tracer(provider.tracer(instrumentation_scope))
         .with_filter(TargetPrefixFilter {
             prefixes: target_prefixes.into_iter().collect(),
-            include: false,
+            include,
         })
 }
 
@@ -563,6 +528,16 @@ where
 mod tests {
     use super::*;
     use crate::parse_otlp_headers;
+    use openshell_otel_test_support::{InMemorySpans, spawn_trace_export};
+
+    fn config(endpoint: &str) -> OtlpExportConfig<'_> {
+        OtlpExportConfig {
+            endpoint,
+            service_name: ServiceName::Fixed("test-service"),
+            service_version: None,
+            resource_attributes: Vec::new(),
+        }
+    }
 
     #[test]
     fn supervisor_span_filter_raises_only_openshell_targets() {
@@ -574,73 +549,20 @@ mod tests {
     }
 
     #[test]
-    fn error_status_guard_marks_only_unfinished_results() {
-        use tracing_subscriber::layer::SubscriberExt as _;
-
-        let _tracing_lock = crate::test_lock();
-        let exporter = opentelemetry_sdk::trace::InMemorySpanExporterBuilder::new().build();
-        let provider = SdkTracerProvider::builder()
-            .with_simple_exporter(exporter.clone())
-            .build();
-        let subscriber = tracing_subscriber::registry().with(layer(&provider, "guard-test"));
-
-        tracing::subscriber::with_default(subscriber, || {
-            let failed =
-                tracing::info_span!("failed-operation", otel.status_code = tracing::field::Empty);
-            {
-                let _entered = failed.enter();
-                drop(ErrorStatusGuard::current());
-            }
-            drop(failed);
-
-            let succeeded = tracing::info_span!(
-                "successful-operation",
-                otel.status_code = tracing::field::Empty
-            );
-            {
-                let _entered = succeeded.enter();
-                ErrorStatusGuard::current().finish(Ok::<_, ()>(())).unwrap();
-            }
-            drop(succeeded);
-        });
-
-        let spans = exporter.get_finished_spans().unwrap();
-        let failed = spans
-            .iter()
-            .find(|span| span.name == "failed-operation")
-            .unwrap();
-        assert!(matches!(
-            failed.status,
-            opentelemetry::trace::Status::Error { .. }
-        ));
-        let succeeded = spans
-            .iter()
-            .find(|span| span.name == "successful-operation")
-            .unwrap();
-        assert_eq!(succeeded.status, opentelemetry::trace::Status::Unset);
-    }
-
-    #[test]
     fn target_scoped_layers_partition_in_process_driver_spans() {
         use tracing_subscriber::layer::SubscriberExt as _;
 
         let _tracing_lock = crate::test_lock();
-        let gateway_exporter = opentelemetry_sdk::trace::InMemorySpanExporterBuilder::new().build();
-        let gateway_provider = SdkTracerProvider::builder()
-            .with_simple_exporter(gateway_exporter.clone())
-            .build();
-        let driver_exporter = opentelemetry_sdk::trace::InMemorySpanExporterBuilder::new().build();
-        let driver_provider = SdkTracerProvider::builder()
-            .with_simple_exporter(driver_exporter.clone())
-            .build();
+        let gateway_spans = InMemorySpans::default();
+        let driver_spans = InMemorySpans::default();
         let subscriber = tracing_subscriber::registry()
             .with(layer_excluding_target_prefix(
-                &gateway_provider,
+                gateway_spans.provider(),
                 "gateway",
                 Some("driver_target"),
             ))
             .with(layer_for_target_prefix(
-                &driver_provider,
+                driver_spans.provider(),
                 "driver",
                 "driver_target",
             ));
@@ -651,32 +573,15 @@ mod tests {
             drop(tracing::info_span!(target: "driver_target::operation", "driver.span"));
         });
 
-        gateway_provider.force_flush().unwrap();
-        driver_provider.force_flush().unwrap();
-        let gateway_spans = gateway_exporter.get_finished_spans().unwrap();
-        let driver_spans = driver_exporter.get_finished_spans().unwrap();
+        let gateway = gateway_spans.only_finished();
+        let driver = driver_spans.only_finished();
+        assert_eq!(gateway.name, "gateway.span");
+        assert_eq!(driver.name, "driver.span");
         assert_eq!(
-            gateway_spans
-                .iter()
-                .map(|span| span.name.as_ref())
-                .collect::<Vec<_>>(),
-            ["gateway.span"]
+            driver.span_context.trace_id(),
+            gateway.span_context.trace_id()
         );
-        assert_eq!(
-            driver_spans
-                .iter()
-                .map(|span| span.name.as_ref())
-                .collect::<Vec<_>>(),
-            ["driver.span"]
-        );
-        assert_eq!(
-            driver_spans[0].span_context.trace_id(),
-            gateway_spans[0].span_context.trace_id()
-        );
-        assert_eq!(
-            driver_spans[0].parent_span_id,
-            gateway_spans[0].span_context.span_id()
-        );
+        assert_eq!(driver.parent_span_id, gateway.span_context.span_id());
     }
 
     #[test]
@@ -684,20 +589,19 @@ mod tests {
         use tracing_subscriber::layer::SubscriberExt as _;
 
         let _tracing_lock = crate::test_lock();
-        let exporter = opentelemetry_sdk::trace::InMemorySpanExporterBuilder::new().build();
-        let provider = SdkTracerProvider::builder()
-            .with_simple_exporter(exporter.clone())
-            .build();
-        let subscriber = tracing_subscriber::registry()
-            .with(layer_excluding_target_prefix(&provider, "gateway", None));
+        let spans = InMemorySpans::default();
+        let subscriber = tracing_subscriber::registry().with(layer_excluding_target_prefix(
+            spans.provider(),
+            "gateway",
+            None,
+        ));
 
         tracing::subscriber::with_default(subscriber, || {
             drop(tracing::info_span!(target: "\0driver_target", "nul-prefixed.span"));
             drop(tracing::info_span!(target: "gateway_target", "gateway.span"));
         });
 
-        provider.force_flush().unwrap();
-        let spans = exporter.get_finished_spans().unwrap();
+        let spans = spans.finished();
         assert_eq!(spans.len(), 2);
         assert!(spans.iter().any(|span| span.name == "nul-prefixed.span"));
         assert!(spans.iter().any(|span| span.name == "gateway.span"));
@@ -740,15 +644,10 @@ mod tests {
         let tls = crate::OtlpTls::from_pem(Some(pki.ca_pem.as_bytes()), None).unwrap();
         for protocol in [Protocol::Grpc, Protocol::HttpProtobuf] {
             let target = |endpoint| {
-                OtlpTarget::new(&OtlpExportConfig {
-                    endpoint,
-                    service_name: ServiceName::Fixed("test-service"),
-                    service_version: None,
-                    resource_attributes: Vec::new(),
-                })
-                .unwrap()
-                .with_protocol(protocol)
-                .with_tls(tls.clone())
+                OtlpTarget::new(&config(endpoint))
+                    .unwrap()
+                    .with_protocol(protocol)
+                    .with_tls(tls.clone())
             };
             assert!(matches!(
                 target("http://collector:4317").tracer_provider(),
@@ -764,14 +663,9 @@ mod tests {
 
     #[test]
     fn debug_output_names_headers_without_their_values() {
-        let target = OtlpTarget::new(&OtlpExportConfig {
-            endpoint: "http://collector:4317",
-            service_name: ServiceName::Fixed("test-service"),
-            service_version: None,
-            resource_attributes: Vec::new(),
-        })
-        .unwrap()
-        .with_headers(parse_otlp_headers("authorization=Bearer%20secret-token"));
+        let target = OtlpTarget::new(&config("http://collector:4317"))
+            .unwrap()
+            .with_headers(parse_otlp_headers("authorization=Bearer%20secret-token"));
 
         let debug = format!("{target:?}");
         assert!(debug.contains("authorization"), "{debug}");
@@ -785,21 +679,13 @@ mod tests {
             .remove("OTEL_EXPORTER_OTLP_TRACES_HEADERS")
             .remove("OTEL_EXPORTER_OTLP_LOGS_HEADERS")
             .run_async(async {
-                use opentelemetry::trace::Tracer as _;
-
                 let collector = openshell_otel_test_support::OtlpTestServer::start().await;
-                let provider = OtlpTarget::new(&OtlpExportConfig {
-                    endpoint: collector.endpoint(),
-                    service_name: ServiceName::Fixed("test-service"),
-                    service_version: None,
-                    resource_attributes: Vec::new(),
-                })
-                .unwrap()
-                .with_headers(parse_otlp_headers("authorization=Bearer%20token"))
-                .tracer_provider()
-                .unwrap();
-                provider.tracer("test").in_span("grpc-span", |_| {});
-                let flush = tokio::task::spawn_blocking(move || provider.force_flush());
+                let provider = OtlpTarget::new(&config(collector.endpoint()))
+                    .unwrap()
+                    .with_headers(parse_otlp_headers("authorization=Bearer%20token"))
+                    .tracer_provider()
+                    .unwrap();
+                let flush = spawn_trace_export(provider, "grpc-span");
 
                 collector.wait_for_export().await;
                 flush.await.unwrap().expect("flush succeeds");
@@ -814,20 +700,12 @@ mod tests {
             .set("OTEL_EXPORTER_OTLP_TRACES_TIMEOUT", "200")
             .remove("OTEL_EXPORTER_OTLP_TIMEOUT")
             .run_async(async {
-                use opentelemetry::trace::Tracer as _;
-
                 let collector = openshell_otel_test_support::UnansweringCollector::start().await;
-                let provider = OtlpTarget::new(&OtlpExportConfig {
-                    endpoint: collector.endpoint(),
-                    service_name: ServiceName::Fixed("test-service"),
-                    service_version: None,
-                    resource_attributes: Vec::new(),
-                })
-                .unwrap()
-                .tracer_provider()
-                .unwrap();
-                provider.tracer("test").in_span("pending-span", |_| {});
-                let flush = tokio::task::spawn_blocking(move || provider.force_flush());
+                let provider = OtlpTarget::new(&config(collector.endpoint()))
+                    .unwrap()
+                    .tracer_provider()
+                    .unwrap();
+                let flush = spawn_trace_export(provider, "pending-span");
 
                 let flushed = tokio::time::timeout(std::time::Duration::from_secs(5), flush)
                     .await
@@ -838,7 +716,15 @@ mod tests {
     }
 
     #[test]
-    fn endpoints_need_an_http_scheme_and_no_credentials() {
+    fn endpoint_validation_accepts_only_http_urls_without_credentials() {
+        assert!(matches!(
+            OtlpTarget::new(&config("  ")),
+            Err(SetupError::EmptyEndpoint)
+        ));
+        assert!(matches!(
+            OtlpTarget::new(&config("not a uri")),
+            Err(SetupError::InvalidEndpoint { .. })
+        ));
         for endpoint in ["http://collector:4317", "https://collector:4318/otlp"] {
             assert!(validated_endpoint(endpoint).is_ok(), "{endpoint}");
         }
@@ -858,12 +744,7 @@ mod tests {
 
     #[tokio::test]
     async fn malformed_endpoint_disables_export_with_a_reportable_error() {
-        let (provider, error) = provider_for(Some(OtlpExportConfig {
-            endpoint: "definitely not a url",
-            service_name: ServiceName::Fixed("test-service"),
-            service_version: None,
-            resource_attributes: Vec::new(),
-        }));
+        let (provider, error) = provider_for(Some(config("definitely not a url")));
 
         assert!(provider.is_none());
         assert!(matches!(error, Some(SetupError::InvalidEndpoint { .. })));

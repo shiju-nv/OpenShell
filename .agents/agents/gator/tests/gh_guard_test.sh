@@ -52,7 +52,11 @@ if [[ "$1" == "api" && "$2" == "repos/ai-openshell/openshell/issues/1865/comment
     [[ "$MOCK_LOOKUP_FAILURE" != "comments" ]] || exit 1
     jq -n --argjson id "${MOCK_EXISTING_AUTHOR_ID:-42}" \
         --arg body "$MOCK_EXISTING_BODY" --arg extra "${MOCK_EXTRA_EXISTING_BODY:-}" \
-        '[$body, $extra] | map(select(length > 0) | {user:{id:$id},body:.})' |
+        --arg time "${MOCK_COMMENT_TIMESTAMP:-2026-12-01T00:00:00Z}" \
+        --arg extra_time "${MOCK_EXTRA_TIMESTAMP:-2026-12-02T00:00:00Z}" '
+        [{user:{id:$id},body:$body,created_at:$time},
+         {user:{id:$id},body:$extra,created_at:$extra_time}] |
+        map(select(.body | length > 0))' |
         jq -r "${!#}"
     exit 0
 fi
@@ -60,7 +64,10 @@ fi
 if [[ "$1" == "api" && "$2" == "repos/ai-openshell/openshell/pulls/1865/reviews" ]]; then
     [[ "$MOCK_LOOKUP_FAILURE" != "reviews" ]] || exit 1
     jq -n --argjson id "${MOCK_EXISTING_AUTHOR_ID:-42}" --arg body "${MOCK_EXISTING_REVIEW_BODY:-}" \
-        '[$body | select(length > 0) | {user:{id:$id},body:.}]' |
+        --arg time "${MOCK_REVIEW_TIMESTAMP:-2026-11-30T00:00:00Z}" \
+        --arg state "${MOCK_REVIEW_STATE:-COMMENTED}" '
+        [$body | select(length > 0) |
+         {user:{id:$id},body:.,submitted_at:$time,state:$state}]' |
         jq -r "${!#}"
     exit 0
 fi
@@ -88,6 +95,7 @@ run_case() {
     local expected_status="$4"
     local current_is_draft="${5:-false}"
     local lookup_failure="${6:-}"
+    local route="${7:-issues/1865/comments}"
 
     local tmp
     tmp="$(mktemp -d)"
@@ -98,7 +106,7 @@ run_case() {
     printf '{"body":%s}\n' "$(jq -Rn --arg body "$post_body" '$body')" > "$tmp/body.json"
 
     set +e
-    OPENSHELL_REAL_GH="$tmp/mock-gh" "$WRAPPER" api --method POST repos/ai-openshell/openshell/issues/1865/comments --input "$tmp/body.json" >/tmp/gh-wrapper-test.out 2>/tmp/gh-wrapper-test.err
+    OPENSHELL_REAL_GH="$tmp/mock-gh" "$WRAPPER" api --method POST "repos/ai-openshell/openshell/$route" --input "$tmp/body.json" >/tmp/gh-wrapper-test.out 2>/tmp/gh-wrapper-test.err
     local status=$?
     set -e
 
@@ -162,6 +170,74 @@ same_sha_body='> **gator-agent**
 
 Head SHA: `0e4d7af7722fbedce2307d571b0c937a1eb3250f`
 Gator payload: `5`'
+
+status_body() {
+    printf '> **gator-agent**\n\n## Gator Status Update\n\n%s\n\n<!-- gator-status: %s -->\n\n- Head SHA: `0e4d7af7722fbedce2307d571b0c937a1eb3250f`\n- Gator payload: `5`\n- Next state: `gator:blocked`\n' \
+        "${2:-Remaining action changed.}" "$1"
+}
+status_a="$(status_body '{"state":"gator:blocked","waiting_on":[{"id":"GATOR-11111111-01","action":"fix-or-waive"},{"id":"upgrade","action":"decide"}]}')"
+status_b="$(status_body '{"state":"gator:blocked","waiting_on":[{"id":"upgrade","action":"decide"}]}')"
+run_case "status acknowledges a contracted action set on the same head" "$same_sha_body" "$status_b" 0
+MOCK_EXISTING_REVIEW_BODY="$same_sha_body" \
+    run_case "first status after review submission" "" "$status_a" 0
+MOCK_EXISTING_REVIEW_BODY="$same_sha_body" \
+    run_case "unchanged status is silent" "$status_b" "$status_b" 20
+MOCK_EXISTING_REVIEW_BODY="$same_sha_body" \
+    run_case "status prose does not create a transition" "$status_b" \
+    "$(status_body '{"waiting_on":[{"action":"decide","id":"upgrade"}],"state":"gator:blocked"}' 'Reworded explanation.')" 20
+MOCK_EXISTING_REVIEW_BODY="$same_sha_body" \
+    run_case "action order does not create a transition" "$status_a" \
+    "$(status_body '{"state":"gator:blocked","waiting_on":[{"id":"upgrade","action":"decide"},{"id":"GATOR-11111111-01","action":"fix-or-waive"}]}')" 20
+MOCK_EXISTING_REVIEW_BODY="$same_sha_body" \
+    run_case "expanding the action set is public" "$status_b" "$status_a" 0
+MOCK_EXISTING_REVIEW_BODY="$same_sha_body" MOCK_EXTRA_EXISTING_BODY="$status_b" \
+    run_case "A to B to A is a real transition" "$status_a" "$status_a" 0
+run_case "status alone does not prove code review" "" "$status_a" 22
+run_case "status can update a pre-review process blocker" \
+    "${same_sha_body/## PR Review Status/## Blocked}" "$status_a" 0
+run_case "duplicate status snapshots rejected" "$same_sha_body" \
+    "$status_a
+<!-- gator-status: {\"state\":\"gator:blocked\",\"waiting_on\":[]} -->" 22
+run_case "public state must match the snapshot" "$same_sha_body" \
+    "${status_a/Next state: \`gator:blocked\`/Next state: \`gator:watch-pipeline\`}" 22
+run_case "malformed status rejected" "$same_sha_body" \
+    "$(status_body '{"state":"gator:blocked","waiting_on":"upgrade"}')" 22
+run_case "stale status head rejected" "$same_sha_body" "${status_a//0e4d7af7722fbedce2307d571b0c937a1eb3250f/1111111111111111111111111111111111111111}" 22
+run_case "stale status payload rejected" "$same_sha_body" "${status_a/Gator payload: \`5\`/Gator payload: \`4\`}" 22
+run_case "status lookup fails closed" "$same_sha_body" "$status_b" 21 false reviews
+MOCK_EXISTING_REVIEW_BODY="$same_sha_body" \
+    run_case "status mixed with another review rejected" "$same_sha_body" "$status_b
+## PR Review Status" 22
+run_case "status in a review request rejected" "$same_sha_body" "$status_b" 22 false "" pulls/1865/reviews
+run_review_case "status does not reserve a review slot" "$status_a" 0
+# A status never reserves the review slot, but an actual prior review still does.
+MOCK_EXTRA_EXISTING_BODY="$status_b" \
+    run_review_case "status does not allow a second code review" "$same_sha_body" 20
+
+# A newer canonical review is a comparison boundary, regardless of transport.
+MOCK_EXISTING_REVIEW_BODY="$same_sha_body" MOCK_REVIEW_TIMESTAMP=2026-12-03T00:00:00Z \
+    run_case "a newer submitted review permits a recurring blocker" "$status_a" "$status_a" 0
+MOCK_EXTRA_EXISTING_BODY="$same_sha_body" \
+    run_case "a newer review issue comment permits a recurring blocker" "$status_a" "$status_a" 0
+MOCK_EXISTING_REVIEW_BODY="$same_sha_body" MOCK_REVIEW_TIMESTAMP=2026-12-03T00:00:00Z \
+    MOCK_REVIEW_STATE=PENDING \
+    run_case "a pending review does not supersede public status" "$same_sha_body" "$status_a" 0
+MOCK_EXISTING_REVIEW_BODY="$same_sha_body" MOCK_REVIEW_TIMESTAMP=2026-12-03T00:00:00Z \
+    MOCK_REVIEW_STATE=PENDING MOCK_EXTRA_EXISTING_BODY="$same_sha_body" \
+    MOCK_EXTRA_TIMESTAMP=2026-11-29T00:00:00Z \
+    run_case "a pending review does not reset status deduplication" "$status_a" "$status_a" 20
+MOCK_EXISTING_REVIEW_BODY="$same_sha_body" MOCK_REVIEW_STATE=PENDING \
+    run_case "pending-only review is not a public baseline" "" "$status_a" 22
+MOCK_EXISTING_REVIEW_BODY="$same_sha_body" MOCK_REVIEW_TIMESTAMP=2026-12-01T00:00:00Z \
+    MOCK_EXTRA_EXISTING_BODY="$status_b" \
+    run_case "a status newer than the review still deduplicates" "$status_a" "$status_b" 20
+MOCK_EXISTING_REVIEW_BODY="$same_sha_body" \
+    MOCK_EXTRA_EXISTING_BODY=$'> **gator-agent**\n\n## Author Follow-Up Nudge\nHead SHA: `0e4d7af7722fbedce2307d571b0c937a1eb3250f`' \
+    run_case "a newer nudge does not reset status deduplication" "$status_a" "$status_a" 20
+MOCK_EXISTING_REVIEW_BODY="$same_sha_body" \
+    run_case "changed CI actions remain public on the same head" \
+    "$(status_body '{"state":"gator:blocked","waiting_on":[{"id":"e2e","action":"wait-for-check"}]}')" \
+    "$(status_body '{"state":"gator:blocked","waiting_on":[{"id":"workflow","action":"approve-workflow"}]}')" 0
 
 OPENSHELL_AGENT_OPTION_GITHUB=app MOCK_EXISTING_REVIEW_BODY="$same_sha_body" \
     run_review_case "App can review a head already reviewed by the operator" "" 0
@@ -369,6 +445,8 @@ review_fixture() {
         --argjson author "${APPROVAL_REVIEW_AUTHOR:-363243726}" '
         [{
             id: 1, user:{id:$author}, state:$state, commit_id:$head,
+            submitted_at:(if $state == "PENDING" then null else "2026-12-10T00:00:00Z" end),
+            created_at:"2026-12-10T00:00:00Z",
             body:"> **gator-agent**\n\n## PR Review Status\n\n\($findings)\n\n<details>\n<summary>Gator metadata</summary>\n\n- Head SHA: `\($head)`\n- Maintainer decision required: \($decision)\n- Next state: `\($next)`\n- Blocked reason: \($blocked)\n\n</details>"
         }]'
 }
@@ -408,7 +486,13 @@ case "$*" in
     'api repos/ai-openshell/openshell/pulls/77/reviews?per_page=100 --paginate')
         if [[ "${APPROVAL_REVIEW_SOURCE:-review}" == review ]]; then review_fixture; else printf '[]\n'; fi ;;
     'api repos/ai-openshell/openshell/issues/77/comments?per_page=100 --paginate')
-        if [[ "${APPROVAL_REVIEW_SOURCE:-review}" == issue ]]; then review_fixture; else printf '[]\n'; fi ;;
+        if [[ -n "${APPROVAL_STATUS:-}" ]]; then
+            if [[ "${APPROVAL_REVIEW_SOURCE:-review}" == issue ]]; then review_fixture; fi
+            jq -n --arg next "$APPROVAL_STATUS" --arg head "${APPROVAL_STATUS_HEAD:-$head}" '
+                [{id:2,user:{id:363243726},created_at:"2026-12-11T00:00:00Z",
+                  body:"> **gator-agent**\n\n## Gator Status Update\n\n- Head SHA: `\($head)`\n- Next state: `\($next)`"}]'
+        elif [[ "${APPROVAL_REVIEW_SOURCE:-review}" == issue ]]; then review_fixture
+        else printf '[]\n'; fi ;;
     *) ;;
 esac
 MOCK
@@ -424,6 +508,29 @@ approve() {
         >/dev/null 2>"$approval_dir/err"
 }
 head77=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+# Public status is not code clearance, and CI status cannot veto clean code.
+for status in gator:watch-pipeline gator:blocked gator:approval-needed; do
+    APPROVAL_STATUS="$status" approve app maint-one "$head77"
+done
+for condition in APPROVAL_REVIEW_SOURCE=none APPROVAL_PRIOR_STATE=PENDING \
+    APPROVAL_OPEN_THREAD=true APPROVAL_NEXT_STATE=gator:blocked \
+    'APPROVAL_FINDINGS=Blocking findings:
+- GATOR-aaaaaaaa-01: Unresolved summary-only code obligation'; do
+    if (export APPROVAL_STATUS=gator:watch-pipeline "$condition"; approve app maint-one "$head77"); then
+        echo "FAIL: status update bypassed code clearance: $condition" >&2
+        exit 1
+    fi
+    if grep -q -- '--method POST' "$approval_dir/log"; then exit 1; fi
+done
+for source in review issue; do
+    if APPROVAL_REVIEW_SOURCE="$source" APPROVAL_STATUS=gator:watch-pipeline \
+        APPROVAL_FINDINGS=$'Blocking findings:\n- An unresolved summary-only regression' \
+        approve app maint-one "$head77"; then
+        echo "FAIL: status hid an untracked summary finding in $source" >&2
+        exit 1
+    fi
+    if grep -q -- '--method POST' "$approval_dir/log"; then exit 1; fi
+done
 approve app maint-one "$head77" || { cat "$approval_dir/err" >&2; exit 1; }
 [[ "$(grep -c -- '--method POST' "$approval_dir/log")" == 1 ]]
 if grep -Eq '^pr checks |/actions/|/check-runs' "$approval_dir/log"; then
@@ -515,6 +622,38 @@ approve app maint-one "$head77" || { cat "$approval_dir/err" >&2; exit 1; }
 [[ "$(grep -c -- '--method POST' "$approval_dir/log")" == 1 ]]
 unset APPROVAL_NEXT_STATE APPROVAL_FINDINGS APPROVAL_RESOLVER APPROVAL_CARRIED_RESOLVER
 
+# A same-head clarification can clear without a repeat code review. The later
+# status is deliberately optimistic; only verified clearance grants approval.
+(
+    export APPROVAL_NEXT_STATE=gator:follow-up-needed
+    export APPROVAL_FINDINGS=$'Blocking findings:\n- `GATOR-aaaaaaaa-01`: Clarify the intended contract'
+    export APPROVAL_STATUS=gator:watch-pipeline
+    export APPROVAL_RESOLVER=Maint-One
+    for source in review issue; do
+        APPROVAL_REVIEW_SOURCE="$source" approve app maint-one "$head77"
+    done
+    for condition in \
+        APPROVAL_RESOLVER= \
+        APPROVAL_RESOLVER=contributor \
+        APPROVAL_RESOLVER=gator-review-bot[bot] \
+        APPROVAL_OPEN_THREAD=true \
+        APPROVAL_FINDINGS= \
+        APPROVAL_PRIOR_STATE=PENDING \
+        APPROVAL_REVIEW_HEAD=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb \
+        APPROVAL_MAINTAINER_DECISION='yes — scope decision' \
+        'APPROVAL_FINDINGS=Blocking findings:
+- `GATOR-aaaaaaaa-01`: Clarification
+- An untracked summary obligation'; do
+        if (export "$condition"; approve app maint-one "$head77"); then
+            echo "FAIL: clarification clearance bypassed safeguard: $condition" >&2
+            exit 1
+        fi
+        if grep -q -- '--method POST' "$approval_dir/log"; then exit 1; fi
+    done
+    APPROVAL_STATUS=gator:blocked approve app maint-one "$head77"
+    APPROVAL_STATUS= approve app maint-one "$head77"
+)
+
 for state in APPROVED DISMISSED; do
     if APPROVAL_PRIOR_STATE="$state" approve app maint-one "$head77"; then
         echo "FAIL: duplicate approval posted after $state" >&2
@@ -541,8 +680,27 @@ ruby -ryaml -e '
   endpoints = YAML.safe_load_file(ARGV.fetch(0)).fetch("endpoints")
   writes = endpoints.flat_map { |e| e.fetch("rules", []) }
     .filter_map { |rule| rule["allow"] }.select { |rule| rule["method"] == "POST" }
-  abort "App cannot submit reviews to OpenShell" unless writes.any? { |rule| rule.fetch("path") == "/repos/ai-openshell/openshell/pulls/*/reviews" }
+  abort "App cannot submit reviews to the target" unless writes.any? { |rule| rule.fetch("path") == "/repos/{{OPTION_REPO}}/pulls/*/reviews" }
 ' "$profile"
+# Only ai-openshell/openshell keeps the advisory-fork and workflow-approval rules.
+render_profile() {
+    OPENSHELL_AGENT_OPTION_REPO="$1" bash -c '
+        while IFS= read -r line; do
+            if [[ "$line" =~ \#\ only-if\ OPTION_REPO=([^[:space:]]+) ]]; then
+                [[ "${BASH_REMATCH[1]}" == "$OPENSHELL_AGENT_OPTION_REPO" ]] || continue
+            fi
+            printf "%s\n" "${line//"{{OPTION_REPO}}"/$OPENSHELL_AGENT_OPTION_REPO}"
+        done' < "$(dirname "$WRAPPER")/../providers/$2.yaml"
+}
+for profile_name in github-gator github-app-gator; do
+    rendered="$(render_profile ai-openshell/desktop "$profile_name")"
+    if grep -Eq 'ghsa|/actions/runs/' <<< "$rendered"; then
+        echo "FAIL: $profile_name gives another repository openshell-only rules" >&2
+        exit 1
+    fi
+    grep -q '/actions/runs/\*/approve' <<< "$(render_profile ai-openshell/openshell "$profile_name")"
+done
+grep -q 'OpenShell-ghsa-' <<< "$(render_profile ai-openshell/openshell github-gator)"
 rm -rf "$approval_dir"
 
 printf 'PASS: gh same-SHA guard tests\n'

@@ -100,6 +100,7 @@ jobs:
     uses: ./.github/workflows/build-images.yml
     with:
       checkout-ref: ${{ github.sha }}
+      experimental: true
 
   prepare-integration:
     needs: [build-binaries-linux, build-binaries-macos, build-images]
@@ -219,7 +220,7 @@ jobs:
         run: |
           set -euo pipefail
           CI_REGISTRY="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/openshell"
-          for component in gateway sandbox supervisor; do
+          for component in gateway sandbox supervisor service-router-envoy; do
             # The SHA tag in the CI registry can be another run's build.
             digest="$(tar -xOf "artifacts/images/${component}.tar" index.json | jq -er '.manifests[0].digest')"
             echo "Promoting ${CI_REGISTRY}/${component}@${digest} to quay.io/ai-openshell/${component}..."
@@ -246,6 +247,7 @@ jobs:
         quay.io/ai-openshell/gateway:dev
         quay.io/ai-openshell/sandbox:dev
         quay.io/ai-openshell/supervisor:dev
+        quay.io/ai-openshell/service-router-envoy:dev
       charts: |
         oci://quay.io/ai-openshell/charts/openshell:0.0.0-dev
         oci://quay.io/ai-openshell/charts/openshell-workspace:0.0.0-dev

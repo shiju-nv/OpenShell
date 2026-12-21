@@ -27,13 +27,14 @@ use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 
 use base64::Engine as _;
+use openshell_core::jwt::{SupervisorMetrics, SupervisorMetricsOtlp};
 use openshell_core::proto::{
     SupervisorMiddlewareBinding, SupervisorMiddlewareBindingPolicy, SupervisorMiddlewareService,
 };
 use openshell_core::sandbox_env::OtlpProtocol;
 use openshell_core::{
     ExtensionBindingPolicy, GatewayAuditConfig, GatewayAuthConfig, GatewayInterceptorConfig,
-    GatewayJwtConfig, GatewayProviderProfileSourceConfig, MtlsAuthConfig, OidcConfig,
+    GatewayJwtConfig, GatewayProviderProfileSourceConfig, OidcConfig,
 };
 use rustls::pki_types::pem::{PemObject, SectionKind};
 use serde::{Deserialize, Serialize};
@@ -196,6 +197,18 @@ pub struct GatewayFileSection {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub config_delivery_mode: Option<openshell_core::config::ConfigDeliveryMode>,
 
+    // ── Child sandboxes ──────────────────────────────────────────────────
+    /// Allow child sandboxes under a parent sandbox. Experimental; disabled
+    /// when omitted. While off the gateway serves no `/mcp`, creates no
+    /// children and does not sync or count the children it already has.
+    #[serde(default)]
+    pub experimental_enable_child_sandboxes: Option<bool>,
+    /// Most children one parent may have at once, counting every child that
+    /// exists. Experimental. Omit for the default of 100; 0 allows none; at
+    /// most 1000.
+    #[serde(default)]
+    pub experimental_max_concurrent_children: Option<u32>,
+
     // ── Service routing ──────────────────────────────────────────────────
     /// Publish gateway URLs and forward application requests. Defaults to true.
     #[serde(default)]
@@ -251,7 +264,7 @@ pub struct GatewayFileSection {
     #[serde(default)]
     pub provider_profile_sources: Option<Vec<GatewayProviderProfileSourceConfig>>,
     #[serde(default)]
-    pub mtls_auth: Option<MtlsAuthConfig>,
+    pub mtls_auth: Option<MtlsAuthFileConfig>,
     #[serde(default)]
     pub audit: Option<GatewayAuditConfig>,
     #[serde(default)]
@@ -334,6 +347,27 @@ impl SupervisorPoolConfig {
                     value as usize
                 }),
         )
+    }
+}
+
+/// Certificate authentication settings before startup resolves automatic defaults.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MtlsAuthFileConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    #[serde(default)]
+    pub operator_enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub discovery_enabled: Option<bool>,
+}
+
+impl MtlsAuthFileConfig {
+    /// Discovery configuration leaves omitted user auth automatic. Tables from
+    /// before discovery retain their existing default of disabled user auth.
+    pub fn user_auth_override(&self) -> Option<bool> {
+        self.enabled
+            .or_else(|| self.discovery_enabled.is_none().then_some(false))
     }
 }
 
@@ -532,6 +566,21 @@ impl OtlpConfig {
                     })
             })
             .sum()
+    }
+
+    /// Bytes the supervisor exports' headers and TLS files take in each
+    /// shared launch bundle, as JSON-encoded there.
+    pub fn supervisor_launch_bytes(&self) -> usize {
+        fn encoded(value: &impl Serialize) -> usize {
+            serde_json::to_vec(value).map_or(usize::MAX, |bytes| bytes.len())
+        }
+        let headers = crate::otel_tracing::supervisor_otlp_headers(Some(self));
+        let tls = crate::otel_tracing::supervisor_otlp_tls(Some(self));
+        [&headers.traces, &headers.ocsf, &headers.agent]
+            .into_iter()
+            .flatten()
+            .map(encoded)
+            .fold(encoded(&tls.materials), usize::saturating_add)
     }
 
     /// The exports that compute drivers pass to supervisors.
@@ -827,6 +876,15 @@ impl std::fmt::Debug for OtlpHeaders {
 }
 
 impl OtlpCollectorConfig {
+    /// Transport for exporters built by the gateway.
+    pub(crate) fn transport(&self) -> openshell_otel::CollectorTransport {
+        openshell_otel::CollectorTransport {
+            protocol: self.protocol.into(),
+            headers: self.headers.header_map(),
+            tls: self.tls.clone(),
+        }
+    }
+
     /// How often the TLS files are read again, when they are.
     pub fn tls_reload_interval(&self) -> Option<std::time::Duration> {
         self.tls_reload_interval_seconds
@@ -990,7 +1048,7 @@ struct RawOtlpConfig {
     #[serde(default)]
     service_name: Option<String>,
     #[serde(default)]
-    traces: Option<RawOtlpTraces>,
+    traces: Option<RawCollector>,
     #[serde(default)]
     ocsf: Option<RawOcsfOtlp>,
     #[serde(default)]
@@ -1045,27 +1103,6 @@ struct RawOtlpMetrics {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct RawOtlpTraces {
-    #[serde(default)]
-    endpoint: Option<String>,
-    #[serde(default)]
-    protocol: Option<OtlpProtocol>,
-    #[serde(default)]
-    headers: Option<BTreeMap<String, String>>,
-    #[serde(default)]
-    headers_file: Option<PathBuf>,
-    #[serde(default)]
-    ca_file: Option<PathBuf>,
-    #[serde(default)]
-    cert_file: Option<PathBuf>,
-    #[serde(default)]
-    key_file: Option<PathBuf>,
-    #[serde(default)]
-    tls_reload_interval_seconds: Option<u64>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct RawOcsfOtlp {
     #[serde(default)]
     enabled: bool,
@@ -1096,6 +1133,8 @@ struct RawOcsfOtlp {
 const MAX_SUPERVISOR_TLS_BYTES: usize = 3 * openshell_otel::MAX_TLS_FILE_BYTES;
 
 /// The collector keys every OTLP table accepts.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RawCollector {
     endpoint: Option<String>,
     protocol: Option<OtlpProtocol>,
@@ -1212,7 +1251,7 @@ impl TryFrom<RawOtlpConfig> for OtlpConfig {
             .map(|metrics| raw_collector!(metrics).resolve("otlp.metrics", shared.as_ref()))
             .transpose()?;
         let traces = match raw.traces {
-            Some(traces) => Some(raw_collector!(traces).resolve("otlp.traces", shared.as_ref())?),
+            Some(traces) => Some(traces.resolve("otlp.traces", shared.as_ref())?),
             None => shared.clone(),
         }
         .map(|collector| OtlpTracesConfig { collector });
@@ -1261,6 +1300,9 @@ impl TryFrom<RawOtlpConfig> for OtlpConfig {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SupervisorFileSection {
+    /// Metrics exporters for supervisors launched by the gateway.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metrics: Option<SupervisorMetricsFileConfig>,
     #[serde(default)]
     pub app_listener: openshell_core::app_listener::AppListenerConfig,
     /// Operator-owned external isolation routes, reachable by supervisors.
@@ -1275,6 +1317,53 @@ pub struct SupervisorFileSection {
     /// startup contract.
     #[serde(default)]
     pub network: SupervisorNetworkFileSection,
+}
+
+/// Process-level metrics for gateway-managed supervisors.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SupervisorMetricsFileConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bind_address: Option<SocketAddr>,
+    #[serde(default)]
+    pub port: u16,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_supervisor_metrics_collector"
+    )]
+    pub otlp: Option<OtlpCollectorConfig>,
+}
+
+fn deserialize_supervisor_metrics_collector<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<OtlpCollectorConfig>, D::Error> {
+    let raw = RawCollector::deserialize(deserializer)?;
+    if raw.tls_reload_interval_seconds.is_some() {
+        return Err(serde::de::Error::custom(
+            "openshell.supervisor.metrics.otlp TLS settings apply at supervisor launch",
+        ));
+    }
+    raw.resolve("openshell.supervisor.metrics.otlp", None)
+        .map(Some)
+        .map_err(serde::de::Error::custom)
+}
+
+impl SupervisorMetricsFileConfig {
+    pub(crate) fn launch_settings(&self) -> Option<SupervisorMetrics> {
+        (self.bind_address.is_some() || self.port != 0 || self.otlp.is_some()).then(|| {
+            SupervisorMetrics {
+                bind_address: self.bind_address,
+                port: self.port,
+                otlp: self.otlp.as_ref().map(|collector| SupervisorMetricsOtlp {
+                    endpoint: collector.endpoint.clone(),
+                    protocol: collector.protocol,
+                    headers: crate::otel_tracing::secret_headers(collector.headers.header_map()),
+                    tls: crate::otel_tracing::collector_tls_material(&collector.tls().current()),
+                }),
+            }
+        })
+    }
 }
 
 /// `[openshell.supervisor.network]` configuration.
@@ -1757,6 +1846,31 @@ fn validate_shape(file: &ConfigFile) -> Result<(), ConfigFileError> {
             return Err(ConfigFileError::InvalidValue {
                 field: "openshell.gateway.supervisor_sessions.drain_timeout_secs",
                 message: "must be between 0 and 3600 seconds",
+            });
+        }
+    }
+    if let Some(collector) = file
+        .openshell
+        .supervisor
+        .metrics
+        .as_ref()
+        .and_then(|metrics| metrics.otlp.as_ref())
+    {
+        let tls = collector.tls().current();
+        let metrics_tls_bytes = tls.ca_pem().map_or(0, <[u8]>::len)
+            + tls
+                .client_identity()
+                .map_or(0, |(cert, key)| cert.len() + key.len());
+        let other_tls_bytes = file
+            .openshell
+            .gateway
+            .otlp
+            .as_ref()
+            .map_or(0, OtlpConfig::supervisor_tls_bytes);
+        if metrics_tls_bytes + other_tls_bytes > MAX_SUPERVISOR_TLS_BYTES {
+            return Err(ConfigFileError::InvalidValue {
+                field: "openshell.supervisor.metrics.otlp",
+                message: "collector TLS material exceeds the supervisor launch bundle budget",
             });
         }
     }
@@ -3285,6 +3399,61 @@ allow_unauthenticated_users = true
         let file = load(tmp.path()).expect("valid auth config parses");
         let auth = file.openshell.gateway.auth.expect("auth config");
         assert!(auth.allow_unauthenticated_users);
+    }
+
+    #[test]
+    fn supervisor_metrics_resolve_independently_of_gateway_metrics() {
+        let (pki, dir) = pki_files();
+        let config = write_tmp(&format!(
+            "[openshell.supervisor.metrics]
+             bind_address = '0.0.0.0:9191'
+             [openshell.supervisor.metrics.otlp]
+             endpoint = 'https://collector.example:4318'
+             protocol = 'http/protobuf'
+             headers = {{ authorization = 'Bearer metrics-test' }}
+             ca_file = '{}'
+             cert_file = '{}'
+             key_file = '{}'",
+            dir.path().join("ca.pem").display(),
+            dir.path().join("client.pem").display(),
+            dir.path().join("client-key.pem").display(),
+        ));
+        let file = load(config.path()).unwrap();
+        assert!(file.openshell.gateway.otlp.is_none());
+        let metrics = file
+            .openshell
+            .supervisor
+            .metrics
+            .unwrap()
+            .launch_settings()
+            .unwrap();
+        assert_eq!(metrics.bind_address, Some("0.0.0.0:9191".parse().unwrap()));
+        assert!(!format!("{metrics:?}").contains("metrics-test"));
+        let otlp = metrics.otlp.unwrap();
+        assert_eq!(otlp.endpoint, "https://collector.example:4318");
+        assert_eq!(otlp.protocol, OtlpProtocol::HttpProtobuf);
+        assert_eq!(
+            otlp.headers.unwrap().expose_secret(),
+            "authorization=Bearer%20metrics-test"
+        );
+        let tls = otlp.tls.unwrap();
+        assert_eq!(tls.ca_pem.as_deref(), Some(pki.ca_pem.as_str()));
+        assert!(tls.client.is_some());
+
+        for contents in [
+            "[openshell.supervisor.metrics]",
+            "[openshell.supervisor.metrics]\nport = 0",
+        ] {
+            let file = load(write_tmp(contents).path()).unwrap();
+            assert!(
+                file.openshell
+                    .supervisor
+                    .metrics
+                    .unwrap()
+                    .launch_settings()
+                    .is_none()
+            );
+        }
     }
 
     #[test]

@@ -13,6 +13,14 @@ pub struct PemIdentity {
     pub key_pem: String,
 }
 
+impl PemIdentity {
+    /// The certificate chain and private key as PEM byte slices.
+    #[must_use]
+    pub fn as_pem_bytes(&self) -> (&[u8], &[u8]) {
+        (self.cert_pem.as_bytes(), self.key_pem.as_bytes())
+    }
+}
+
 /// A CA with a `localhost` server certificate and a client certificate, all
 /// freshly generated.
 #[derive(Clone, Debug)]

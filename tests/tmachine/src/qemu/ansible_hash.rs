@@ -11,19 +11,14 @@ use blake3::Hasher;
 use super::layer::hash_file;
 
 pub(super) fn hash_sources(hasher: &mut Hasher) -> Result<()> {
-    let requirements = crate::ansible::requirements_path();
-    let root = requirements.parent().unwrap();
-    hash_tree(hasher, root, root)
+    let root = crate::ansible::ansible_root()?;
+    hash_tree(hasher, &root, &root)
 }
 
 fn hash_tree(hasher: &mut Hasher, root: &Path, directory: &Path) -> Result<()> {
     let mut entries = fs::read_dir(directory)
         .with_context(|| format!("failed to read Ansible directory {}", directory.display()))?
         .collect::<std::io::Result<Vec<_>>>()?;
-    // Pinned Galaxy releases are immutable inputs represented by requirements.yaml.
-    if directory == root {
-        entries.retain(|entry| entry.file_name() != ".roles");
-    }
     entries.sort_by_key(|entry| entry.file_name());
     hasher.update(&(entries.len() as u64).to_le_bytes());
 

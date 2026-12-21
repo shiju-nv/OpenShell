@@ -127,6 +127,21 @@ namespace. Legacy workloads without
 admission provenance need recreation. Do not
 automatically label control-plane resources or disable enforcement as a repair.
 
+Caller-selected image-pull Secrets (`driver_config.kubernetes.pod.image_pull_secrets`)
+are a separate, strictly opt-in path gated on
+`gatewayConfig."openshell.drivers.kubernetes".allow_driver_config_image_pull_secrets`
+(default false; `gateway.allowDriverConfigImagePullSecrets` in the
+`openshell-workspace` chart).
+Enabling it adds a `get secrets` rule to the sandbox-namespace Role so the driver
+can admit each selected Secret by metadata. Like PVCs, each caller-selected
+Secret must carry the workspace admission labels
+(`openshell.ai/sandbox-attachable=true` and
+`openshell.ai/sandbox-attachable-workspace=<workspace>`); namespace membership
+alone does not grant approval. A selection returning `FailedPrecondition` with
+the flag off, or an unlabeled Secret, is expected enforcement, not a bug.
+Managed mode rejects any non-empty caller selection outright and never grants
+`get secrets` (the managed-mode ClusterRole stays `create`/`delete` only).
+
 For Kubernetes mount-path conflicts, move caller PVC mounts away from
 `/.openshell` and `/run` to a data path such as `/data` or below `/sandbox`.
 These driver-managed paths remain reserved even for approved resources and
@@ -539,6 +554,31 @@ When `userns` is configured (e.g. `userns = "auto"` or `userns = "keep-id"`):
 
 ### Step 6: Check Kubernetes Helm Gateways
 
+The chart-managed Envoy router supports dedicated and shared supervisors.
+For dedicated discovery failures, check supervisor debug logs for
+`waiting to register dedicated application listener`, projected ServiceAccount authentication,
+and the gateway's generation-bound endpoint registration. Registration retries in
+the background without blocking sandbox startup or token issuance. Changing the
+listener port requires replacement dedicated Pods, not just container restarts;
+discovery withholds registrations with an outdated port. The router's
+NetworkPolicy must select dedicated Pods by `openshell.ai/component=supervisor`
+and `openshell.ai/gateway-id`; shared Pods use the chart's supervisor selectors.
+In managed/operator workspace namespaces, allow proxy ingress on the app port
+in those namespaces as well.
+
+For service meshes, consult the published Kubernetes service-mesh guide. Check
+that the control Service declares `tcp-boundary`; the runtime initiates TCP but
+remains the TLS server, so protocol sniffing can stall the peer's ClientHello.
+If an injected sidecar is rejected, start with the reported admission rule and
+field, then compare the admitted Pod with the administrator's `trusted_sidecar`
+contract. Injected helpers cannot mount driver-owned workload storage or reference
+bootstrap credentials. Bootstrap
+connectivity and DNS capture remain mesh-specific operator settings. For a
+workload permission error on a local or remote destination port, check
+`trusted_sidecar.protected_ports`. Reservations apply to all destination
+addresses and change only with a new workload generation. Stop/start applies
+updated settings; broadening NetworkPolicy does not override the runtime guard.
+
 If a gateway, supervisor, or sandbox pod shows `ImagePullBackOff`, verify that
 the nodes can reach `quay.io/ai-openshell`, or the mirror set in
 `global.image.registry`, and that the requested image tag exists there. Images
@@ -567,6 +607,15 @@ set an explicit gateway class or disable the check. Set
 `storageClass.preflight.enabled=false` when reinstalling with retained gateway
 PVCs. Check `server.workspaceStorageClass` separately when the cluster has no
 default class.
+
+If `openshell sandbox get <name>` shows `Ready=False` with reason
+`WorkspaceInitFailed`, check the condition message for the failing path or exit
+code. For permission errors, verify that group 0 can read the image's files
+under `/sandbox` and read and traverse every directory, including `/sandbox`
+itself. If admission rejects the Pod before initialization, check namespace
+events. Admission policy must allow `runAsGroup: 0` for `workspace-init` only.
+Keep the agent's configured sandbox group. See
+[Sandbox User Identity](https://docs.nvidia.com/openshell/latest/how-it-works/sandboxes/runtimes#sandbox-user-identity).
 
 If Kubernetes rejects `app.kubernetes.io/version` on a resource or certgen hook,
 inspect the rendered label and chart app version. Charts normalize SemVer build
@@ -627,6 +676,13 @@ named PriorityClass exists (`kubectl get priorityclass`), and check that topolog
 spread selectors match the gateway pod labels and that eligible nodes have the
 required topology labels. These values apply only to gateway pods.
 
+For sandbox workload placement, check `sandbox_node_selector` under
+`gatewayConfig."openshell.drivers.kubernetes"` and inspect the workload Pod's
+`spec.nodeSelector` and scheduling events. The selected RuntimeClass can add
+requirements or reject conflicting selector values. With
+`supervisor_topology = "node"`, verify that the supervisor DaemonSet covers the
+selected nodes. Sandbox stop/start retains the stored selector.
+
 #### Additional destination CA ConfigMap
 
 When `supervisor.network.additionalCaConfigMapName` is set, Helm must mount the
@@ -661,18 +717,24 @@ kubectl -n openshell get pod <gateway-pod> -o jsonpath='{.spec.containers[0].vol
 kubectl -n openshell get pod <gateway-pod> -o jsonpath='{.spec.volumes[?(@.name=="gateway-state")]}{"\n"}'
 ```
 
-At sandbox creation or restart, the Kubernetes driver creates or verifies an
-immutable, content-addressed ConfigMap in the target sandbox namespace. Its
-name binds the effective gateway identity and normalized trust digest. The
-managed ConfigMap must have `openshell.ai/managed-by=openshell`, the matching
+At sandbox creation or restart of a dedicated-supervisor generation, the
+Kubernetes driver creates or verifies an immutable, content-addressed
+ConfigMap in the target sandbox namespace. Its name binds the effective
+gateway identity and normalized trust digest. The managed ConfigMap must have `openshell.ai/managed-by=openshell`, the matching
 `openshell.ai/gateway-id` label, and an
 `openshell.ai/additional-ca-generation` annotation. Different trust
 generations intentionally coexist so running sandboxes retain their startup
-trust. The supervisor Pod mounts the ConfigMap read-only at
+trust. The dedicated supervisor Pod mounts the ConfigMap read-only at
 `/etc/openshell/tls/additional/ca-bundle.pem` and receives
 `--additional-ca-bundle` for that path; the immutable flag plus the driver's
 per-creation digest and exact-byte validation close deletion/recreation races
 after the API check.
+
+With the shared supervisor topology, the driver creates no ConfigMap and the
+shared supervisor Pod has no mount. Each generation's launch material carries
+the bundle, and the shared supervisor writes it to that sandbox's private
+directory as `additional-ca.pem`. Older shared supervisors refuse launch
+material carrying the bundle; upgrade them before configuring it.
 
 Kubernetes RBAC cannot restrict `create` by `resourceNames` or restrict `get`
 by a name prefix. When this feature is enabled, the chart grants the gateway
@@ -732,6 +794,21 @@ kubectl -n <namespace> get secret <external-db-secret> -o yaml
 kubectl -n <namespace> get deployment,service,pod -l app.kubernetes.io/name=<postgres-workload>
 kubectl -n <namespace> logs deployment/<postgres-workload> --tail=200
 ```
+
+With the experimental `experimental_enable_child_sandboxes` gateway setting
+on, four sandbox operations take more than their own sandbox key, so they
+can wait on another sandbox in the same workspace: creating a child or
+attaching a provider to it also takes its parent's key; copying a parent's
+policy into a child, after each parent policy change and every 30 seconds,
+takes both keys; deleting a sandbox
+that has no parent takes that sandbox's mutation lock, an advisory lock on
+PostgreSQL, where other deletes take only the process-local lock; and
+detaching a provider from a parent whose children use it takes the workspace
+key exclusively for that step. With the setting off, only attaching a
+provider to a child left from when it was on still takes its parent's key. The
+gateway serves `/mcp`, and sandboxes serve `http://openshell.local/mcp`, only
+with the setting on: an HTTP 404 from `/mcp` or from `openshell mcp serve`
+means it is off or the gateway predates it.
 
 Gateways that use an external PostgreSQL database guard cross-object
 mutations with PostgreSQL advisory locks at three levels: one global key, one
@@ -978,6 +1055,13 @@ curl -s http://localhost:9090/metrics \
 kill "${pf_pid}"
 ```
 
+For gateway-managed dedicated supervisors, check the gateway's
+`[openshell.supervisor.metrics]` table and relaunch the sandbox after the gateway
+loads a change. In Kubernetes, find the supervisor pod with the
+`openshell.ai/boundary-role=supervisor` label in the sandbox namespace and
+port-forward its configured metrics port to check `/metrics`. See
+[Dedicated Supervisor Metrics](https://docs.nvidia.com/openshell/latest/how-it-works/gateways/configuration#dedicated-supervisor-metrics).
+
 For shared supervisor app-listener metrics, enable `supervisor.metrics.enabled=true`
 and allow your scraper to reach the `metrics` Pod port (9090 by default) through
 NetworkPolicy. Set `supervisor.metrics.port` to change both the listener and
@@ -1194,14 +1278,14 @@ helm -n openshell get values openshell | grep -E 'repository|tag|supervisorImage
 
 The gateway, sandbox, and supervisor images should use the same release tag. A stale runtime image can make sandbox behavior lag behind gateway policy or protocol changes. Kubernetes sandboxes take the configured supervisor and runtime images each time they start, so a sandbox that kept running through an upgrade uses its previous images until its next stop and start.
 
-For vulnerability reports, record the running image digest and scan that exact
-artifact. The gateway includes a pinned Distroless base; the supervisor includes
-Alpine packages updated at image build time. A dependency or base-image fix only
-reaches deployed containers after rebuilding, publishing, and redeploying the
-images. Compare findings against the SBOM for that digest, not just its mutable
-`latest` or `dev` tag.
-For gateway base refreshes, verify the installed libc package revision in each
-platform's SBOM; the binary's glibc compatibility floor is not its runtime version.
+For vulnerability reports, record the running image digest and check the SBOM
+for that digest and platform. The gateway and supervisor both pin Distroless
+Debian 13 bases. Check the installed `libc6` revision in both images and
+`libssl3t64` in the gateway. The binary's glibc compatibility floor does not
+identify the installed version. Experimental gateway builds also carry a cvc5
+solver built from source at `/usr/libexec/openshell/cvc5`, with its libraries
+in `cvc5-lib/`. A base update reaches running containers after the images are
+rebuilt, published, and redeployed.
 
 For plaintext local evaluation, confirm the chart has:
 
@@ -1891,7 +1975,7 @@ credential failures.
 | HTTPS ingress (`grpcRoute.gateway.listener.protocol=HTTPS`) connection resets or TLS handshake hangs | Envoy terminates TLS but the gateway pod still expects TLS, so the plaintext backend hop fails | Set `server.disableTls=true` so Envoy forwards plaintext to the pod; verify the listener `certificateRefs` Secret exists in the release namespace and `openshell status` over `https://<host>` |
 | `openshell status` reports `Connected (HTTP)` with `invalid compression flag: 123`, and the GRPCRoute shows `ResolvedRefs=False` about an unsupported `appProtocol` | The Gateway API implementation (for example Traefik) rejects the default `appProtocol: grpc` on the gateway Service port, so it does not program the route | `kubectl -n openshell get grpcroute -o yaml`; set `service.appProtocol=kubernetes.io/h2c` with `server.disableTls=true`, or `https` when the pod serves TLS |
 | With `grpcRoute.replicaRouting.enabled=true`, sandbox SSH, forward, or exec still relay through a peer replica | A `<release>-replica-<i>` Service has no endpoint, so Envoy returns `Unavailable` and the CLI retries unrouted | `kubectl -n openshell get endpoints <release>-replica-0 <release>-replica-1`; confirm `workload.kind=statefulset` and the GRPCRoute status is `Accepted`/`ResolvedRefs` |
-| HTTPS ingress returns `Unauthenticated` after connecting | TLS terminates at Envoy, so the gateway never sees a client cert; no OIDC issuer is configured for identity | Configure `server.oidc.issuer` and register with `openshell gateway add https://<host> --oidc-issuer <url>`, or set `server.auth.allowUnauthenticatedUsers=true` for a trusted-proxy/dev cluster |
+| HTTPS ingress returns `Unauthenticated` after connecting | TLS terminates at Envoy, so the gateway never sees a client cert; no OIDC issuer is configured for identity | For client-certificate auth, use `grpcRoute.gateway.listener.protocol=TLS`, port 443, and explicit `grpcRoute.hostnames` to create a TLSRoute with passthrough; keep gateway TLS enabled and serve a certificate covering that hostname. For HTTPS termination, configure OIDC |
 | External server `Certificate` never becomes Ready with `certManager.serverIssuerRef` set | ACME issuer rejected internal-only SANs, a loopback IP, or a `commonName` absent from the SANs | `kubectl -n openshell describe certificate openshell-server-external`; confirm `certManager.serverDnsNames` lists only real, externally-resolvable hostnames |
 | Sandbox supervisors fail TLS handshake with `UnknownCA` after configuring `certManager.serverIssuerRef` | `server.grpcEndpoint` is set to the external hostname, forcing supervisors to receive the ACME cert (via SNI) which they can't verify against chart CA | Remove `server.grpcEndpoint` or set it to the internal service name; supervisors should connect via internal service name to receive the internal cert |
 | Browser `ERR_BAD_SSL_CLIENT_AUTH_CERT` or gateway logs show client cert verification when OIDC or direct HTTPS is expected | Listener client-CA verification still enabled (`clientCaSecretName` unset or `client_ca_path` in ConfigMap) | Set `server.tls.clientCaSecretName=""`, upgrade chart, confirm ConfigMap omits `client_ca_path` |
@@ -1985,9 +2069,9 @@ attachment shutdown.
 
 Both discovery RPCs return `FAILED_PRECONDITION` while the app listener is disabled.
 
-Experimental service discovery supports only shared supervisors
-(`supervisor_topology = "gateway"`); dedicated-topology discovery is unsupported.
-When upgrading from per-sandbox endpoint resolution, recreate existing sandboxes:
+Experimental service discovery supports dedicated supervisors and shared
+supervisors (`supervisor_topology = "gateway"` or `"node"`).
+For shared supervisors upgrading from per-sandbox endpoint resolution, recreate existing sandboxes:
 restarting gateways or supervisors does not add the required assignment lookups.
 During an HA rolling upgrade, sandboxes created by old gateway replicas also lack
 those lookups. Finish upgrading every gateway replica, then recreate affected
@@ -2109,19 +2193,18 @@ check shared session/revocation state every five seconds with a two-second deadl
 and close at credential/session expiry. Session cleanup runs in background without
 requiring another login.
 
-For discovery-only readers, verify the TLS client CA and an `OU=discovery`
-certificate whose lowercase DER SHA-256 fingerprint appears in the
-administrator-managed `openshell.gateway.auth.discovery_grants_file` JSON.
-Missing mappings, duplicate fingerprints, invalid scope combinations, and expired
-certificates fail closed. `OU=discovery` remains restricted even without a grants
-configuration and takes precedence over `OU=operator`. Configured grants files
-are validated at startup; reload failures produce rate-limited diagnostics.
-Verify the projected grant file on every replica;
-propagation precedes the gateway's one-second authorization and bounded collection
-rechecks. Do not replace a discovery identity with an operator certificate.
-Discovery requests explicitly select one workspace or all workspaces. A finite
-grant authorizes separate watches for each listed workspace; consumers combine
-their views. Check `openshell.gateway.auth.discovery.max_watches` (128) and
+For discovery-only readers, verify gateway TLS, the trusted client CA, an
+unexpired `OU=discovery` certificate, and
+`openshell.gateway.mtls_auth.discovery_enabled=true` on every gateway replica.
+The setting defaults to false and is independent of user/operator mTLS.
+Discovery certificates may read only route snapshots/watches, across all
+workspaces. They never fall back to user/operator access when disabled, including
+certificates also carrying `OU=operator`. Do not send an Authorization header.
+Issuance and renewal follow the operator certificate pattern; consumers must
+adopt replacement files and reconnect. Active discovery watches check expiry.
+Workspace selectors are query filters; separate workspace watches can be combined
+by a consumer.
+Check `openshell.gateway.auth.discovery.max_watches` (128) and
 `max_watches_per_principal` (64) against the subscription and consumer-replica
 counts on each gateway. Discovery is Experimental: upgrade gateways, supervisors,
 and consumers together when moving from leases to installation reports; mixed
@@ -2164,3 +2247,45 @@ pass both budgets to supervisors. Keep the per-sandbox budget positive and at
 most the listener-wide budget, and provide CPU, memory, and socket capacity for
 higher budgets. An explicit zero is passed through and rejected at startup,
 rather than silently replaced by a Helm default.
+
+For the Envoy discovery proxy (`quay.io/ai-openshell/service-router-envoy:<version>`),
+configure discovery credentials in the
+mounted Envoy bootstrap and keep application certificates on supervisors. Match
+the loaded dynamic module ABI to the pinned Envoy image. Discovery
+readiness and the Envoy admin listener serve different purposes; keep both
+private and check an advertised application after rollout.
+For source builds and Linux component tests, follow the router crate README;
+the router uses a separate Cargo workspace.
+The `features/service-router-envoy` E2E suite uses the `k3s-service-router-envoy`
+installer to test the chart's proxy against real discovery and shared supervisors.
+Use `workspaces: [name]` for a single workspace or `all_workspaces: true`; the
+module accepts only HTTPS with a discovery client certificate. It rejects
+loopback, link-local, unspecified, and multicast supervisor addresses. Transient
+TLS handshake alerts retain routes; certificate rejection withdraws them.
+Readiness accept failures are logged and retried. The sample bootstrap bounds
+TLS inspection to five seconds and idle TCP connections to five minutes.
+
+The Helm chart's `proxy.enabled` deploys the Envoy application proxy and enables
+`mtls_auth.discovery_enabled`. Supply a trusted discovery client certificate in
+`proxy.discovery.clientTlsSecretName`; issuance and renewal follow the operator
+certificate pattern. The chart creates no discovery issuer, grant file, or renewal
+Job. Verify the proxy ServiceAccount has no API token or RBAC binding.
+For `proxy.gateway`, check its TLS passthrough listener, wildcard TLSRoute's
+Accepted/ResolvedRefs conditions, and backend proxy Service. Supervisor
+NetworkPolicy must permit the proxy on its app port. Forward the application's
+Gateway data-plane Service for a local full-path check. The optional proxy HPA
+needs CPU requests and Metrics Server. Proxy resources default to `{}`; set
+`proxy.resources.requests.cpu` when enabling its CPU HPA.
+For chart-created API and application Gateways, inspect
+`grpcRoute.gateway.infrastructure` and `proxy.gateway.infrastructure`. Their
+`parametersRef` selects platform-managed provider configuration; verify the
+referenced resource exists and its load balancer settings select the intended
+address and source ranges. The OpenShell chart does not create that resource.
+An empty `proxy.networkPolicy.ingressFrom` renders `spec.ingress: []`; other
+NetworkPolicies can still grant ingress because Kubernetes policies are additive.
+Proxy enablement must not set `mtls_auth.enabled` unless the operator supplied
+it; gateway startup resolves user mTLS using the effective OIDC configuration.
+The application Gateway listener derives its port from `app_listener.base_url`
+unless `proxy.gateway.port` overrides external port mapping. Check TLSRoute
+`v1` support (Standard Gateway API v1.5+); the chart falls back to `v1alpha2`
+only if cluster API discovery advertises that version alone.

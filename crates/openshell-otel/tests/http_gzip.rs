@@ -4,8 +4,7 @@
 //! The only test in its binary, since it sets the process environment.
 
 use openshell_otel::{OtlpExportConfig, OtlpTarget, Protocol, ServiceName};
-use openshell_otel_test_support::OtlpHttpTestServer;
-use opentelemetry::trace::{Tracer as _, TracerProvider as _};
+use openshell_otel_test_support::{OtlpHttpTestServer, spawn_trace_export};
 
 #[tokio::test(flavor = "multi_thread")]
 #[allow(unsafe_code)]
@@ -23,8 +22,7 @@ async fn http_exports_honor_the_compression_variable() {
     .with_protocol(Protocol::HttpProtobuf)
     .tracer_provider()
     .expect("gzip is supported over HTTP");
-    provider.tracer("test").in_span("gzip-span", |_| {});
-    let flush = tokio::task::spawn_blocking(move || provider.force_flush());
+    let flush = spawn_trace_export(provider, "gzip-span");
 
     assert_eq!(
         collector.next_export().await.headers["content-encoding"],

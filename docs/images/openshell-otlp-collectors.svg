@@ -3,7 +3,7 @@
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 <svg xmlns="http://www.w3.org/2000/svg" width="1280" height="640" viewBox="0 0 1280 640" role="img" aria-labelledby="title desc">
   <title id="title">OpenShell OTLP collectors</title>
-  <desc id="desc">The gateway and its compute drivers export their own spans, and the gateway exports its own OCSF events. The gateway gives each sandbox supervisor its collector settings with the launch credentials. The supervisor exports its own spans and OCSF events, and relays the agent's traces: the agent sends OTLP/HTTP to 192.0.0.8:4318 through the mediated channel, and the relay tags each batch with the sandbox ID and forwards it to the agent trace collector.</desc>
+  <desc id="desc">The gateway and its compute drivers export their own spans, and the gateway exports its own OCSF events. The gateway gives each sandbox supervisor its collector settings with the launch credentials. The supervisor exports its own spans and OCSF events, and relays the agent's traces: the agent sends OTLP over HTTP or gRPC to 192.0.0.8:4318 through the mediated channel, and the relay tags each batch with the sandbox ID and forwards it to the agent trace collector.</desc>
   <defs>
     <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
       <path d="M 0 0 L 10 5 L 0 10 z" fill="#334155"/>
@@ -90,7 +90,7 @@
 
   <!-- Agent traces -->
   <path d="M285 475 H445" class="line"/>
-  <text x="370" y="463" text-anchor="middle" class="tiny">OTLP/HTTP</text>
+  <text x="370" y="463" text-anchor="middle" class="tiny">OTLP</text>
   <path d="M750 475 H960" class="send"/>
   <text x="855" y="463" text-anchor="middle" class="small">agent spans</text>
 

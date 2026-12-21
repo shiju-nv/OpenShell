@@ -36,6 +36,16 @@ const MAX_BACKOFF: Duration = Duration::from_secs(2);
 const GAP_EVENT: &str = "openshell.ocsf.gap";
 const CORRELATION_UID_ATTRIBUTE: &str = "ocsf.metadata.correlation_uid";
 
+impl crate::OtlpTarget {
+    /// Start exporting OCSF events to this collector with the target's resource.
+    pub fn start_ocsf_export(&self) -> Result<OcsfOtlp, crate::SetupError> {
+        Ok(OcsfOtlp::start(
+            self.log_exporter()?,
+            self.resource().clone(),
+        ))
+    }
+}
+
 /// Exports OCSF events to an OTLP collector as log records.
 pub struct OcsfOtlp {
     layer: OcsfOtlpLayer,

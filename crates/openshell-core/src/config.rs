@@ -486,6 +486,15 @@ pub struct Config {
     /// [`MUTATION_REPLAY_WINDOW_SECONDS_RANGE`].
     pub mutation_replay_window_seconds: u32,
 
+    /// Allow child sandboxes under a parent sandbox. Disabled by default.
+    /// While off the gateway serves no `/mcp`, creates no children and does
+    /// not sync or count the children it already has.
+    pub enable_child_sandboxes: bool,
+
+    /// Maximum number of children one parent may have at once. Must be
+    /// between 0 and 1000, inclusive; 0 allows none.
+    pub max_concurrent_children: u32,
+
     /// Maximum gRPC requests allowed per rate-limit window.
     ///
     /// When paired with [`Self::grpc_rate_limit_window_secs`], positive values
@@ -780,10 +789,14 @@ pub struct GatewayAuditConfig {
 /// of each sandbox an event records.
 pub const MAX_CAPTURED_SANDBOX_LABELS: usize = 16;
 
-/// mTLS user authentication for gateway users.
+/// mTLS authentication for gateway users, operators, and discovery readers.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MtlsAuthConfig {
+    /// Enable read-only, gateway-wide discovery for verified certificates with OU=discovery.
+    /// Independent of user and operator authentication; defaults off.
+    #[serde(default)]
+    pub discovery_enabled: bool,
     /// Enable gateway-wide operators authenticated by verified certificates with OU=operator.
     /// Independent of ordinary mTLS user authentication; defaults off.
     #[serde(default)]
@@ -799,9 +812,6 @@ pub struct MtlsAuthConfig {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GatewayAuthConfig {
-    /// Operator-managed JSON discovery certificate grant file, reloaded on requests/watches.
-    #[serde(default)]
-    pub discovery_grants_file: Option<PathBuf>,
     /// Concurrent discovery-watch admission limits, per gateway process.
     #[serde(default)]
     pub discovery: DiscoveryLimits,
@@ -1411,6 +1421,8 @@ impl Config {
             provisioning_repair_window_seconds: 300,
             mutation_admission_limit_per_caller: DEFAULT_MUTATION_ADMISSION_LIMIT_PER_CALLER,
             mutation_replay_window_seconds: DEFAULT_MUTATION_REPLAY_WINDOW_SECONDS,
+            enable_child_sandboxes: false,
+            max_concurrent_children: 100,
             grpc_rate_limit_requests: None,
             grpc_rate_limit_window_secs: None,
             service_routing: ServiceRoutingConfig::default(),

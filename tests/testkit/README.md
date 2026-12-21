@@ -3,13 +3,6 @@
 Shared support for end-to-end test suites. Suites test a running OpenShell
 gateway through the Rust SDK and the installed `openshell` CLI.
 
-This is a separate Cargo workspace with its own lockfile:
-
-| Crate | Purpose |
-|---|---|
-| `testkit` | Finds and connects to the gateway, creates and cleans up sandboxes, runs the CLI, and runs test programs. Also builds `testkit-ready`. |
-| `testkit-macros` | The `#[testkit::test]` attribute. |
-
 ## Writing a test
 
 A test is an `async fn` that takes `&mut testkit::Context` and returns
@@ -217,22 +210,20 @@ plaintext and mTLS gateways. `OPENSHELL_WORKSPACE` selects the workspace
 (default `openshell` on PATH). The CLI always targets the same gateway and
 workspace as the SDK. Each test logs the gateway it used.
 
-Wait for the gateway, then run a suite. Run tests that share a gateway one at
-a time:
+Before running conformance, [prepare the Python workload image and test host](../suites/conformance/README.md#running-it).
+Then wait for the gateway and run the suite:
 
 ```shell
 export OPENSHELL_GATEWAY=<name>
 cargo run --manifest-path tests/testkit/Cargo.toml --bin testkit-ready -- 300
-cargo nextest run --manifest-path <suite>/Cargo.toml --test-threads 1
+cargo nextest run --manifest-path tests/suites/conformance/Cargo.toml
 ```
 
 `testkit-ready [TIMEOUT_SECS]` exits non-zero if the gateway is not healthy in
 time or the CLI does not report it connected.
 
-In a tmachine VM, the test runner (`tests/runner/`) does the same: it sets
-`OPENSHELL_GATEWAY` to the gateway the installer registered and
-`OPENSHELL_BIN` to the installed CLI, then runs the suites with nextest. See
-[TESTING.md](../../TESTING.md).
+The [runner](../runner/README.md) sets `OPENSHELL_GATEWAY` and `OPENSHELL_BIN`
+for the guest.
 
 ## Test programs
 
@@ -248,12 +239,8 @@ fn main() -> std::process::ExitCode {
 }
 ```
 
-The program must name each suite crate it runs, as `use conformance as _;` does
-above: Rust doesn't link a dependency that is never named, and its tests would
-be missing. A program that links no tests exits 2 with an error under every
-command. `openshell-conformance`, a binary in the conformance crate, is the
-program for the conformance suite; see
-[its README](../suites/conformance/README.md).
+Name each suite crate explicitly (`use conformance as _;`) so Rust links its
+tests. A program with no linked tests exits 2. See [openshell-conformance](../suites/conformance/README.md).
 
 | Command | What it does |
 |---|---|
@@ -270,20 +257,13 @@ A filter selects tests whose name contains it. `run` also takes:
   SIGKILL after `--grace SECS` (default 10).
 - `--junit PATH`: writes a JUnit report with one test suite per family.
 
-Each test runs in its own process group. When the test's process exits, `run`
-kills anything left in the group, such as CLI processes the test started.
-Interrupting `run` stops the current test the same way and runs no more
-tests; a second interrupt skips the grace period. If `run` itself is killed
-with SIGKILL, the current test's process group keeps running. In a container
-where `run` is PID 1, start it under an init, for example with
-`docker run --init`.
+`run` cleans up each test's process group on exit. An interrupt stops the run;
+a second skips the grace period. Killing `run` with SIGKILL leaves the group
+running. In containers, use an init process (`docker run --init`). Stopped tests
+can leave sandboxes behind; delete them manually or use a disposable gateway.
 
-`run` exits 0 when every test passed, 1 when a test failed, timed out, or
-crashed, and 2 when tests could not run: no tests matched, a test process
-could not start or run its test, or the run was interrupted.
-
-A test that is stopped does not clean up: sandboxes it created stay on the
-gateway. Run against a gateway you can throw away, or delete them by hand.
+Exit codes: 0 for success, 1 for failure, timeout or crash, 2 for no matches,
+startup errors or interruption.
 
 Without a subcommand, the program takes libtest's arguments instead. A
 test target with `harness = false` therefore also runs under `cargo test`
@@ -310,6 +290,8 @@ the first directory under the last `suites` directory in the crate's path:
 `tests/suites/features/<name>`.
 
 ### Unsupported tests
+
+Use `unsupported.yaml` only for environment-specific bugs, never for flakes.
 
 When a conformance, continuity, features, drivers or destructive test can't pass
 in one CI environment, keep it in the row and skip it there instead of using
