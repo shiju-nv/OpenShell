@@ -32,8 +32,8 @@ use k8s_openapi::api::authentication::v1::{
     TokenReview, TokenReviewSpec, TokenReviewStatus, UserInfo,
 };
 use k8s_openapi::api::core::v1::{
-    ConfigMap, Event as KubeEventObj, Namespace, Node, PersistentVolumeClaimVolumeSource, Pod,
-    Secret, Service, ServiceAccount, Volume, VolumeMount,
+    ConfigMap, Event as KubeEventObj, Namespace, Node, NodeSelectorRequirement, NodeSelectorTerm,
+    PersistentVolumeClaimVolumeSource, Pod, Secret, Service, ServiceAccount, Volume, VolumeMount,
 };
 use k8s_openapi::api::networking::v1::{
     NetworkPolicy, NetworkPolicyIngressRule, NetworkPolicyPeer, NetworkPolicyPort,
@@ -443,7 +443,7 @@ enum GenerationLaunchTarget {
     Shared {
         shared: SharedSupervisor,
         route: String,
-        target: SharedSupervisorTarget,
+        target: Box<SharedSupervisorTarget>,
         control_policy: VerifiedControlPolicy,
     },
 }
@@ -4012,16 +4012,20 @@ impl KubernetesComputeDriver {
         ))
     }
 
-    /// The workload Pod affinity of a new generation: in the node topology,
-    /// only nodes already running a supervisor Pod; `None` otherwise.
+    /// In the node topology, require the supervisor's node placement and prefer
+    /// nodes already running a supervisor Pod. Return `None` otherwise.
     async fn node_supervisor_affinity(
         &self,
     ) -> Result<Option<serde_json::Value>, KubernetesDriverError> {
         if self.config.supervisor_topology != Some(SupervisorTopology::Node) {
             return Ok(None);
         }
-        let (_, target) = self.shared_supervisor_target().await?;
-        Ok(Some(node_supervisor_pod_affinity(&target)))
+        let (shared, target) = self.shared_supervisor_target().await?;
+        Ok(Some(node_supervisor_pod_affinity(
+            &target,
+            &shared.config().node_selector,
+            &shared.config().node_selector_terms,
+        )))
     }
 
     /// Create or validate this sandbox's egress allowance to the shared
@@ -4136,7 +4140,7 @@ impl KubernetesComputeDriver {
                 Ok(GenerationLaunchTarget::Shared {
                     shared,
                     route: route.clone(),
-                    target,
+                    target: Box::new(target),
                     control_policy,
                 })
             }
@@ -7363,8 +7367,16 @@ fn restart_pod_template_spec(
     volumes: &[serde_json::Value],
     init_containers: &[serde_json::Value],
     image_pull_secrets: &[String],
-    affinity: Option<serde_json::Value>,
+    mut affinity: Option<serde_json::Value>,
 ) -> serde_json::Value {
+    if let Some(affinity) = &mut affinity {
+        // A merge patch retains omitted rules from the previous generation.
+        affinity["podAffinity"]["requiredDuringSchedulingIgnoredDuringExecution"] =
+            serde_json::Value::Null;
+        if affinity.get("nodeAffinity").is_none() {
+            affinity["nodeAffinity"] = serde_json::Value::Null;
+        }
+    }
     serde_json::json!({
         "volumes": volumes,
         "initContainers": init_containers,
@@ -7373,18 +7385,61 @@ fn restart_pod_template_spec(
     })
 }
 
-/// Required affinity to the supervisor Pods `target`'s Service selects on the
-/// same node. The driver sets no other workload Pod affinity.
-fn node_supervisor_pod_affinity(target: &SharedSupervisorTarget) -> serde_json::Value {
-    serde_json::json!({
+/// A node added for a pending workload can start its supervisor after scheduling.
+fn node_supervisor_pod_affinity(
+    target: &SharedSupervisorTarget,
+    node_selector: &BTreeMap<String, String>,
+    node_selector_terms: &[NodeSelectorTerm],
+) -> serde_json::Value {
+    let mut affinity = serde_json::json!({
         "podAffinity": {
-            "requiredDuringSchedulingIgnoredDuringExecution": [{
-                "labelSelector": {"matchLabels": target.selector},
-                "namespaces": [target.namespace],
-                "topologyKey": "kubernetes.io/hostname",
+            "preferredDuringSchedulingIgnoredDuringExecution": [{
+                "weight": 100,
+                "podAffinityTerm": {
+                    "labelSelector": {"matchLabels": target.selector},
+                    "namespaces": [target.namespace],
+                    "topologyKey": "kubernetes.io/hostname",
+                },
             }],
         },
-    })
+    });
+    let mut terms = node_selector_terms.to_vec();
+    if !node_selector.is_empty() {
+        let expressions: Vec<_> = node_selector
+            .iter()
+            .map(|(key, value)| NodeSelectorRequirement {
+                key: key.clone(),
+                operator: "In".into(),
+                values: Some(vec![value.clone()]),
+            })
+            .collect();
+        // Kubernetes ORs the terms, so every alternative must also match the selector.
+        for term in &mut terms {
+            // An explicitly empty term matches no nodes.
+            if term.match_expressions.as_ref().is_none_or(Vec::is_empty)
+                && term.match_fields.as_ref().is_none_or(Vec::is_empty)
+            {
+                continue;
+            }
+            term.match_expressions
+                .get_or_insert_default()
+                .extend_from_slice(&expressions);
+        }
+        if terms.is_empty() {
+            terms.push(NodeSelectorTerm {
+                match_expressions: Some(expressions),
+                match_fields: None,
+            });
+        }
+    }
+    if !terms.is_empty() {
+        affinity["nodeAffinity"] = serde_json::json!({
+            "requiredDuringSchedulingIgnoredDuringExecution": {
+                "nodeSelectorTerms": terms,
+            },
+        });
+    }
+    affinity
 }
 
 /// Replace the stored trusted bootstrap init container in place. Entry order
@@ -11662,6 +11717,8 @@ mod tests {
                 token_secret_name: "openshell-supervisor-token".to_string(),
                 service_account_name: Some("openshell-supervisor".to_string()),
                 require_identity_token: true,
+                node_selector: BTreeMap::new(),
+                node_selector_terms: Vec::new(),
             },
             SharedSupervision::new(),
         )
@@ -11894,7 +11951,7 @@ mod tests {
             target: GenerationLaunchTarget::Shared {
                 shared,
                 route,
-                target,
+                target: Box::new(target),
                 control_policy: VerifiedControlPolicy {
                     uid: "control-uid".to_string(),
                     resource_version: "1".to_string(),
@@ -17621,8 +17678,81 @@ mod tests {
         assert_eq!(spec.get("affinity"), Some(&serde_json::Value::Null));
     }
 
+    #[tokio::test]
+    async fn node_topology_allows_new_nodes_matching_the_supervisor_selector() {
+        let (mut driver, _, _) = scripted_driver(
+            KubernetesComputeConfig {
+                supervisor_topology: Some(SupervisorTopology::Node),
+                ..Default::default()
+            },
+            vec![(
+                http::Method::GET,
+                "/api/v1/namespaces/openshell/services/openshell-supervisor",
+                kube_test_response(
+                    http::StatusCode::OK,
+                    serde_json::json!({
+                        "spec": {
+                            "clusterIP": "10.0.0.1",
+                            "selector": {"app": "supervisor"},
+                        },
+                    }),
+                ),
+            )],
+        );
+        let config = toml::from_str(
+            r#"
+            service_name = "openshell-supervisor"
+            service_namespace = "openshell"
+            runtime_port = 5500
+            token_secret_name = "openshell-supervisor-token"
+            node_selector = { "example.com/pool" = "sandboxes", "kubernetes.io/os" = "linux" }
+            node_selector_terms = [
+                { matchExpressions = [{ key = "topology.kubernetes.io/zone", operator = "In", values = ["zone-a"] }] },
+                { matchFields = [{ key = "metadata.name", operator = "NotIn", values = ["node-b"] }] },
+            ]
+            "#,
+        )
+        .unwrap();
+        driver.shared_supervisor = Some(SharedSupervisor::new(config, SharedSupervision::new()));
+        let affinity = driver.node_supervisor_affinity().await.unwrap().unwrap();
+        let pod = &affinity["podAffinity"];
+        assert!(
+            pod.get("requiredDuringSchedulingIgnoredDuringExecution")
+                .is_none(),
+            "a new node cannot already have a supervisor Pod"
+        );
+        assert_eq!(
+            pod["preferredDuringSchedulingIgnoredDuringExecution"],
+            serde_json::json!([{
+                "weight": 100,
+                "podAffinityTerm": {
+                    "labelSelector": {"matchLabels": {"app": "supervisor"}},
+                    "namespaces": ["openshell"],
+                    "topologyKey": "kubernetes.io/hostname",
+                },
+            }])
+        );
+        assert_eq!(
+            affinity["nodeAffinity"]["requiredDuringSchedulingIgnoredDuringExecution"],
+            serde_json::json!({"nodeSelectorTerms": [
+                {"matchExpressions": [
+                    {"key": "topology.kubernetes.io/zone", "operator": "In", "values": ["zone-a"]},
+                    {"key": "example.com/pool", "operator": "In", "values": ["sandboxes"]},
+                    {"key": "kubernetes.io/os", "operator": "In", "values": ["linux"]},
+                ]},
+                {
+                    "matchFields": [{"key": "metadata.name", "operator": "NotIn", "values": ["node-b"]}],
+                    "matchExpressions": [
+                        {"key": "example.com/pool", "operator": "In", "values": ["sandboxes"]},
+                        {"key": "kubernetes.io/os", "operator": "In", "values": ["linux"]},
+                    ],
+                },
+            ]})
+        );
+    }
+
     #[test]
-    fn node_topology_workloads_require_a_supervisor_pod_on_their_node() {
+    fn node_topology_workloads_prefer_a_supervisor_pod_on_their_node() {
         let target = SharedSupervisorTarget {
             namespace: "openshell".to_string(),
             authority: "openshell-supervisor.openshell.svc:5500".to_string(),
@@ -17632,22 +17762,28 @@ mod tests {
                 "supervisor".to_string(),
             )]),
         };
-        let affinity = node_supervisor_pod_affinity(&target);
+        let mut affinity = node_supervisor_pod_affinity(&target, &BTreeMap::new(), &[]);
         assert_eq!(
             affinity,
             serde_json::json!({
                 "podAffinity": {
-                    "requiredDuringSchedulingIgnoredDuringExecution": [{
-                        "labelSelector": {
-                            "matchLabels": {"app.kubernetes.io/component": "supervisor"}
+                    "preferredDuringSchedulingIgnoredDuringExecution": [{
+                        "weight": 100,
+                        "podAffinityTerm": {
+                            "labelSelector": {
+                                "matchLabels": {"app.kubernetes.io/component": "supervisor"}
+                            },
+                            "namespaces": ["openshell"],
+                            "topologyKey": "kubernetes.io/hostname",
                         },
-                        "namespaces": ["openshell"],
-                        "topologyKey": "kubernetes.io/hostname",
                     }],
                 },
             })
         );
         let spec = restart_pod_template_spec(&[], &[], &[], Some(affinity.clone()));
+        affinity["podAffinity"]["requiredDuringSchedulingIgnoredDuringExecution"] =
+            serde_json::Value::Null;
+        affinity["nodeAffinity"] = serde_json::Value::Null;
         assert_eq!(spec["affinity"], affinity);
     }
 

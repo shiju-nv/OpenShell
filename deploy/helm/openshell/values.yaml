@@ -184,11 +184,11 @@ supervisor:
       type: RuntimeDefault
   # -- Affinity rules for the shared supervisor pod, rendered only when
   # gatewayConfig selects supervisor_topology = "gateway" or "node". Top-level
-  # affinity applies only to the gateway pod.
+  # affinity applies only to the gateway pod. With supervisor_topology = "node",
+  # required node affinity also applies to sandbox workloads.
   affinity: {}
   # -- Node selector for the shared supervisor pod. With
-  # supervisor_topology = "node", it must cover every node that can host
-  # sandboxes.
+  # supervisor_topology = "node", it also selects nodes for sandbox workloads.
   nodeSelector: {}
   # -- Tolerations for the shared supervisor pod. With
   # supervisor_topology = "node", tolerate every taint sandboxes tolerate.

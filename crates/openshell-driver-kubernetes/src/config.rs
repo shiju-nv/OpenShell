@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
+use k8s_openapi::api::core::v1::NodeSelectorTerm;
 pub use openshell_core::DynamicStringAllowlist as OperatorNamespaceAllowlist;
 use openshell_core::config;
 use serde::{Deserialize, Deserializer, Serialize};
@@ -363,7 +364,7 @@ pub enum SupervisorTopology {
 }
 
 /// The supervisor Helm deploys for the gateway or node topology.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SharedSupervisorConfig {
     /// Service selecting the shared supervisor Pod.
@@ -385,6 +386,12 @@ pub struct SharedSupervisorConfig {
     /// token is verified either way.
     #[serde(default)]
     pub require_identity_token: bool,
+    /// Node labels required for both supervisors and workloads in the node topology.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub node_selector: BTreeMap<String, String>,
+    /// Required node affinity terms from the supervisor `DaemonSet`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub node_selector_terms: Vec<NodeSelectorTerm>,
 }
 
 impl SharedSupervisorConfig {
@@ -409,7 +416,7 @@ impl SharedSupervisorConfig {
                 "shared_supervisor service_account_name must be a DNS subdomain name".into(),
             );
         }
-        Ok(())
+        validate_node_selector("shared_supervisor.node_selector", &self.node_selector)
     }
 
     /// DNS name of the shared supervisor Service, which sandbox runtimes dial.
@@ -945,22 +952,7 @@ impl KubernetesComputeConfig {
     }
 
     pub(crate) fn validate_sandbox_node_selector(&self) -> Result<(), String> {
-        for (key, value) in &self.sandbox_node_selector {
-            let (prefix, name) = key
-                .split_once('/')
-                .map_or((None, key.as_str()), |(prefix, name)| (Some(prefix), name));
-            if prefix.is_some_and(|prefix| !is_dns1123_subdomain(prefix))
-                || !is_qualified_name_segment(name)
-            {
-                return Err(format!("sandbox_node_selector: invalid label key {key:?}"));
-            }
-            if !value.is_empty() && !is_qualified_name_segment(value) {
-                return Err(format!(
-                    "sandbox_node_selector: invalid label value {value:?} for {key:?}"
-                ));
-            }
-        }
-        Ok(())
+        validate_node_selector("sandbox_node_selector", &self.sandbox_node_selector)
     }
 
     fn validate_bootstrap_windows(&self) -> Result<(), String> {
@@ -1515,6 +1507,25 @@ pub fn validate_managed_namespace_name(gateway_id: &str, workspace: &str) -> Res
     Ok(())
 }
 
+fn validate_node_selector(field: &str, selector: &BTreeMap<String, String>) -> Result<(), String> {
+    for (key, value) in selector {
+        let (prefix, name) = key
+            .split_once('/')
+            .map_or((None, key.as_str()), |(prefix, name)| (Some(prefix), name));
+        if prefix.is_some_and(|prefix| !is_dns1123_subdomain(prefix))
+            || !is_qualified_name_segment(name)
+        {
+            return Err(format!("{field}: invalid label key {key:?}"));
+        }
+        if !value.is_empty() && !is_qualified_name_segment(value) {
+            return Err(format!(
+                "{field}: invalid label value {value:?} for {key:?}"
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn is_dns1123_subdomain(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= 253
@@ -1685,6 +1696,8 @@ mod tests {
             token_secret_name: "openshell-supervisor-token".to_string(),
             service_account_name: Some("openshell-supervisor".to_string()),
             require_identity_token: false,
+            node_selector: BTreeMap::new(),
+            node_selector_terms: Vec::new(),
         };
         let gateway = |shared: Option<SharedSupervisorConfig>| KubernetesComputeConfig {
             supervisor_topology: Some(SupervisorTopology::Gateway),

@@ -781,6 +781,8 @@ fn fixture(state: Arc<Mutex<State>>) -> KubernetesComputeDriver {
         token_secret_name: "token".into(),
         service_account_name: Some("supervisor".into()),
         require_identity_token: false,
+        node_selector: BTreeMap::new(),
+        node_selector_terms: Vec::new(),
     };
     let config = KubernetesComputeConfig {
         namespace: "openshell".into(),

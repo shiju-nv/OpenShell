@@ -755,10 +755,17 @@ the supervisor ServiceAccount can still claim any node. We recommend the
 `Node` authorizer and the `NodeRestriction` admission plugin, so a compromised
 node's kubelet can't obtain tokens for another node's supervisor.
 
-Sandbox Pods require a supervisor Pod on their node, so run a supervisor on
-every node that can host a sandbox. If sandbox templates tolerate node taints,
-set the same tolerations in `supervisor.tolerations`; if they select a node
-pool, cover it with `supervisor.nodeSelector`. GPU nodes usually need:
+`supervisor.nodeSelector` and the required node affinity in `supervisor.affinity`
+restrict both supervisors and sandbox Pods to matching nodes. The scheduler
+prefers nodes already running a supervisor, but a node autoscaler can add a
+matching node for a pending sandbox.
+
+Upgrade and roll back the chart and the gateway image together because the
+chart passes the supervisor's node placement to the gateway.
+
+If sandbox templates tolerate node taints, set the same tolerations in
+`supervisor.tolerations`. If they select a node pool, cover it with
+`supervisor.nodeSelector`. GPU nodes usually need:
 
 ```yaml
 supervisor:

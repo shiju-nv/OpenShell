@@ -509,10 +509,11 @@ The driver binds pool members to nodes (`bind_members_to_nodes`): the gateway
 accepts a supervisor only when the Pod its identity token resolves to is
 scheduled on the node it claims as its pool member ID.
 
-- **Placement.** Each generation's workload Pod requires Pod affinity, on
-  `kubernetes.io/hostname`, to a Pod the supervisor Service selects in
-  `service_namespace`, so the scheduler only picks nodes running a supervisor;
-  a restart outside this topology clears it. The driver removes the
+- **Placement.** Each generation's workload Pod must match all labels in
+  `shared_supervisor.node_selector` and at least one of the
+  `shared_supervisor.node_selector_terms` if configured. It prefers a node
+  running a Pod the supervisor Service selects in `service_namespace`. A restart
+  outside this topology clears the affinity. The driver removes the
   scheduling gate and returns from create or restart before it assigns the
   instance. The bootstrap task watches
   the workload Pod, waits for the supervisor of the node in its `spec.nodeName`

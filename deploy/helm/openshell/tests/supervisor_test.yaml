@@ -1363,6 +1363,18 @@ tests:
       supervisor:
         nodeSelector:
           openshell.ai/sandbox-pool: gpu
+        affinity:
+          nodeAffinity:
+            requiredDuringSchedulingIgnoredDuringExecution:
+              nodeSelectorTerms:
+                - matchExpressions:
+                    - key: topology.kubernetes.io/zone
+                      operator: In
+                      values: [zone-a]
+                - matchFields:
+                    - key: metadata.name
+                      operator: NotIn
+                      values: [node-b]
         tolerations:
           - key: nvidia.com/gpu
             operator: Exists
@@ -1378,6 +1390,13 @@ tests:
           path: spec.template.spec.nodeSelector
           value:
             openshell.ai/sandbox-pool: gpu
+      - matchRegex:
+          path: data["gateway.toml"]
+          pattern: >-
+            shared_supervisor = \{ node_selector = \{ "openshell\.ai/sandbox-pool" = "gpu" \},
+            node_selector_terms = \[\{ matchExpressions = \[\{ key = "topology\.kubernetes\.io/zone", operator = "In", values = \["zone-a"\] \}\] \},
+            \{ matchFields = \[\{ key = "metadata\.name", operator = "NotIn", values = \["node-b"\] \}\] \}\],
+        template: templates/gateway-config.yaml
       - equal:
           path: spec.template.spec.tolerations
           value:

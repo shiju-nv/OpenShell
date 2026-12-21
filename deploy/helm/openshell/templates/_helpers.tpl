@@ -893,6 +893,14 @@ like user-supplied schema-v2 fields during compatibility resolution. */}}
 {{/* The chart owns the shared supervisor and the Secret that delivers its token. */}}
 {{- if include "openshell.supervisorEnabled" . -}}
 {{- $_ := set $kubernetes "shared_supervisor" (dict "service_name" (include "openshell.supervisorName" .) "service_namespace" .Release.Namespace "runtime_port" 5500 "token_secret_name" (printf "%s-token" (include "openshell.supervisorName" .)) "service_account_name" (include "openshell.supervisorName" .) "require_identity_token" (.Values.supervisor.requireIdentityToken | default false)) -}}
+{{- if include "openshell.supervisorNodeTopology" . -}}
+{{- $shared := get $kubernetes "shared_supervisor" -}}
+{{- $_ := set $shared "node_selector" (.Values.supervisor.nodeSelector | default dict) -}}
+{{- $nodeAffinity := (.Values.supervisor.affinity | default dict).nodeAffinity | default dict -}}
+{{- with ($nodeAffinity.requiredDuringSchedulingIgnoredDuringExecution | default dict).nodeSelectorTerms -}}
+{{- $_ := set $shared "node_selector_terms" . -}}
+{{- end -}}
+{{- end -}}
 {{- end -}}
 {{- toYaml $kubernetes -}}
 {{- end }}

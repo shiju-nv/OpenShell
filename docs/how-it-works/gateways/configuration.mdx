@@ -1909,6 +1909,10 @@ provider_spiffe_workload_api_socket_path = "/spiffe-workload-api/spire-agent.soc
 # shared_supervisor table and refuses a hand-written one.
 # supervisor_topology          = "node"
 # [openshell.drivers.kubernetes.shared_supervisor]
+# In the node topology, Helm copies supervisor.nodeSelector and the required
+# node affinity terms from supervisor.affinity here to place sandbox Pods.
+# node_selector                = { "example.com/pool" = "sandboxes" }
+# node_selector_terms          = [{ matchExpressions = [{ key = "gpu", operator = "Exists" }] }]
 # service_name                 = "openshell-supervisor"
 # service_namespace            = "openshell"
 # runtime_port                 = 5500
