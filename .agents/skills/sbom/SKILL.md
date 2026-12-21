@@ -15,7 +15,8 @@ The OpenShell SBOM tooling produces source-tree CycloneDX JSON SBOMs using Syft,
 
 SBOMs are **release artifacts only** -- they are generated on demand and not committed to the repository. Output lands in `deploy/sbom/output/` (gitignored).
 
-Pushed gateway, sandbox, and supervisor images carry an SPDX SBOM and minimal SLSA provenance as OCI attestations. Branch E2E, Release Dev, Release, and Pre-release image binaries embed cargo-auditable metadata, so their image SBOMs include linked Rust crates.
+Pushed gateway, sandbox, supervisor, and Envoy service router images carry an SPDX SBOM and minimal SLSA provenance as OCI attestations. Branch E2E, Release Dev, Release, and Pre-release image binaries embed cargo-auditable metadata, so their image SBOMs include linked Rust crates. The Envoy service router
+embeds that inventory in its dynamic module rather than the upstream Envoy executable.
 
 Stable Release builds retain images and attestations in OCI archive artifacts.
 Publication copies every platform and attestation to GHCR with preserved digests,
@@ -60,6 +61,12 @@ mise x -- syft \
 
 This output is limited to packages Syft discovers from that binary. Use
 `mise run sbom` for the broader source-tree license-compliance inventory.
+
+Experimental gateway images also carry the cvc5 solver, which
+`tasks/scripts/build-cvc5.sh` builds from source: cvc5 (BSD) with CaDiCaL
+(MIT) and SymFPU (BSD) compiled in, and GMP (LGPL-3.0) linked dynamically.
+Syft does not discover these components, so account for them by hand; their
+license texts are in `/usr/share/doc/cvc5` in the image.
 
 ## Workflow 1: Full SBOM Generation (One Command)
 

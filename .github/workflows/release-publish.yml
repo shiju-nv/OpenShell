@@ -149,6 +149,8 @@ jobs:
   tag-ghcr-release:
     name: Publish Quay Images
     needs: assemble
+    outputs:
+      image-components: ${{ steps.components.outputs.images }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     # Only jobs in this environment can trade their OIDC token for the Quay robot.
@@ -167,6 +169,15 @@ jobs:
         with:
           persist-credentials: false
           ref: ${{ inputs.source-sha }}
+
+      - name: Select images provided by the source release
+        id: components
+        run: |
+          images="gateway sandbox supervisor"
+          if [[ -f crates/openshell-service-router-envoy/Cargo.toml ]]; then
+            images+=" service-router-envoy"
+          fi
+          echo "images=${images}" >> "$GITHUB_OUTPUT"
 
       - uses: ./.github/actions/setup-nix
         if: ${{ !inputs.is-prerelease }}
@@ -192,9 +203,10 @@ jobs:
         if: ${{ !inputs.is-prerelease }}
         env:
           VERSION: ${{ inputs.semver }}
+          IMAGE_COMPONENTS: ${{ steps.components.outputs.images }}
         run: |
           set -euo pipefail
-          for component in gateway sandbox supervisor; do
+          for component in ${IMAGE_COMPONENTS}; do
             image="quay.io/ai-openshell/${component}:${VERSION}"
             # Never replace a published stable image; a rerun keeps the original.
             # Only a missing manifest means unpublished; any other lookup error
@@ -236,6 +248,7 @@ jobs:
           MAKE_LATEST: ${{ steps.latest.outputs.make-latest }}
           IS_PRERELEASE: ${{ inputs.is-prerelease }}
           SOURCE_TAG: ${{ inputs.is-prerelease && inputs.source-sha || inputs.semver }}
+          IMAGE_COMPONENTS: ${{ steps.components.outputs.images }}
           VERSION: ${{ inputs.semver }}
         run: |
           set -euo pipefail
@@ -246,7 +259,7 @@ jobs:
           if [[ "${IS_PRERELEASE}" == "true" ]]; then
             SOURCE_REGISTRY="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/openshell"
           fi
-          for component in gateway sandbox supervisor; do
+          for component in ${IMAGE_COMPONENTS}; do
             if [[ "${IS_PRERELEASE}" == "true" ]]; then
               # The SHA tag in the CI registry can be another run's build.
               digest="$(tar -xOf "artifacts/images/${component}.tar" index.json | jq -er '.manifests[0].digest')"
@@ -336,6 +349,7 @@ jobs:
           IMAGE_TAG: ${{ inputs.semver }}
           CHART_VERSIONS: ${{ inputs.semver }}
           PUSHED_CHARTS: ${{ needs.release-helm.outputs.pushed }}
+          IMAGE_COMPONENTS: ${{ needs.tag-ghcr-release.outputs.image-components }}
         run: tasks/scripts/sign-oci-artifacts.sh
 
   release:

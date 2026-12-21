@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 
 # A k3s installer fixture: the PostgreSQL database an HA gateway shares
-# between its replicas. The setup layer (k3s.yaml) staged the manifest and its
-# image.
+# between its replicas. baseK3s stages the manifest, and the k3s inputs disk
+# (k3sImages) carries the image (tests/tmachine/runtimes/k3s.nix).
 ---
 - name: Stage PostgreSQL for the gateway
   hosts: all

@@ -7,7 +7,9 @@ use openshell_sandbox_backend::boundary_protocol::SandboxRuntimeDescriptor;
 
 pub(super) const CLAIM: &str = "openshell.ai/warm-claim";
 const CLAIM_COMPLETE: &str = "openshell.ai/warm-claim-complete";
-use openshell_supervisor_control::{WarmClaimIntent, WarmClaimLookup, WarmClaimReservation};
+use openshell_supervisor_control::{
+    MAX_LAUNCH_MATERIAL_BYTES, WarmClaimIntent, WarmClaimLookup, WarmClaimReservation,
+};
 
 pub(in crate::driver) fn physical_resource_id(object: &DynamicObject, logical_id: &str) -> String {
     annotation(object, RECORD)
@@ -651,6 +653,11 @@ impl KubernetesComputeDriver {
         sandbox: &Sandbox,
         record: &Record,
     ) -> Result<bool, KubernetesDriverError> {
+        // Warm runtimes render only gateway-wide pull Secrets, so a request that
+        // selects its own must take the cold path, which renders and records them.
+        if !caller_image_pull_secrets(sandbox).is_empty() {
+            return Ok(false);
+        }
         let names = record.names();
         let physical_id = record.physical_id();
         let (data, env) = self.warm_runtime_shape(
@@ -707,6 +714,9 @@ impl KubernetesComputeDriver {
             .map_err(|_| invalid("invalid generation"))?;
         auth.supervisor.session_id = record.session_id;
         auth.supervisor.session_rotation = record.trust.session_rotation;
+        if self.shared_supervisor.is_some() {
+            auth.supervisor.metrics = None;
+        }
         let mut descriptor = prepared.runtime_descriptor.clone();
         descriptor.boundary_id.clone_from(&sandbox.id);
         let mut claimed = object.clone();
@@ -723,13 +733,14 @@ impl KubernetesComputeDriver {
             ANNOTATION_SANDBOX_RUNTIME_LOG_LEVEL.into(),
             openshell_core::driver_utils::sandbox_log_level(sandbox, "info"),
         );
-        let registration = shared_instance_registration(
+        let registration = sandbox_instance_registration(
             &claimed,
             &record.route(),
             &sandbox.id,
             descriptor,
-            &auth,
+            auth.supervisor,
             generate_proxy_ca_material().map_err(KubernetesDriverError::Message)?,
+            self.network_trust_bundle.as_ref(),
         )?;
         prepared
             .validate_activation(&registration)
@@ -740,6 +751,15 @@ impl KubernetesComputeDriver {
             expected_generation,
             expected_auth_epoch,
         };
+        if self.shared_supervisor.is_none() {
+            // The encoded intent contains the entire registration and has the
+            // same size limit. Skip the spare before reserving it if it cannot fit.
+            let encoded = serde_json::to_vec(&intent)
+                .map_err(|_| invalid("could not encode warm claim intent"))?;
+            if encoded.len() > MAX_LAUNCH_MATERIAL_BYTES {
+                return Ok(false);
+            }
+        }
         let reservation = self
             .warm_supervision()?
             .reserve_warm_claim(&record.workspace, intent)

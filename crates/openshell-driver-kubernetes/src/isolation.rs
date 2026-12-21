@@ -409,6 +409,7 @@ pub struct KubernetesSandboxRuntimeBoundarySpec {
     pub host_gateway_ip: Option<IpAddr>,
     pub workload_identity: ResolvedWorkloadIdentity,
     pub child_env: HashMap<String, String>,
+    pub protected_ports: Vec<u16>,
 }
 
 /// Protected workload-pod config and matching sandbox-runtime descriptor.
@@ -595,6 +596,7 @@ impl KubernetesSandboxRuntimeBoundarySpec {
                 workload_identity: self.workload_identity.clone(),
                 provisioning_evidence: provisioning_evidence.clone(),
                 child_env: self.child_env,
+                protected_ports: self.protected_ports,
             },
             runtime_descriptor: SandboxRuntimeDescriptor {
                 boundary_id: self.boundary_id,
@@ -704,8 +706,32 @@ mod tests {
                 "sandbox:sandbox-resource-uid".to_string(),
             )
             .unwrap(),
+            protected_ports: Vec::new(),
             child_env: HashMap::new(),
         }
+    }
+
+    #[test]
+    fn protected_ports_are_staged_only_in_the_protected_runtime_bootstrap() {
+        let mut bootstrap = spec().provision().unwrap().boundary_config;
+        let baseline = serde_json::to_value(&bootstrap).unwrap();
+        assert!(baseline.get("protected_ports").is_none());
+        let decoded: BoundaryConfig = serde_json::from_value(baseline).unwrap();
+        assert!(decoded.protected_ports.is_empty());
+        bootstrap.protected_ports = vec![19000, 19021];
+        let encoded = bootstrap.encode().unwrap();
+        let decoded: BoundaryConfig = serde_json::from_slice(&encoded).unwrap();
+        assert_eq!(decoded.protected_ports, [19000, 19021]);
+        let mut provision_spec = spec();
+        provision_spec.protected_ports = vec![19000, 19021];
+        assert_eq!(
+            provision_spec
+                .provision()
+                .unwrap()
+                .boundary_config
+                .protected_ports,
+            [19000, 19021]
+        );
     }
 
     #[test]

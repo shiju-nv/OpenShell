@@ -76,7 +76,6 @@ const MAX_DENIALS_LIMIT: usize = 100;
 /// most recent two so a request just past midnight still has yesterday's
 /// denials.
 const DENIAL_LOG_FILES_TO_SCAN: usize = 2;
-const LOG_DIR: &str = "/var/log";
 /// `/v1/denials` reads `openshell.YYYY-MM-DD.log`, not the OCSF `.jsonl` files,
 /// which are opt-in via `ocsf_json_enabled`.
 const SHORTHAND_LOG_PREFIX: &str = "openshell.";
@@ -100,7 +99,7 @@ pub enum DenialLogSource {
 
 impl Default for DenialLogSource {
     fn default() -> Self {
-        Self::ShorthandFiles(PathBuf::from(LOG_DIR))
+        Self::ShorthandFiles(PathBuf::from(openshell_core::sandbox_env::DEFAULT_LOG_DIR))
     }
 }
 
@@ -161,6 +160,8 @@ pub struct PolicyLocalContext {
     denials: DenialLogSource,
     token_grants: Option<Arc<dyn TokenGrantResolver>>,
     workspace_rx: tokio::sync::watch::Receiver<String>,
+    mcp_door: crate::gateway_mcp_door::DoorConnection,
+    mcp_door_switch: crate::gateway_mcp_door::DoorSwitch,
 }
 
 impl std::fmt::Debug for PolicyLocalContext {
@@ -191,6 +192,8 @@ impl PolicyLocalContext {
             denials: DenialLogSource::default(),
             token_grants: None,
             workspace_rx,
+            mcp_door: crate::gateway_mcp_door::DoorConnection::default(),
+            mcp_door_switch: crate::gateway_mcp_door::DoorSwitch::default(),
         }
     }
 
@@ -211,6 +214,40 @@ impl PolicyLocalContext {
             workspace_rx,
         )
         .with_denial_log(DenialLogSource::ShorthandFiles(shorthand_log_dir))
+    }
+
+    /// This sandbox instance's gateway address and credentials.
+    pub(crate) fn gateway(&self) -> Option<&GatewayEndpoint> {
+        self.gateway.as_ref()
+    }
+
+    /// The gateway connection and request slots `openshell.local/mcp` shares.
+    pub(crate) fn mcp_door(&self) -> &crate::gateway_mcp_door::DoorConnection {
+        &self.mcp_door
+    }
+
+    /// Whether `openshell.local/mcp` is served, shared with policy DNS.
+    pub(crate) fn mcp_door_switch(&self) -> &crate::gateway_mcp_door::DoorSwitch {
+        &self.mcp_door_switch
+    }
+
+    /// Record whether this sandbox may have children (the gateway has child
+    /// sandboxes on and this sandbox is not a child), from the gateway's latest
+    /// configuration, and return the previous value. `openshell.local/mcp` is
+    /// served only while this is true.
+    pub fn set_child_sandboxes_enabled(&self, enabled: bool) -> bool {
+        let was_enabled = self.mcp_door_switch.set(enabled);
+        if was_enabled && !enabled {
+            self.mcp_door.close();
+        }
+        was_enabled
+    }
+
+    /// Whether the gateway's latest configuration lets this sandbox have
+    /// children.
+    #[must_use]
+    pub fn child_sandboxes_enabled(&self) -> bool {
+        self.mcp_door_switch.is_on()
     }
 
     /// Serve `/v1/denials` from `denials` instead of the process log files.
@@ -265,7 +302,13 @@ pub async fn handle_forward_request<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let body = read_request_body(initial_request, client).await?;
+    let body = read_request_body(
+        POLICY_LOCAL_HOST,
+        initial_request,
+        client,
+        MAX_POLICY_LOCAL_BODY_BYTES,
+    )
+    .await?;
     let (status, payload) = route_request(ctx, method, path, &body).await;
     write_json_response(client, status, payload).await
 }
@@ -441,7 +484,7 @@ async fn recent_denials_response(
     // `[]` in both cases and cannot tell the difference. The shorthand log is
     // always-on (no setting gates it), so the only way `log_available=false`
     // happens in practice is if the supervisor has not flushed any events to
-    // disk yet, or `/var/log` is not writable in this image.
+    // disk yet, or the log directory is not writable.
     let log_available = matches!(
         collect_shorthand_log_files(&log_dir, 1),
         Ok(files) if !files.is_empty()
@@ -457,7 +500,7 @@ async fn recent_denials_response(
     });
     if !log_available {
         payload["note"] = serde_json::json!(
-            "no shorthand log file is present yet at /var/log/openshell.YYYY-MM-DD.log; the supervisor may not have emitted any events to disk yet"
+            "no shorthand log file is present yet; the supervisor may not have emitted any events to disk yet"
         );
     }
 
@@ -1345,17 +1388,30 @@ fn network_endpoint_from_json(
     })
 }
 
-async fn read_request_body<S>(initial_request: &[u8], client: &mut S) -> Result<Vec<u8>>
+/// The body length a request declares in `Content-Length`, when it can be read.
+pub(crate) fn declared_body_len(initial_request: &[u8]) -> Option<usize> {
+    let header_end = find_header_end(initial_request)?;
+    parse_content_length("", &initial_request[..header_end]).ok()
+}
+
+/// Read the body of a request to `host`, a sandbox-local name, which the
+/// errors name.
+pub(crate) async fn read_request_body<S>(
+    host: &str,
+    initial_request: &[u8],
+    client: &mut S,
+    max_body_bytes: usize,
+) -> Result<Vec<u8>>
 where
     S: AsyncRead + Unpin,
 {
     let Some(header_end) = find_header_end(initial_request) else {
         return Ok(Vec::new());
     };
-    let content_length = parse_content_length(&initial_request[..header_end])?;
-    if content_length > MAX_POLICY_LOCAL_BODY_BYTES {
+    let content_length = parse_content_length(host, &initial_request[..header_end])?;
+    if content_length > max_body_bytes {
         return Err(miette::miette!(
-            "policy.local request body exceeds {MAX_POLICY_LOCAL_BODY_BYTES} bytes"
+            "{host} request body exceeds {max_body_bytes} bytes"
         ));
     }
 
@@ -1369,7 +1425,7 @@ where
             let mut chunk = vec![0u8; remaining.min(8192)];
             let n = client.read(&mut chunk).await.into_diagnostic()?;
             if n == 0 {
-                return Err(miette::miette!("policy.local request body ended early"));
+                return Err(miette::miette!("{host} request body ended early"));
             }
             body.extend_from_slice(&chunk[..n]);
         }
@@ -1377,12 +1433,12 @@ where
     };
     tokio::time::timeout(POLICY_LOCAL_BODY_READ_TIMEOUT, read_loop)
         .await
-        .map_err(|_| miette::miette!("policy.local request body read timed out"))??;
+        .map_err(|_| miette::miette!("{host} request body read timed out"))??;
 
     Ok(body)
 }
 
-fn parse_content_length(headers: &[u8]) -> Result<usize> {
+fn parse_content_length(host: &str, headers: &[u8]) -> Result<usize> {
     let headers = String::from_utf8_lossy(headers);
     for line in headers.lines().skip(1) {
         if let Some((name, value)) = line.split_once(':')
@@ -1392,7 +1448,7 @@ fn parse_content_length(headers: &[u8]) -> Result<usize> {
                 .trim()
                 .parse::<usize>()
                 .into_diagnostic()
-                .map_err(|_| miette::miette!("invalid policy.local Content-Length"));
+                .map_err(|_| miette::miette!("invalid {host} Content-Length"));
         }
     }
     Ok(0)
@@ -1815,7 +1871,7 @@ mod tests {
             payload["note"]
                 .as_str()
                 .unwrap()
-                .contains("/var/log/openshell.")
+                .contains("no shorthand log file")
         );
     }
 

@@ -708,11 +708,27 @@ impl Registration {
 /// another host process. Individual instance lifetimes are independent.
 pub struct HostHandle {
     task: tokio::task::JoinHandle<()>,
+    registration: Option<tokio::task::JoinHandle<()>>,
     router: Router,
     port: u16,
 }
 
 impl HostHandle {
+    /// Register after binding without delaying supervision. Stop retrying after
+    /// success or when the listener is dropped; discovery waits for registration.
+    pub fn register_dedicated_endpoint(&mut self, endpoint: String, credential_path: String) {
+        if let Some(previous) = self.registration.take() {
+            previous.abort();
+        }
+        self.registration = Some(tokio::spawn(retry_endpoint_registration(async move || {
+            openshell_core::grpc_client::register_compute_application_endpoint(
+                &endpoint,
+                &credential_path,
+            )
+            .await
+        })));
+    }
+
     #[must_use]
     pub fn bound_port(&self) -> u16 {
         self.port
@@ -727,6 +743,26 @@ impl HostHandle {
 impl Drop for HostHandle {
     fn drop(&mut self) {
         self.task.abort();
+        if let Some(registration) = &self.registration {
+            registration.abort();
+        }
+    }
+}
+
+async fn retry_endpoint_registration(mut register: impl AsyncFnMut() -> Result<()>) {
+    let mut delay = Duration::from_secs(1);
+    loop {
+        match tokio::time::timeout(Duration::from_secs(10), register()).await {
+            Ok(Ok(())) => return,
+            Ok(Err(error)) => {
+                tracing::debug!(%error, "waiting to register dedicated application listener");
+            }
+            Err(_) => {
+                tracing::debug!("dedicated application listener registration timed out");
+            }
+        }
+        tokio::time::sleep(delay).await;
+        delay = (delay * 2).min(Duration::from_secs(30));
     }
 }
 
@@ -822,7 +858,12 @@ impl BoundListener {
                 }
             }
         });
-        HostHandle { task, router, port }
+        HostHandle {
+            task,
+            registration: None,
+            router,
+            port,
+        }
     }
 }
 
@@ -1311,6 +1352,57 @@ mod tests {
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
     use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
 
+    #[tokio::test(start_paused = true)]
+    async fn endpoint_registration_retries_beyond_startup_and_stops_on_success() {
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let available = Arc::new(AtomicBool::new(false));
+        let retries = attempts.clone();
+        let ready = available.clone();
+        let task = tokio::spawn(retry_endpoint_registration(async move || {
+            retries.fetch_add(1, Ordering::SeqCst);
+            if ready.load(Ordering::SeqCst) {
+                Ok(())
+            } else {
+                Err(openshell_core::grpc_client::grpc_status_error(
+                    tonic::Status::unavailable("registration unavailable"),
+                ))
+            }
+        }));
+        // The caller is free to supervise the workload while registration fails.
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+            tokio::time::advance(Duration::from_secs(30)).await;
+        }
+        assert!(
+            !task.is_finished(),
+            "registration must survive a control outage"
+        );
+        assert!(attempts.load(Ordering::SeqCst) > 2);
+        available.store(true, Ordering::SeqCst);
+        tokio::time::advance(Duration::from_secs(30)).await;
+        task.await.unwrap();
+        let completed = attempts.load(Ordering::SeqCst);
+        tokio::time::advance(Duration::from_mins(5)).await;
+        assert_eq!(attempts.load(Ordering::SeqCst), completed);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn endpoint_registration_times_out_stalled_exchanges() {
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let retries = attempts.clone();
+        let task = tokio::spawn(retry_endpoint_registration(async move || {
+            retries.fetch_add(1, Ordering::SeqCst);
+            std::future::pending::<Result<()>>().await
+        }));
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+            tokio::time::advance(Duration::from_secs(30)).await;
+        }
+        assert!(attempts.load(Ordering::SeqCst) > 2);
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+    }
+
     #[tokio::test]
     async fn installation_snapshots_follow_the_running_attachment() {
         let routes = Routes::default();
@@ -1445,6 +1537,7 @@ mod tests {
             workspace: "default".into(),
             policy_validation_failure_mode: openshell_core::PolicyValidationFailureMode::default(),
             extension_authentication_enabled: false,
+            child_sandboxes_enabled: false,
             captured_labels: std::collections::HashMap::new(),
         }
     }

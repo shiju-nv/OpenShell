@@ -462,6 +462,26 @@ async fn repeated_reports_and_operational_status_keep_the_attachment() {
     }
 }
 
+fn assert_only_unchanged_route(
+    routes: &[DiscoveredServiceRoute],
+    expected: &DiscoveredServiceRoute,
+) {
+    let [actual] = routes else {
+        panic!("expected only the unaffected route, got {routes:?}");
+    };
+    // Refreshing the index can advance the freshness hint without changing the route.
+    assert_eq!(
+        DiscoveredServiceRoute {
+            expires_at: None,
+            ..actual.clone()
+        },
+        DiscoveredServiceRoute {
+            expires_at: None,
+            ..expected.clone()
+        }
+    );
+}
+
 #[tokio::test]
 async fn declaration_edits_revalidate_only_the_affected_sandbox() {
     let (state, owner, mut report) = installed_fixture().await;
@@ -470,12 +490,7 @@ async fn declaration_edits_revalidate_only_the_affected_sandbox() {
     let mut index = Index::default();
     let first = index.refresh(&state, "default").await.unwrap();
     assert_eq!(first.routes.len(), 2);
-    let unaffected = first
-        .routes
-        .iter()
-        .find(|r| r.sandbox == "other")
-        .unwrap()
-        .clone();
+    let unaffected = first.routes.iter().find(|r| r.sandbox == "other").unwrap();
 
     let mut endpoint = state
         .store
@@ -486,12 +501,10 @@ async fn declaration_edits_revalidate_only_the_affected_sandbox() {
     endpoint.target_port += 1;
     state.store.put_message(&endpoint).await.unwrap();
     let withdrawn = index.refresh(&state, "default").await.unwrap();
-    assert_eq!(withdrawn.routes, vec![unaffected.clone()]);
+    assert_only_unchanged_route(&withdrawn.routes, unaffected);
     // Rejected old evidence is cached until configuration or installation changes.
-    assert_eq!(
-        index.refresh(&state, "default").await.unwrap().routes,
-        vec![unaffected]
-    );
+    let cached = index.refresh(&state, "default").await.unwrap();
+    assert_only_unchanged_route(&cached.routes, unaffected);
 
     let sandbox = state
         .store
@@ -520,11 +533,7 @@ async fn a_declaration_label_change_invalidates_its_previous_sandbox() {
     let mut index = Index::default();
     let first = index.refresh(&state, "default").await.unwrap();
     assert_eq!(first.routes.len(), 2);
-    let unaffected = first
-        .routes
-        .into_iter()
-        .find(|r| r.sandbox == "other")
-        .unwrap();
+    let unaffected = first.routes.iter().find(|r| r.sandbox == "other").unwrap();
     let mut endpoint = state
         .store
         .get_message::<ServiceEndpoint>("endpoint")
@@ -538,10 +547,8 @@ async fn a_declaration_label_change_invalidates_its_previous_sandbox() {
         .labels
         .insert("sandbox".into(), "other".into());
     state.store.put_message(&endpoint).await.unwrap();
-    assert_eq!(
-        index.refresh(&state, "default").await.unwrap().routes,
-        vec![unaffected]
-    );
+    let refreshed = index.refresh(&state, "default").await.unwrap();
+    assert_only_unchanged_route(&refreshed.routes, unaffected);
 }
 
 #[tokio::test]

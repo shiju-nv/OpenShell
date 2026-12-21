@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 id: gator
-payload_version: 30
+payload_version: 35
 display_name: Gator Gate Agent
 description: Validate and monitor OpenShell GitHub issues and pull requests through the gator state machine.
 
@@ -36,9 +36,9 @@ runtime:
     github:
       values: [user, app]
       default: user
-    # Providers reach only ai-openshell/openshell until #6553 step 2.
+    # The one repository this sandbox works in.
     repo:
-      values: [ai-openshell/openshell]
+      pattern: "ai-openshell/[a-z0-9-]+"
       default: ai-openshell/openshell
 
 profile_paths:
@@ -51,9 +51,11 @@ settings:
     value: auto
 
 providers:
+  # Provider names and profiles are per repository, so launches for different
+  # repositories never change each other's scope.
   - id: github
-    name: github-gator
-    profile: github-gator
+    name: github-gator-{{OPTION_REPO_SLUG}}
+    profile: github-gator-{{OPTION_REPO_SLUG}}
     option: {github: user}
     credential_mode: explicit
     credentials:
@@ -64,9 +66,8 @@ providers:
         export: true
 
   - id: github-app
-    # The old provider keeps its read-only Contents scope on refresh.
-    name: github-gator-app-v2
-    profile: github-app-gator
+    name: github-gator-app-{{OPTION_REPO_SLUG}}
+    profile: github-app-gator-{{OPTION_REPO_SLUG}}
     option: {github: app}
     credential_mode: runtime
     refresh:
@@ -77,9 +78,10 @@ providers:
           value: Iv23liXeS0Vd5XOUzVgN
         - name: installation_id
           value: "187638323"
-        # ai-openshell/openshell
         - name: repository_ids
-          value: "[1166129534]"
+          source:
+            kind: host_command
+            command: gh api "repos/$OPENSHELL_AGENT_OPTION_REPO" --jq '[.id]'
         - name: permissions
           # GitHub requires Contents write for resolveReviewThread.
           value: '{"actions":"write","checks":"read","contents":"write","issues":"write","members":"read","pull_requests":"write","statuses":"write"}'

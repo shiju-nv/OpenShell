@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::*;
-use crate::test_support::request_tracing::RequestTracing;
+use crate::test_support::request_tracing::request_tracing;
 use tracing::instrument::WithSubscriber as _;
 
 const READ_WRITE_POLICY: &str = r#"
@@ -59,7 +59,7 @@ async fn forward_decision(method: &str, path: &str) -> serde_json::Value {
         cmdline_paths: Vec::new(),
         process: None,
     });
-    let capture = RequestTracing::new(None);
+    let capture = request_tracing(None);
     let (_app, proxy) = tokio::io::duplex(8192);
     let mut proxy: ProxyClient = tokio::io::BufReader::new(Box::new(proxy));
     let target = format!("http://{ip}:{port}{path}");

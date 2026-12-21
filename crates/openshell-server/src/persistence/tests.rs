@@ -294,7 +294,7 @@ async fn store_spans_record_what_they_touched_as_attributes() {
         .await;
     let by_name = traced.span_with("store.get_by_name", "object.name", "my-sandbox");
     assert_eq!(
-        test_exporter::attribute(&by_name, "object_type").as_deref(),
+        openshell_otel_test_support::span_attribute(&by_name, "object_type").as_deref(),
         Some("sandbox"),
         "the span records which type it queried"
     );
@@ -3298,9 +3298,9 @@ async fn store_operations_export_spans_with_parents() {
             )
         });
 
-    test_exporter::assert_has_parent(child);
+    openshell_otel_test_support::assert_has_parent(child);
     assert_eq!(
-        test_exporter::attribute(child, "object_type").as_deref(),
+        openshell_otel_test_support::span_attribute(child, "object_type").as_deref(),
         Some("sandbox"),
         "the store span records what it queried"
     );

@@ -19,6 +19,11 @@ pub const ERROR_DOMAIN: &str = "openshell.nvidia.com";
 /// Reason reported when a request lost the mutation lock budget.
 pub const MUTATION_LOCK_TIMEOUT: &str = "MUTATION_LOCK_TIMEOUT";
 
+/// `ErrorInfo.reason` of a call the gateway's gRPC rate limit refused. It
+/// tells that `RESOURCE_EXHAUSTED` apart from a limit that waiting does not
+/// lift.
+pub const RATE_LIMITED: &str = "RATE_LIMITED";
+
 /// Decode supported details without trusting inconsistent envelopes or delays.
 /// Unknown and malformed details remain available on the original status.
 pub fn decode_details(status: &Status) -> Option<ErrorDetails> {

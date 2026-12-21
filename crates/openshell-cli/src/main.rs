@@ -271,6 +271,80 @@ fn apply_auth_with_status(tls: &mut TlsOptions, gateway_name: &str) -> Option<St
     }
 }
 
+/// The bridge's gateway client, refreshing an OIDC login for as long as the
+/// bridge runs, or why there is none.
+async fn mcp_client(
+    gateway: &Option<String>,
+    gateway_endpoint: &Option<String>,
+    allow_endpoint_override: bool,
+    tls: TlsOptions,
+) -> std::result::Result<openshell_sdk::OpenShellClient, String> {
+    let ctx = resolve_gateway(gateway, gateway_endpoint, allow_endpoint_override)
+        .map_err(|error| error.to_string())?;
+    let mut tls = tls.with_gateway_name(&ctx.name);
+    if let Some(error) = apply_auth_with_status(&mut tls, &ctx.name) {
+        return Err(error);
+    }
+    let refresher = get_gateway_metadata(&ctx.name)
+        .filter(|meta| meta.auth_mode.as_deref() == Some("oidc"))
+        .map(|meta| {
+            let refresher: std::sync::Arc<dyn openshell_sdk::Refresh> =
+                std::sync::Arc::new(openshell_cli::mcp_bridge::StoredOidcRefresher {
+                    gateway_name: ctx.name.clone(),
+                    audience: meta.oidc_audience,
+                    scopes: meta.oidc_scopes,
+                    insecure: tls.gateway_insecure,
+                    in_use: std::sync::Mutex::new(tls.oidc_token.clone()),
+                });
+            refresher
+        });
+    // When the stored login is the one in use, its expiry is known, so the
+    // client can refresh it before the gateway refuses it.
+    let expires_at = openshell_bootstrap::oidc_token::load_oidc_token(&ctx.name)
+        .filter(|stored| tls.oidc_token.as_deref() == Some(stored.access_token.as_str()))
+        .and_then(|stored| stored.expires_at);
+    openshell_cli::tls::sdk_client(&ctx.endpoint, &tls, refresher, expires_at)
+        .await
+        .map_err(|error| format!("cannot reach the gateway: {error}"))
+}
+
+/// Run the MCP bridge. Missing or unusable credentials do not stop it: each
+/// call then answers with what to run, so the MCP client shows the reason,
+/// and nothing ever starts an interactive login. The client is built on the
+/// first call that can build it, so a login made after the bridge started
+/// takes effect without restarting it.
+async fn mcp_serve(
+    gateway: &Option<String>,
+    gateway_endpoint: &Option<String>,
+    allow_endpoint_override: bool,
+    tls: TlsOptions,
+    workspace: String,
+) -> Result<()> {
+    let (gateway, gateway_endpoint) = (gateway.clone(), gateway_endpoint.clone());
+    let client = std::sync::Arc::new(openshell_cli::mcp_bridge::LazyClient::new(move || {
+        let (gateway, gateway_endpoint, tls) =
+            (gateway.clone(), gateway_endpoint.clone(), tls.clone());
+        async move { mcp_client(&gateway, &gateway_endpoint, allow_endpoint_override, tls).await }
+    }));
+    // Try once at start so a missing login shows on stderr straight away.
+    if let Err(error) = client.get().await {
+        eprintln!("openshell mcp serve: {error}");
+    }
+    let workspace = std::sync::Arc::new(workspace);
+    let send = move |body: Vec<u8>| {
+        let client = std::sync::Arc::clone(&client);
+        let workspace = std::sync::Arc::clone(&workspace);
+        async move { openshell_cli::mcp_bridge::send_with(client.get().await, &body, &workspace).await }
+    };
+    openshell_cli::mcp_bridge::serve(
+        tokio::io::BufReader::new(tokio::io::stdin()),
+        tokio::io::stdout(),
+        send,
+    )
+    .await
+    .map_err(|error| miette::miette!("MCP stdio failed: {error}"))
+}
+
 /// Resolve a sandbox name, falling back to the last-used sandbox for the
 /// gateway and workspace.
 ///
@@ -677,6 +751,13 @@ enum Commands {
         output: OutputFormat,
     },
 
+    /// Serve the gateway's sandbox tools to a local MCP client (experimental).
+    #[command(help_template = SUBCOMMAND_HELP_TEMPLATE)]
+    Mcp {
+        #[command(subcommand)]
+        command: Option<McpCommands>,
+    },
+
     /// Show the identity validated by the gateway.
     #[command(help_template = LEAF_HELP_TEMPLATE, next_help_heading = "FLAGS")]
     Whoami {
@@ -1069,6 +1150,10 @@ enum ProviderCommands {
 
 #[derive(Subcommand, Debug)]
 enum ProviderRefreshCommands {
+    /// Populate a provider credential by signing in through a browser.
+    #[command(help_template = LEAF_HELP_TEMPLATE, next_help_heading = "FLAGS")]
+    Authorize(run::ProviderRefreshAuthorizeArgs),
+
     /// Show provider credential refresh status.
     #[command(help_template = LEAF_HELP_TEMPLATE, next_help_heading = "FLAGS")]
     Status {
@@ -1512,6 +1597,18 @@ enum GatewayCommands {
 // -----------------------------------------------------------------------
 
 #[derive(Subcommand, Debug)]
+enum McpCommands {
+    /// Run a local MCP server over stdio for an MCP client.
+    ///
+    /// Add it to the client's configuration as the command
+    /// `openshell mcp serve`. Each tool call goes to the active gateway with
+    /// this CLI's login, acting in `--workspace`. The gateway serves the tools
+    /// only when `experimental_enable_child_sandboxes` is on.
+    #[command(help_template = LEAF_HELP_TEMPLATE, next_help_heading = "FLAGS")]
+    Serve,
+}
+
+#[derive(Subcommand, Debug)]
 enum DoctorCommands {
     /// Validate system prerequisites for running a gateway.
     ///
@@ -1541,6 +1638,12 @@ enum SandboxCommands {
         /// Create the sandbox from a named sandbox template.
         #[arg(long, conflicts_with_all = ["from", "gpu", "cpu", "memory", "driver_config_json", "envs", "env_from"])]
         template: Option<String>,
+
+        /// Experimental: create the sandbox as a child of this sandbox.
+        /// The child uses the parent's policy, and `--provider` picks from
+        /// the parent's providers (all of them when omitted).
+        #[arg(long, value_parser = clap::builder::NonEmptyStringValueParser::new(), add = ArgValueCompleter::new(completers::complete_sandbox_names))]
+        parent: Option<String>,
 
         /// Sandbox source: a rootfs tar archive (`.tar`, `.tar.gz`, or `.tgz`)
         /// or a container image reference (e.g., `myregistry.com/img:tag`).
@@ -1783,6 +1886,10 @@ enum SandboxCommands {
         /// Filter sandboxes by label selector (key1=value1,key2=value2).
         #[arg(long)]
         selector: Option<String>,
+
+        /// Experimental: list only the child sandboxes of this sandbox.
+        #[arg(long, conflicts_with = "all_workspaces", value_parser = clap::builder::NonEmptyStringValueParser::new(), add = ArgValueCompleter::new(completers::complete_sandbox_names))]
+        parent: Option<String>,
 
         /// Output format.
         #[arg(short = 'o', long = "output", value_enum, default_value_t = OutputFormat::Table, conflicts_with_all = ["ids", "names"])]
@@ -2930,9 +3037,17 @@ async fn run_async() -> Result<()> {
 
     // The fmt formatter defaults to ANSI on with no terminal detection, and it
     // writes to stdout, so without this `openshell -v ... | ...` pipes escapes
-    // to the caller.
+    // to the caller. The MCP bridge's stdout carries MCP messages only, so it
+    // logs to stderr.
+    let mcp = matches!(cli.command, Some(Commands::Mcp { .. }));
+    let writer = if mcp {
+        tracing_subscriber::fmt::writer::BoxMakeWriter::new(std::io::stderr)
+    } else {
+        tracing_subscriber::fmt::writer::BoxMakeWriter::new(std::io::stdout)
+    };
     tracing_subscriber::fmt()
-        .with_ansi(color::stdout_enabled())
+        .with_ansi(!mcp && color::stdout_enabled())
+        .with_writer(writer)
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(log_level)),
@@ -3083,6 +3198,29 @@ async fn run_async() -> Result<()> {
                     "openshell gateway add <endpoint>".dimmed()
                 );
             }
+        }
+
+        // -----------------------------------------------------------
+        // MCP bridge
+        // -----------------------------------------------------------
+        Some(Commands::Mcp {
+            command: Some(McpCommands::Serve),
+        }) => {
+            mcp_serve(
+                &cli.gateway,
+                &cli.gateway_endpoint,
+                explicit_gateway == explicit_endpoint,
+                tls,
+                cli.workspace,
+            )
+            .await?;
+        }
+        Some(Commands::Mcp { command: None }) => {
+            Cli::command()
+                .find_subcommand_mut("mcp")
+                .expect("mcp subcommand exists")
+                .print_help()
+                .expect("Failed to print help");
         }
 
         // -----------------------------------------------------------
@@ -3670,6 +3808,7 @@ async fn run_async() -> Result<()> {
                 SandboxCommands::Create {
                     name,
                     template,
+                    parent,
                     from,
                     upload,
                     no_git_ignore,
@@ -3772,6 +3911,7 @@ async fn run_async() -> Result<()> {
                         run::SandboxCreateConfig {
                             name: name.as_deref(),
                             template: template.as_deref(),
+                            parent: parent.as_deref(),
                             from: from.as_deref(),
                             uploads: &upload_specs,
                             keep,
@@ -3882,6 +4022,7 @@ async fn run_async() -> Result<()> {
                             ids,
                             names,
                             selector,
+                            parent,
                             output,
                             all_workspaces,
                         } => {
@@ -3892,6 +4033,7 @@ async fn run_async() -> Result<()> {
                                 ids,
                                 names,
                                 selector.as_deref(),
+                                parent.as_deref(),
                                 output.as_str(),
                                 &cli.workspace,
                                 all_workspaces,
@@ -4268,6 +4410,10 @@ async fn run_async() -> Result<()> {
                     .await?;
                 }
                 ProviderCommands::Refresh(command) => match command {
+                    ProviderRefreshCommands::Authorize(args) => {
+                        run::provider_refresh_authorize(endpoint, &args, &cli.workspace, &tls)
+                            .await?;
+                    }
                     ProviderRefreshCommands::Status {
                         name,
                         credential_key,
@@ -7244,6 +7390,70 @@ mod tests {
                 ..
             }) => {
                 assert_eq!(template.as_deref(), Some("gpu-kata"));
+                assert_eq!(providers, vec!["github".to_string()]);
+            }
+            other => panic!("expected SandboxCommands::Create, got: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn sandbox_list_parent_flag_parses_and_needs_one_workspace() {
+        let cli = Cli::try_parse_from(["openshell", "sandbox", "list", "--parent", "lead"])
+            .expect("sandbox list parent flag should parse");
+        assert!(matches!(
+            cli.command,
+            Some(Commands::Sandbox {
+                command: Some(SandboxCommands::List { parent: Some(ref parent), .. }),
+            }) if parent == "lead"
+        ));
+
+        let err = Cli::try_parse_from([
+            "openshell",
+            "sandbox",
+            "list",
+            "--parent",
+            "lead",
+            "--all-workspaces",
+        ])
+        .expect_err("--parent needs a single workspace");
+        assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict);
+    }
+
+    #[test]
+    fn an_empty_parent_is_refused_when_the_command_is_parsed() {
+        for command in ["list", "create"] {
+            let err = Cli::try_parse_from(["openshell", "sandbox", command, "--parent", ""])
+                .expect_err("an empty --parent names no sandbox");
+            assert_eq!(
+                err.kind(),
+                clap::error::ErrorKind::InvalidValue,
+                "{command}"
+            );
+        }
+    }
+
+    #[test]
+    fn sandbox_create_parent_flag_parses() {
+        let cli = Cli::try_parse_from([
+            "openshell",
+            "sandbox",
+            "create",
+            "--parent",
+            "lead",
+            "--provider",
+            "github",
+        ])
+        .expect("sandbox create parent flag should parse");
+
+        match cli.command {
+            Some(Commands::Sandbox {
+                command:
+                    Some(SandboxCommands::Create {
+                        parent, providers, ..
+                    }),
+                ..
+            }) => {
+                assert_eq!(parent.as_deref(), Some("lead"));
                 assert_eq!(providers, vec!["github".to_string()]);
             }
             other => panic!("expected SandboxCommands::Create, got: {other:?}"),

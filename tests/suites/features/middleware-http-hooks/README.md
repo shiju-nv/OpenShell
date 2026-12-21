@@ -1,11 +1,13 @@
 # Registered middleware HTTP hooks
 
-The suite runs in `ubuntu-docker-rootful-middleware-http-hooks`, whose setup
-starts the content-guard example and registers it with the gateway. Build the
-inputs, including the guard binary, with `nix run .#build-artifacts`, and stage
-the Docker driver (see
-[Docker and Podman environments](../../../../TESTING.md#docker-and-podman-environments)),
-then run:
+The environment starts and registers the content guard.
+Build the inputs, then [stage a gateway with Docker support](../../../tmachine/README.md#docker-and-podman-environments):
+
+```shell
+nix run .#build-artifacts
+```
+
+Run the suite:
 
 ```shell
 nix run .#openshell-test-runner -- run \
@@ -13,8 +15,6 @@ nix run .#openshell-test-runner -- run \
   --family features --package middleware-http-hooks
 ```
 
-The environment sets `OPENSHELL_TEST_CONTENT_GUARD_REGISTRATION` to the name
-registered in the gateway (typically `content-guard-example`). The suite fails
-if it is missing. The gateway and supervisor must be able to reach the guard,
-and the sandbox must be able to reach an upstream hosted by the test process
-at `host.openshell.internal`.
+`OPENSHELL_TEST_CONTENT_GUARD_REGISTRATION` must name the registered guard.
+The gateway and supervisor must reach it, and the sandbox must reach the test
+server at `host.openshell.internal`.

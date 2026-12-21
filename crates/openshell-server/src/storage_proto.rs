@@ -258,13 +258,13 @@ mod tests {
     // Ingress admission adds one status message and scope enum to both schemas.
     // Older sandboxes decode with no envelope. Forward ports are request-only.
     const PUBLIC_RPC_SCHEMA_SHA256: &str =
-        "b6275417da8e0185adbd6a8d772642ef60b06cb5984f535b9ba3b7d30716ea31";
+        "15ffdc7dac591ed353bf55044d8da84eada28d27b8745e9ffc107b099b39cfb9";
     // The storage.v2 refresh root adds retired handles and the first mint's
     // provider revision. All fields from the prior root retain their wire tags.
     const DURABLE_SCHEMA_SHA256: &str =
-        "7b40c67ba7978bec8acffac81a5de28e3c3ba2b7894af5a87972f568f16c05ad";
+        "29eb1708e232c1e8ba17463cd8266a730479a376cd559cb6f51154858b01e787";
     const PUBLIC_DURABLE_OVERLAP_SHA256: &str =
-        "4bc5207a374b50b60ce07e872429a0676a208888b2422c7f2b904f1cbcb17519";
+        "54eb287ff6a3d775e9af6735de6df66e660f68e7d7f88306d7618fd46d64bbb1";
     // Encoded with the schema that omitted stable_placeholder. Keep these
     // bytes fixed so the current encoder cannot hide a compatibility change.
     const LEGACY_STATIC_PROFILE: &str = "0a240a116c65676163792d70726f66696c652d6964120d6c65676163792d737461746963280712510a0d6c65676163792d73746174696312184c6567616379207374617469632063726564656e7469616c2a260a076170695f6b65791a1153594e5448455449435f4150495f4b455920012a06626561726572";
@@ -826,9 +826,9 @@ mod tests {
                 overlap_hash.as_str(),
             ),
             (
-                (374, 33),
-                (105, 24),
-                (89, 24),
+                (375, 33),
+                (106, 24),
+                (90, 24),
                 PUBLIC_RPC_SCHEMA_SHA256,
                 DURABLE_SCHEMA_SHA256,
                 PUBLIC_DURABLE_OVERLAP_SHA256
@@ -932,6 +932,15 @@ mod tests {
         assert!(credential.required);
         assert_eq!(credential.auth_style, "bearer");
         assert!(!credential.stable_placeholder);
+    }
+
+    #[test]
+    fn sandbox_payload_without_parent_decodes_as_root() {
+        use openshell_core::proto::Sandbox;
+
+        let sandbox = Sandbox::decode(legacy_bytes(SANDBOX_WITHOUT_ENDPOINT_STATUS).as_slice())
+            .expect("stored sandbox without a parent must decode");
+        assert!(sandbox.parent.is_none());
     }
 
     #[test]

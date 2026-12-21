@@ -179,19 +179,18 @@ impl Drop for CredentialStage {
 
 #[cfg(test)]
 mod tests {
-    use std::borrow::Cow;
     use std::collections::HashMap;
 
     use opentelemetry_sdk::trace::Sampler;
 
     use super::*;
     use crate::l7::provider::{BodyLength, L7Request};
-    use crate::test_support::request_tracing::{RequestTracing, span_attribute};
+    use crate::test_support::request_tracing::{request_tracing, span_attribute};
 
     #[tokio::test]
     async fn unfinished_stage_records_cancelled() {
         let _lock = openshell_otel_test_support::tracing_test_lock().await;
-        let capture = RequestTracing::new(Some(Sampler::AlwaysOn));
+        let capture = request_tracing(Some(Sampler::AlwaysOn));
         tracing::subscriber::with_default(capture.subscriber(), || {
             let request = L7Request {
                 action: "GET".into(),
@@ -215,8 +214,8 @@ mod tests {
             opentelemetry::trace::Status::Error { .. }
         ));
         assert_eq!(
-            span_attribute(&stage, "openshell.request.failure_reason").map(|value| value.as_str()),
-            Some(Cow::Borrowed("cancelled"))
+            span_attribute(&stage, "openshell.request.failure_reason").as_deref(),
+            Some("cancelled")
         );
         assert_eq!(
             span_attribute(&stage, "openshell.credential.preparation"),

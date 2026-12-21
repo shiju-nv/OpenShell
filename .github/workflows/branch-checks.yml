@@ -20,6 +20,96 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  service-router-changes:
+    name: Detect service router changes
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      changed: ${{ steps.changes.outputs.changed }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: changes
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" != pull_request ]; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          test -n "$BASE_SHA"
+          changed=$(git diff --name-only "$BASE_SHA...HEAD" -- \
+            crates/openshell-service-router-envoy/ crates/openshell-sdk/ \
+            crates/openshell-core/ crates/openshell-crypto/ crates/openshell-extension-core/ \
+            crates/openshell-policy-schema/ crates/openshell-spiffe/ \
+            proto/ Cargo.toml Cargo.lock deny.toml .cargo/ .config/nextest.toml \
+            flake.nix flake.lock nix/ mise.toml mise.lock rust-toolchain.toml \
+            'deploy/docker/Dockerfile.service-router-envoy*' tasks/scripts/ \
+            .github/actions/ .github/workflows/branch-checks.yml \
+            .github/workflows/rust-cache.yml .github/workflows/build-binaries-linux.yml \
+            .github/workflows/build-images.yml)
+          if [ -n "$changed" ]; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  service-router-envoy:
+    name: Envoy service router image (${{ matrix.arch }})
+    needs: service-router-changes
+    if: needs.service-router-changes.outputs.changed == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-nix
+        with:
+          prepare-shell: "true"
+          cachix-auth-token: ${{ secrets.CACHIX_AUTH_TOKEN }}
+      - uses: ./.github/actions/setup-rust
+        with:
+          cache-key: service-router-envoy-v1
+          workspaces: crates/openshell-service-router-envoy -> target
+      - name: Check router
+        shell: nix develop -c bash -euo pipefail {0}
+        run: |
+          cargo fmt --manifest-path crates/openshell-service-router-envoy/Cargo.toml --all -- --check
+          cargo clippy --locked --manifest-path crates/openshell-service-router-envoy/Cargo.toml --all-targets -- -D warnings
+          cargo test --locked --manifest-path crates/openshell-service-router-envoy/Cargo.toml --lib
+          cargo deny --manifest-path crates/openshell-service-router-envoy/Cargo.toml --config deny.toml check licenses bans sources
+      - uses: ./.github/actions/build-service-router-envoy
+        with:
+          arch: ${{ matrix.arch }}
+          upload-artifact: "false"
+      - name: Build image
+        shell: nix develop -c bash -euo pipefail {0}
+        env:
+          CONTAINER_ENGINE: docker
+          DOCKER_BUILDER: default
+          DOCKER_PLATFORM: linux/${{ matrix.arch }}
+          IMAGE_TAG: ci
+        run: mise run build:docker:service-router-envoy
+      - name: Test real Envoy image
+        shell: nix develop -c bash -euo pipefail {0}
+        env:
+          OPENSHELL_SERVICE_ROUTER_ENVOY_TEST_IMAGE: openshell/service-router-envoy:ci
+        run: cargo test --locked --manifest-path crates/openshell-service-router-envoy/Cargo.toml --test envoy -- --ignored --nocapture
+
   reviewer-roster:
     name: Reviewer Roster
     runs-on: ubuntu-latest
@@ -220,7 +310,7 @@ jobs:
             sdk/conformance/oauth-client-credentials.json
             sdk/conformance/oidc-token-bundle.json
           exclude: >-
-            target/* e2e/rust/target/* plans/* architecture/plans/*
+            target/* plans/* architecture/plans/*
             .cache/* .venv/*
             .github/* .agents/* .claude/* :(glob)**/node_modules/**
             .gitlab-ci.yml */.gitlab-ci.yml
@@ -270,7 +360,7 @@ jobs:
         shell: nix develop -c bash -euo pipefail {0}
         run: |
           cargo fmt --all -- --check
-          cargo fmt --manifest-path e2e/rust/Cargo.toml --all -- --check
+          cargo fmt --manifest-path crates/openshell-service-router-envoy/Cargo.toml --all -- --check
           cargo fmt --manifest-path examples/governance-interceptor/Cargo.toml --all -- --check
           cargo fmt --manifest-path examples/supervisor-middleware-content-guard/Cargo.toml --all -- --check
           cargo fmt --manifest-path examples/isolation-backend-v8/Cargo.toml --all -- --check
@@ -309,7 +399,7 @@ jobs:
       matrix:
         suite:
           - label: build modes
-            checks: [build_modes]
+            checks: [build_modes, platform_build]
           - label: lint
             checks: [lint]
           - label: test
@@ -319,13 +409,15 @@ jobs:
             system: x86_64-linux
           - runner: openshell-hosted-arm64-16
             system: aarch64-linux
-        # Add the consolidated macOS row only in the merge queue or on manual dispatch.
+        # Add the consolidated macOS row only on manual dispatch, so merge groups
+        # never wait for scarce macOS runners.
         include: >-
-          ${{ fromJSON((github.event_name == 'merge_group' || github.event_name == 'workflow_dispatch')
+          ${{ fromJSON(github.event_name == 'workflow_dispatch'
             && '[{
               "platform": {"runner":"macos-15-xlarge","system":"aarch64-darwin"},
-              "suite": {"label":"checks","checks":["build_modes","lint","test"]},
-              "timeout_minutes": 90
+              "suite": {"label":"checks","checks":["platform_build","lint","test"]},
+              "timeout_minutes": 90,
+              "test_threads": "10"
             }]'
             || '[]') }}
     runs-on: ${{ matrix.platform.runner }}
@@ -354,10 +446,16 @@ jobs:
           tasks/scripts/verify-telemetry-compiled-out.sh absent target/debug/openshell-gateway
           cargo build --locked -p openshell-supervisor --bin openshell-supervisor --no-default-features --features defaults-without-telemetry
           tasks/scripts/verify-telemetry-compiled-out.sh absent target/debug/openshell-supervisor
-          cargo check --locked -p openshell-supervisor --all-targets --no-default-features --features system-ca-roots
+
+      # The telemetry checks above test Cargo features, which both Linux rows
+      # cover. The steps below depend on the platform, so macOS runs them too.
+      - name: Verify system CA roots build
+        if: contains(matrix.suite.checks, 'platform_build')
+        shell: nix develop -c bash -euo pipefail {0}
+        run: cargo check --locked -p openshell-supervisor --all-targets --no-default-features --features system-ca-roots
 
       - name: Verify system CA roots dependency boundary
-        if: contains(matrix.suite.checks, 'build_modes')
+        if: contains(matrix.suite.checks, 'platform_build')
         shell: nix develop -c bash -euo pipefail {0}
         run: |
           cargo tree --locked -p openshell-supervisor --prefix none --no-default-features --features system-ca-roots > /tmp/openshell-supervisor-dependencies.txt
@@ -368,7 +466,7 @@ jobs:
           fi
 
       - name: Verify standalone prover dependency boundary
-        if: contains(matrix.suite.checks, 'build_modes')
+        if: contains(matrix.suite.checks, 'platform_build')
         shell: nix develop -c bash -euo pipefail {0}
         run: |
           cargo tree --locked -p openshell-prover-cli --edges normal --prefix none > /tmp/openshell-prover-dependencies.txt
@@ -386,7 +484,6 @@ jobs:
           CARGO_TARGET_DIR: ${{ github.workspace }}/target
         run: |
           cargo clippy --locked --workspace --all-targets --features experimental -- -D warnings
-          cargo clippy --locked --manifest-path e2e/rust/Cargo.toml --all-targets -- -D warnings
           cargo clippy --locked --manifest-path examples/governance-interceptor/Cargo.toml --all-targets -- -D warnings
           cargo clippy --locked --manifest-path examples/supervisor-middleware-content-guard/Cargo.toml --all-targets -- -D warnings
           cargo clippy --locked --manifest-path examples/isolation-backend-v8/Cargo.toml --all-targets -- -D warnings
@@ -458,6 +555,9 @@ jobs:
           # Share the root target directory across sub-workspaces without changing the setup-rust cache key.
           CARGO_TARGET_DIR: ${{ github.workspace }}/target
           OPENSHELL_TELEMETRY_ENABLED: "false"
+          # Most tests wait on I/O and timers, so the 5-vCPU macOS runner
+          # finishes sooner with more threads than CPUs.
+          NEXTEST_TEST_THREADS: ${{ matrix.test_threads || 'num-cpus' }}
         run: |
           cargo nextest run --locked --profile ci --workspace --features openshell-server/test-support,experimental
           cargo nextest run --locked --config-file .config/nextest.toml --profile ci --manifest-path examples/supervisor-middleware-content-guard/Cargo.toml
@@ -466,6 +566,14 @@ jobs:
           cargo nextest run --locked --config-file .config/nextest.toml --profile ci --manifest-path tests/runner/Cargo.toml
           cargo nextest run --locked --config-file .config/nextest.toml --profile ci --manifest-path tests/support/Cargo.toml
           tasks/scripts/check-conformance-program.sh
+
+      - name: Check tmachine layers and flake module
+        if: contains(matrix.suite.checks, 'test')
+        env:
+          SYSTEM: ${{ matrix.platform.system }}
+        run: |
+          checks=(".#checks.${SYSTEM}.tmachine-layers" ".#checks.${SYSTEM}.tmachine-flake-module")
+          nix build --no-link "${checks[@]}" || nix build --no-link "${checks[@]}"
 
   rust-postgres-test:
     name: Rust PostgreSQL tests

@@ -6,7 +6,7 @@
 use super::L7EvalContext;
 use crate::l7::L7EndpointConfig;
 use crate::opa::{NetworkInput, OpaEngine, TunnelPolicyEngine};
-use crate::test_support::request_tracing::{RequestTracing, span_attribute};
+use crate::test_support::request_tracing::{request_tracing, span_attribute};
 use crate::test_support::response_request_id as request_id;
 use opentelemetry_sdk::trace::{Sampler, SpanData};
 use std::future::Future;
@@ -120,7 +120,7 @@ async fn capture_request<T>(
     operation: impl Future<Output = T>,
 ) -> TracedOperation<T> {
     let _lock = openshell_otel_test_support::tracing_test_lock().await;
-    let capture = RequestTracing::new(sampler);
+    let capture = request_tracing(sampler);
     let output = Box::pin(operation.with_subscriber(capture.subscriber())).await;
     let spans = capture.spans();
     capture.shutdown();
@@ -686,9 +686,8 @@ async fn request_middleware_block_never_creates_a_denial_only_span() {
             }
             let reason = (!service_registered).then_some("request_middleware_failed");
             assert_eq!(
-                span_attribute(middleware[0], "openshell.request.failure_reason")
-                    .map(|value| value.as_str()),
-                reason.map(std::borrow::Cow::Borrowed)
+                span_attribute(middleware[0], "openshell.request.failure_reason").as_deref(),
+                reason
             );
             assert_request_outcome(
                 &evidence,
@@ -1184,8 +1183,8 @@ fn assert_request_outcome<T>(
         outcome,
     );
     assert_eq!(
-        span_attribute(root, "openshell.request.failure_reason").map(|value| value.as_str()),
-        reason.map(std::borrow::Cow::Borrowed),
+        span_attribute(root, "openshell.request.failure_reason").as_deref(),
+        reason,
     );
     assert_eq!(
         matches!(root.status, opentelemetry::trace::Status::Error { .. }),

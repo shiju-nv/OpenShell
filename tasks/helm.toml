@@ -93,7 +93,7 @@ run = "skaffold diagnose"
 hide = true
 
 # Local k3s via k3d (Docker required). macOS gets k3d from mise; Linux users
-# should install k3d explicitly or point workflows at an existing/kind cluster.
+# should install k3d explicitly or point workflows at an existing cluster.
 
 ["helm:k3s:create"]
 description = "Create a local k3s cluster with agent-sandbox and an OTLP trace collector, then merge kubeconfig"

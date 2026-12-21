@@ -148,6 +148,7 @@ fn sandbox_with_phase_ws(
             resource_version: "7".to_string(),
         });
     proto::Sandbox {
+        parent: None,
         metadata: Some(proto::datamodel::v1::ObjectMeta {
             id: format!("id-{name}"),
             name: name.to_string(),
@@ -645,6 +646,7 @@ impl OpenShell for TestOpenShell {
             return Ok(Response::new(proto::ListSandboxesResponse {
                 sandboxes,
                 next_page_token,
+                parent: None,
             }));
         }
         Ok(Response::new(proto::ListSandboxesResponse {
@@ -653,6 +655,7 @@ impl OpenShell for TestOpenShell {
                 sandbox_with_phase("beta", proto::SandboxPhase::Provisioning),
             ],
             next_page_token: String::new(),
+            parent: None,
         }))
     }
 
@@ -780,7 +783,10 @@ impl OpenShell for TestOpenShell {
             let _ = tx
                 .send(Ok(proto::ExecSandboxEvent {
                     payload: Some(proto::exec_sandbox_event::Payload::Exit(
-                        proto::ExecSandboxExit { exit_code: 7 },
+                        proto::ExecSandboxExit {
+                            exit_code: 7,
+                            ..Default::default()
+                        },
                     )),
                 }))
                 .await;

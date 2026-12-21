@@ -20,8 +20,7 @@ pub fn run(args: crate::Args) -> Result<()> {
 #[cfg(unix)]
 fn run_platform(args: crate::Args) -> Result<()> {
     use miette::{IntoDiagnostic as _, WrapErr as _};
-    use openshell_otel::{CollectorTransport, OtlpTls, parse_otlp_headers};
-    use openshell_supervisor::metrics::OtlpMetricsConfig;
+    use openshell_supervisor::metrics::Exporters;
     use std::sync::Arc;
     use std::sync::atomic::AtomicBool;
     use tracing_subscriber::{Layer as _, layer::SubscriberExt as _, util::SubscriberInitExt as _};
@@ -29,7 +28,6 @@ fn run_platform(args: crate::Args) -> Result<()> {
     let runtime_listen = args
         .runtime_listen
         .ok_or_else(|| miette::miette!("--runtime-listen is required for --mode=shared"))?;
-    let metrics_bind_address = args.shared_metrics_bind_address(runtime_listen);
     let address = args
         .address
         .ok_or_else(|| miette::miette!("--address is required for --mode=shared"))?;
@@ -80,39 +78,11 @@ from sandbox runtimes)",
             openshell_core::sandbox_env::TLS_CA
         ));
     }
-    let instance_id = metrics_instance_id(
-        args.otlp_metrics_instance_id,
-        &gateway_authority,
-        &pool.member_id,
-    );
     let otlp = args
-        .otlp_metrics_endpoint
-        .as_deref()
-        .map(|endpoint| -> Result<_> {
-            let tls = OtlpTls::from_files(
-                args.otlp_metrics_ca_file.as_deref(),
-                args.otlp_metrics_cert_file.as_deref(),
-                args.otlp_metrics_key_file.as_deref(),
-            )
-            .into_diagnostic()
-            .wrap_err("configure supervisor OTLP metrics TLS")?;
-            Ok(OtlpMetricsConfig {
-                endpoint,
-                transport: CollectorTransport {
-                    protocol: args.otlp_metrics_protocol.into(),
-                    headers: args
-                        .otlp_metrics_headers
-                        .as_ref()
-                        .map_or_else(http::HeaderMap::new, |headers| {
-                            parse_otlp_headers(headers.expose_secret())
-                        }),
-                    tls: tls.into(),
-                },
-                gateway_name: args.gateway_name.as_deref(),
-                instance_id: &instance_id,
-            })
-        })
-        .transpose()?;
+        .metrics
+        .otlp_config(args.gateway_name.as_deref(), None, || {
+            metrics_instance_id(&gateway_authority, &pool.member_id)
+        })?;
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -125,7 +95,7 @@ from sandbox runtimes)",
         // settings apply to the events its threads emit.
         let (logging_layers, _logging_guards, _) = crate::logging::layers(
             std::io::stderr(),
-            std::path::Path::new("/var/log"),
+            &args.log_dir,
             console_filter,
             Arc::new(AtomicBool::new(false)),
         );
@@ -160,9 +130,11 @@ from sandbox runtimes)",
             limits,
             identity_token_file,
         };
-        let metrics =
-            openshell_supervisor::metrics::Exporters::start(metrics_bind_address, otlp.as_ref())
-                .await?;
+        let metrics = Exporters::start(
+            args.metrics.bind_address(Some(runtime_listen), None),
+            otlp.as_ref(),
+        )
+        .await?;
         let host = openshell_supervisor::shared_host::SharedHost::start(
             openshell_supervisor::shared_host::SharedHostConfig {
                 gateway_endpoint,
@@ -240,16 +212,10 @@ fn gateway_authority(endpoint: &str) -> Result<http::uri::Authority> {
 }
 
 #[cfg(unix)]
-fn metrics_instance_id(
-    configured_id: Option<String>,
-    gateway: &http::uri::Authority,
-    member_id: &str,
-) -> String {
-    configured_id.unwrap_or_else(|| {
-        let host = gateway.host();
-        let port = gateway.port_u16().unwrap_or(443);
-        format!("{host}:{port}/{member_id}")
-    })
+fn metrics_instance_id(gateway: &http::uri::Authority, member_id: &str) -> String {
+    let host = gateway.host();
+    let port = gateway.port_u16().unwrap_or(443);
+    format!("{host}:{port}/{member_id}")
 }
 
 /// Answer kubelet `tcpSocket` probes: accept and close. Liveness means the
@@ -313,27 +279,19 @@ mod tests {
     #[test]
     fn metrics_identity_is_stable_and_scoped_to_the_gateway() {
         let gateway = |value| gateway_authority(value).unwrap();
-        let id = metrics_instance_id(None, &gateway("https://gateway.example"), "member-1");
+        let id = metrics_instance_id(&gateway("https://gateway.example"), "member-1");
         assert_eq!(id, "gateway.example:443/member-1");
         assert_eq!(
             id,
-            metrics_instance_id(None, &gateway("https://gateway.example:443"), "member-1")
+            metrics_instance_id(&gateway("https://gateway.example:443"), "member-1")
         );
         assert_ne!(
             id,
-            metrics_instance_id(None, &gateway("https://other-gateway.example"), "member-1")
+            metrics_instance_id(&gateway("https://other-gateway.example"), "member-1")
         );
         assert_ne!(
             id,
-            metrics_instance_id(None, &gateway("https://gateway.example"), "member-2")
-        );
-        assert_eq!(
-            metrics_instance_id(
-                Some("pod-uid".to_string()),
-                &gateway("https://gateway.example"),
-                "member-1",
-            ),
-            "pod-uid"
+            metrics_instance_id(&gateway("https://gateway.example"), "member-2")
         );
         assert!(gateway_authority("https://bad host").is_err());
         assert!(gateway_authority("https://").is_err());

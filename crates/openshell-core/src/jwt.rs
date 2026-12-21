@@ -486,6 +486,29 @@ mod session {
         }
     }
 
+    /// Process metrics settings delivered with trusted supervisor launch input.
+    #[derive(Clone, Debug, Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct SupervisorMetrics {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub bind_address: Option<std::net::SocketAddr>,
+        #[serde(default)]
+        pub port: u16,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub otlp: Option<SupervisorMetricsOtlp>,
+    }
+
+    #[derive(Clone, Debug, Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct SupervisorMetricsOtlp {
+        pub endpoint: String,
+        pub protocol: crate::sandbox_env::OtlpProtocol,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub headers: Option<SecretOtlpHeaders>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub tls: Option<OtlpTlsMaterial>,
+    }
+
     /// Trusted launch input delivered only to `openshell-supervisor`.
     #[derive(Clone, Serialize, Deserialize)]
     #[serde(deny_unknown_fields)]
@@ -528,6 +551,8 @@ mod session {
         pub ocsf_otlp_tls: Option<usize>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub agent_otlp_tls: Option<usize>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub metrics: Option<SupervisorMetrics>,
     }
 
     /// Gateway-created authentication input trusted by a compute driver.
@@ -660,6 +685,7 @@ mod session {
                 .field("traces_otlp_tls", &self.traces_otlp_tls)
                 .field("ocsf_otlp_tls", &self.ocsf_otlp_tls)
                 .field("agent_otlp_tls", &self.agent_otlp_tls)
+                .field("metrics", &self.metrics)
                 .finish()
         }
     }
@@ -1848,6 +1874,7 @@ mod tests {
                 traces_otlp_tls: None,
                 ocsf_otlp_tls: None,
                 agent_otlp_tls: None,
+                metrics: None,
             };
             bundle.validate().expect("non-expiring auth bundle");
         }
@@ -1996,6 +2023,7 @@ mod tests {
                 traces_otlp_tls: Some(2),
                 ocsf_otlp_tls: Some(1),
                 agent_otlp_tls: Some(0),
+                metrics: None,
             };
 
             for (lane, credentials) in [
@@ -2049,6 +2077,7 @@ mod tests {
                 traces_otlp_tls: None,
                 ocsf_otlp_tls: None,
                 agent_otlp_tls: Some(0),
+                metrics: None,
             };
 
             let encoded = serde_json::to_vec(&bundle).expect("serialize auth bundle");

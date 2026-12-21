@@ -510,9 +510,43 @@ impl WarmPoolConfig {
     }
 }
 
+/// Administrator-owned admission contract for one injected, trusted sidecar.
+/// Presence opts in; sandbox requests cannot supply or override this contract.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TrustedSidecarConfig {
+    pub name: String,
+    pub image: String,
+    pub uid: u32,
+    pub gid: u32,
+    pub token_volume: String,
+    pub token_audience: String,
+    pub token_path: String,
+    pub token_mount_path: String,
+    pub max_token_expiration_seconds: u32,
+    /// Workload-denied destination ports, including sidecar management listeners.
+    #[serde(default)]
+    pub protected_ports: Vec<u16>,
+    /// Exact volume names the sidecar may mount. Private unless listed below.
+    pub allowed_volumes: Vec<String>,
+    /// Public metadata/CA volumes that may also be mounted by other containers.
+    #[serde(default)]
+    pub shared_volumes: Vec<String>,
+    #[serde(default)]
+    pub pod_labels: BTreeMap<String, String>,
+    #[serde(default)]
+    pub pod_annotations: BTreeMap<String, String>,
+    /// Control-plane DNS aliases; bootstrap `NetworkPolicy` remains operator-owned.
+    #[serde(default)]
+    pub host_aliases: BTreeMap<String, std::net::Ipv4Addr>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct KubernetesComputeConfig {
+    /// Experimental, administrator-approved injected sidecar; absent by default.
+    pub trusted_sidecar: Option<TrustedSidecarConfig>,
     /// Template-driven spare capacity, disabled by default.
     pub warm_pool: WarmPoolSettings,
     /// Supervise new sandbox generations with one supervisor shared by the
@@ -525,6 +559,10 @@ pub struct KubernetesComputeConfig {
     pub shared_supervisor: Option<SharedSupervisorConfig>,
     /// Permit caller-supplied driver JSON. Does not waive resource admission.
     pub allow_driver_config: bool,
+    /// Permit caller-selected image-pull Secret references in driver JSON.
+    /// Independent opt-in: enabling it grants the gateway namespace-scoped `get`
+    /// on Secrets, so it is never implied by `allow_driver_config`.
+    pub allow_driver_config_image_pull_secrets: bool,
     /// Operator-owned external attachment approval policy.
     pub resource_admission: openshell_core::resource_admission::ResourceAdmissionConfig,
     /// How workspaces map to Kubernetes namespaces. `"shared"` (default)
@@ -669,6 +707,9 @@ pub struct KubernetesComputeConfig {
     /// Applied when a `CreateSandbox` request does not specify one.
     /// Empty string (default) = omit the field, using the cluster default.
     pub default_runtime_class_name: String,
+    /// Operator-required node labels for newly created workload Pod templates.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub sandbox_node_selector: BTreeMap<String, String>,
     /// Kubernetes `runtimeClassName` for dedicated supervisor pods. Set only
     /// by the gateway administrator; sandbox creators cannot change it, and
     /// it never inherits the workload class. Empty (default) = omit the field.
@@ -749,11 +790,13 @@ pub const ANNOTATION_SCC_SUPPLEMENTAL_GROUPS: &str = "openshift.io/sa.scc.supple
 impl Default for KubernetesComputeConfig {
     fn default() -> Self {
         Self {
+            trusted_sidecar: None,
             warm_pool: WarmPoolSettings::default(),
             supervisor_topology: None,
             shared_supervisor: None,
             workspace_mode: WorkspaceMode::default(),
             allow_driver_config: false,
+            allow_driver_config_image_pull_secrets: false,
             resource_admission:
                 openshell_core::resource_admission::ResourceAdmissionConfig::default(),
             gateway_id: DEFAULT_GATEWAY_ID.to_string(),
@@ -798,6 +841,7 @@ impl Default for KubernetesComputeConfig {
             workspace_request_ephemeral_storage: false,
             workspace_storage_class: String::new(),
             default_runtime_class_name: String::new(),
+            sandbox_node_selector: BTreeMap::new(),
             supervisor_runtime_class_name: String::new(),
             allowed_pod_annotations: Vec::new(),
             allowed_pod_labels: Vec::new(),
@@ -833,18 +877,90 @@ impl KubernetesComputeConfig {
     }
     /// Validate startup configuration without connecting to Kubernetes.
     pub fn validate_configuration(&self) -> Result<(), String> {
+        self.validate_trusted_sidecar()?;
         self.validate_bootstrap_windows()?;
         self.validate_warm_pools()?;
         self.validate_supervisor_topology()?;
         self.validate_workspace_mode()?;
         self.validate_workspace_sizes()?;
+        self.validate_sandbox_node_selector()?;
         self.validate_provider_spiffe_workload_api_socket_path()?;
         self.validate_sandbox_identity_config()?;
         self.validate_proxy_uid()?;
         self.validate_upstream_proxy_config()?;
         self.validate_allowed_pod_annotations()?;
         self.validate_allowed_pod_labels()?;
+        self.validate_image_pull_secret_gate()?;
         self.ipv6_egress_config().validate()
+    }
+
+    /// Canonicalize gateway-wide image-pull Secret names so every consumer sees
+    /// the same form. The Pod renderer trims names and drops empties; ownership
+    /// classification during admission compares rendered names against this
+    /// configured set. Normalizing once at the source keeps those in agreement,
+    /// so a gateway-wide name with incidental whitespace is not misclassified as
+    /// a caller selection and does not trigger a Secret lookup.
+    pub fn normalize_image_pull_secrets(&mut self) {
+        self.image_pull_secrets = self
+            .image_pull_secrets
+            .iter()
+            .map(|name| name.trim().to_owned())
+            .filter(|name| !name.is_empty())
+            .collect();
+    }
+
+    /// Fail closed at startup when the caller image-pull Secret opt-in is set
+    /// without the conditions that confine it to the caller's workspace. Caller
+    /// selection travels in driver config, so `allow_driver_config` must be on;
+    /// Secrets are admitted with `Scope::Workspace`, which only bounds them when
+    /// admission is enabled and a required label pins the workspace via
+    /// `${workspace}`. Without these, enabling the flag would grant the gateway
+    /// namespace-wide Secret `get` with no workspace boundary.
+    pub fn validate_image_pull_secret_gate(&self) -> Result<(), String> {
+        if !self.allow_driver_config_image_pull_secrets {
+            return Ok(());
+        }
+        if !self.allow_driver_config {
+            return Err(
+                "allow_driver_config_image_pull_secrets requires allow_driver_config = true".into(),
+            );
+        }
+        if !self.resource_admission.enabled {
+            return Err(
+                "allow_driver_config_image_pull_secrets requires resource_admission.enabled = true"
+                    .into(),
+            );
+        }
+        if !self
+            .resource_admission
+            .required_labels
+            .values()
+            .any(|value| value == "${workspace}")
+        {
+            return Err(
+                "allow_driver_config_image_pull_secrets requires a resource_admission required label scoped to the caller workspace (value \"${workspace}\")".into(),
+            );
+        }
+        Ok(())
+    }
+
+    pub(crate) fn validate_sandbox_node_selector(&self) -> Result<(), String> {
+        for (key, value) in &self.sandbox_node_selector {
+            let (prefix, name) = key
+                .split_once('/')
+                .map_or((None, key.as_str()), |(prefix, name)| (Some(prefix), name));
+            if prefix.is_some_and(|prefix| !is_dns1123_subdomain(prefix))
+                || !is_qualified_name_segment(name)
+            {
+                return Err(format!("sandbox_node_selector: invalid label key {key:?}"));
+            }
+            if !value.is_empty() && !is_qualified_name_segment(value) {
+                return Err(format!(
+                    "sandbox_node_selector: invalid label value {value:?} for {key:?}"
+                ));
+            }
+        }
+        Ok(())
     }
 
     fn validate_bootstrap_windows(&self) -> Result<(), String> {
@@ -1991,6 +2107,31 @@ mod tests {
     }
 
     #[test]
+    fn sandbox_node_selector_validates_kubernetes_labels() {
+        let mut cfg: KubernetesComputeConfig = toml::from_str(
+            r#"sandbox_node_selector = { "example.com/node-pool" = "sandboxes", marker = "" }"#,
+        )
+        .unwrap();
+        assert_eq!(
+            cfg.sandbox_node_selector["example.com/node-pool"],
+            "sandboxes"
+        );
+        cfg.validate_configuration().unwrap();
+        for (key, value) in [
+            ("Bad.example/pool", "sandbox"),
+            ("example.com/", "sandbox"),
+            ("pool", "bad value"),
+        ] {
+            cfg.sandbox_node_selector = BTreeMap::from([(key.to_string(), value.to_string())]);
+            assert!(
+                cfg.validate_configuration()
+                    .unwrap_err()
+                    .contains("sandbox_node_selector")
+            );
+        }
+    }
+
+    #[test]
     fn serde_override_default_runtime_class_name() {
         let json = serde_json::json!({
             "default_runtime_class_name": "nvidia"
@@ -2127,6 +2268,106 @@ mod tests {
         });
         let cfg: KubernetesComputeConfig = serde_json::from_value(json).unwrap();
         assert_eq!(cfg.image_pull_secrets, ["regcred", "backup-regcred"]);
+    }
+
+    #[test]
+    fn normalize_image_pull_secrets_trims_names_and_drops_empties() {
+        let mut cfg = KubernetesComputeConfig {
+            image_pull_secrets: vec![
+                " regcred ".to_string(),
+                "backup-regcred".to_string(),
+                "   ".to_string(),
+                String::new(),
+            ],
+            ..Default::default()
+        };
+        cfg.normalize_image_pull_secrets();
+        assert_eq!(cfg.image_pull_secrets, ["regcred", "backup-regcred"]);
+    }
+
+    #[test]
+    fn image_pull_secret_gate_requires_allow_driver_config() {
+        // The default resource_admission is enabled with a ${workspace} label,
+        // so only the missing allow_driver_config should fail the gate.
+        let cfg = KubernetesComputeConfig {
+            allow_driver_config: false,
+            allow_driver_config_image_pull_secrets: true,
+            ..Default::default()
+        };
+        let error = cfg.validate_image_pull_secret_gate().unwrap_err();
+        assert!(error.contains("allow_driver_config"), "{error}");
+    }
+
+    #[test]
+    fn image_pull_secret_gate_requires_enabled_resource_admission() {
+        let mut cfg = KubernetesComputeConfig {
+            allow_driver_config: true,
+            allow_driver_config_image_pull_secrets: true,
+            ..Default::default()
+        };
+        cfg.resource_admission.enabled = false;
+        let error = cfg.validate_image_pull_secret_gate().unwrap_err();
+        assert!(error.contains("resource_admission.enabled"), "{error}");
+    }
+
+    #[test]
+    fn image_pull_secret_gate_requires_workspace_scoped_label() {
+        let mut cfg = KubernetesComputeConfig {
+            allow_driver_config: true,
+            allow_driver_config_image_pull_secrets: true,
+            ..Default::default()
+        };
+        cfg.resource_admission.required_labels = [
+            (
+                "platform.example.com/approved".to_string(),
+                "true".to_string(),
+            ),
+            (
+                "platform.example.com/owner".to_string(),
+                "team-${workspace}".to_string(),
+            ),
+        ]
+        .into();
+        let error = cfg.validate_image_pull_secret_gate().unwrap_err();
+        assert!(error.contains("${workspace}"), "{error}");
+    }
+
+    #[test]
+    fn image_pull_secret_gate_passes_with_allow_driver_config_and_workspace_label() {
+        let cfg = KubernetesComputeConfig {
+            allow_driver_config: true,
+            allow_driver_config_image_pull_secrets: true,
+            ..Default::default()
+        };
+        cfg.validate_image_pull_secret_gate()
+            .expect("default admission with a ${workspace} label satisfies the gate");
+    }
+
+    #[test]
+    fn image_pull_secret_gate_is_noop_when_flag_disabled() {
+        let cfg = KubernetesComputeConfig {
+            allow_driver_config: false,
+            allow_driver_config_image_pull_secrets: false,
+            ..Default::default()
+        };
+        cfg.validate_image_pull_secret_gate()
+            .expect("the gate does nothing while the flag is off");
+    }
+
+    #[test]
+    fn validate_configuration_enforces_image_pull_secret_gate() {
+        // Preflight (gateway config validation) must run the same gate as driver
+        // startup, so a config that enables the flag without allow_driver_config
+        // is rejected up front instead of passing preflight and failing at startup.
+        let cfg = KubernetesComputeConfig {
+            allow_driver_config: false,
+            allow_driver_config_image_pull_secrets: true,
+            ..Default::default()
+        };
+        let error = cfg
+            .validate_configuration()
+            .expect_err("preflight must reject the ungated image-pull Secret opt-in");
+        assert!(error.contains("allow_driver_config"), "{error}");
     }
 
     #[test]

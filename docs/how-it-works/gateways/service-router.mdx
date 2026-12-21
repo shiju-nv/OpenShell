@@ -1,0 +1,520 @@
+---
+# SPDX-License-Identifier: Apache-2.0
+title: "Deploy the Envoy Service Router"
+sidebar-title: "Service Router"
+description: "Route sandbox application traffic through Envoy using ServiceDiscovery, discovery client certificates, and optional Kubernetes Gateway API ingress."
+keywords: "OpenShell, Envoy, ServiceDiscovery, Gateway API, TLSRoute, Application Ingress"
+---
+
+Use the supported `quay.io/ai-openshell/service-router-envoy` image to route
+application TLS directly to the supervisor serving each sandbox. The router
+watches ServiceDiscovery and selects the upstream supervisor from the incoming
+TLS SNI hostname.
+
+<Note>
+Application listeners and service discovery are experimental. Use matching
+gateway, supervisor, sandbox runtime, and router versions. The router image
+contains Envoy and its matching Rust dynamic module; keep them together when
+building a custom image.
+</Note>
+
+## Request flow
+
+Application traffic follows a separate path from the OpenShell API:
+
+```mermaid
+flowchart LR
+    Client[Application client] -->|HTTPS service URL| Edge[Application Gateway]
+    Edge -->|Wildcard TLSRoute| Router[Envoy service router]
+    Router -->|Application TLS and service SNI| Supervisor[Owning supervisor]
+    Supervisor --> Service[Sandbox service]
+    Router -. mTLS discovery watch .-> API[OpenShell gateway API]
+    Operator[API client] --> APIEdge[Optional API Gateway]
+    APIEdge -->|API TLS passthrough| API
+```
+
+The application Gateway and router forward TLS unchanged. The supervisor
+terminates application TLS and connects to the declared service port inside the
+sandbox. The OpenShell gateway carries discovery and management requests.
+Application authentication belongs to your application or ingress provider;
+a discovery certificate does not authenticate application requests.
+
+Place the router where it can reach both the gateway API and the supervisor IPs
+returned by discovery. An external router needs network access to those IPs,
+including Pod IPs when supervisors run in Kubernetes. Discovery does not turn
+private supervisor addresses into public endpoints.
+
+The same router supports dedicated and shared supervisors. With dedicated
+supervisors, each sandbox has its own listener endpoint. With shared supervisors,
+several sandboxes can resolve to one listener. The router uses the endpoint in
+discovery for each hostname in either topology.
+
+## Deploy with Helm
+
+Start with the [Kubernetes setup](/kubernetes/setup) and a Gateway API
+implementation that supports TLS passthrough and TLSRoute. The OpenShell chart
+can create Gateways and routes; your platform supplies the controller,
+GatewayClass, load balancer configuration, DNS, and certificate issuers.
+
+The following example uses cert-manager and an existing DNS-capable
+`ClusterIssuer` named `letsencrypt-dns01`. Replace the issuer, GatewayClass, and
+domain with your deployment's values. The application domain is independent of
+the API hostname.
+
+### Prepare certificates
+
+Create the namespace, then save the following resources as
+`router-certificates.yaml`:
+
+```shell
+kubectl create namespace openshell --dry-run=client -o yaml | kubectl apply -f -
+```
+
+```yaml
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: openshell-apps
+  namespace: openshell
+spec:
+  secretName: openshell-apps-tls
+  dnsNames: ["*.services.example.com"]
+  issuerRef:
+    name: letsencrypt-dns01
+    kind: ClusterIssuer
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: openshell-router-client
+  namespace: openshell
+spec:
+  secretName: openshell-router-client-tls
+  commonName: openshell-router
+  subject:
+    organizationalUnits: [discovery]
+  duration: 168h
+  renewBefore: 24h
+  privateKey:
+    algorithm: ECDSA
+    size: 256
+    rotationPolicy: Always
+  usages: [client auth, digital signature]
+  issuerRef:
+    name: openshell-ca-issuer
+    kind: Issuer
+```
+
+Apply the resources before installing the chart:
+
+```shell
+kubectl apply -f router-certificates.yaml
+```
+
+On a new installation, the discovery Certificate remains pending until the
+OpenShell chart creates `openshell-ca-issuer`. The values below fix the chart
+fullname to `openshell` so that this issuer name is predictable. For an existing
+installation that already uses cert-manager PKI, use its actual issuer name and
+fullname.
+
+The wildcard Secret is mounted on supervisors, so create it in the namespace
+where they run. Dedicated supervisors run in `server.sandboxNamespace`, which
+defaults to the release namespace. If you set a different sandbox namespace,
+create the `openshell-apps` Certificate there. In managed or operator workspace
+mode, the driver copies the Secret from the sandbox namespace into each
+workspace namespace. Shared supervisors run in the release namespace. The router
+client Secret always belongs in the release namespace.
+
+The router receives a separate
+client certificate and the public gateway CA. Discovery certificates follow the
+[operator certificate issuance pattern](/kubernetes/managing-certificates#discovery-client-certificates)
+with `OU=discovery`; they have installation-wide read-only discovery authority,
+not operator or user authority. Workspace selections filter the routes a router
+consumes, rather than restricting the certificate's authority.
+
+If you already manage client certificates, supply an existing TLS Secret
+containing `tls.crt` and `tls.key` instead. Its certificate must have client-auth
+usage, contain `OU=discovery`, and chain to the gateway's configured client CA.
+The router does not issue or renew credentials itself.
+
+### Configure the chart
+
+Save this overlay as `router-values.yaml`. Keep your existing storage, driver,
+authentication, and placement settings in `base-values.yaml`; for a new
+installation, start that file with `{}` and add the settings required by your
+cluster.
+
+<Warning>
+This overlay enables cert-manager PKI. Use it as written only for a new
+installation or a release that already sets `certManager.enabled=true`. Enabling
+cert-manager on a release that uses the built-in or external PKI replaces the
+gateway CA: clients that trust the old CA fail server verification, and existing
+client certificates stop authenticating. For those releases, omit `certManager`
+from the overlay, keep your gateway TLS settings, skip the `openshell-router-client`
+Certificate, and set `proxy.discovery.clientTlsSecretName` to a Secret issued by
+your existing client CA.
+</Warning>
+
+```yaml
+fullnameOverride: openshell
+certManager:
+  enabled: true
+
+gatewayConfig:
+  openshell.gateway:
+    enable_gateway_service_routing: false
+    service_hostname_format: hashed
+  openshell.supervisor.app_listener:
+    enabled: true
+    port: 9443
+    base_url: https://services.example.com
+  openshell.drivers.kubernetes.sandbox_runtime.app_listener:
+    tls_secret_name: openshell-apps-tls
+
+proxy:
+  enabled: true
+  discovery:
+    clientTlsSecretName: openshell-router-client-tls
+    workspaces: [default]
+  gateway:
+    enabled: true
+    create: true
+    name: openshell-apps
+    className: eg
+  # Example requests to tune for your traffic; the chart leaves resources unset.
+  resources:
+    requests:
+      cpu: 500m
+      memory: 256Mi
+```
+
+The supervisor application listener and its HTTPS `base_url` must be
+enabled together. The application certificate must cover the service hostnames
+created under that origin. This example uses hashed hostnames and disables the
+alternate gateway-mediated application path.
+
+### Choose a supervisor topology
+
+The example uses the default dedicated topology. Omit `supervisor_topology` from
+all values files to keep one supervisor per sandbox. Dedicated supervisors
+register their verified Pod IP after binding the listener; discovery then
+publishes their installed services. Registration retries in the background
+without delaying sandbox startup or token issuance. After changing the listener
+port, replace dedicated Pods; restarting their containers retains the old port,
+and discovery withholds those outdated endpoints. Launch credentials and token renewal keep their
+existing behavior.
+
+For shared supervisors, add this configuration to `router-values.yaml`:
+
+```yaml
+gatewayConfig:
+  openshell.drivers.kubernetes:
+    supervisor_topology: gateway
+```
+
+Use `supervisor_topology: node` for a shared supervisor on each node. The
+discovery credentials, service URLs, and Gateway API configuration are the same
+for all three choices.
+
+The chart allows proxy access to shared supervisors in the release namespace and
+to dedicated listeners in the configured sandbox namespace. If dedicated
+supervisors run in managed or operator workspace namespaces, add ingress
+policies there allowing proxy Pods from the OpenShell release namespace to
+reach the app-listener port. The examples on this page use the default shared
+workspace namespace, independently of the supervisor topology.
+
+### Install and verify the Gateway
+
+Install matching chart and image versions:
+
+```shell
+export OPENSHELL_VERSION=VERSION
+helm upgrade --install openshell oci://quay.io/ai-openshell/charts/openshell \
+  --version "$OPENSHELL_VERSION" \
+  --namespace openshell --create-namespace \
+  -f base-values.yaml -f router-values.yaml \
+  --wait --timeout 10m
+```
+
+The chart enables discovery certificate authentication when `proxy.enabled=true`.
+It connects the router to the internal gateway Service and mounts the public CA
+from the gateway's server TLS Secret. Set `proxy.discovery.gatewayEndpoint` and
+`gatewayCaSecretName`/`gatewayCaSecretKey` only when using a different endpoint or
+trust bundle.
+
+The chart's proxy NetworkPolicy allows egress only to DNS, the gateway Pods, and
+supervisor app listeners. If `proxy.discovery.gatewayEndpoint` points anywhere
+else, such as an external load balancer, add an egress rule for that destination
+and port:
+
+```yaml
+proxy:
+  networkPolicy:
+    extraEgress:
+      - to:
+          - ipBlock:
+              cidr: 203.0.113.10/32
+        ports:
+          - protocol: TCP
+            port: 443
+```
+
+The application Gateway listens on the port in `base_url`, defaulting to 443.
+Its wildcard TLSRoute forwards to the router Service. Configure
+`*.services.example.com` DNS to the Gateway's external address:
+
+```shell
+kubectl -n openshell get gateway openshell-apps
+kubectl -n openshell get tlsroute openshell-proxy
+kubectl -n openshell get certificates
+```
+
+Wait for the Gateway's `Programmed` condition and the TLSRoute's `Accepted` and
+`ResolvedRefs` conditions. Both certificate resources must be Ready. The chart
+does not create DNS records.
+
+### Use platform-managed Gateway configuration
+
+To select provider-specific infrastructure for a chart-created Gateway, add a
+standard infrastructure reference under `proxy.gateway`:
+
+```yaml
+proxy:
+  gateway:
+    infrastructure:
+      parametersRef:
+        group: gateway.envoyproxy.io
+        kind: EnvoyProxy
+        name: application-ingress
+```
+
+Your platform must create that referenced resource in the Gateway's namespace.
+It can configure a reserved IP, source ranges, and the Gateway implementation's
+Envoy deployment. Those settings are separate from `proxy.resources`, which sizes
+the discovery-driven router. Check your controller's replacement/merge semantics
+when supplying a reference. Use separate provider configurations when API and
+application Gateways need different addresses.
+
+To attach to an existing application Gateway, set `proxy.gateway.create=false`,
+its `name`, optional `namespace`, and the TLS passthrough listener's `sectionName`.
+The Gateway must allow routes from the OpenShell release namespace.
+
+### Expose the API separately
+
+If you also want a chart-created API Gateway that preserves client certificates,
+merge this configuration into the values overlay:
+
+```yaml
+certManager:
+  enabled: true
+  serverIssuerRef:
+    name: letsencrypt-dns01
+    kind: ClusterIssuer
+  serverDnsNames: [openshell.example.com]
+grpcRoute:
+  enabled: true
+  hostnames: [openshell.example.com]
+  gateway:
+    create: true
+    name: openshell-api
+    className: eg
+    listener:
+      protocol: TLS
+      port: 443
+```
+
+The gateway serves the external API certificate, and the API Gateway forwards TLS
+through a separate TLSRoute. Keep gateway TLS enabled. Use
+`grpcRoute.gateway.infrastructure` for an independent platform configuration,
+and point the API hostname at this Gateway's address. API authentication remains
+[the gateway's configured authentication](/how-it-works/gateways/authentication).
+
+## Run the router as a container
+
+For a standalone deployment, enable the dedicated or shared supervisor application listener
+and [discovery reader authentication](/how-it-works/gateways/configuration#discovery-reader-certificates)
+on your gateway. Prepare a discovery client certificate/key and a public gateway
+CA bundle in `DISCOVERY_CERT_DIR`. Use a gateway hostname covered by its server
+certificate and reachable supervisor addresses.
+
+Save this bootstrap as `envoy.yaml`, replacing the gateway origin and workspace
+selection. It forwards application TLS without terminating it:
+
+```yaml
+static_resources:
+  listeners:
+    - name: applications
+      address:
+        socket_address: {address: 0.0.0.0, port_value: 18443}
+      listener_filters_timeout: 5s
+      continue_on_listener_filters_timeout: false
+      listener_filters:
+        - name: envoy.filters.listener.tls_inspector
+          typed_config:
+            "@type": type.googleapis.com/envoy.extensions.filters.listener.tls_inspector.v3.TlsInspector
+      filter_chains:
+        - filters:
+            - name: envoy.filters.network.dynamic_modules
+              typed_config:
+                "@type": type.googleapis.com/envoy.extensions.filters.network.dynamic_modules.v3.DynamicModuleNetworkFilter
+                dynamic_module_config:
+                  name: openshell_service_router_envoy
+                filter_name: sandbox_sni_router
+                filter_config:
+                  "@type": type.googleapis.com/google.protobuf.StringValue
+                  value: |
+                    {
+                      "gateway_endpoint": "https://openshell.example.com",
+                      "gateway_ca": "/etc/openshell/discovery/ca.crt",
+                      "discovery_client_cert": "/etc/openshell/discovery/tls.crt",
+                      "discovery_client_key": "/etc/openshell/discovery/tls.key",
+                      "workspaces": ["default"],
+                      "retain_stale_routes": true,
+                      "readiness_address": "0.0.0.0:19091"
+                    }
+            - name: envoy.filters.network.tcp_proxy
+              typed_config:
+                "@type": type.googleapis.com/envoy.extensions.filters.network.tcp_proxy.v3.TcpProxy
+                stat_prefix: applications
+                idle_timeout: 300s
+                cluster: supervisor_original_dst
+  clusters:
+    - name: supervisor_original_dst
+      connect_timeout: 5s
+      type: ORIGINAL_DST
+      lb_policy: CLUSTER_PROVIDED
+      circuit_breakers:
+        thresholds:
+          - max_connections: 1024
+      original_dst_lb_config:
+        metadata_key:
+          key: openshell.sandbox_proxy
+          path:
+            - key: upstream
+overload_manager:
+  resource_monitors:
+    - name: envoy.resource_monitors.global_downstream_max_connections
+      typed_config:
+        "@type": type.googleapis.com/envoy.extensions.resource_monitors.downstream_connections.v3.DownstreamConnectionsConfig
+        max_active_downstream_connections: 1024
+```
+
+Run the matching image with read-only configuration and credential mounts. This
+example runs as your host user so owner-readable credential files remain
+readable in the container. For a service deployment, choose an appropriate
+non-root UID/group and file permissions. Set `OPENSHELL_VERSION` to your gateway's
+release:
+
+```shell
+export OPENSHELL_VERSION=VERSION
+export DISCOVERY_CERT_DIR=/absolute/path/to/discovery-credentials
+docker run --rm --read-only --user "$(id -u):$(id -g)" \
+  -p 443:18443 \
+  --mount "type=bind,src=$PWD/envoy.yaml,dst=/etc/envoy/envoy.yaml,readonly" \
+  --mount "type=bind,src=$DISCOVERY_CERT_DIR,dst=/etc/openshell/discovery,readonly" \
+  "quay.io/ai-openshell/service-router-envoy:$OPENSHELL_VERSION" \
+  --disable-hot-restart --concurrency 2 -c /etc/envoy/envoy.yaml
+```
+
+Point wildcard application DNS at this host or the TLS-passthrough load balancer
+in front of it. The bootstrap keeps readiness private by not publishing port
+19091 through Docker. Restrict access to that port on the container network.
+
+## Select routes and size the deployment
+
+Use a nonempty `workspaces` list for one or several workspaces. To consume all
+current and future workspaces, use `all_workspaces: true` and omit `workspaces`
+in the standalone JSON. In Helm, set `proxy.discovery.allWorkspaces=true` and
+`proxy.discovery.workspaces=[]`. A finite selection opens one discovery watch per
+workspace per replica. Each replica keeps its own route view.
+
+The standalone JSON accepts these operational settings:
+
+| Setting | Default | Behavior |
+| --- | --- | --- |
+| `retain_stale_routes` | `false` | Retain accepted routes during transient discovery outages. The Helm chart sets this to `true`. |
+| `max_routes` | `4096` | Combined route limit across all selected workspaces. |
+| `max_connections_per_host` | `64` | Concurrent application connections per service hostname. |
+| `max_lease_secs` | `15` | Upper bound on fresh discovery expiry hints. |
+| `readiness_address` | unset | Private HTTP readiness endpoint. |
+
+The required `gateway_endpoint` uses HTTPS. `discovery_client_cert` and
+`discovery_client_key` identify the client credential files; `gateway_ca` is an
+optional CA bundle path and otherwise uses system trust.
+
+With stale-route retention enabled, a gateway outage or transient TLS handshake
+failure preserves accepted routes and active application connections. Explicit
+withdrawals, owner/endpoint changes, certificate rejection, and invalid discovery
+data revoke affected connections. Retention cannot learn a revocation during an
+outage; it takes effect when the consumer receives it. Without retention,
+discovery expiry also removes routes and closes their connections.
+
+Size the router's global Envoy connection limit and upstream circuit breaker
+alongside the per-host limit, route count, and CPU/memory allocation. In Helm,
+use `proxy.maxConnections`, `proxy.routing`, `proxy.concurrency`, and
+`proxy.resources`. CPU-based `proxy.autoscaling` also requires Metrics Server and
+an explicit `proxy.resources.requests.cpu`.
+
+The provided bootstrap and Helm-generated bootstrap close idle application TCP
+connections after five minutes and limit TLS inspection to five seconds. Use a
+custom bootstrap, or `proxy.bootstrapConfigMapName` in Helm, for different
+timeouts, listeners, or Envoy telemetry configuration.
+
+## Renew credentials
+
+cert-manager or your external issuer renews the discovery Secret. Mount the
+certificate/key directory together, without `subPath`, so Kubernetes can project
+new generations. The router reads one projected generation when the discovery
+watch reconnects. Watches are bounded to one minute, so the next reconnect after
+projection uses the renewed identity without restarting Envoy. Existing TLS
+connections retain the identity used at their handshake.
+
+For standalone file mounts without Kubernetes-style projection, stop the router,
+replace both credential files, and restart it. Keep the issuing CA trusted while
+rotating client certificates. The
+[certificate management guide](/kubernetes/managing-certificates) covers issuer
+and server trust configuration. Discovery renewal does not rotate application
+certificates on supervisors; follow the supervisor listener's
+[certificate rollout guidance](/how-it-works/gateways/configuration#supervisor-application-listener).
+
+## Verify service exposure
+
+Authenticate your CLI to the OpenShell gateway with its usual user/operator
+credentials. Start three sandboxes, each serving its name from a named HTTP
+endpoint:
+
+```shell
+for name in router-one router-two router-three; do
+  openshell sandbox create --name "$name" \
+    --from docker.io/library/python:3.14-slim --detach --env "ROUTER_NAME=$name" \
+    -- sh -c 'printf "%s\n" "$ROUTER_NAME" > /sandbox/index.html; exec python3 -m http.server 8080 --bind 127.0.0.1 --directory /sandbox'
+  openshell service expose "$name" 8080 web
+  openshell service get "$name" web
+done
+```
+
+Use `curl` with each returned HTTPS URL. The wildcard certificate must validate,
+and each response must contain the corresponding sandbox name. With the values above,
+OpenShell advertises one hashed application URL and no gateway-mediated
+alternative. A declared URL alone does not prove route installation or external
+reachability.
+
+For Kubernetes, check the router Deployment, certificate readiness, Gateway and
+TLSRoute conditions, and router logs. Confirm that discovery endpoints identify
+the owning supervisor IP and app-listener port. With dedicated supervisors,
+these three sandboxes should resolve to three supervisor Pod IPs. Shared
+supervisors can serve more than one sandbox from one IP. Keep readiness probes private;
+readiness reflects accepted discovery views rather than application health.
+
+| Symptom | Check |
+| --- | --- |
+| Router remains unready | Discovery client trust, `discovery_enabled`, app-listener enablement, selected workspaces, and gateway reachability. |
+| TCP connection to public URL times out | DNS, load balancer address/source ranges, Gateway programming, and NetworkPolicies. |
+| TLS fails for an application URL | Wildcard certificate, supervisor app port, and preservation of the service SNI. |
+| Route is discovered but traffic fails | Router-to-supervisor IP reachability and the service process listening inside the sandbox. |
+| Dedicated service is missing from discovery | App-listener startup registration, projected ServiceAccount authentication, and the current supervisor Pod identity. |
+| CPU HPA cannot render | Set `proxy.resources.requests.cpu` explicitly. |
+
+See [service exposure](/how-it-works/sandboxes/overview#expose-long-running-services)
+for HTTP/2 backends, service lifecycle commands, and application authorization
+header handling.

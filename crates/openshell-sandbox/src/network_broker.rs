@@ -212,6 +212,7 @@ struct NotificationQueues {
     provider_files: crate::provider_files::ProviderFiles,
     workload_frozen: Arc<AtomicBool>,
     protected_control_port: Option<u16>,
+    protected_ports: Arc<[u16]>,
     identity_resolver: ProcfsIdentityResolver,
     pending: mpsc::Sender<PendingTcpOpen>,
     dns_relay: DnsRelay,
@@ -237,8 +238,14 @@ impl NetworkBroker {
     pub(crate) fn start(
         listener: NotificationListener,
         protected_control_port: Option<u16>,
+        protected_ports: &[u16],
     ) -> io::Result<Self> {
-        Self::start_with_dns_address(listener, DNS_RELAY_ADDRESS, protected_control_port)
+        Self::start_with_dns_address(
+            listener,
+            DNS_RELAY_ADDRESS,
+            protected_control_port,
+            protected_ports,
+        )
     }
 
     #[cfg(any(test, feature = "perf-harness"))]
@@ -247,6 +254,7 @@ impl NetworkBroker {
             listener,
             SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
             None,
+            &[],
         )
     }
 
@@ -254,12 +262,14 @@ impl NetworkBroker {
         listener: NotificationListener,
         dns_address: SocketAddr,
         protected_control_port: Option<u16>,
+        protected_ports: &[u16],
     ) -> io::Result<Self> {
         Self::start_with_decision_timeout(
             listener,
             dns_address,
             protected_control_port,
             NETWORK_DECISION_TIMEOUT,
+            protected_ports,
         )
     }
 
@@ -268,6 +278,7 @@ impl NetworkBroker {
         dns_address: SocketAddr,
         protected_control_port: Option<u16>,
         decision_timeout: Duration,
+        protected_ports: &[u16],
     ) -> io::Result<Self> {
         let listener = Arc::new(listener);
         let (pending_tx, pending_rx) = mpsc::channel(OPEN_QUEUE_CAPACITY);
@@ -283,6 +294,7 @@ impl NetworkBroker {
             provider_files: provider_files.clone(),
             workload_frozen: workload_frozen.clone(),
             protected_control_port,
+            protected_ports: Arc::from(protected_ports),
             identity_resolver: ProcfsIdentityResolver::for_pid_namespace(),
             pending: pending_tx,
             dns_relay,
@@ -963,14 +975,14 @@ fn ensure_descriptor_headroom_with_count(
     Ok(())
 }
 
-fn reject_protected_control_destination(
+fn reject_protected_destination(
     destination: SocketAddr,
     protected_port: Option<u16>,
+    protected_ports: &[u16],
 ) -> io::Result<()> {
-    // Reserve the listener's port across loopback aliases, IPv4-mapped IPv6,
-    // and wildcard Pod listeners. A workload must never reach its control
-    // endpoint, including through a supervisor-authorized external relay.
-    if protected_port == Some(destination.port()) {
+    // Reserve native control and administrator-owned ports across all address
+    // forms, before either local handling or supervisor-authorized relaying.
+    if protected_port == Some(destination.port()) || protected_ports.contains(&destination.port()) {
         return Err(io::Error::from_raw_os_error(libc::EACCES));
     }
     Ok(())
@@ -989,6 +1001,7 @@ fn connect_socket(
         identity_resolver,
         decision_timeout,
         protected_control_port,
+        protected_ports,
         ..
     } = queues;
     let notification_started = Instant::now();
@@ -1025,7 +1038,7 @@ fn connect_socket(
     }
     let destination =
         read_socket_addr(notification.tid, notification.args[1], notification.args[2])?;
-    reject_protected_control_destination(destination, protected_control_port)?;
+    reject_protected_destination(destination, protected_control_port, &protected_ports)?;
     let (kind, socket_identity, nonblocking, repeated) = {
         let registry = lock(&registry);
         let entry = registry.resolve(notification.tid, fd)?;
@@ -2545,6 +2558,7 @@ mod tests {
             "127.0.0.1:0".parse().unwrap(),
             None,
             Duration::from_millis(50),
+            &[],
         )
         .unwrap();
         let client = std::thread::spawn(move || {
@@ -2810,7 +2824,7 @@ mod tests {
     }
 
     #[test]
-    fn protected_control_port_rejects_loopback_aliases_and_pod_addresses() {
+    fn protected_ports_reject_loopback_aliases_and_pod_addresses() {
         for address in [
             "127.0.0.1:7443",
             "127.0.0.2:7443",
@@ -2819,16 +2833,70 @@ mod tests {
             "10.42.0.8:7443",
         ] {
             assert_eq!(
-                reject_protected_control_destination(address.parse().unwrap(), Some(7443))
+                reject_protected_destination(address.parse().unwrap(), Some(7443), &[])
+                    .unwrap_err()
+                    .raw_os_error(),
+                Some(libc::EACCES)
+            );
+            assert_eq!(
+                reject_protected_destination(address.parse().unwrap(), None, &[7443])
                     .unwrap_err()
                     .raw_os_error(),
                 Some(libc::EACCES)
             );
         }
         assert!(
-            reject_protected_control_destination("127.0.0.1:8080".parse().unwrap(), Some(7443))
+            reject_protected_destination("127.0.0.1:8080".parse().unwrap(), Some(7443), &[])
                 .is_ok()
         );
+        assert!(
+            reject_protected_destination("127.0.0.1:8080".parse().unwrap(), None, &[7443]).is_ok()
+        );
+    }
+
+    #[test]
+    fn administrator_protected_port_blocks_workload_but_preserves_other_loopback() {
+        let protected = TcpListener::bind((Ipv4Addr::UNSPECIFIED, 0)).unwrap();
+        protected.set_nonblocking(true).unwrap();
+        let port = protected.local_addr().unwrap().port();
+        let positive = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+        let accepted = protected.accept().unwrap();
+        drop((positive, accepted));
+        let allowed = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        allowed.set_nonblocking(true).unwrap();
+        let allowed_address = allowed.local_addr().unwrap();
+        let (launcher, listener) = crate::linux::workload_launcher::start().unwrap();
+        let _broker = NetworkBroker::start_with_dns_address(
+            listener,
+            "127.0.0.1:0".parse().unwrap(),
+            None,
+            &[port],
+        )
+        .unwrap();
+        launcher
+            .execute(move || {
+                for ip in [
+                    "127.0.0.1",
+                    "127.0.0.2",
+                    "0.0.0.0",
+                    "::1",
+                    "::ffff:127.0.0.1",
+                    "203.0.113.7",
+                ] {
+                    let target = SocketAddr::new(ip.parse().unwrap(), port);
+                    let error = TcpStream::connect(target).expect_err("protected destination");
+                    assert_eq!(error.raw_os_error(), Some(libc::EACCES), "{target}");
+                }
+                TcpStream::connect(allowed_address).expect("unprotected local application");
+            })
+            .unwrap();
+        assert_eq!(
+            protected.accept().unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        allowed
+            .accept()
+            .expect("local application positive control");
     }
 
     #[test]
@@ -2841,6 +2909,7 @@ mod tests {
             listener,
             "127.0.0.1:0".parse().unwrap(),
             Some(address.port()),
+            &[],
         )
         .unwrap();
         launcher

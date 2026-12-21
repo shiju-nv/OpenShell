@@ -260,6 +260,79 @@ jobs:
       checkout-ref: ${{ needs.pr_metadata.outputs.sha }}
       image-tag: ${{ needs.pr_metadata.outputs.sha }}
       push-images: false
+      experimental: true
+
+  # Build tmachine and the runner once and push them to Cachix, so the matrix
+  # jobs substitute them instead of each compiling them from source.
+  build-tmachine:
+    name: Build tmachine
+    needs: [pr_metadata]
+    if: needs.pr_metadata.outputs.run_integration == 'true'
+    permissions:
+      contents: read
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    # Keep the dependency successful on forks, where only the consuming jobs
+    # can build these outputs because there is no Cachix write token.
+    env:
+      CAN_PUSH: ${{ secrets.CACHIX_AUTH_TOKEN != '' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: env.CAN_PUSH == 'true'
+        with:
+          persist-credentials: false
+          ref: ${{ needs.pr_metadata.outputs.sha }}
+      - uses: ./.github/actions/setup-nix
+        if: env.CAN_PUSH == 'true'
+        with:
+          cachix-auth-token: ${{ secrets.CACHIX_AUTH_TOKEN }}
+      - name: Build tmachine and the test runner
+        if: env.CAN_PUSH == 'true'
+        run: |
+          nix build --no-link .#tmachine-unwrapped .#openshell-test-runner-prebuilt \
+            || nix build --no-link .#tmachine-unwrapped .#openshell-test-runner-prebuilt
+
+  # Boot each base environment the k3s rows don't use, without installing
+  # OpenShell: a smoke test that the machines desktop and packages run start
+  # (Fedora checks SELinux is Enforcing with no denials at boot). Building
+  # them through the normal path builds their distro bases and package-manager
+  # layers, which setup-nix pushes to Cachix. Nothing else waits on it.
+  tmachine-boot-smoke:
+    name: tmachine boot (${{ matrix.environment }})
+    needs: [pr_metadata, build-tmachine]
+    if: needs.pr_metadata.outputs.run_integration == 'true'
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        environment:
+          - ubuntu
+          - fedora
+          - ubuntu-docker-rootful
+          - fedora-podman-rootful
+          - fedora-podman-rootless
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ needs.pr_metadata.outputs.sha }}
+      # Before installing Nix, which detects KVM then: building a distro base
+      # or package-manager layer boots a VM, as does the test.
+      - name: Enable KVM access
+        run: bash tasks/scripts/tmachine-ci.sh enable-kvm
+      - uses: ./.github/actions/setup-nix
+        with:
+          cachix-auth-token: ${{ secrets.CACHIX_AUTH_TOKEN }}
+      - name: Boot the environment
+        env:
+          ENVIRONMENT: ${{ matrix.environment }}
+        run: |
+          set -euo pipefail
+          bash tasks/scripts/tmachine-ci.sh build "$ENVIRONMENT" .#tmachine
+          nix run .#tmachine -- test "${ENVIRONMENT}" none boot
 
   # Built here, in parallel with the other builds, instead of in
   # prepare-integration.
@@ -302,7 +375,7 @@ jobs:
           if-no-files-found: error
 
   prepare-integration:
-    needs: [pr_metadata, build-binaries-linux, build-images, build-tmachine-test-inputs, build-external-drivers]
+    needs: [pr_metadata, build-binaries-linux, build-images, build-tmachine, build-tmachine-test-inputs, build-external-drivers]
     if: needs.pr_metadata.outputs.run_integration == 'true'
     permissions:
       actions: read
@@ -415,34 +488,6 @@ jobs:
     secrets:
       CACHIX_AUTH_TOKEN: ${{ secrets.CACHIX_AUTH_TOKEN }}
 
-  kubernetes-e2e:
-    needs: [pr_metadata, build-binaries-linux, build-conformance, build-images]
-    if: needs.pr_metadata.outputs.should_run == 'true' && needs.pr_metadata.outputs.run_core_e2e == 'true'
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - agent_sandbox_api: v1beta1
-            agent_sandbox_version: v1.0.3
-            job_name: Kubernetes E2E (Rust smoke, Agent Sandbox v1beta1)
-            test_name: ""
-          - agent_sandbox_api: v1alpha1
-            agent_sandbox_version: v0.4.6
-            job_name: Kubernetes E2E (Rust smoke, Agent Sandbox v1alpha1)
-            test_name: ""
-    permissions:
-      actions: read
-      contents: read
-      packages: read
-    uses: ./.github/workflows/e2e-kubernetes-test.yml
-    with:
-      checkout-ref: ${{ needs.pr_metadata.outputs.sha }}
-      prebuilt-conformance: true
-      image-tag: ${{ needs.pr_metadata.outputs.sha }}
-      job-name: ${{ matrix.job_name }}
-      agent-sandbox-version: ${{ matrix.agent_sandbox_version }}
-      test-name: ${{ matrix.test_name }}
-
   core-e2e-result:
     name: Core E2E result
     needs:
@@ -452,7 +497,7 @@ jobs:
       - feature-specific-integration
       - driver-specific-integration
       - destructive-integration
-      - kubernetes-e2e
+      - tmachine-boot-smoke
     if: always() && needs.pr_metadata.outputs.should_run == 'true' && needs.pr_metadata.outputs.run_core_e2e == 'true'
     runs-on: ubuntu-latest
     steps:

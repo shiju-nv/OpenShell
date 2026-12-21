@@ -1,0 +1,58 @@
+# SPDX-License-Identifier: Apache-2.0
+
+---
+- name: Prepare discovery credentials and the candidate router image
+  hosts: all
+  become: true
+  gather_facts: false
+  tasks:
+    - name: Generate a fixture gateway CA and client identities
+      ansible.builtin.shell:
+        executable: /bin/bash
+        cmd: |
+          set -euo pipefail
+          umask 077
+          mkdir -p /var/lib/openshell/service-router-pki
+          cd /var/lib/openshell/service-router-pki
+          openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes \
+            -days 3650 -subj /CN=service-router-fixture-ca -keyout ca.key -out ca.crt
+          for identity in server client discovery; do
+            case "$identity" in
+              server)
+                subject=/CN=openshell
+                usage=serverAuth
+                san='DNS:openshell,DNS:openshell.openshell.svc,DNS:openshell.openshell.svc.cluster.local,DNS:localhost,IP:127.0.0.1'
+                ;;
+              client) subject=/CN=openshell-client; usage=clientAuth; san=DNS:openshell-client ;;
+              discovery) subject=/CN=router/OU=discovery; usage=clientAuth; san=DNS:router ;;
+            esac
+            openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes \
+              -subj "$subject" -keyout "$identity.key" -out "$identity.csr"
+            openssl x509 -req -in "$identity.csr" -CA ca.crt -CAkey ca.key -CAcreateserial \
+              -days 3650 -out "$identity.crt" -extfile <(printf '%s\n' \
+                'basicConstraints=critical,CA:FALSE' "extendedKeyUsage=$usage" "subjectAltName=$san")
+          done
+          for identity in server client discovery; do
+            case "$identity" in
+              server) secret=openshell-server-tls ;;
+              client) secret=openshell-client-tls ;;
+              discovery) secret=openshell-discovery-client-tls ;;
+            esac
+            /usr/local/bin/k3s kubectl -n openshell create secret generic "$secret" \
+              --type=kubernetes.io/tls --from-file=tls.crt="$identity.crt" \
+              --from-file=tls.key="$identity.key" --from-file=ca.crt=ca.crt \
+              --dry-run=client -o yaml | /usr/local/bin/k3s kubectl apply -f -
+          done
+        creates: /var/lib/openshell/service-router-pki/discovery.crt
+      no_log: true
+
+    - name: Copy the router image
+      ansible.builtin.copy:
+        src: "{{ openshell_service_router_envoy_image }}"
+        dest: /var/lib/openshell/service-router-envoy.tar
+        mode: "0600"
+
+    - name: Import the router image into K3s
+      ansible.builtin.command:
+        argv: [/usr/local/bin/k3s, ctr, --namespace, k8s.io, images, import, /var/lib/openshell/service-router-envoy.tar]
+      changed_when: true

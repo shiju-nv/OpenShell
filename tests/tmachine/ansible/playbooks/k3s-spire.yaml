@@ -9,8 +9,9 @@
 # registers as spiffe://openshell.local/openshell/broker-agents, the parent
 # of the entries tests create. A spire-broker Service fronts the agents'
 # Broker API unless spire_node_local is "true", when the gateway reaches the
-# agent on its own node. The setup layer (k3s.yaml) staged the charts, the
-# values and the images.
+# agent on its own node. The environment's baseK3s layer
+# (tests/tmachine/runtimes/k3s.nix) staged the charts and the values, and the k3s
+# inputs disk carries the images.
 ---
 - name: Stage SPIRE for the SPIFFE Broker API
   hosts: all
@@ -42,23 +43,66 @@
           - --wait
       environment: "{{ spire_helm_environment }}"
 
-    - name: Install SPIRE
-      ansible.builtin.command:
-        argv:
-          - /usr/local/bin/helm
-          - install
-          - spire
-          - /var/lib/openshell/k3s/spire.tgz
-          - --namespace=spire
-          - --values=/var/lib/openshell/k3s/spire-values.yaml
-          - --wait
-          - --timeout=5m
-      environment: "{{ spire_helm_environment }}"
+    - name: Bring up the SPIRE server and agents
+      block:
+        # On boot, the K3s API can accept requests before its add-ons are
+        # ready. The server's PVC needs local-path and the agents look up the
+        # server's Service through CoreDNS.
+        - name: Wait for the K3s add-ons SPIRE needs
+          ansible.builtin.command:
+            argv: >-
+              {{ spire_kubectl + ['--request-timeout=15s', '--namespace=kube-system',
+                                  'rollout', 'status', 'deployment/' + item, '--timeout=10s'] }}
+          loop: [coredns, local-path-provisioner]
+          register: spire_addon
+          until: spire_addon.rc == 0
+          retries: 10
+          delay: 3
+          changed_when: false
 
-    - name: Wait for the SPIRE agents
-      ansible.builtin.command:
-        argv: "{{ spire_kubectl + ['--namespace=spire', 'rollout', 'status', 'daemonset/spire-agent', '--timeout=180s'] }}"
-      changed_when: false
+        - name: Install SPIRE
+          ansible.builtin.command:
+            argv:
+              - /usr/local/bin/helm
+              - install
+              - spire
+              - /var/lib/openshell/k3s/spire.tgz
+              - --namespace=spire
+              - --values=/var/lib/openshell/k3s/spire-values.yaml
+              - --wait
+              - --timeout=5m
+          environment: "{{ spire_helm_environment }}"
+
+        - name: Wait for the SPIRE agents
+          ansible.builtin.command:
+            argv: "{{ spire_kubectl + ['--namespace=spire', 'rollout', 'status', 'daemonset/spire-agent', '--timeout=180s'] }}"
+          changed_when: false
+
+      rescue:
+        # The installer VM is torn down before the runner can fetch test
+        # artifacts. Record only resource status and events in the job log.
+        - name: Inspect SPIRE and K3s readiness
+          ansible.builtin.command:
+            argv: "{{ spire_kubectl + ['--request-timeout=5s'] + item }}"
+          loop:
+            - ['--namespace=spire', 'get', 'pods,pvc', '-o', 'wide']
+            - ['--namespace=spire', 'get', 'events', '--sort-by=.lastTimestamp']
+            - ['--namespace=kube-system', 'get', 'pods', '-o', 'wide']
+            - ['--namespace=kube-system', 'get', 'events', '--sort-by=.lastTimestamp']
+          register: spire_diagnostics
+          changed_when: false
+          failed_when: false
+
+        - name: Show the SPIRE provisioning diagnostics
+          ansible.builtin.debug:
+            msg: "{{ item.stdout_lines + item.stderr_lines }}"
+          loop: "{{ spire_diagnostics.results }}"
+          loop_control:
+            label: "{{ item.item | join(' ') }}"
+
+        - name: Fail SPIRE provisioning
+          ansible.builtin.fail:
+            msg: "SPIRE fixture failed at '{{ ansible_failed_task.name }}'. See the Kubernetes status and events above."
 
     - name: Front the agents' Broker API with a Service
       ansible.builtin.command:

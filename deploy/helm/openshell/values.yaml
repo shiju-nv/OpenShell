@@ -326,8 +326,16 @@ securityContext:
 service:
   # -- Kubernetes Service type for the gateway.
   type: ClusterIP
-  # -- Gateway gRPC/HTTP service port.
+  # -- Gateway gRPC/HTTP listener port. The Service exposes this port unless service.servicePort is set.
   port: 8080
+  # -- (int) Gateway Service port. Null exposes service.port. Set before creating sandboxes; changing it requires recreating existing sandboxes to update their callback endpoint.
+  servicePort: null
+  # -- Annotations for the gateway Service, such as cloud load balancer settings.
+  annotations: {}
+  # -- Load balancer implementation (spec.loadBalancerClass). Requires service.type=LoadBalancer. Immutable while the Service remains a LoadBalancer, including an unset class; choose at creation or when converting another Service type.
+  loadBalancerClass: ""
+  # -- Client CIDR ranges for the load balancer. Requires service.type=LoadBalancer. Enforcement depends on the controller and does not restrict allocated node ports.
+  loadBalancerSourceRanges: []
   # -- appProtocol on the gateway and per-replica Service gRPC ports. Gateway API implementations read it to pick the backend protocol. Envoy Gateway accepts `grpc`. Traefik needs `kubernetes.io/h2c` when the pod serves plaintext (server.disableTls=true) and `https` when the pod serves TLS. Set to "" to omit the field.
   appProtocol: grpc
   # -- Gateway health service port.
@@ -911,16 +919,16 @@ certManager:
   serverIpAddresses:
     - 127.0.0.1
 
-# Kubernetes Gateway API - GRPCRoute and Gateway resources.
+# Kubernetes Gateway API - API route and Gateway resources.
 # Requires a Gateway API controller in the cluster. OpenShell tests the
 # examples with Envoy Gateway, which can be installed via skaffold.yaml or
 # independently:
 #   helm install eg oci://docker.io/envoyproxy/gateway-helm \
 #     --version v1.4.1 -n envoy-gateway-system --create-namespace
 grpcRoute:
-  # -- Create a Gateway API GRPCRoute for the gateway service.
+  # -- Create a Gateway API route for the gateway service: GRPCRoute by default, or TLSRoute when gateway.listener.protocol=TLS.
   enabled: false
-  # -- Hostnames the GRPCRoute matches on. Leave empty to match all hosts.
+  # -- Hostnames the API route matches on. Required for TLS passthrough; otherwise leave empty to match all hosts.
   hostnames: []
   gateway:
     # -- When true, a Gateway resource is created in the release namespace.
@@ -931,6 +939,8 @@ grpcRoute:
     # by your Gateway API implementation. Envoy Gateway uses "eg" in the
     # OpenShell examples. Ignored when gateway.create is false.
     className: "eg"
+    # -- Standard Gateway infrastructure settings, such as parametersRef to platform-managed provider configuration. Used only when creating the Gateway; the chart does not create the referenced resource.
+    infrastructure: {}
     # -- Name of the Gateway resource. Defaults to `<fullname>`. Set a distinct
     # name when the selected controller creates a proxy Service with the
     # Gateway name. When gateway.create is false, set this to the name of the
@@ -943,15 +953,18 @@ grpcRoute:
     # -- Listener name on an existing Gateway. Leave empty to let Gateway API
     # listener matching select compatible listeners.
     sectionName: ""
-    # Listener settings (only used when gateway.create is true).
+    # Listener settings for chart-created Gateways. protocol also selects the
+    # route kind when attaching to an existing Gateway.
     listener:
-      # -- Listener port for the generated Gateway resource. Use 443 with protocol HTTPS.
+      # -- Listener port for the generated Gateway resource. Use 443 with protocol HTTPS or TLS.
       port: 80
-      # -- Listener protocol for the generated Gateway resource: HTTP or HTTPS.
+      # -- API listener protocol: HTTP or HTTPS creates a GRPCRoute; TLS creates a TLSRoute with passthrough to the OpenShell gateway, preserving client certificates.
       # HTTPS terminates TLS at the Gateway listener; pair it with
       # server.disableTls=true so the proxy forwards plaintext to the gateway
       # pod, and use OIDC for client identity (the gateway never sees the client
-      # certificate).
+      # certificate). TLS requires server.disableTls=false, explicit hostnames,
+      # and a server certificate covering those hostnames. BackendTLSPolicy and
+      # header-based replicaRouting cannot be combined with TLS passthrough.
       protocol: HTTP
       # -- "Same" restricts attached routes to the release namespace; "All" allows any namespace.
       allowedRoutes: Same
@@ -1014,3 +1027,118 @@ openshiftRoute:
   host: ""
   # -- Extra annotations on the Route (e.g. haproxy.router.openshift.io/*).
   annotations: {}
+# Opt-in discovery-driven application data plane. Application TLS terminates
+# on supervisors, independently of the OpenShell gateway API.
+proxy:
+  # -- Deploy the Envoy discovery proxy with dedicated or shared supervisors. Requires an enabled application listener with HTTPS base_url and TLS Secret.
+  enabled: false
+  # -- Proxy replicas when autoscaling is disabled.
+  replicas: 2
+  image:
+    # -- Image registry override; defaults to global.image.registry.
+    registry: ""
+    # -- Release-matched multi-architecture Envoy/module image.
+    repository: ai-openshell/service-router-envoy
+    # -- Image tag override; defaults to global.image.tag or Chart.appVersion.
+    tag: ""
+    # -- Immutable image digest override.
+    digest: ""
+    # -- Image pull policy override.
+    pullPolicy: ""
+  # -- Unprivileged application TLS listen port.
+  listenPort: 18443
+  # -- Private discovery-readiness HTTP port.
+  readinessPort: 19091
+  # -- Envoy worker threads; size alongside the CPU limit.
+  concurrency: 2
+  # -- Global concurrent downstream connection limit per proxy replica.
+  maxConnections: 16384
+  service:
+    # -- ClusterIP Service port forwarding to the proxy TLS listener.
+    port: 443
+  discovery:
+    # -- Existing TLS Secret (tls.crt/tls.key) containing a trusted OU=discovery client certificate. Required when the proxy is enabled; issuance/renewal follows the operator certificate pattern.
+    clientTlsSecretName: ""
+    # -- Selected workspaces. Set [] when allWorkspaces is true.
+    workspaces: [default]
+    # -- Watch all current and future workspaces; requires workspaces=[].
+    allWorkspaces: false
+    # -- Gateway HTTPS endpoint override; defaults to the in-cluster gateway Service.
+    gatewayEndpoint: ""
+    # -- Public gateway trust Secret override; defaults to server.tls.certSecretName. Only the selected public CA key is mounted.
+    gatewayCaSecretName: ""
+    # -- Public gateway CA bundle key in that Secret.
+    gatewayCaSecretKey: ca.crt
+  routing:
+    # -- Retain accepted routes during transient discovery outages. Explicit withdrawals and authorization failures still revoke routes.
+    retainStaleRoutes: true
+    # -- Maximum combined discovered routes per replica.
+    maxRoutes: 4096
+    # -- Maximum concurrent application connections per hostname.
+    maxConnectionsPerHost: 64
+    # -- Local upper bound for fresh discovery expiry hints, in seconds.
+    maxLeaseSecs: 15
+  # -- Existing bootstrap ConfigMap with envoy.yaml, using the chart's ports and mounted credential paths. Empty generates the bootstrap.
+  bootstrapConfigMapName: ""
+  # -- Proxy container resources, unset by default. Size for application traffic, connections, and route count.
+  # An initial deployment can start with these requests, then tune from measurements:
+  # requests:
+  #   cpu: 500m
+  #   memory: 256Mi
+  # Set limits to suit the deployment. CPU autoscaling requires requests.cpu.
+  resources: {}
+  autoscaling:
+    # -- Enable CPU-based proxy HPA (requires metrics-server).
+    enabled: false
+    minReplicas: 2
+    maxReplicas: 10
+    targetCPUUtilizationPercentage: 70
+  # -- Proxy pod annotations.
+  podAnnotations: {}
+  # -- Additional proxy pod labels; selectors remain chart-owned.
+  podLabels: {}
+  # -- Proxy pod security context. The image defaults to a non-root UID and also permits OpenShift-assigned UIDs.
+  podSecurityContext:
+    runAsNonRoot: true
+    seccompProfile:
+      type: RuntimeDefault
+  # -- Proxy container security context.
+  securityContext:
+    allowPrivilegeEscalation: false
+    readOnlyRootFilesystem: true
+    capabilities:
+      drop: [ALL]
+  # -- Proxy node placement.
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+  topologySpreadConstraints: []
+  # -- Additional proxy environment variables for a custom Envoy bootstrap.
+  extraEnv: []
+  networkPolicy:
+    # -- Create proxy policies when networkPolicy.enabled is also true.
+    enabled: true
+    # -- Application ingress peers. Default accepts traffic from cluster namespaces; restrict to the Gateway implementation's data-plane pods as needed. An empty list grants no ingress through this policy.
+    ingressFrom:
+      - namespaceSelector: {}
+    # -- Additional egress rules, for example a collector used by a custom bootstrap.
+    extraEgress: []
+  gateway:
+    # -- Create a wildcard TLSRoute to an existing or chart-created application Gateway. Requires Gateway API TLSRoute support.
+    enabled: false
+    # -- Create a separate application Gateway with a TLS passthrough listener.
+    create: false
+    # -- Parent Gateway name; required when create=false, otherwise defaults to `<fullname>-apps`.
+    name: ""
+    # -- Existing Gateway namespace; defaults to the release namespace.
+    namespace: ""
+    # -- TLS passthrough listener section name.
+    sectionName: apps
+    # -- GatewayClass for a chart-created Gateway.
+    className: envoy
+    # -- Standard Gateway infrastructure settings, such as parametersRef to platform-managed provider configuration. Used only when creating the Gateway; the chart does not create the referenced resource.
+    infrastructure: {}
+    # -- Application Gateway TLS listener port; null derives it from app_listener.base_url (443 for HTTPS without a port). Override for external port mapping.
+    port: null
+    # -- Annotations on a chart-created Gateway.
+    annotations: {}
