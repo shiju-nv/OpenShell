@@ -1,0 +1,22 @@
+# SPDX-License-Identifier: Apache-2.0
+
+# The boot testsuite: passes once the machine is up. tmachine runs it after
+# tmachine-ready.target is active. On SELinux machines it also runs the
+# SELinux check again (tmachine-selinux-check.service ran it during boot,
+# possibly before every fixture had started).
+---
+- name: Check the machine booted
+  hosts: all
+  gather_facts: false
+  tasks:
+    - name: Check tmachine-ready.target is active
+      ansible.builtin.command:
+        argv: [systemctl, is-active, tmachine-ready.target]
+      changed_when: false
+
+    - name: Check SELinux is Enforcing with no denials since boot
+      become: true
+      ansible.builtin.command:
+        argv: [/usr/local/libexec/openshell-test/selinux-check.sh]
+        removes: /usr/local/libexec/openshell-test/selinux-check.sh
+      changed_when: false

@@ -67,7 +67,6 @@ SIDECAR_LICENSE_FILES: set[str] = {
 # Directories to skip entirely (relative to repo root).
 EXCLUDE_DIRS: set[str] = {
     "target",
-    "e2e/rust/target",
     "plans",
     "architecture/plans",
     "scripts/lint-mermaid/node_modules",

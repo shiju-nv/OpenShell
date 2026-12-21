@@ -83,6 +83,38 @@ tests:
             resources: ["persistentvolumeclaims"]
             verbs: ["get"]
 
+  - it: grants Secret admission reads only when caller image-pull Secrets are enabled
+    template: templates/role.yaml
+    set:
+      gateway.allowDriverConfig: true
+      gateway.allowDriverConfigImagePullSecrets: true
+    asserts:
+      - contains:
+          path: rules
+          content:
+            apiGroups: [""]
+            resources: ["secrets"]
+            verbs: ["get"]
+      - contains:
+          path: rules
+          content:
+            apiGroups: [""]
+            resources: ["secrets"]
+            verbs: ["create", "delete"]
+
+  - it: withholds Secret admission reads when caller driver config is disabled
+    template: templates/role.yaml
+    set:
+      gateway.allowDriverConfig: false
+      gateway.allowDriverConfigImagePullSecrets: true
+    asserts:
+      - notContains:
+          path: rules
+          content:
+            apiGroups: [""]
+            resources: ["secrets"]
+            verbs: ["get"]
+
   - it: grants generation Secret lifecycle and names no Secrets
     template: templates/role.yaml
     asserts:

@@ -1,0 +1,27 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+[package]
+name = "openshell-policy-cedar-analysis"
+description = "Symbolic analysis of Cedar-authored OpenShell sandbox policies with an SMT solver"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+cedar-policy = { workspace = true }
+cedar-policy-symcc = { workspace = true }
+miette = { workspace = true }
+openshell-policy-cedar = { path = "../openshell-policy-cedar" }
+openshell-policy-cedar-schema = { path = "../openshell-policy-cedar-schema" }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["process", "sync", "time", "rt"] }
+tracing = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+
+[lints]
+workspace = true

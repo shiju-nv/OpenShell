@@ -1,0 +1,30 @@
+# SPDX-License-Identifier: Apache-2.0
+
+# Keep the data plane internal: test guests can reach ClusterIPs, and do not
+# need a cloud load balancer or K3s ServiceLB. Match Envoy Gateway v1.7.2.
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: EnvoyProxy
+metadata:
+  name: openshell-e2e
+  namespace: envoy-gateway-system
+spec:
+  provider:
+    type: Kubernetes
+    kubernetes:
+      envoyService:
+        type: ClusterIP
+      envoyDeployment:
+        container:
+          image: docker.io/envoyproxy/envoy:distroless-v1.37.2
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: GatewayClass
+metadata:
+  name: eg
+spec:
+  controllerName: gateway.envoyproxy.io/gatewayclass-controller
+  parametersRef:
+    group: gateway.envoyproxy.io
+    kind: EnvoyProxy
+    name: openshell-e2e
+    namespace: envoy-gateway-system

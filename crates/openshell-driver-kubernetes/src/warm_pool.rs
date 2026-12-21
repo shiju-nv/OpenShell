@@ -170,6 +170,7 @@ impl KubernetesComputeDriver {
         let mut data = sandbox_to_k8s_spec(
             spec,
             &SandboxPodParams {
+                trusted_sidecar: None,
                 default_image: &self.config.default_image,
                 image_pull_policy: self.config.image_pull_policy,
                 image_pull_secrets: &self.generation_image_pull_secret_names(names),
@@ -188,6 +189,7 @@ impl KubernetesComputeDriver {
                     .workspace_request_ephemeral_storage,
                 workspace_storage_class: &self.config.workspace_storage_class,
                 default_runtime_class_name: &self.config.default_runtime_class_name,
+                sandbox_node_selector: &self.config.sandbox_node_selector,
                 sandbox_uid: uid,
                 sandbox_gid: gid,
                 boundary_port: self.config.sandbox_runtime.boundary_port,
@@ -241,6 +243,11 @@ impl KubernetesComputeDriver {
             spec: Some(request.spec.clone()),
             ..Default::default()
         };
+        if !caller_image_pull_secrets(&sandbox).is_empty() {
+            return Err(KubernetesDriverError::InvalidArgument(
+                "warm pool templates cannot select image-pull Secrets; use gateway-wide image_pull_secrets".into(),
+            ));
+        }
         self.validate_pod_metadata_for_sandbox(&sandbox)
             .map_err(KubernetesDriverError::InvalidArgument)?;
         let identities = self
@@ -699,6 +706,7 @@ impl KubernetesComputeDriver {
                         host_gateway_ip: self.config.host_gateway_ip.parse().ok(),
                         workload_identity: workload_identity.clone(),
                         child_env: record.child_env.clone().into_iter().collect(),
+                        protected_ports: Vec::new(),
                     }
                     .provision_prepared()
                 },
@@ -957,6 +965,7 @@ fn validate_pod(
         record.uid,
         record.gid,
         &record.names().sandbox_secret,
+        None,
     )
 }
 

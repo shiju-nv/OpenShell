@@ -15,13 +15,7 @@ Cluster access follows the environment contract in `tests/support/kube`:
 `OPENSHELL_TEST_KUBE_RELEASE`. The gateway and CLI follow the testkit contract.
 The suite never installs OpenShell or reads ambient Kubernetes configuration.
 
-Run locally with a Helm-managed fixture:
-
-```shell
-mise run e2e:kubernetes:gateway-session-migration
-```
-
-Run in the tmachine environment used by CI:
+Run it in the tmachine environment CI uses:
 
 ```shell
 nix run .#openshell-test-runner -- run --matrix tests/suites/ci-matrix.yaml \

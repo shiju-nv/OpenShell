@@ -6,7 +6,7 @@
 //! The environment runs Keycloak and publishes how to reach it in
 //! `OPENSHELL_TEST_KEYCLOAK_*` variables. Under `openshell-test-runner`, the
 //! tmachine `<base>-keycloak` environments do that
-//! (`tests/tmachine/ansible/playbooks/keycloak.yaml`); against your own
+//! (`tests/tmachine/features/keycloak.nix`); against your own
 //! deployment, set them yourself:
 //!
 //! | Variable | Example |
@@ -23,7 +23,8 @@
 //! The issuer must be reachable from the test process. The client must allow
 //! password grants. The `USER` and `USER_B` variables name plain users, and
 //! are read only by tests that sign in as them ([`User`]). The tmachine
-//! `<base>-oidc` environment publishes them (`playbooks/oidc.yaml`). A missing variable fails the test; it never skips it.
+//! `<base>-oidc` environment publishes them. A missing variable fails
+//! the test; it never skips it.
 //! The fixture waits for the realm to answer, since Keycloak may still be
 //! starting when the tests begin.
 //!
@@ -43,7 +44,7 @@
 //! [`KeycloakContext::session`]: a [`Session`] holds an SDK client and a CLI
 //! that send the user's token. [`browser_login`] runs the CLI's own browser
 //! login once, with curl as the browser. The tmachine `<base>-oidc`
-//! environment (`tests/tmachine/ansible/playbooks/oidc.yaml`) runs such a
+//! environment (`tests/tmachine/features/oidc/default.nix`) runs such a
 //! gateway.
 //!
 //! The fixture owns no Keycloak state, so it has nothing to clean up. Tests

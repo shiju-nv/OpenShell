@@ -1,0 +1,10 @@
+# SPDX-License-Identifier: Apache-2.0
+
+**
+!deploy/
+!deploy/docker/
+!deploy/docker/.build/
+!deploy/docker/.build/prebuilt-binaries/
+!deploy/docker/.build/prebuilt-binaries/amd64/
+!deploy/docker/.build/prebuilt-binaries/arm64/
+!deploy/docker/.build/prebuilt-binaries/*/libopenshell_service_router_envoy.so

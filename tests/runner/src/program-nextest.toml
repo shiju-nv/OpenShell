@@ -2,8 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 # The nextest profile for running a prebuilt testkit program, such as
-# openshell-conformance. The runner writes it into program bundles, and
-# e2e/support/conformance.sh passes it to nextest on host lanes.
+# openshell-conformance. The runner writes it into program bundles.
 [profile.openshell]
 fail-fast = false
 success-output = "immediate"

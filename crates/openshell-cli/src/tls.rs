@@ -337,6 +337,36 @@ pub async fn build_channel(server: &str, tls: &TlsOptions) -> Result<Channel> {
         .into_diagnostic()
 }
 
+/// Build the SDK client itself.
+///
+/// With `refresh`, an OIDC login is refreshed for as long as the client
+/// lives, not only when the command starts. `expires_at` is when the login
+/// in `tls` expires (Unix seconds), when known, so the client refreshes it
+/// before it expires and not only after a request is refused.
+pub async fn sdk_client(
+    server: &str,
+    tls: &TlsOptions,
+    refresh: Option<std::sync::Arc<dyn openshell_sdk::Refresh>>,
+    expires_at: Option<u64>,
+) -> Result<OpenShellClient> {
+    let mut config = sdk_client_config(server, tls)?;
+    if let (
+        Some(refresher),
+        Some(AuthConfig::Oidc {
+            refresh,
+            expires_at: token_expires_at,
+            ..
+        }),
+    ) = (refresh, &mut config.auth)
+    {
+        *refresh = Some(refresher);
+        *token_expires_at = expires_at;
+    }
+    Box::pin(OpenShellClient::connect(config))
+        .await
+        .into_diagnostic()
+}
+
 /// Build the SDK client and return its raw gRPC escape hatch.
 ///
 /// The returned client carries a [`GatewayInterceptor`] that injects

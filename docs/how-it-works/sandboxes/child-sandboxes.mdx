@@ -1,0 +1,109 @@
+---
+# SPDX-License-Identifier: Apache-2.0
+title: "Child Sandboxes"
+sidebar-title: "Child Sandboxes"
+slug: "how-it-works/sandboxes/child-sandboxes"
+description: "Create sandboxes under a parent sandbox, and let agents create and run sub-agents in them through MCP tools."
+keywords: "OpenShell, Sandboxes, Child Sandboxes, Sub-agents, MCP"
+---
+
+A child sandbox is a sandbox created under another sandbox, its parent. Agents use child sandboxes to run sub-agents, each in its own sandbox, through a small set of [MCP tools](/how-it-works/sandboxes/mcp-tools).
+
+A child sandbox:
+
+- Uses its parent's policy.
+- Uses its parent's providers, all of them or a subset.
+- Lets its parent run commands in it and read their output.
+
+Apart from the rules on this page, a child behaves like any other sandbox, with the same lifecycle and commands.
+
+<Note>
+Child sandboxes are experimental and disabled by default. To enable them and the MCP tools, set `experimental_enable_child_sandboxes = true` in the gateway configuration. Refer to [Gateway Configuration](/how-it-works/gateways/configuration#child-sandboxes).
+</Note>
+
+<Warning>
+If you roll back to a gateway version without child sandboxes, or run gateway replicas of different versions, children lose the link to their parent and become independent sandboxes for good. Delete child sandboxes first.
+</Warning>
+
+## Limits
+
+Child sandboxes have these limits for now:
+
+- A sandbox that has a parent cannot have children of its own, so children are one level deep.
+- `experimental_max_concurrent_children` in the gateway configuration limits how many children one parent has at once. A child counts until its delete finishes.
+- A sandbox created with `--no-keep` cannot be a parent, because the gateway deletes it when its command finishes.
+- The SDKs cannot create or list children yet. Use the CLI or the MCP tools. [#6247](https://github.com/ai-openshell/openshell/issues/6247) tracks SDK support.
+
+## Create and List Children
+
+Create a child with `--parent` and the name of a sandbox in the same workspace. Every other `sandbox create` option works as usual, except `--policy`, and `--provider` only names providers the parent already has. A child you create with the CLI takes its image and resources from the command's own options, as any sandbox does. It does not copy them from its parent.
+
+```shell
+openshell sandbox create --name lead --from codex-agent:local --provider openai --provider anthropic
+openshell sandbox create --name reviewer --parent lead --from claude-agent:local --provider anthropic
+```
+
+`sandbox list` adds a `PARENT` column when the page holds a child. A sandbox without a parent shows `-`, and a child whose parent no longer exists shows `deleted (<id>)`. [Delete a Parent](#delete-a-parent) explains how a parent can go missing. List one parent's children with `--parent`:
+
+```shell
+openshell sandbox list --parent lead
+```
+
+## Policy
+
+A child always uses its parent's policy. When it is created, the gateway copies the parent's latest policy into the child. When the parent's policy changes, the gateway copies the new version into each child at the same time and delivers it to the parent and the children as it delivers any policy update. It does not wait for the parent to load the policy first. The gateway retries a failed copy within about 30 seconds.
+
+While a global policy is set, every sandbox runs it, children included.
+
+You cannot give a child a policy of its own or change its policy. `sandbox create --parent` refuses `--policy` and ignores `OPENSHELL_SANDBOX_POLICY`. The gateway refuses policy updates, approvals and proposals for a child. To change what a child can do, change its parent's policy.
+
+The parent's policy names the parent's filesystem paths, program paths and process user. A child whose image differs from its parent's needs the same user and folder layout as the parent's image. The child skips paths its image lacks, which only removes access, so a child with a different layout can fail to start or find its programs denied. Read the child's startup errors and denials with `openshell logs` or the MCP `logs` tool.
+
+A child that rejects a policy version blocks its network traffic until it gets one it accepts, whatever the gateway's [`policy_validation_failure_mode`](/how-it-works/gateways/configuration#full-example) says for other sandboxes. [How Changes Take Effect](/how-it-works/policies/manage-policies#how-changes-take-effect) explains when a sandbox rejects a policy.
+
+If a child cannot prepare its provider environment or its middleware for a new version, it keeps its previous policy until a retry succeeds, as any sandbox does. [#6749](https://github.com/ai-openshell/openshell/issues/6749) tracks this.
+
+The parent and its children can run different policy versions for a while. This lasts until the gateway delivers a copy or, when the parent cannot load a version its children loaded, until the parent loads a later one. If that version grants more access, the children have that access until a later parent version is committed. [#6091](https://github.com/ai-openshell/openshell/issues/6091) tracks this.
+
+## Providers
+
+A child can use only providers attached to its parent. Without `--provider`, a child gets all of its parent's providers. With `--provider`, it gets the ones you name, and the gateway refuses a name the parent does not have.
+
+When you detach a provider from the parent, the gateway detaches it from every child in the same step. Attaching the provider to the parent again does not give it back to those children. Children created after that get it, and you can attach it to an existing child with `openshell sandbox provider attach`.
+
+## Delete a Parent
+
+The gateway refuses to delete a parent that still has children. Delete the children, then the parent:
+
+```shell
+openshell sandbox delete reviewer coder helper
+openshell sandbox delete lead
+```
+
+A child counts until its delete finishes. If the gateway still refuses the parent because a child is being deleted, run the delete again. `sandbox delete --all` deletes children first and waits up to two minutes for them before it deletes their parents. If a child's delete is stuck, the parent stays until the child is gone.
+
+A child's results live only inside the child, so this keeps one command from deleting work nobody has collected.
+
+A child's parent can go missing in three ways:
+
+- You delete the parent while child sandboxes are turned off.
+- A gateway version without child sandboxes deletes it.
+- Its container or pod is removed outside OpenShell.
+
+Such a child keeps its last policy and loses all its providers. The gateway does not start it again after a restart. Delete it.
+
+## Manage Children Through MCP
+
+An agent in a sandbox creates and manages its own children through the gateway's MCP tools at `http://openshell.local/mcp`. You can use the same tools from an MCP client with `openshell mcp serve`. Refer to [MCP Tools](/how-it-works/sandboxes/mcp-tools).
+
+A child an agent creates copies its parent's image, CPU and memory, but not a GPU. A child the agent creates from a [template](/how-it-works/sandboxes/templates#make-a-template-available-to-agents) gets the template's resources, including a GPU the template requests.
+
+<Warning>
+In a sandbox that can have children, the sandbox's network policy does not apply to `openshell.local/mcp`. Any process in the sandbox can call it, even when the policy denies all other traffic.
+</Warning>
+
+## Next Steps
+
+- [MCP Tools](/how-it-works/sandboxes/mcp-tools) covers the tools agents and MCP clients use to create and manage sandboxes.
+- [Gateway Configuration](/how-it-works/gateways/configuration#child-sandboxes) covers the settings that enable child sandboxes and limit them.
+- [Sandbox Templates](/how-it-works/sandboxes/templates) covers creating the templates agents can use.

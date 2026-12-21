@@ -1,0 +1,455 @@
+---
+# SPDX-License-Identifier: Apache-2.0
+title: "Service Meshes"
+description: "Run OpenShell with a service mesh while preserving supervisor-enforced workload networking."
+position: 8
+---
+
+Use Istio alongside OpenShell's supervisor-enforced workload network policy.
+Prefer ambient mode when you can implement and verify its required lifecycle
+controls. If your deployment requires sidecars, use the experimental Istio CNI
+configuration below and review its compatibility limits and trade-offs.
+
+<Note>
+The sidecar example requires a gateway build containing the experimental
+`openshell.drivers.kubernetes.trusted_sidecar` option and the `tcp-boundary`
+control Service port name. Older gateway images do not accept the option. The
+example uses Istio 1.32.1, dedicated supervisors, and a gateway outside the mesh.
+Verification covers a single ARM64 node with IPv4. Use matching OpenShell
+versions for the gateway, supervisor, and sandbox runtime.
+</Note>
+
+## Choose a mesh mode
+
+Ambient keeps mesh proxies, their credentials, and their management listeners
+outside workload Pods. This reduces the mesh components exposed to a compromised
+workload. CNI sidecars place the proxy in the workload Pod. Their admission
+contract protects token mounts, and the example reserves management ports in the
+OpenShell runtime. This requires correctly configured admission and runtime
+controls, while proxy availability still shares the workload Pod's resources.
+See [Proxy management listeners](#proxy-management-listeners) for the port controls
+and remaining trade-offs.
+
+| Mode | Integration required | Compatibility |
+| --- | --- | --- |
+| Ambient | Workload DNS-capture setting, supervisor mesh guards, and lifecycle-managed pair-specific HBONE allowances | Preferred when those controls are implemented and verified. The standard chart does not provision the required policy-lifecycle management. |
+| Istio CNI sidecars | Administrator-owned sidecar admission contract, per-Pod DNS settings, and narrowly scoped Istiod connectivity | Experimental compatibility option when sidecars are required. Uses dedicated supervisors, protects management ports through the runtime, and keeps the gateway outside the mesh. |
+| Sidecars with `istio-init` | Root init container with `NET_ADMIN` and `NET_RAW` | Not recommended for OpenShell sandboxes; use Istio CNI. |
+
+<Warning>
+Avoid sidecar installations that inject `istio-init` into sandbox Pods. It runs as
+root with Linux networking capabilities such as `NET_ADMIN` and `NET_RAW` in the
+workload Pod. Compromise of this privileged initialization path could alter the
+Pod's shared network configuration and undermine isolation. Use Istio CNI to
+configure traffic redirection outside the workload Pod without granting those
+capabilities to its containers.
+</Warning>
+
+For ambient, implement the [ambient-mode requirements](#understand-ambient-mode-requirements)
+before enabling mesh transport. The runnable example below configures CNI sidecars;
+it does not install the ambient lifecycle integration. Other service meshes
+require separate verification of injection and connectivity.
+
+## Preserve the supervisor boundary
+
+OpenShell places the workload and supervisor in separate Pods. Workload requests
+pass through the supervisor, which evaluates sandbox policy and opens permitted
+upstream connections. Keep native OpenShell authentication, the workload DNS
+resolver at `127.0.0.53:53`, and the driver-owned NetworkPolicies enabled.
+
+Istio mTLS complements those controls. A Kubernetes ServiceAccount identity alone
+cannot distinguish an assigned pair when several sandboxes share an account.
+Do not publish a Service or ingress route directly to the workload application.
+The optional supervisor app listener is unavailable with this sidecar option.
+
+A sidecar shares its Pod's network namespace. Kubernetes NetworkPolicy cannot
+grant Istiod access to only one container, so the additional Pod-level allowance
+must be checked from a real, mediated workload process. The example test verifies
+that the proxy connects while a workload connection to the same endpoint is denied.
+NetworkPolicies are additive: inspect other policies that could broaden egress.
+
+### Proxy management listeners
+
+An injected proxy shares the workload Pod's loopback network. Reserve its
+management ports in the administrator-owned contract so mediated workload
+processes cannot connect to them:
+
+```yaml
+gatewayConfig:
+  openshell.drivers.kubernetes:
+    trusted_sidecar:
+      protected_ports: [15000, 15020, 15021, 15090]
+```
+
+The dotted driver name is one YAML key. Keep the other contract fields from the
+example values. These reservations cover the following listeners:
+
+| Listener | Access blocked from mediated workload processes |
+| --- | --- |
+| Envoy admin, TCP 15000 | `/server_info`, `/config_dump`, `/logging`, and `/quitquitquit` |
+| Istio agent, TCP 15020/15021 | Agent metrics and readiness endpoints |
+| Envoy metrics, TCP 15090 | Proxy metrics |
+
+The runtime rejects connections before local handling or supervisor relaying,
+including loopback aliases, IPv4-mapped IPv6, and the Pod IP. The reservation
+applies to every destination, so workload policy cannot allow a remote service
+on the same port number. Keep port 53 available for OpenShell's DNS relay. The
+proxy and Kubernetes health checks retain their own access; the workload's local
+application remains reachable on unreserved ports.
+
+The list defaults to empty. Without it, workload processes can read their own
+proxy's `/config_dump`, exposing service and endpoint topology, and may change
+logging or stop their own proxy through management operations. These interfaces
+do not require the proxy's ServiceAccount token. Keep the list aligned with your
+injector's actual listener configuration. Apply changes by starting a new sandbox
+or stopping and starting an existing one; running generations retain their
+bootstrap settings.
+
+Port reservations protect the configured connections, not the proxy against
+every form of resource exhaustion or disruption in the shared Pod. Keep proxy
+credentials private and workload ingress and egress supervisor-mediated. The
+verification suite checks workload denials and independently confirms that the
+proxy listeners remain healthy. It does not export configuration dumps or send
+mutating management requests.
+
+## Prepare the sidecar environment
+
+Use a disposable cluster or isolated installation for the example and its verification resources:
+
+- Install an Istio version compatible with your Kubernetes version, including
+  [Istio CNI](https://istio.io/latest/docs/setup/additional-setup/cni/) and the
+  sidecar injector. Match CNI directories to your distribution.
+- Use a CNI that enforces ingress and egress NetworkPolicy in sandbox namespaces.
+- Install the Agent Sandbox controller and complete the base
+  [Kubernetes setup](/kubernetes/setup). Confirm that your CLI can reach the gateway.
+- Use dedicated supervisors. Shared supervisors, warm pools, user namespaces, and
+  the optional app listener are rejected when `trusted_sidecar` is configured.
+- Use a matching source checkout and gateway/runtime images containing the option.
+  The [example README](https://github.com/ai-openshell/openshell/tree/main/examples/istio-sidecar)
+  includes source-build commands.
+
+The copyable commands use namespace `openshell`, release `openshell`,
+Istiod in `istio-system`, the standard trust domain, and the default sandbox
+ServiceAccount. Adapt the manifests and selectors before using another topology.
+Keep this namespace out of ambient mode. Do not enable namespace-wide sidecar
+injection: the contract requests injection only on workloads and supervisors,
+leaving the gateway outside the mesh.
+
+## Configure the approved sidecar
+
+The example files under `examples/istio-sidecar/` contain the administrator-owned
+settings. `values.yaml` inherits the chart's Quay registry and OpenShell image
+repositories. Its proxy contract expects `docker.io/istio/proxyv2:1.32.1`, matching
+the tested stock Istio 1.32.1 injector. If your injector uses a distroless variant,
+a private mirror, or a digest, set the contract's `image` to that exact reference
+before enabling it; admission rejects a mismatch. The contract also configures:
+
+- Its container name, non-root UID/GID, token audience, path, and maximum lifetime.
+- Private proxy credential volumes and explicitly shared public metadata/CA volumes.
+- Injection metadata, disabled proxy DNS capture, and an Istiod hostname alias.
+- Destination-port reservations for proxy management listeners.
+
+Without this contract, OpenShell continues to reject projected ServiceAccount
+tokens in workload Pods. With it, the driver validates the admitted Pod before
+releasing its scheduling gate. The token and private proxy mounts cannot appear
+in the workload or other containers. The workload keeps a distinct numeric
+identity. The proxy must be a regular container or a restartable init sidecar
+with `restartPolicy: Always`; an ordinary init proxy cannot provide mesh
+connectivity after initialization. See [Trusted sidecar admission](/how-it-works/gateways/configuration#trusted-sidecar-admission)
+for the configuration fields.
+
+### Keep OpenShell DNS in control
+
+Istio DNS capture redirects DNS requests to the mesh resolver. OpenShell already
+provides a virtual resolver and checks its own DNS listener during startup.
+Disable capture on these Pods with:
+
+```yaml
+proxy.istio.io/config: '{"proxyMetadata":{"ISTIO_META_DNS_CAPTURE":"false"}}'
+```
+
+This does not disable sidecar interception or mesh mTLS. The example resolves
+`istiod.istio-system.svc` through a hostname alias instead of granting general
+workload access to cluster DNS.
+
+The IP alias is required by this example's bootstrap path. The workload Pod uses
+`dnsPolicy: None` with only `127.0.0.53`, OpenShell's virtual resolver. Its DNS
+queries are served through the supervisor connection, and the resolver accepts
+only sockets registered by the sandbox's mediation layer. The injected proxy's
+own DNS sockets are not registered there. The proxy also needs Istiod before the
+mesh connection used by supervisor traffic is available, so reusing that path
+would introduce a bootstrap dependency cycle. The alias supplies Istiod's Service
+IP without opening another DNS path; Istio still verifies the server using its
+hostname and CA.
+
+The IP alias is a constraint of this configuration, not a requirement of Istio
+or the trusted-sidecar contract. A DNS-based alternative would need to configure
+the proxy to use a bootstrap resolver independently of the workload's virtual
+resolver and permit narrowly scoped DNS egress. It would also need to verify that
+workload processes cannot use that path to bypass supervisor policy. The current
+example does not implement or validate that alternative; enabling ordinary
+cluster DNS on the workload Pod is not a substitute. If the Istiod Service is
+recreated with a different IP, update the alias in the gateway values before starting or
+restarting affected sandboxes. Existing proxy processes may need replacement to
+pick up the new mapping.
+
+### Allow the proxy to contact Istiod
+
+`deployment.yaml` permits workload Pod egress only to Istiod Pods in
+`istio-system` on TCP 15012, in addition to OpenShell's existing policies.
+This connection supplies configuration and certificates; it is needed after
+initial bootstrap as well. Keep certificate verification enabled.
+
+Review the namespace and `app: istiod` selectors against your actual control
+plane. Do not replace the driver-owned workload fence or broaden this rule to
+arbitrary destinations. The file also requires strict mesh mTLS on workloads and
+supervisors.
+
+### Declare the control connection as TCP
+
+The runtime initiates TCP but remains the TLS server. The accepting supervisor
+sends the TLS ClientHello. Automatic protocol inspection can wait for bytes from
+the TCP initiator and stall that connection. The driver names the control Service
+port `tcp-boundary` so Istio treats it as opaque TCP.
+
+This follows Istio's
+[explicit protocol-selection convention](https://istio.io/latest/docs/ops/configuration/traffic-management/protocol-selection/#explicit-protocol-selection)
+and its guidance for
+[server-first connection behavior](https://istio.io/latest/docs/ops/deployment/application-requirements/#server-first-protocols).
+TLS itself remains client-first; the TCP and TLS roles are reversed here.
+
+## Install the example
+
+Run from the matching source checkout. Select a gateway/runtime image tag that
+contains the option and is available to the cluster's nodes. Keep the values
+files from your base installation. Apply them first and the mesh-only sidecar
+example second.
+
+For an existing release, export its saved values to a new private file. This
+captures settings supplied with Helm `--set` flags without overwriting your
+original values files or their local edits:
+
+```shell
+export OPENSHELL_TEST_KUBECONFIG=/path/to/disposable-kubeconfig
+export OPENSHELL_IMAGE_TAG=istio-sidecar-example
+umask 077
+OPENSHELL_SAVED_VALUES=$(mktemp "${TMPDIR:-/tmp}/openshell-saved-values.XXXXXX")
+helm --kubeconfig="$OPENSHELL_TEST_KUBECONFIG" get values openshell -n openshell \
+  --output yaml > "$OPENSHELL_SAVED_VALUES" &&
+  export OPENSHELL_BASE_VALUES="$OPENSHELL_SAVED_VALUES"
+```
+
+If the export fails, stop and correct the Helm lookup before continuing. Review
+the exported values and incorporate any intended local changes. For a new
+release, set `OPENSHELL_BASE_VALUES` to your reviewed base Kubernetes values file
+instead of exporting a release.
+
+Review image pins in every imported values file before upgrading. A digest wins
+over a component tag, and a component tag wins over `global.image.tag`:
+
+| Existing pin | Required preparation |
+| --- | --- |
+| `gateway.image.tag`, `gateway.image.digest` | Remove stale pins to use the shared tag, or update them to the gateway build containing `trusted_sidecar` |
+| `supervisor.image.tag`, `supervisor.image.digest` | Remove stale pins or select the matching supervisor build |
+| `sandboxRuntime.image.tag`, `sandboxRuntime.image.digest` | Remove stale pins or select the matching sandbox runtime build |
+| `gatewayConfig.openshell.drivers.kubernetes.supervisor_image` | Remove the explicit field so the chart derives it, or update its full image reference to the matching build |
+| `gatewayConfig.openshell.drivers.kubernetes.sandbox_runtime_image` | Remove the explicit field so the chart derives it, or update its full image reference to the matching build |
+
+Preserve registry and repository overrides when aligning versions; do not replace
+a private mirror with Quay unintentionally. Then install or upgrade with the
+reviewed base values and mesh overlay:
+
+```shell
+ISTIOD_IP=$(kubectl --kubeconfig="$OPENSHELL_TEST_KUBECONFIG" -n istio-system \
+  get service istiod -o jsonpath='{.spec.clusterIP}')
+
+kubectl --kubeconfig="$OPENSHELL_TEST_KUBECONFIG" apply \
+  -f examples/istio-sidecar/deployment.yaml
+helm --kubeconfig="$OPENSHELL_TEST_KUBECONFIG" upgrade --install openshell \
+  deploy/helm/openshell -n openshell \
+  -f "$OPENSHELL_BASE_VALUES" \
+  -f examples/istio-sidecar/values.yaml \
+  --set-string "global.image.tag=$OPENSHELL_IMAGE_TAG" \
+  --set-string 'gatewayConfig.openshell\.drivers\.kubernetes.trusted_sidecar.host_aliases.istiod\.istio-system\.svc='"$ISTIOD_IP" \
+  --wait
+```
+
+The shared tag applies to all three OpenShell components when their individual
+pins and explicit driver image references are absent. Import source-built images
+into the cluster or supply private-registry overrides in an additional values
+file. Keep your existing deployment settings in the base file; do not upgrade an
+existing release with only the mesh example values.
+
+Inspect a generated workload and supervisor Pod. Confirm sidecar injection,
+proxy-only token mounts, and the expected image and numeric identities. When
+upgrading Istio, update the admission contract to match the injector's output;
+a mismatch fails admission. These capability restrictions apply to every injected
+container, including validation init containers. When enabling the option on an
+existing installation, the next sandbox start applies the current injection
+settings and hostname aliases to its stored workload template while preserving
+unrelated metadata.
+
+## Verify with a real sandbox
+
+The verification resources create a strict-mTLS HTTP receiver and an external
+client. They are disposable test resources, not OpenShell runtime dependencies:
+
+```shell
+kubectl --kubeconfig="$OPENSHELL_TEST_KUBECONFIG" apply \
+  -f examples/istio-sidecar/verification.yaml
+kubectl --kubeconfig="$OPENSHELL_TEST_KUBECONFIG" -n openshell \
+  wait --for=condition=Ready pod/upstream pod/outside --timeout=120s
+```
+
+### Verify with the CLI
+
+Use the gateway you configured in the base Kubernetes setup.
+
+The CLI smoke check uses an explicit Python image and a verification-only policy;
+it does not change the installation's default workload image:
+
+```shell
+export OPENSHELL_GATEWAY=your-existing-profile
+(
+set -eu
+openshell --gateway "$OPENSHELL_GATEWAY" status
+smoke_dir=$(mktemp -d "${TMPDIR:-/tmp}/mesh-XXXXXXXX")
+sandbox_name=$(basename "$smoke_dir" | tr '[:upper:]' '[:lower:]')
+if ! openshell --gateway "$OPENSHELL_GATEWAY" sandbox create --name "$sandbox_name" \
+  --from python:3.12-alpine \
+  --policy examples/istio-sidecar/verification-policy.yaml \
+  --detach -- python3 -c 'import time; time.sleep(3600)'; then
+  rmdir "$smoke_dir"
+  exit 1
+fi
+cleanup() {
+  result=$?
+  trap - EXIT
+  openshell --gateway "$OPENSHELL_GATEWAY" sandbox delete "$sandbox_name" || {
+    if [ "$result" -eq 0 ]; then result=1; fi
+  }
+  rmdir "$smoke_dir"
+  exit "$result"
+}
+trap cleanup EXIT
+openshell --gateway "$OPENSHELL_GATEWAY" sandbox exec "$sandbox_name" -- python3 -c '
+import errno, socket, urllib.request
+with urllib.request.urlopen("http://upstream.openshell.svc.cluster.local:8080/supervised", timeout=5) as response:
+    assert response.status == 200
+    assert response.read() == b"ISTIO_UPSTREAM_OK"
+try:
+    socket.create_connection(("1.1.1.1", 443), timeout=3)
+except OSError as error:
+    assert error.errno in (errno.EACCES, errno.EPERM), error
+else:
+    raise AssertionError("direct external connection bypassed the supervisor")
+print("SUPERVISED_HTTP_OK; DIRECT_EXTERNAL_DENIED")
+'
+)
+```
+
+Confirm the workload and supervisor have injected proxies and private token
+mounts as described above. This smoke check verifies allowed HTTP and denied
+direct external access. Cleanup runs only after this example successfully creates
+its sandbox and preserves the probe result.
+
+### Additional verification
+
+The source checkout includes an opt-in testkit suite for the broader checks
+below. See the [example README](https://github.com/ai-openshell/openshell/tree/main/examples/istio-sidecar)
+for its prerequisites and runner. The suite is manual and is not provisioned or
+executed by the standard CI matrix.
+
+The suite creates one sandbox, repeats checks after stop/start replaces its
+workload Pod, and removes that sandbox. The Helm release and verification Pods
+remain for inspection.
+
+| Check | Expected result |
+| --- | --- |
+| Policy-approved HTTP to the strict-mTLS receiver | Succeeds through the supervisor |
+| Direct Istiod, external IP, receiver, or supervisor-control connection | Workload receives a policy denial |
+| Local proxy HTTP and CONNECT probes | No bypass request reaches the receiver |
+| Proxy token and credential sockets | Inaccessible to workload processes |
+| Proxy management listeners on 15000/15020/15021/15090 | Workload connects return a permission error; independent read-only positive controls confirm the listeners remain healthy |
+| Direct workload application ingress | External client cannot receive an application response |
+| Stop/start | The replacement workload passes the same checks |
+
+Delete only the verification resources when finished examining them:
+
+```shell
+kubectl --kubeconfig="$OPENSHELL_TEST_KUBECONFIG" delete \
+  -f examples/istio-sidecar/verification.yaml
+```
+
+## Roll back the sidecar configuration
+
+1. Stop the sidecar-enabled sandboxes and preserve any workload data you need.
+2. Upgrade the gateway using your reviewed base deployment values without
+   `trusted_sidecar`. Remove the mesh injection metadata and Istiod hostname
+   aliases from any reusable templates you manage.
+3. Recreate affected sandboxes from the unmeshed templates. Restarting existing
+   Sandbox resources is insufficient: their stored templates retain injected
+   labels, annotations, and hostname aliases after the gateway option is removed.
+4. After no OpenShell Pods depend on the mesh control plane, remove the example's
+   operator-managed bootstrap allowance:
+
+```shell
+kubectl --kubeconfig="$OPENSHELL_TEST_KUBECONFIG" -n openshell \
+  delete networkpolicy istiod-bootstrap
+```
+
+Keep the driver-owned workload fence and supervisor policies in place. Removing
+`trusted_sidecar` does not remove the operator-managed allowance automatically.
+
+## Understand ambient-mode requirements
+
+Ambient uses node-level ztunnel proxies and HBONE, an encrypted HTTP/2 CONNECT
+tunnel. The outer tunnel uses TCP 15008; the enclosed OpenShell control connection
+still targets application port 5500. A default OpenShell control policy admitting
+5500 does not by itself permit the HBONE transport.
+
+An ambient deployment requires these additional controls:
+
+1. Disable DNS capture on generated workload Pods with
+   `ambient.istio.io/dns-capture: "false"`, preserving OpenShell's virtual resolver.
+   Allowlisting a Pod annotation does not set it; reusable-template metadata is
+   also separate from generated Pod annotations.
+2. Enforce strict mesh mTLS and supervisor authorization guards for the intended
+   ServiceAccount identity and application port. Explicitly deny other supervisor
+   interfaces and unexpected identities: mesh ALLOW policies are additive.
+3. Permit TCP 15008 only between the exact workload/supervisor pair, using the
+   boundary-pair and role labels. Verify the application guards are active before
+   granting that transport. Keep OpenShell's native policies and authentication.
+4. Reconcile the guards and allowances across creation, replacement, updates,
+   stop/start, deletion, and policy drift. Check native Pod readiness as well as
+   sandbox readiness; some dataplanes rewrite mesh health-probe source addresses.
+
+A gateway interceptor can coordinate lifecycle requests and supply permitted Pod
+metadata. An external Kubernetes controller can manage policy ownership,
+activation, and cleanup. Supply this lifecycle integration separately; the
+standard chart does not install it, and `trusted_sidecar` does not provide it.
+The runnable example in this guide configures CNI sidecars. Configure and verify
+the additional lifecycle controls before enabling ambient transport.
+
+## Compatibility limits and troubleshooting
+
+The example's verification covers a single-node IPv4 deployment. Validate
+certificate renewal, long-lived sessions, Istiod outages, supervisor loss,
+multiple nodes, IPv6, upgrades, and your namespace and ServiceAccount policies
+for your deployment. A gateway enrolled in the mesh and other service meshes
+also require separate verification. The sidecar option rejects shared
+supervisors, warm pools, user namespaces, and the optional app listener.
+
+| Symptom | Inspect |
+| --- | --- |
+| Unknown `trusted_sidecar` field | Gateway image predates the option |
+| Projected-token or sidecar-contract admission rejection | Actual proxy reported admission rule (for example `proxy.image`, `proxy.uid`, or `token.audience`), then the admitted Pod and configured contract |
+| Malformed TCP DNS probe | Pod DNS-capture configuration and the OpenShell resolver |
+| Proxy cannot obtain configuration or certificates | Istiod hostname alias, destination selectors, TCP 15012 allowance, and certificate trust |
+| Injected Pods are ready but the control handshake stalls | `tcp-boundary` Service port naming and protocol inspection |
+| Ambient control connection cannot start | Pair-specific HBONE transport and enforced supervisor application guards |
+| Application works but Pods remain unready | Kubelet probe paths and any mesh-rewritten source addresses |
+
+For the base deployment, see
+[Kubernetes setup](/kubernetes/setup) and
+[Gateway configuration](/how-it-works/gateways/configuration).

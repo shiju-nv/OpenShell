@@ -9,81 +9,99 @@
 
 let
   isAarch64 = pkgs.stdenv.hostPlatform.isAarch64;
-  isDarwin = pkgs.stdenv.hostPlatform.isDarwin;
   architecture = if isAarch64 then "aarch64" else "x86_64";
   ubuntuArchitecture = if isAarch64 then "arm64" else "amd64";
-  qemu = qemuPkgs.qemu.override { hostCpuOnly = true; };
-  qemuBinary =
-    if isAarch64 then "${qemu}/bin/qemu-system-aarch64" else "${qemu}/bin/qemu-system-x86_64";
-  machine = if isAarch64 then "virt" else "q35";
-  accelerator = if isDarwin then "hvf" else "kvm";
-  virtualizationFeature = if isDarwin then "apple-virt" else "kvm";
-  qemuArgs = [
-    "-machine"
-    "${machine},accel=${accelerator}"
-    "-cpu"
-    "host"
-    "-m"
-    "1G"
-    "-smp"
-    "2"
-    "-nodefaults"
-    "-no-user-config"
-    "-no-reboot"
-    "-display"
-    "none"
-    "-serial"
-    "stdio"
-    "-monitor"
-    "none"
-  ]
-  ++ pkgs.lib.optionals isAarch64 [
-    "-drive"
-    "if=pflash,format=raw,readonly=on,file=${firmwarePkgs.OVMF.firmware}"
-    "-drive"
-    "if=pflash,format=raw,file=firmware-vars.fd"
-  ]
-  ++ [
-    "-drive"
-    "id=rootfs,file=image.qcow2,format=qcow2,if=none"
-    "-device"
-    "virtio-blk-pci,drive=rootfs,bootindex=1"
-    "-device"
-    "virtio-rng-pci"
-    "-blockdev"
-    "driver=vvfat,node-name=seed,dir=${./cloud-init},label=cidata,read-only=on"
-    "-device"
-    "virtio-blk-pci,drive=seed"
-    "-netdev"
-    "user,id=net0"
-    "-device"
-    "virtio-net-pci,netdev=net0"
-  ];
+  runInVm = import ./run-in-vm.nix {
+    inherit pkgs;
+    qemu = qemuPkgs.qemu.override { hostCpuOnly = true; };
+  };
 
-  mkProvisionedImage =
+  # Initialize the upstream disk once. Export only what direct kernel boot
+  # and the file-layer builder need, leaving the native filesystem intact.
+  extractUserData = pkgs.writeText "tmachine-extract-user-data" ''
+    #cloud-config
+    users:
+      - name: tmachine
+        plain_text_passwd: tmachine
+        lock_passwd: false
+        shell: /bin/bash
+        sudo: ALL=(ALL) NOPASSWD:ALL
+    ssh_pwauth: true
+    write_files:
+      - path: /usr/local/sbin/tmachine-init
+        permissions: '0755'
+        content: |
+          ${builtins.replaceStrings [ "\n" ] [ "\n          " ] (
+            builtins.readFile ./scripts/layer-init.sh
+          )}
+    power_state:
+      mode: poweroff
+      delay: now
+    runcmd:
+      - |
+        set -eu
+        mkdir -p /mnt/out
+        mount /dev/vdb /mnt/out
+        kver=$(uname -r)
+        cp "/boot/vmlinuz-$kver" /mnt/out/vmlinuz
+        if [ -f /etc/fedora-release ]; then
+          cp "/boot/initramfs-$kver.img" /mnt/out/initrd
+        else
+          cp "/boot/initrd.img-$kver" /mnt/out/initrd
+        fi
+        # Fedora uses a Btrfs subvolume and partition numbers vary by arch.
+        root="root=UUID=$(findmnt -no UUID /)"
+        if [ "$(findmnt -no FSTYPE /)" = btrfs ]; then
+          root="$root rootflags=subvol=$(findmnt -no FSROOT /)"
+        fi
+        echo "$root" > /mnt/out/root-args
+        find / /home /var -xdev \( -type d -o -type l \) -printf '%p\n' | sed 's,^/,,' | LC_ALL=C sort -u > /mnt/out/dirs
+        rm -f /etc/NetworkManager/system-connections/*
+        echo ok > /mnt/out/DONE
+        umount /mnt/out
+  '';
+
+  extractMetaData = pkgs.writeText "tmachine-extract-meta-data" ''
+    instance-id: tmachine-extract
+    local-hostname: tmachine
+  '';
+
+  mkExtractedDistro =
     { name, baseImage }:
-    pkgs.runCommand name
-      {
-        nativeBuildInputs = [ qemu ];
-        requiredSystemFeatures = [ virtualizationFeature ];
-      }
-      ''
-        qemu-img create \
-          -f qcow2 \
-          -F qcow2 \
-          -b "${baseImage}" \
-          image.qcow2 \
-          16G
-
-        ${pkgs.lib.optionalString isAarch64 ''
-          cp ${firmwarePkgs.OVMF.variables} firmware-vars.fd
-          chmod 0600 firmware-vars.fd
-        ''}
-
-        ${qemuBinary} ${pkgs.lib.escapeShellArgs qemuArgs}
-
-        mv image.qcow2 "$out"
+    runInVm {
+      inherit name;
+      disk = baseImage;
+      outLabel = "EXTRACT_OUT";
+      failure = "distro extraction did not produce /DONE marker";
+      prepare = ''
+        mkdir -p seed "$out"
+        cp ${extractUserData} seed/user-data
+        cp ${extractMetaData} seed/meta-data
       '';
+      # The cloud image boots through UEFI on aarch64 (BIOS on x86_64), with
+      # cloud-init's seed and a restricted network.
+      firmware = if isAarch64 then firmwarePkgs.OVMF else null;
+      extraDevices = [
+        "-device"
+        "virtio-rng-pci"
+        "-blockdev"
+        "driver=vvfat,node-name=seed,dir=seed,label=cidata,read-only=on"
+        "-device"
+        "virtio-blk-pci,drive=seed"
+        "-netdev"
+        "user,id=net0,restrict=on"
+        "-device"
+        "virtio-net-pci,netdev=net0"
+      ];
+      collect = ''
+        for file in vmlinuz initrd root-args dirs; do
+          debugfs -R "dump /$file $out/$file" out.ext4
+          test -s "$out/$file"
+        done
+        qemu-img convert -O qcow2 -c -o compression_type=zstd work.qcow2 "$out/rootfs.qcow2"
+        (cd "$out" && sha256sum rootfs.qcow2 vmlinuz initrd root-args > identity)
+      '';
+    };
 
   ubuntuCloudImage = pkgs.fetchurl {
     name = "ubuntu-24.04-server-cloudimg-${ubuntuArchitecture}.img";
@@ -105,13 +123,13 @@ let
         "sha256-KGgP5bNxpaguv0OjGSbghqFo5ZlJ0DlpxQk+cHH5C38=";
   };
 
-  ubuntu = mkProvisionedImage {
-    name = "ubuntu-24.04-${ubuntuArchitecture}-cloud-provisioned.qcow2";
+  ubuntu = mkExtractedDistro {
+    name = "ubuntu-24.04-${ubuntuArchitecture}-distro-base";
     baseImage = ubuntuCloudImage;
   };
 
-  fedora = mkProvisionedImage {
-    name = "fedora-44-${architecture}-cloud-provisioned.qcow2";
+  fedora = mkExtractedDistro {
+    name = "fedora-44-${architecture}-distro-base";
     baseImage = fedoraCloudImage;
   };
 in

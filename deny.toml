@@ -15,9 +15,9 @@ unmaintained = "workspace"
 maximum-db-staleness = "P30D"
 ignore = [
     # OpenShell uses Jiff for timestamps. oauth2 5.0.0 requires chrono ^0.4.31
-    # in the root and test workspaces. cedar-policy-core, russh-sftp
-    # and russh-util also depend on chrono. Tests use quick-junit 0.8.0, which
-    # requires chrono ^0.4.45.
+    # in the root workspace. The Envoy service router and the aligned test
+    # workspaces depend on oauth2 through openshell-sdk. cedar-policy-core
+    # and cedar-policy-symcc require chrono ^0.4.45.
     # The resolved chrono 0.4.45 is unmaintained and has no patched release.
     # https://rustsec.org/advisories/RUSTSEC-2026-0543.html
     { id = "RUSTSEC-2026-0543", reason = "Remove when all covered workspaces resolve without an affected chrono version and pass validation" },
@@ -413,4 +413,8 @@ unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
 # OpenShell's Cedar (ai-openshell), pinned by commit in Cargo.toml.
-allow-git = ["https://github.com/ai-openshell/cedar.git"]
+allow-git = [
+    "https://github.com/ai-openshell/cedar.git",
+    # Envoy's dynamic module SDK, pinned to the runtime ABI in the proxy crate.
+    "https://github.com/envoyproxy/envoy",
+]

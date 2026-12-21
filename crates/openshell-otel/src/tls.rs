@@ -262,10 +262,7 @@ mod tests {
     #[test]
     fn unusable_pem_is_rejected_when_the_settings_are_built() {
         let pki = TestPki::generate();
-        let (cert, key) = (
-            pki.client.cert_pem.as_bytes(),
-            pki.client.key_pem.as_bytes(),
-        );
+        let (cert, key) = pki.client.as_pem_bytes();
         assert!(OtlpTls::from_pem(Some(pki.ca_pem.as_bytes()), Some((cert, key))).is_ok());
         assert!(matches!(
             OtlpTls::from_pem(Some(b"not pem"), None),
@@ -362,14 +359,7 @@ mod tests {
     #[test]
     fn debug_output_omits_the_private_key() {
         let pki = TestPki::generate();
-        let tls = OtlpTls::from_pem(
-            None,
-            Some((
-                pki.client.cert_pem.as_bytes(),
-                pki.client.key_pem.as_bytes(),
-            )),
-        )
-        .unwrap();
+        let tls = OtlpTls::from_pem(None, Some(pki.client.as_pem_bytes())).unwrap();
         let debug = format!("{tls:?}");
         assert!(debug.contains("client_certificate: true"), "{debug}");
         assert!(!debug.contains("PRIVATE KEY"), "{debug}");

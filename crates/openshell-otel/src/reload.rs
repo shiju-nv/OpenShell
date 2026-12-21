@@ -275,14 +275,7 @@ mod tests {
     }
 
     fn tls_of(pki: &TestPki) -> OtlpTls {
-        OtlpTls::from_pem(
-            Some(pki.ca_pem.as_bytes()),
-            Some((
-                pki.client.cert_pem.as_bytes(),
-                pki.client.key_pem.as_bytes(),
-            )),
-        )
-        .unwrap()
+        OtlpTls::from_pem(Some(pki.ca_pem.as_bytes()), Some(pki.client.as_pem_bytes())).unwrap()
     }
 
     type Reports = mpsc::UnboundedReceiver<(Duration, TlsReload)>;

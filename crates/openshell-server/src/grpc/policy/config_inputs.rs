@@ -44,10 +44,15 @@ impl SandboxConfigInputs {
 
 /// Load the inputs both configuration builders share. Independent reads run
 /// concurrently; a failure here fails every component built from them.
+///
+/// A child is checked against its parent's live record first, so every build
+/// serves it only providers its parent still has, whether or not a sync has
+/// reached it.
 pub async fn load_sandbox_config_inputs(
     state: &ServerState,
-    sandbox: Sandbox,
+    mut sandbox: Sandbox,
 ) -> Result<SandboxConfigInputs, Status> {
+    super::super::sandbox::keep_parent_providers(state, &mut sandbox).await?;
     let store = state.store.as_ref();
     let workspace = sandbox.object_workspace();
     let provider_names = sandbox

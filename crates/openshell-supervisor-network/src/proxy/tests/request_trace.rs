@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::*;
-use crate::test_support::request_tracing::{RequestTracing, span_attribute};
+use crate::test_support::request_tracing::{request_tracing, span_attribute};
 use crate::test_support::response_request_id;
 use opentelemetry_sdk::trace::Sampler;
 use tracing::instrument::WithSubscriber as _;
@@ -120,7 +120,7 @@ network_policies:
         CertCache::new(ca),
         client_config.clone(),
     ));
-    let capture = RequestTracing::new(Some(Sampler::AlwaysOn));
+    let capture = request_tracing(Some(Sampler::AlwaysOn));
     // Production accept/connection tasks are spawned independently; the
     // isolated process gives them the same subscriber without test wrappers.
     tracing::subscriber::set_global_default(
@@ -411,7 +411,7 @@ network_policies:
         process: None,
     });
     let expect_export = matches!(sampler, Some(Sampler::AlwaysOn));
-    let capture = RequestTracing::new(sampler);
+    let capture = request_tracing(sampler);
     let subscriber = capture
         .subscriber()
         .with(openshell_otel::supervisor_span_filter("info"));
@@ -918,7 +918,7 @@ network_policies:
     );
     // Move past the initial generation so a zero default cannot pass.
     let policy_generation = engine.publish_credential_change().unwrap().to_string();
-    let capture = RequestTracing::new(Some(Sampler::AlwaysOn));
+    let capture = request_tracing(Some(Sampler::AlwaysOn));
     let subscriber = capture
         .subscriber()
         .with(openshell_otel::supervisor_span_filter("info"));

@@ -3,9 +3,10 @@
 
 use super::*;
 use crate::l7::correlation::HttpOutcome;
-use crate::test_support::request_tracing::{RequestTracing, span_attribute};
+use crate::test_support::request_tracing::{request_tracing, span_attribute};
+use openshell_otel_test_support::InMemorySpans;
 use opentelemetry::trace::TracerProvider as _;
-use opentelemetry_sdk::trace::{InMemorySpanExporter, Sampler, SdkTracerProvider, SpanData};
+use opentelemetry_sdk::trace::{Sampler, SpanData};
 use tracing_subscriber::layer::SubscriberExt as _;
 
 const TRACE_ID: &str = "4bf92f3577b34da6a3ce929d0e0e4736";
@@ -19,7 +20,7 @@ fn request(flags: &str) -> Vec<u8> {
 }
 
 fn capture(sampler: Sampler, emit: impl FnOnce()) -> Vec<SpanData> {
-    let capture = RequestTracing::new(Some(sampler));
+    let capture = request_tracing(Some(sampler));
     tracing::subscriber::with_default(capture.subscriber(), emit);
     let spans = capture.spans();
     capture.shutdown();
@@ -250,14 +251,11 @@ fn custom_method_values_are_not_exported() {
 fn a_filtered_request_root_does_not_create_orphan_stage_spans() {
     use tracing_subscriber::Layer as _;
 
-    let exporter = InMemorySpanExporter::default();
-    let provider = SdkTracerProvider::builder()
-        .with_simple_exporter(exporter.clone())
-        .build();
+    let spans = InMemorySpans::default();
     let capture = openshell_ocsf::test_support::OcsfCapture::default();
     let subscriber = tracing_subscriber::registry().with(capture).with(
         tracing_opentelemetry::layer()
-            .with_tracer(provider.tracer("filtered-root-test"))
+            .with_tracer(spans.provider().tracer("filtered-root-test"))
             .with_filter(tracing_subscriber::filter::filter_fn(|metadata| {
                 metadata.name() != "openshell.http.request"
             })),
@@ -271,7 +269,6 @@ fn a_filtered_request_root_does_not_create_orphan_stage_spans() {
         assert!(trace.stage(RequestStage::PolicyEvaluate).is_disabled());
         trace.record_outcome(HttpOutcome::Allowed);
     });
-    provider.force_flush().unwrap();
-    assert!(exporter.get_finished_spans().unwrap().is_empty());
-    provider.shutdown().unwrap();
+    assert!(spans.finished().is_empty());
+    spans.provider().shutdown().unwrap();
 }

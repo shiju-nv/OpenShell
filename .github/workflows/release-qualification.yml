@@ -36,8 +36,36 @@ defaults:
     shell: bash
 
 jobs:
+  image-list:
+    name: Select candidate images
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      images: ${{ steps.images.outputs.images }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.source-sha }}
+          persist-credentials: false
+      - id: images
+        env:
+          SOURCE_SHA: ${{ inputs.source-sha }}
+        run: |
+          components="gateway sandbox supervisor"
+          if [[ -f crates/openshell-service-router-envoy/Cargo.toml ]]; then
+            components+=" service-router-envoy"
+          fi
+          {
+            echo 'images<<EOF'
+            for component in $components; do
+              echo "ghcr.io/ai-openshell/openshell/${component}:${SOURCE_SHA}"
+            done
+            echo 'EOF'
+          } >> "$GITHUB_OUTPUT"
+
   security:
     name: Security Scan
+    needs: image-list
     permissions:
       actions: read
       contents: read
@@ -47,10 +75,7 @@ jobs:
     with:
       candidate_ref: ${{ inputs.release-tag }}
       fail-on-static-findings: false
-      images: |
-        ghcr.io/ai-openshell/openshell/gateway:${{ inputs.source-sha }}
-        ghcr.io/ai-openshell/openshell/sandbox:${{ inputs.source-sha }}
-        ghcr.io/ai-openshell/openshell/supervisor:${{ inputs.source-sha }}
+      images: ${{ needs.image-list.outputs.images }}
     secrets:
       CACHIX_AUTH_TOKEN: ${{ secrets.CACHIX_AUTH_TOKEN }}
 

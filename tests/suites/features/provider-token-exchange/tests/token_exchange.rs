@@ -44,6 +44,128 @@ const IDENTITY_JWT_AUDIENCE: &str = "https://identity.openshell-e2e.test";
 const IDENTITY_ASSERTION_TYPE: &str = "urn:ietf:params:oauth:client-assertion-type:jwt-bearer";
 const SUBJECT_TOKEN_ENV: &str = "subject_token";
 
+/// After the stored user token expires, the gateway refreshes it and the same
+/// sandbox exchanges the renewed token without seeing either credential.
+#[testkit::test]
+async fn exchange_uses_renewed_subject_in_running_sandbox(cx: &mut Context) -> testkit::Result {
+    let issuer = HttpRecorder::serve(|request| {
+        let form = token_form(request);
+        if is_post(request, "/refresh")
+            && form.get("grant_type").map(String::as_str) == Some("refresh_token")
+            && form.get("refresh_token").map(String::as_str) == Some("alice-refresh")
+            && form.get("client_id").map(String::as_str) == Some("reader")
+        {
+            return token_response(Some("alice-renewed"), 3600);
+        }
+        let token = match form.get("subject_token").map(String::as_str) {
+            Some("alice-original") => Some("intermediate-original"),
+            Some("alice-renewed") => Some("intermediate-renewed"),
+            Some("intermediate-original") => Some("final-original"),
+            Some("intermediate-renewed") => Some("final-renewed"),
+            _ => None,
+        };
+        token_response(token, 300)
+    })
+    .await?;
+    let target = HttpRecorder::serve(|request| {
+        let expected = format!("Bearer final-{}", request.path().trim_start_matches('/'));
+        Response::new(if request.headers("authorization") == [expected] {
+            200
+        } else {
+            401
+        })
+    })
+    .await?;
+    let provider = cx.name("refresh-exchange");
+    let profile = Profile::new(&provider)
+        .credential(Credential::new(SUBJECT_TOKEN_ENV).required().refresh(
+            proto::ProviderCredentialRefresh {
+                strategy: proto::ProviderCredentialRefreshStrategy::Oauth2RefreshToken as i32,
+                token_url: format!("http://127.0.0.1:{}/refresh", issuer.port),
+                ..Default::default()
+            },
+        ))
+        .credential(
+            Credential::new("access_token")
+                .auth_style("bearer")
+                .header_name("Authorization")
+                .token_grant(proto::ProviderCredentialTokenGrant {
+                    audience: "reader".into(),
+                    cache_ttl: seconds(0),
+                    ..token_exchange(&format!("http://127.0.0.1:{}/token", issuer.port))
+                }),
+        )
+        .endpoint(TEST_HOST, target.port, |ep| {
+            ep.rest(Access::ReadOnly).enforce().path("/**");
+        })
+        .binaries(["/**"])
+        .to_yaml()?;
+    cx.install_provider(
+        &provider,
+        &profile,
+        &[(SUBJECT_TOKEN_ENV, "alice-original")],
+    )
+    .await?;
+    let sandbox = cx
+        .sandbox("renew")
+        .image(testkit::python_image())
+        .providers([provider.as_str()])
+        .create_ready()
+        .await?;
+    let script = format!(
+        r#"import http.client, os, sys
+assert 'subject_token' not in os.environ
+assert all(value not in os.environ.values() for value in ('alice-original', 'alice-renewed', 'alice-refresh'))
+c = http.client.HTTPConnection({TEST_HOST:?}, {}, timeout=10)
+c.request('GET', '/' + sys.argv[1])
+print(c.getresponse().status)
+"#,
+        target.port
+    );
+    let first = sandbox.run_python(&script, &["original"]).await?;
+    testkit::ensure!(
+        first.stdout.trim() == "200",
+        "exchange with the original subject failed"
+    );
+    // Mark the original subject expired. The background worker must replace it
+    // before the same sandbox can reach the renewed route.
+    cx.cli_with_env(
+        &[("USER_REFRESH_TOKEN", "alice-refresh")],
+        [
+            "provider",
+            "refresh",
+            "configure",
+            &provider,
+            "--credential-key",
+            SUBJECT_TOKEN_ENV,
+            "--strategy",
+            "oauth2-refresh-token",
+            "--material",
+            "client_id=reader",
+            "--secret-material-env",
+            "refresh_token=USER_REFRESH_TOKEN",
+            "--credential-expires-at",
+            "0",
+        ],
+    )
+    .await?
+    .success()?;
+    poll_until(
+        "exchange with the renewed subject",
+        Duration::from_secs(90),
+        Duration::from_secs(1),
+        async || {
+            let result = sandbox.run_python(&script, &["renewed"]).await?;
+            Ok(if result.stdout.trim() == "200" {
+                Poll::Ready(())
+            } else {
+                Poll::Pending(result.stdout)
+            })
+        },
+    )
+    .await
+}
+
 /// Two sandboxes, each with its own provider, request the same host and
 /// port at the same time. Each request carries its provider's bearer token,
 /// from a two-stage token exchange, and its own signed JWT-SVID, from a

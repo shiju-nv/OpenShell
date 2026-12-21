@@ -154,6 +154,73 @@ is_deferred_process_disposition() {
     ! grep -Eq 'GATOR-[[:xdigit:]]{8}-[[:digit:]]+' <<< "$1"
 }
 
+# Compare the requested human actions, not prose or timestamps. This snapshot
+# is review metadata, not another review or a second CI rules engine.
+status_snapshot() {
+    jq -ceS '
+        [scan("(?m)^<!-- gator-status: ([^\\r\\n]+) -->\\r?$")[]
+            | fromjson] |
+        select(length == 1) | .[0] |
+        select(type == "object" and keys == ["state", "waiting_on"]) |
+        select(.state | type == "string" and test("^gator:[a-z-]+$")) |
+        select(.waiting_on | type == "array") |
+        select(all(.waiting_on[];
+            type == "object" and keys == ["action", "id"] and
+            (.id | type == "string" and test("^[A-Za-z0-9:_-]+$")) and
+            (.action | type == "string" and test("^[a-z][a-z-]+$")))) |
+        .waiting_on |= (unique | sort_by(.id, .action))
+    ' --raw-input --slurp <<< "$1"
+}
+
+guard_status_update() {
+    local head="$1" body="$2" comments="$3" reviews="$4"
+    local snapshot state latest existing previous=""
+    snapshot="$(status_snapshot "$body")" || {
+        echo "openshell-agent: status update requires one valid gator-status snapshot" >&2
+        return 22
+    }
+    state="$(jq -r .state <<< "$snapshot")"
+    if ! grep -Fxq -- "- Next state: \`$state\`" <<< "$body" &&
+        ! grep -Fxq -- "- Next state: $state" <<< "$body"; then
+        echo "openshell-agent: status snapshot must match the public Next state" >&2
+        return 22
+    fi
+    if [[ "$body" != *"Head SHA: \`$head\`"* && "$body" != *"Head SHA: $head"* ]] ||
+        [[ "$body" != *"Gator payload: \`$GATOR_PAYLOAD_VERSION\`"* && "$body" != *"Gator payload: $GATOR_PAYLOAD_VERSION"* ]]; then
+        echo "openshell-agent: status update requires the current head and payload" >&2
+        return 22
+    fi
+    # A newer review supersedes older status snapshots, including when it is
+    # an issue comment. Ignore nudges and approvals, which are not new statuses.
+    latest="$(jq -cs --arg head "$head" '
+        def baseline:
+            contains("## PR Review Status") or contains("## Re-check After") or
+            contains("## Blocked") or contains("## Maintainer Convergence Decision");
+        [.[] | select(.body | contains("Head SHA: `" + $head + "`") or
+            contains("Head SHA: " + $head)) |
+            select(.body | baseline or contains("## Gator Status Update"))] |
+        if any(.[]; (.timestamp | type) != "string") then
+            error("public Gator history is missing a timestamp")
+        elif any(.[]; .body | baseline) then
+            sort_by(.timestamp, (.body | contains("## Gator Status Update"))) |
+            last.body
+        else null end
+    ' <<< "$(printf '%s\n%s\n' "$comments" "$reviews")")" || return 21
+    # Status updates cannot create their own baseline or review evidence.
+    if [[ "$latest" == null ]]; then
+        echo "openshell-agent: status update requires an existing baseline disposition for this head" >&2
+        return 22
+    fi
+    existing="$(jq -r . <<< "$latest")"
+    if [[ "$existing" == *"## Gator Status Update"* ]]; then
+        previous="$(status_snapshot "$existing")" || return 21
+    fi
+    if [[ "$snapshot" == "$previous" ]]; then
+        echo "openshell-agent: blocked unchanged Gator status update" >&2
+        return 20
+    fi
+}
+
 has_blocking_same_sha_disposition() {
     local head_sha="$1"
     local current_is_draft="$2"
@@ -164,8 +231,10 @@ has_blocking_same_sha_disposition() {
     while IFS= read -r encoded_body; do
         [[ -n "$encoded_body" ]] || continue
 
-        existing_body="$(printf '%s' "$encoded_body" | jq -r . 2>/dev/null || printf '%s' "$encoded_body")"
+        existing_body="$(printf '%s' "$encoded_body" | jq -r .body)"
         [[ "$existing_body" == *"$head_sha"* ]] || continue
+        # Status updates never reserve or replace the code-review slot.
+        [[ "$existing_body" != *"## Gator Status Update"* ]] || continue
 
         if is_legacy_reviewer_failure_disposition "$existing_body" "$head_sha"; then
             continue
@@ -228,7 +297,9 @@ guard_duplicate_gator_disposition() {
     fi
 
     local history_filter existing_comments existing_reviews
-    history_filter='.[] | select(.user.id == '"$reviewer_id"' and ((.body // "") | contains("> **gator-agent**"))) | .body | @json'
+    history_filter='.[] | select(.user.id == '"$reviewer_id"' and .state != "PENDING" and
+        ((.body // "") | contains("> **gator-agent**"))) |
+        {body, timestamp:(.submitted_at // .created_at)} | @json'
     if ! existing_comments="$("$REAL_GH" api "repos/$owner/$repo/issues/$number/comments" --paginate --jq "$history_filter" 2>/dev/null)"; then
         echo "openshell-agent: blocked gator write because existing comment lookup failed for $owner/$repo#$number" >&2
         return 21
@@ -236,6 +307,18 @@ guard_duplicate_gator_disposition() {
     if ! existing_reviews="$("$REAL_GH" api "repos/$owner/$repo/pulls/$number/reviews" --paginate --jq "$history_filter" 2>/dev/null)"; then
         echo "openshell-agent: blocked gator write because existing review lookup failed for $owner/$repo#$number" >&2
         return 21
+    fi
+
+    if [[ "$body" == *"## Gator Status Update"* ]]; then
+        # Keep status changes out of review submissions (and inline findings).
+        if [[ "$endpoint" != "repos/$owner/$repo/issues/$number/comments" ||
+            "$body" == *"## PR Review Status"* || "$body" == *"## Re-check After"* ||
+            "$body" == *"## Maintainer Convergence Decision"* ]]; then
+            echo "openshell-agent: status updates must be separate issue comments, not reviews" >&2
+            return 22
+        fi
+        guard_status_update "$head_sha" "$body" "$existing_comments" "$existing_reviews"
+        return $?
     fi
 
     if has_blocking_same_sha_disposition "$head_sha" "$current_is_draft" "$(printf '%s\n%s\n' "$existing_comments" "$existing_reviews")" "$body"; then
@@ -295,20 +378,24 @@ guard_gator_approval_review() {
               ((.[0].resolved_by // "" | ascii_downcase) as $resolver |
                ($maintainers | index($resolver)) != null);
         .threads as $threads |
-        [.dispositions[] | select(.author_id == $app_id and .head_sha == $commit and .is_code_review
-            and (.kind == "issue_comment" or .state == "COMMENTED"))] | last
+        # Status updates describe all outstanding work, including CI; they
+        # cannot clear code obligations or turn a pending review into evidence.
+        [.dispositions[] | select(.author_id == $app_id and .head_sha == $commit and
+            .is_code_review and .submitted_at != null and
+            (.kind == "issue_comment" or .state == "COMMENTED"))] | last
         | (.summary_body // "") as $body
         | [$body | scan("(?m)^- Next state: ([^\\r\\n]+)\\r?$")[] | gsub("`"; "")] as $next
-        | ($next | IN(["gator:watch-pipeline"], ["gator:approval-needed"], ["gator:merge-ready"])) or
+        | ($body | blocker_entries) as $blockers
+        | ($body | test("(?m)^- Maintainer decision required: `?yes\\b"; "i") | not) and
+          all($blockers[];
+              ([capture("^- `?(?<id>GATOR-[0-9A-Fa-f]{8}-[0-9]{2})\\b").id] | first // null) as $id |
+              $id != null and maintainer_cleared($threads; $id)) and
+          (($next | IN(["gator:watch-pipeline"], ["gator:approval-needed"], ["gator:merge-ready"])) or
           ($next == ["gator:blocked"] and
            ($body | test("(?m)^- Blocked reason: `?test_dispatch_required`?\\r?$")) and
-           ($body | test("(?m)^- Maintainer decision required: `?no`?\\r?$")) and
-           ($body | blocker_entries | length == 0)) or
-          ($next == ["gator:in-review"] and
-           ($body | test("(?m)^- Maintainer decision required: `?yes\\b"; "i") | not) and
-           ($body | blocker_entries | length > 0 and all(.[];
-               ([capture("^- `?(?<id>GATOR-[0-9A-Fa-f]{8}-[0-9]{2})\\b").id] | first // null) as $id |
-               $id != null and maintainer_cleared($threads; $id))))
+           ($body | test("(?m)^- Maintainer decision required: `?no`?\\r?$"))) or
+          (($next | IN(["gator:in-review"], ["gator:follow-up-needed"])) and
+           ($blockers | length) > 0))
     ' <<< "$ledger" >/dev/null; then
         echo "openshell-agent: Gator approval requires a clean App review or verified maintainer clearance on this head" >&2
         return 23

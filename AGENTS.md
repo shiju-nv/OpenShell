@@ -37,6 +37,7 @@ Do not rely on this file for a full inventory. The detailed public and contribut
 | `crates/openshell-policy-cedar-schema/` | Cedar policy schema | Canonical Cedar schema and entity, action, and context names; linked only with the `experimental` feature |
 | `crates/openshell-policy-cedar-adapter/` | Cedar message adapter | Cedar analysis, filesystem grants, and endpoint inventory shared by gateway and runtime composition |
 | `crates/openshell-policy-cedar-runtime/` | Cedar runtime adapter | Implements the policy runtime contracts; selected by supervisor composition with the `experimental` feature |
+| `crates/openshell-policy-cedar-analysis/` | Cedar policy analysis | Symbolic inclusion checks of Cedar policy sets with Cedar's symbolic compiler and the cvc5 solver; linked only with the gateway `experimental` feature |
 | `crates/openshell-bootstrap/` | Gateway metadata | Gateway registration metadata, auth token storage, mTLS bundle storage |
 | `crates/openshell-gateway-interceptors/` | Gateway interceptors | Intercepts and transforms configured gRPC requests at the gateway routing boundary |
 | `crates/openshell-ocsf/` | OCSF logging | OCSF v1.8.0 event types, builders, shorthand/JSONL formatters, tracing layers |
@@ -47,6 +48,7 @@ Do not rely on this file for a full inventory. The detailed public and contribut
 | `crates/openshell-core/` | Shared core | Common types, configuration, error handling |
 | `crates/openshell-extension-core/` | Extension core | Shared extension identity, JWT claims, bearer-token rotation, and TLS transport primitives |
 | `crates/openshell-gateway/` | Gateway binary composition | Links selected first-party compute drivers into the backend-agnostic server registry |
+| `crates/openshell-service-router-envoy/` | Envoy service router | Routes application TLS to supervisor app listeners using ServiceDiscovery |
 | `crates/openshell-sdk/` | Shared client SDK | Async Rust gateway client (gRPC transport, TLS, OIDC refresh, edge tunnel); consumed by CLI, TUI, and `@openshell/sdk` |
 | `crates/openshell-providers/` | Provider management | Credential provider backends |
 | `crates/openshell-spiffe/` | SPIFFE identity types | Dependency-light SPIFFE ID mapping and claim parsing |
@@ -171,7 +173,7 @@ ocsf_emit!(event);
 ## Sandbox Infra Changes
 
 - If you change sandbox infrastructure, ensure the relevant sandbox e2e path succeeds.
-- For new E2E tests, see [Where a new test goes](TESTING.md#where-a-new-test-goes).
+- For new E2E tests, see [Adding a test](TESTING.md#adding-a-test).
 
 ## Network Sockets
 

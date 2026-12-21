@@ -1,0 +1,15 @@
+# SPDX-License-Identifier: Apache-2.0
+
+[Unit]
+Description=SPIFFE Workload APIs for OpenShell tests
+After=network.target
+
+[Service]
+# Ready once both endpoints listen; see notify_ready().
+Type=notify
+User=tmachine
+ExecStart=/usr/local/libexec/openshell-test/spiffe-workload-api --key /var/lib/openshell-test/spiffe/key.pem --jwks /var/lib/openshell-test/spiffe/jwks.json --issuer https://spiffe.openshell-e2e.test --trust-domain openshell-e2e.test --gateway-socket /var/lib/openshell-test/spiffe/gateway.sock --gateway-id spiffe://openshell-e2e.test/openshell/gateway --supervisor-address 127.0.0.1:17690 --supervisor-id spiffe://openshell-e2e.test/openshell/sandbox/e2e
+Restart=always
+
+[Install]
+WantedBy=multi-user.target

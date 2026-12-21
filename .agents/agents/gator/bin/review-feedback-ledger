@@ -123,6 +123,34 @@ query(
     gh api "repos/$owner/$repo/issues/$pr_number/comments?per_page=100" \
         --paginate > "$tmp/issue-comment-pages.json"
 
+    # Authorship and organization membership do not establish waiver authority.
+    # Verify each thread participant once, including authors who are maintainers.
+    local actor permission
+    printf '{}\n' > "$tmp/actor-permissions.json"
+    while IFS= read -r actor; do
+        permission=null
+        if permission="$(gh api "repos/$owner/$repo/collaborators/$actor/permission" \
+            --jq '.permission | ascii_downcase |
+                select(IN("admin", "maintain", "write", "triage", "read", "none"))' \
+            2>/dev/null)" && [[ -n "$permission" ]]; then
+            :
+        else
+            permission=null
+            echo "repository permission unavailable for $actor; waiver authority needs verification" >&2
+        fi
+        jq --arg actor "$actor" --arg permission "$permission" \
+            '.[$actor] = (if $permission == "null" then null else $permission end)' \
+            "$tmp/actor-permissions.json" > "$tmp/actor-permissions.next.json"
+        mv "$tmp/actor-permissions.next.json" "$tmp/actor-permissions.json"
+    done < <(jq -sr '
+        [.[].data.repository.pullRequest |
+            .author.login,
+            (.reviewThreads.nodes[]? |
+                .resolvedBy.login, .comments.nodes[1:][]?.author.login)]
+        | map(select(type == "string" and test("^[A-Za-z0-9-]+$")))
+        | unique[]
+    ' "$tmp/thread-pages.json")
+
     local head_sha base_sha merge_base_sha patch_id
     head_sha="$(jq -r \
         '.data.repository.pullRequest.headRefOid // empty' \
@@ -181,8 +209,10 @@ query(
         --slurpfile review_pages "$tmp/review-pages.json" \
         --slurpfile issue_comment_pages "$tmp/issue-comment-pages.json" \
         --slurpfile current_tree "$tmp/current-tree.json" \
+        --slurpfile actor_permissions "$tmp/actor-permissions.json" \
         '{
             operator_id: $operator_id,
+            actor_permissions: $actor_permissions[0],
             thread_pages: $thread_pages,
             review_pages: $review_pages,
             issue_comment_pages: $issue_comment_pages,
@@ -245,6 +275,7 @@ read_input "$@" | jq '
     | ([.thread_pages[] | thread_pull_request.headRefOid] | map(select(. != null)) | first // null) as $head
     | {
         schema_version: 5,
+        actor_permissions: (.actor_permissions // {}),
         pr_author: ([.thread_pages[] | thread_pull_request.author.login][0] // null),
         current_head_sha: $head,
         review_decision: ([.thread_pages[] | thread_pull_request.reviewDecision][0] // null),
@@ -296,6 +327,7 @@ read_input "$@" | jq '
                     disposition_id: ("issue-comment:" + (.id | tostring)),
                     comment_id: (.id | tostring),
                     kind: "issue_comment",
+                    is_status_update: ((.body // "") | contains("## Gator Status Update")),
                     is_code_review: ((.body // "") | is_code_review_body),
                     head_sha: ((.body // "") | marked_head_sha),
                     base_sha: ((.body // "") | marked_sha("Base SHA")),
@@ -414,12 +446,14 @@ read_input "$@" | jq '
     )
     | .finding_bearing_rounds = (.finding_bearing_head_shas | length)
     | .all_finding_ids = (
-        [.dispositions[].finding_ids[], .threads[].finding_id]
+        [(.dispositions[] | select(.is_status_update != true) | .finding_ids[]),
+         .threads[].finding_id]
         | map(select(. != null))
     )
     | .finding_events = (
         [
             .dispositions[] as $disposition
+            | select($disposition.is_status_update != true)
             | $disposition.finding_ids[]
             | {
                 finding_id: .,

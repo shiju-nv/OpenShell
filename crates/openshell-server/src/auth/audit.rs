@@ -645,10 +645,8 @@ pub enum AuthzDenial<'a> {
     /// The principal type may not call the method, or may not call it with
     /// these arguments.
     MethodNotPermitted,
-    /// A discovery-only principal lacks its administrator-managed grant.
-    DiscoveryGrantRequired,
-    /// The discovery grant does not authorize the selected workspace.
-    DiscoveryWorkspaceNotGranted { workspace: &'a str },
+    /// Discovery certificate authentication is disabled by gateway policy.
+    DiscoveryAuthenticationDisabled,
     /// The method is not one the gateway knows, for example one added by a
     /// newer client.
     UnknownMethod,
@@ -677,8 +675,7 @@ impl AuthzDenial<'_> {
     fn category(self) -> &'static str {
         match self {
             Self::MethodNotPermitted => "method_not_permitted",
-            Self::DiscoveryGrantRequired => "discovery_grant_required",
-            Self::DiscoveryWorkspaceNotGranted { .. } => "discovery_workspace_not_granted",
+            Self::DiscoveryAuthenticationDisabled => "discovery_authentication_disabled",
             Self::UnknownMethod => "unknown_method",
             Self::MissingRole => "missing_role",
             Self::MissingScope => "missing_scope",
@@ -699,8 +696,7 @@ impl AuthzDenial<'_> {
             Self::CrossSandboxName { name } => {
                 Some(ResourceDetails::named("sandbox", bounded(name)))
             }
-            Self::DiscoveryWorkspaceNotGranted { workspace }
-            | Self::NotWorkspaceMember { workspace }
+            Self::NotWorkspaceMember { workspace }
             | Self::InsufficientWorkspaceRole { workspace } => {
                 Some(ResourceDetails::named("workspace", bounded(workspace)))
             }
@@ -777,6 +773,74 @@ pub fn emit_authorization_denial(principal: &Principal, denial: AuthzDenial<'_>)
 pub fn deny(principal: &Principal, denial: AuthzDenial<'_>, message: impl Into<String>) -> Status {
     emit_authorization_denial(principal, denial);
     Status::permission_denied(message)
+}
+
+/// How an MCP tool call ended, for its audit event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum McpOutcome<'a> {
+    Allowed,
+    /// Refused by policy or by the request itself, with the tool's error code.
+    Refused(&'a str),
+    /// Allowed, but failed for an internal or transient reason.
+    Failed(&'a str),
+}
+
+/// Emit one API Activity event for an MCP tool call: allowed, refused with
+/// the agent-facing error code, or failed.
+pub fn emit_mcp_tool_call(
+    origin: &RequestOrigin,
+    principal: &Principal,
+    tool: &str,
+    outcome: McpOutcome<'_>,
+    details: &[(&str, String)],
+) {
+    ocsf_emit!(mcp_tool_call_event(
+        origin, principal, tool, outcome, details
+    ));
+}
+
+pub fn mcp_tool_call_event(
+    origin: &RequestOrigin,
+    principal: &Principal,
+    tool: &str,
+    outcome: McpOutcome<'_>,
+    details: &[(&str, String)],
+) -> openshell_ocsf::OcsfEvent {
+    let ctx = crate::gateway_ocsf::context("", "");
+    let mut builder = ApiActivityBuilder::new(&ctx, tool)
+        .actor_user(principal_user(principal))
+        .src_endpoint(origin.source.map_or_else(
+            || Endpoint::from_name("unknown"),
+            ConnectionSource::endpoint,
+        ))
+        .api_service(Service::new("mcp"))
+        .http_request(post("/mcp"));
+    for (key, value) in details {
+        builder = builder.unmapped(key, value.clone());
+    }
+    let builder = match outcome {
+        McpOutcome::Allowed => builder
+            .action(ActionId::Allowed)
+            .disposition(DispositionId::Allowed)
+            .severity(SeverityId::Informational)
+            .status(StatusId::Success)
+            .message(format!("mcp tool call {tool}: allowed")),
+        McpOutcome::Refused(code) => builder
+            .action(ActionId::Denied)
+            .disposition(DispositionId::Blocked)
+            .severity(SeverityId::Low)
+            .status(StatusId::Failure)
+            .status_detail(code)
+            .message(format!("mcp tool call {tool}: refused ({code})")),
+        McpOutcome::Failed(code) => builder
+            .action(ActionId::Allowed)
+            .disposition(DispositionId::Unknown)
+            .severity(SeverityId::Low)
+            .status(StatusId::Failure)
+            .status_detail(code)
+            .message(format!("mcp tool call {tool}: failed ({code})")),
+    };
+    builder.build()
 }
 
 /// Emit an API Activity denial for a gRPC request to `path`, paired with a

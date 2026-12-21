@@ -10,7 +10,10 @@ use tracing_subscriber::EnvFilter;
 use tracing_subscriber::prelude::*;
 use tracing_subscriber::registry::LookupSpan;
 
-use crate::{BoxGrpcStream, OtlpExportConfig, SdkTracerProvider, ServiceName, SetupError};
+use crate::{
+    BoxGrpcStream, CollectorTransport, OtlpExportConfig, OtlpTarget, Protocol, SdkTracerProvider,
+    ServiceName, SetupError,
+};
 
 /// Target used by every in-process compute-driver RPC boundary.
 pub const IN_PROCESS_COMPUTE_DRIVER_TARGET: &str = "openshell_otel::in_process_compute_driver";
@@ -29,6 +32,15 @@ macro_rules! compute_driver_tracing {
 pub struct ComputeDriverTracing {
     service_name: &'static str,
     crate_target_prefix: &'static str,
+}
+
+/// Collector transport and resource attributes for a compute driver's provider.
+#[derive(Debug, Clone, Copy)]
+pub struct DriverProviderConfig<'a> {
+    pub transport: &'a CollectorTransport,
+    pub service_version: &'static str,
+    pub gateway_name: Option<&'a str>,
+    pub compute_driver: Option<&'a str>,
 }
 
 impl ComputeDriverTracing {
@@ -71,29 +83,48 @@ impl ComputeDriverTracing {
     pub fn provider_for(
         self,
         endpoint: Option<&str>,
-        transport: &crate::CollectorTransport,
+        transport: &CollectorTransport,
         service_version: &'static str,
         gateway_name: Option<&str>,
         compute_driver: Option<&str>,
     ) -> (Option<SdkTracerProvider>, Option<SetupError>) {
-        let provider = endpoint.map(|endpoint| {
-            crate::OtlpTarget::new(&OtlpExportConfig {
-                endpoint,
-                service_name: ServiceName::Fixed(self.service_name),
-                service_version: Some(service_version),
-                resource_attributes: crate::gateway_resource_attributes(
-                    gateway_name,
-                    compute_driver,
-                ),
-            })?
-            .with_transport(transport)
-            .tracer_provider()
-        });
-        match provider {
-            None => (None, None),
-            Some(Ok(provider)) => (Some(provider), None),
-            Some(Err(error)) => (None, Some(error)),
-        }
+        self.provider_for_config(
+            endpoint,
+            DriverProviderConfig {
+                transport,
+                service_version,
+                gateway_name,
+                compute_driver,
+            },
+        )
+    }
+
+    /// Build a provider for a configured endpoint and keep setup failures for
+    /// the caller to report after installing its subscriber.
+    #[must_use]
+    pub fn provider_for_config(
+        self,
+        endpoint: Option<&str>,
+        config: DriverProviderConfig<'_>,
+    ) -> (Option<SdkTracerProvider>, Option<SetupError>) {
+        crate::provider_for_target(endpoint.map(|endpoint| self.target(endpoint, config)))
+    }
+
+    fn target(
+        self,
+        endpoint: &str,
+        config: DriverProviderConfig<'_>,
+    ) -> Result<OtlpTarget, SetupError> {
+        let target = OtlpTarget::new(&OtlpExportConfig {
+            endpoint,
+            service_name: ServiceName::Fixed(self.service_name),
+            service_version: Some(config.service_version),
+            resource_attributes: crate::gateway_resource_attributes(
+                config.gateway_name,
+                config.compute_driver,
+            ),
+        })?;
+        Ok(target.with_transport(config.transport))
     }
 
     pub fn layer<S>(self, provider: &SdkTracerProvider) -> crate::OtlpLayer<S>
@@ -170,7 +201,7 @@ impl InProcessRpcTracer {
     }
 }
 
-/// Owns and shuts down a standalone compute driver's tracer provider.
+/// Owns and shuts down a compute driver's tracer provider.
 pub struct DriverTracingHandle {
     provider: Option<SdkTracerProvider>,
 }
@@ -179,7 +210,7 @@ pub struct DriverTracingHandle {
 #[derive(Debug, Clone, Copy)]
 pub struct DriverTracingConfig<'a> {
     pub endpoint: Option<&'a str>,
-    pub protocol: crate::Protocol,
+    pub protocol: Protocol,
     /// PEM files for an `https://` collector; see [`crate::OtlpTls::from_files`].
     pub ca_file: Option<&'a std::path::Path>,
     pub cert_file: Option<&'a std::path::Path>,
@@ -207,24 +238,23 @@ impl Drop for DriverTracingHandle {
 impl DriverTracingConfig<'_> {
     /// The collector transport, with headers from the environment only. Its
     /// TLS files are read again every `tls_reload_interval` from now on.
-    pub fn transport(&self) -> Result<crate::CollectorTransport, SetupError> {
-        Ok(crate::CollectorTransport {
-            protocol: self.protocol,
-            headers: http::HeaderMap::new(),
-            tls: reloading_tls(
-                [self.ca_file, self.cert_file, self.key_file],
-                self.tls_reload_interval,
-            )?,
-        })
+    pub fn transport(&self) -> Result<CollectorTransport, SetupError> {
+        driver_transport(
+            self.protocol,
+            http::HeaderMap::new(),
+            [self.ca_file, self.cert_file, self.key_file],
+            self.tls_reload_interval,
+        )
     }
 }
 
-/// TLS settings read from `files`, the CA, certificate, and key, and read
-/// again every `interval`.
-fn reloading_tls(
+/// Collector transport with TLS files loaded now and refreshed on an interval.
+fn driver_transport(
+    protocol: Protocol,
+    headers: http::HeaderMap,
     [ca_file, cert_file, key_file]: [Option<&std::path::Path>; 3],
     interval: Option<std::time::Duration>,
-) -> Result<crate::ReloadableTls, SetupError> {
+) -> Result<CollectorTransport, SetupError> {
     let tls = crate::ReloadableTls::from_files(crate::TlsFiles {
         ca_file: ca_file.map(std::path::Path::to_path_buf),
         cert_file: cert_file.map(std::path::Path::to_path_buf),
@@ -233,7 +263,11 @@ fn reloading_tls(
     if let Some(interval) = interval {
         tls.reload_every(interval, report_tls_reload)?;
     }
-    Ok(tls)
+    Ok(CollectorTransport {
+        protocol,
+        headers,
+        tls,
+    })
 }
 
 /// Install standalone compute-driver logging and OTLP tracing.
@@ -243,12 +277,14 @@ pub fn install_driver_tracing(
     config: DriverTracingConfig<'_>,
 ) -> DriverTracingHandle {
     let (provider, setup_error) = match config.transport() {
-        Ok(transport) => descriptor.provider_for(
+        Ok(transport) => descriptor.provider_for_config(
             config.endpoint,
-            &transport,
-            config.service_version,
-            config.gateway_name,
-            Some(descriptor.compute_driver()),
+            DriverProviderConfig {
+                transport: &transport,
+                service_version: config.service_version,
+                gateway_name: config.gateway_name,
+                compute_driver: Some(descriptor.compute_driver()),
+            },
         ),
         Err(error) => (None, config.endpoint.map(|_| error)),
     };
@@ -278,7 +314,7 @@ type ExportLayer = tracing_opentelemetry::OpenTelemetryLayer<
 #[derive(Debug, Clone, Copy)]
 pub struct DeferredExportConfig<'a> {
     pub endpoint: &'a str,
-    pub protocol: crate::Protocol,
+    pub protocol: Protocol,
     /// PEM files for an `https://` collector; see [`crate::OtlpTls::from_files`].
     pub ca_file: Option<&'a std::path::Path>,
     pub cert_file: Option<&'a std::path::Path>,
@@ -294,15 +330,13 @@ pub struct DeferredExportConfig<'a> {
 impl DeferredExportConfig<'_> {
     /// The collector transport. Its TLS files are read again every
     /// `tls_reload_interval` from now on.
-    pub fn transport(&self) -> Result<crate::CollectorTransport, SetupError> {
-        Ok(crate::CollectorTransport {
-            protocol: self.protocol,
-            headers: crate::parse_otlp_headers(self.headers),
-            tls: reloading_tls(
-                [self.ca_file, self.cert_file, self.key_file],
-                self.tls_reload_interval,
-            )?,
-        })
+    pub fn transport(&self) -> Result<CollectorTransport, SetupError> {
+        driver_transport(
+            self.protocol,
+            crate::parse_otlp_headers(self.headers),
+            [self.ca_file, self.cert_file, self.key_file],
+            self.tls_reload_interval,
+        )
     }
 }
 
@@ -428,23 +462,9 @@ pub struct DeferredDriverTracing {
 }
 
 struct DeferredInner {
+    handle: Mutex<DriverTracingHandle>,
     descriptor: ComputeDriverTracing,
     slot: Arc<OnceLock<ExportLayer>>,
-    provider: Mutex<Option<SdkTracerProvider>>,
-}
-
-impl Drop for DeferredInner {
-    fn drop(&mut self) {
-        let provider = self
-            .provider
-            .get_mut()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(provider) = provider
-            && let Err(error) = provider.shutdown()
-        {
-            tracing::warn!(%error, "OTLP tracer provider shutdown failed");
-        }
-    }
 }
 
 impl DeferredDriverTracing {
@@ -454,29 +474,27 @@ impl DeferredDriverTracing {
     pub fn enable_export(&self, config: DeferredExportConfig<'_>) -> Result<(), SetupError> {
         use opentelemetry::trace::TracerProvider as _;
 
-        let mut provider_slot = self
+        let mut handle = self
             .inner
-            .provider
+            .handle
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if provider_slot.is_some() {
+        if handle.provider.is_some() {
             return Ok(());
         }
         let transport = config.transport()?;
         let descriptor = self.inner.descriptor;
-        let (provider, error) = descriptor.provider_for(
-            Some(config.endpoint),
-            &transport,
-            config.service_version,
-            config.gateway_name,
-            Some(descriptor.compute_driver()),
-        );
-        if let Some(error) = error {
-            return Err(error);
-        }
-        let Some(provider) = provider else {
-            return Ok(());
-        };
+        let provider = descriptor
+            .target(
+                config.endpoint,
+                DriverProviderConfig {
+                    transport: &transport,
+                    service_version: config.service_version,
+                    gateway_name: config.gateway_name,
+                    compute_driver: Some(descriptor.compute_driver()),
+                },
+            )?
+            .tracer_provider()?;
         let layer =
             tracing_opentelemetry::layer().with_tracer(provider.tracer(descriptor.service_name()));
         if self.inner.slot.set(layer).is_err() {
@@ -484,7 +502,7 @@ impl DeferredDriverTracing {
             return Ok(());
         }
         tracing::info!(endpoint = config.endpoint, "OTLP exporting enabled");
-        *provider_slot = Some(provider);
+        handle.provider = Some(provider);
         Ok(())
     }
 }
@@ -507,9 +525,9 @@ pub fn install_deferred_driver_tracing(
             DeferredLayer {
                 slot: Arc::clone(&slot),
             }
-            .with_filter(tracing_subscriber::filter::filter_fn(|metadata| {
-                metadata.is_span() && !metadata.target().starts_with("opentelemetry")
-            })),
+            .with_filter(tracing_subscriber::filter::filter_fn(
+                crate::is_exportable_span,
+            )),
         )
         .with(EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(log_level)))
         .with(
@@ -520,9 +538,9 @@ pub fn install_deferred_driver_tracing(
         .init();
     DeferredDriverTracing {
         inner: Arc::new(DeferredInner {
+            handle: Mutex::new(DriverTracingHandle { provider: None }),
             descriptor,
             slot,
-            provider: Mutex::new(None),
         }),
     }
 }
@@ -543,7 +561,7 @@ mod tests {
         let interval = std::time::Duration::from_mins(1);
         let transport = DeferredExportConfig {
             endpoint: "https://traces:4317",
-            protocol: crate::Protocol::Grpc,
+            protocol: Protocol::Grpc,
             ca_file: Some(&ca),
             cert_file: None,
             key_file: None,
@@ -578,14 +596,12 @@ mod tests {
             .remove("OTEL_EXPORTER_OTLP_TRACES_HEADERS")
             .remove("OTEL_EXPORTER_OTLP_LOGS_HEADERS")
             .run_async(async {
-                use opentelemetry::trace::{Tracer as _, TracerProvider as _};
-
                 const TRACING: ComputeDriverTracing = crate::compute_driver_tracing!();
                 let mut collector = openshell_otel_test_support::OtlpHttpTestServer::start().await;
                 let (provider, error) = TRACING.provider_for(
                     Some(collector.endpoint()),
-                    &crate::CollectorTransport {
-                        protocol: crate::Protocol::HttpProtobuf,
+                    &CollectorTransport {
+                        protocol: Protocol::HttpProtobuf,
                         headers: crate::parse_otlp_headers("authorization=driver"),
                         tls: crate::ReloadableTls::default(),
                     },
@@ -595,8 +611,8 @@ mod tests {
                 );
                 assert!(error.is_none(), "unexpected setup error: {error:?}");
                 let provider = provider.expect("provider");
-                provider.tracer("test").in_span("driver-span", |_| {});
-                let flush = tokio::task::spawn_blocking(move || provider.force_flush());
+                let flush =
+                    openshell_otel_test_support::spawn_trace_export(provider, "driver-span");
 
                 let export = collector.next_export().await;
                 assert_eq!(export.path, "/v1/traces");
@@ -614,7 +630,7 @@ mod tests {
         std::fs::write(&ca, &pki.ca_pem).unwrap();
         let config = |ca_file, key_file| DriverTracingConfig {
             endpoint: Some("https://collector:4317"),
-            protocol: crate::Protocol::Grpc,
+            protocol: Protocol::Grpc,
             ca_file,
             cert_file: None,
             key_file,
@@ -648,7 +664,7 @@ mod tests {
         let interval = std::time::Duration::from_mins(1);
         let transport = DriverTracingConfig {
             endpoint: Some("https://collector:4317"),
-            protocol: crate::Protocol::Grpc,
+            protocol: Protocol::Grpc,
             ca_file: Some(&ca),
             cert_file: None,
             key_file: None,

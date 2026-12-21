@@ -3,6 +3,7 @@
 {% extends "gateway.toml.j2" %}
 {% block driver %}
 [openshell.drivers.podman]
+sandbox_runtime_path = "/usr/local/bin/openshell-sandbox"
 socket_path = "{{ openshell_runtime_socket }}"
 image_pull_policy = "if_not_present"
 network_name = "openshell"
