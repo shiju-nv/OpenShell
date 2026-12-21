@@ -1860,6 +1860,39 @@ async fn sandbox_create_keeps_command_sessions_by_default() {
 }
 
 #[tokio::test]
+async fn sandbox_create_names_a_missing_ssh_client() {
+    let server = run_server().await;
+    let empty_bin = helpers::tempdir().unwrap();
+    let xdg_dir = helpers::tempdir().unwrap();
+    let path = empty_bin.path().display().to_string();
+
+    test_env_with(&empty_bin, &xdg_dir, &[("PATH", path)])
+        .run_async(async {
+            let tls = test_tls(&server);
+            let error = run::sandbox_create(
+                &server.endpoint,
+                "openshell",
+                run::SandboxCreateConfig {
+                    name: Some("no-ssh"),
+                    command: &["echo".into(), "OK".into()],
+                    ..test_config()
+                },
+                "default",
+                &tls,
+            )
+            .await
+            .expect_err("sandbox create needs an ssh client");
+            let report = format!("{error:?}");
+            assert!(
+                report.contains("could not find the `ssh` client"),
+                "{report}"
+            );
+            assert!(report.contains("Install an OpenSSH client"), "{report}");
+        })
+        .await;
+}
+
+#[tokio::test]
 async fn sandbox_create_without_inferred_provider_skips_gateway_config() {
     let server = run_server().await;
     let fake_ssh_dir = helpers::tempdir().unwrap();
