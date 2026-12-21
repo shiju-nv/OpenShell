@@ -41,6 +41,7 @@ Preparation and claim recovery use gateway persistence.
 |-----|------|---------|-------------|
 | fullnameOverride | string | `""` | Override the full generated resource name. |
 | gateway.allowDriverConfig | bool | `false` | Grant PVC metadata reads required when the gateway enables caller driver config. Keep this aligned with server.drivers.kubernetes.allowDriverConfig in the gateway chart. |
+| gateway.allowDriverConfigImagePullSecrets | bool | `false` | Grant the gateway `get` on all Secrets in this namespace (full Secret data; Kubernetes RBAC cannot restrict it to metadata) so it can admit caller-selected image-pull Secrets. Keep this aligned with gatewayConfig."openshell.drivers.kubernetes".allow_driver_config_image_pull_secrets in the gateway chart, and prefer a sandbox namespace separate from the gateway's own TLS/database Secrets to limit blast radius. |
 | gateway.networkPolicy.podSelector | object | `{"app.kubernetes.io/instance":"openshell","app.kubernetes.io/name":"openshell"}` | Labels selecting gateway pods allowed to reach sandbox SSH. |
 | gateway.serviceAccount.name | string | `"openshell"` | Name of the shared gateway ServiceAccount. |
 | gateway.serviceAccount.namespace | string | `"openshell"` | Namespace containing the shared gateway ServiceAccount. |

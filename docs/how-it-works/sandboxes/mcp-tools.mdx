@@ -1,0 +1,84 @@
+---
+# SPDX-License-Identifier: Apache-2.0
+title: "MCP Tools"
+sidebar-title: "MCP Tools"
+slug: "how-it-works/sandboxes/mcp-tools"
+description: "Create and manage sandboxes through the gateway's MCP tools, from an agent in a sandbox or from an MCP client on your machine."
+keywords: "OpenShell, Sandboxes, MCP, MCP Tools, Agents, Child Sandboxes"
+---
+
+The gateway serves MCP tools at `/mcp` that create and manage sandboxes. An agent in a sandbox uses them to manage its [child sandboxes](/how-it-works/sandboxes/child-sandboxes), and an MCP client on your machine uses them through `openshell mcp serve`.
+
+Each tool call invokes the matching gateway RPC, so the gateway applies the same authorization and gateway interceptors as for any other call to that RPC. `tools/list` describes each tool's arguments and results for the caller, a user or a sandbox.
+
+<Note>
+The MCP tools are experimental and disabled by default. Their names, arguments and results may change between releases. The setting that enables child sandboxes also enables the tools. Set `experimental_enable_child_sandboxes = true` in the gateway configuration. Refer to [Gateway Configuration](/how-it-works/gateways/configuration#child-sandboxes).
+</Note>
+
+## Tools
+
+The gateway offers five tools. A user and a sandbox get the same five, with the arguments each may use.
+
+| Tool | What it does |
+|---|---|
+| `create_sandbox` | Create a sandbox and wait until it is ready, up to 45 seconds. If it is still starting by then, the tool returns its current state with `timed_out: true`, not an error. If the gateway's rate limit refuses one of the tool's checks on the sandbox, the tool answers from the state it last saw. A sandbox that is still starting comes back with `ready: false`, not an error. In both cases, call it again with the same name to keep waiting. A call for a sandbox the caller already has under the same parent returns it with `already_existed: true`. A name that another sandbox in the workspace holds is an `already_exists` error. A sandbox that failed to start is an error. The tool refuses a name whose sandbox is still being deleted. Call again once it is gone. |
+| `list` | List sandboxes and their state. |
+| `exec` | Run a command and return its exit code and output. |
+| `delete` | Delete a sandbox. |
+| `logs` | Read a sandbox's log lines, such as startup errors and policy denials. |
+
+The gateway records each tool call it runs as an [MCP tool call record](/observability/ocsf-events#mcp-tool-call-records). The record includes an `exec` command's arguments only when the gateway's `capture_exec_command` audit setting is on.
+
+## From Inside a Sandbox
+
+An agent in a sandbox calls `http://openshell.local/mcp`. The sandbox's supervisor attaches the sandbox's credential, so the agent holds no token. A sandbox acts only on its own [children](/how-it-works/sandboxes/child-sandboxes):
+
+- `create_sandbox` takes a `name`, and optionally a `template` and `providers`. Without a template, the child copies the parent's image, CPU and memory, but not a GPU or other device. With a template, the child gets the template's resources, including a GPU the template requests. A template must carry the label `openshell.ai/agent-usable: "true"` and have no driver configuration. The MCP tool list names up to 50 of the templates the sandbox may use, with their images, so the agent does not need to be told them. Either way, the child runs with the parent's runtime class when the parent has one, and with user namespaces when the parent uses them.
+- Without `providers`, the child gets all of the parent's. The tool refuses an empty `providers` list, because a child cannot be created with none.
+- A sandbox created with driver configuration cannot create children through MCP.
+- `list`, `exec`, `delete` and `logs` act only on the sandbox's own children. Any other name reads as not found. `logs` returns the lines of the child's supervisor, such as startup errors and policy denials, not the gateway's log lines about it. Command output is not in the log; `exec` returns it.
+- A sandbox can have 8 requests to `openshell.local/mcp` open at once. The supervisor refuses a ninth with `503`. Try again.
+- Send requests as JSON with a `Content-Length`. The supervisor refuses chunked request bodies.
+
+The supervisor serves `openshell.local/mcp` only while the gateway has child sandboxes on, and never inside a child, which cannot have children. Where the supervisor does not serve it, `openshell.local` is a host like any other and network policy applies to it. When the gateway's setting changes, a running sandbox follows it with its next configuration update, and a process that already looked the name up can keep the old answer for up to 30 seconds.
+
+<Warning>
+Where it is served, the sandbox's network policy does not apply to `openshell.local/mcp`. Any process in the sandbox can call it, even when the policy denies all other traffic. The supervisor records an OCSF configuration change each time the address starts or stops being served.
+</Warning>
+
+## From the Host
+
+`openshell mcp serve` runs a local MCP server over stdio that forwards each call to the active gateway with your CLI login. It uses the same connection and login as the CLI, including mTLS client certificates, and it refreshes an OIDC login for as long as it runs. Add it to your MCP client's configuration:
+
+```json
+{"mcpServers": {"openshell": {"command": "openshell", "args": ["mcp", "serve"]}}}
+```
+
+The tools act in the CLI's workspace. To use another workspace, add `"--workspace", "team"` to `args`. Through `openshell mcp serve` you can act on any sandbox the CLI lets you act on. `create_sandbox` takes `name`, `parent`, `image` and `providers`. Without `image`, the sandbox runs the gateway's default image, also when it is a child. Use the CLI for other create options. The gateway refuses any `/mcp` request that carries an `Origin` header, which browsers send, so a web page cannot use your login.
+
+## Run Long Work
+
+An agent starts long work detached inside the sandbox and collects it with later `exec` calls. The `exec` tool's description gives the agent a short example. Weaker models may need the full steps below in their instructions.
+
+- A command's timeout is 30 seconds by default and 45 at most. `exec` reports a command that reaches its timeout as timed out, but the command can keep running in the sandbox. Deleting the sandbox stops it.
+- For longer work, such as running a harness, start the command in its own session with its output in files, and write its exit code to a file when it ends.
+- To wait, run a short loop with `exec` that checks for the exit code file, at most 25 seconds per call, and repeat it until the file exists.
+- Read the output with `tail` or `grep`. Each `exec` reply keeps the first and last 16 KiB of each output stream.
+- The files need a writable `/tmp`. A child uses its parent's filesystem policy, so the parent's policy must let `/tmp` be written. The default policy does.
+- Nothing stops a second long command in the same sandbox. Use one child for each piece of parallel work.
+
+```text
+exec {name: "reviewer", command: ["sh", "-c", "mkdir -p /tmp/jobs/review || exit 1; setsid sh -c 'claude -p \"Review the diff\" > /tmp/jobs/review/out 2> /tmp/jobs/review/err; echo $? > /tmp/jobs/review/exit.tmp; mv /tmp/jobs/review/exit.tmp /tmp/jobs/review/exit' < /dev/null > /dev/null 2>&1 &"]}
+→ exit 0
+exec {name: "reviewer", command: ["sh", "-c", "for i in $(seq 25); do [ -f /tmp/jobs/review/exit ] && break; sleep 1; done; cat /tmp/jobs/review/exit 2>/dev/null || echo running"]}
+→ running, then 0
+exec {name: "reviewer", command: ["tail", "/tmp/jobs/review/out"]}
+→ the review
+delete {name: "reviewer"}
+```
+
+## Next Steps
+
+- [Child Sandboxes](/how-it-works/sandboxes/child-sandboxes) covers the policy and provider rules for the children an agent creates.
+- [Gateway Configuration](/how-it-works/gateways/configuration#child-sandboxes) covers the setting that enables the tools.
+- [Sandbox Templates](/how-it-works/sandboxes/templates) covers creating the templates agents can use.

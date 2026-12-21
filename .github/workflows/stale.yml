@@ -23,7 +23,7 @@ jobs:
           days-before-pr-stale: -1
           days-before-pr-close: -1
 
-          operations-per-run: 300
+          operations-per-run: 1000
           sort-by: updated
 
           exempt-issue-labels: lifecycle:frozen,state:frozen,roadmap
@@ -50,10 +50,17 @@ jobs:
           days-before-issue-stale: -1
           days-before-issue-close: -1
           days-before-pr-stale: 14
-          days-before-pr-close: -1
+          days-before-pr-close: 14
 
           operations-per-run: 300
           sort-by: updated
 
+          exempt-pr-labels: lifecycle:frozen,state:frozen,roadmap
+
           stale-pr-message: >
             This pull request has had no activity for 14 days and is now marked stale.
+            It may be closed in 14 days if there is no further activity.
+            Comment or remove the state:stale label to keep it open.
+          close-pr-message: >
+            Closing this pull request after 14 days with no activity since it was marked stale.
+            Reopen it if the work is still relevant.

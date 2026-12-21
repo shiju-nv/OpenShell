@@ -261,7 +261,7 @@ The supervisor's files and stderr, the workload container's output, and the gate
 
 ### Supervisor Files
 
-The supervisor writes shorthand and standard tracing to `/var/log/openshell.YYYY-MM-DD.log` in its own filesystem, separate from the sandbox workload. When [`ocsf_json_enabled`](/observability/ocsf-events#sandbox-supervisors) is set, it also writes full OCSF records to `openshell-ocsf.YYYY-MM-DD.jsonl` in the same directory.
+The supervisor writes shorthand and standard tracing to `openshell.YYYY-MM-DD.log` in its log directory, `/var/log` unless the driver sets another, in its own filesystem, separate from the sandbox workload. When [`ocsf_json_enabled`](/observability/ocsf-events#sandbox-supervisors) is set, it also writes full OCSF records to `openshell-ocsf.YYYY-MM-DD.jsonl` in the same directory.
 
 `openshell sandbox exec` runs in the workload and does not give access to these files. Where they are stored depends on the compute driver:
 
@@ -293,7 +293,7 @@ podman logs --follow <supervisor-container>
 
 Shorthand and diagnostics on stderr follow the supervisor's diagnostic log filter. With `ocsf_json_enabled=true`, stderr also carries full OCSF records; refer to [Sandbox Supervisors](/observability/ocsf-events#sandbox-supervisors). A cluster or container log collector can ship this output for retention.
 
-File output requires a writable `/var/log`. If the supervisor cannot open it, the supervisor falls back to stderr-only logging and does not produce these files, even when `ocsf_json_enabled` is true. File and console writers are non-blocking and can drop events under pressure.
+File output requires a writable log directory. If the supervisor cannot open it, the supervisor falls back to stderr-only logging and does not produce these files, even when `ocsf_json_enabled` is true. File and console writers are non-blocking and can drop events under pressure.
 
 ### Main Process Output
 

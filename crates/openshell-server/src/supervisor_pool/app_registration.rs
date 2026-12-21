@@ -23,7 +23,7 @@ fn listener_confirmed(state: &ServerState, hello: &HostHello) -> bool {
         && hello.app_listener_port == u32::from(state.config.supervisor_app_listener.port)
 }
 
-pub(super) fn application_ip_allowed(ip: std::net::IpAddr) -> bool {
+pub fn application_ip_allowed(ip: std::net::IpAddr) -> bool {
     let ip = ip.to_canonical();
     !ip.is_unspecified()
         && !ip.is_multicast()

@@ -30,7 +30,9 @@ pub struct PkiBundle {
 ///
 /// Covers the host aliases used by every supported runtime: Kubernetes service DNS,
 /// `host.docker.internal` for Docker Desktop and rootless Docker on Linux,
-/// and `host.containers.internal` for Podman containers reaching their host.
+/// `host.containers.internal` for Podman containers reaching their host, and
+/// `host.openshell.internal`, the name the Docker and VM drivers give a sandbox for the machine the
+/// gateway runs on.
 pub const DEFAULT_SERVER_SANS: &[&str] = &[
     "openshell",
     "openshell.openshell.svc",
@@ -40,6 +42,7 @@ pub const DEFAULT_SERVER_SANS: &[&str] = &[
     "*.openshell.localhost",
     "host.docker.internal",
     "host.containers.internal",
+    "host.openshell.internal",
     "127.0.0.1",
     "::1",
 ];
@@ -247,7 +250,39 @@ mod tests {
     fn default_server_sans_include_local_container_hostnames() {
         assert!(DEFAULT_SERVER_SANS.contains(&"host.docker.internal"));
         assert!(DEFAULT_SERVER_SANS.contains(&"host.containers.internal"));
+        assert!(DEFAULT_SERVER_SANS.contains(&"host.openshell.internal"));
         assert!(DEFAULT_SERVER_SANS.contains(&"127.0.0.1"));
         assert!(DEFAULT_SERVER_SANS.contains(&"::1"));
+    }
+
+    #[test]
+    fn generated_server_certificate_covers_the_host_aliases() {
+        use x509_parser::extensions::GeneralName;
+        use x509_parser::pem::parse_x509_pem;
+
+        let bundle = generate_pki(&[]).expect("generate_pki failed");
+        let (_, pem) = parse_x509_pem(bundle.server_cert_pem.as_bytes()).expect("valid PEM");
+        let certificate = pem.parse_x509().expect("valid certificate");
+        let san = certificate
+            .subject_alternative_name()
+            .expect("readable extension")
+            .expect("a subject alternative name extension");
+        let dns_names: Vec<&str> = san
+            .value
+            .general_names
+            .iter()
+            .filter_map(|name| match name {
+                GeneralName::DNSName(dns) => Some(*dns),
+                _ => None,
+            })
+            .collect();
+
+        for name in [
+            "host.docker.internal",
+            "host.containers.internal",
+            "host.openshell.internal",
+        ] {
+            assert!(dns_names.contains(&name), "missing {name} in {dns_names:?}");
+        }
     }
 }

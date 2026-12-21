@@ -105,6 +105,14 @@ esac
     -o 'custom-columns=NAME:.metadata.name,UID:.metadata.uid,PHASE:.status.phase,CONDITIONS:.status.conditions,CONTAINERS:.status.containerStatuses'
   collect 'Gateway Services' /usr/local/bin/k3s kubectl --request-timeout=5s -n openshell get services \
     -o 'custom-columns=NAME:.metadata.name,TYPE:.spec.type,CLUSTERIP:.spec.clusterIP,SELECTOR:.spec.selector,PORTS:.spec.ports'
+  if timeout 10s /usr/local/bin/k3s kubectl --request-timeout=5s get crd gateways.gateway.networking.k8s.io >/dev/null 2>&1; then
+    collect 'Application Gateways' /usr/local/bin/k3s kubectl --request-timeout=5s -n openshell get gateways.gateway.networking.k8s.io \
+      -o 'custom-columns=NAME:.metadata.name,GENERATION:.metadata.generation,STATUS:.status'
+    collect 'Application TLSRoutes' /usr/local/bin/k3s kubectl --request-timeout=5s -n openshell get tlsroutes.gateway.networking.k8s.io \
+      -o 'custom-columns=NAME:.metadata.name,GENERATION:.metadata.generation,STATUS:.status'
+    collect 'Envoy Gateway Pods and Services' /usr/local/bin/k3s kubectl --request-timeout=5s -n envoy-gateway-system get pods,services -o wide
+    collect_log 'Envoy Gateway controller logs' /usr/local/bin/k3s kubectl --request-timeout=5s -n envoy-gateway-system logs deployment/envoy-gateway --since=15m --timestamps
+  fi
   collect 'Test client gateway registrations' runuser -u tmachine -- openshell gateway list --output json
   collect 'Test client gateway status' runuser -u tmachine -- openshell status --output json
   collect 'Endpoint readiness' /usr/local/bin/k3s kubectl --request-timeout=5s -n openshell get endpointslices \

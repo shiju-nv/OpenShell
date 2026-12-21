@@ -15,6 +15,7 @@ pub mod secret;
 pub use sandbox::sandbox_spec_from_stored_workload_template;
 pub mod supervisor_host;
 pub use sandbox::mint_persisted_authentication;
+pub use sandbox::sync_all_children;
 mod service;
 pub mod service_advertisement;
 pub mod service_discovery;

@@ -26,6 +26,16 @@ the last workload reference to a listener removes it without waiting for registr
 collection. Broker source descriptors always use close-on-exec independently of
 the workload's requested descriptor flags.
 
+Protected bootstrap can carry an administrator-owned `protected_ports` list.
+The broker rejects workload connects to these ports before local TCP handling
+or supervisor relaying, across all destination addresses. This also reserves
+those port numbers on otherwise permitted remote services. The control port
+remains protected independently. The list defaults to empty, excludes port 53
+used by the workload DNS relay, and cannot be changed by workload policy or
+provider environment updates. Empty lists are omitted from the serialized
+bootstrap; older runtimes reject a nonempty field instead of silently allowing
+those connections.
+
 A boundary configured with `RuntimeInitiatedTlsTcp` binds no listener. It dials
 only the driver-provided supervisor addresses, which must be concrete,
 non-loopback, and share one port, and serves TLS and gRPC over that outbound

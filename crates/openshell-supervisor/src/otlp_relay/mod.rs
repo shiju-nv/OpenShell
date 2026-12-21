@@ -3,12 +3,12 @@
 
 //! Supervisor-direct OTLP trace relay.
 //!
-//! A sandboxed agent exports OTLP/HTTP protobuf traces to the reserved
-//! address [`openshell_core::sandbox_env::OTLP_RELAY_ADDR`]. The sandbox
-//! broker stages that connection to the supervisor, the network proxy hands
-//! the stream to [`receiver::OtlpConnectionServer`], and the accepted batch
-//! is enriched with the sandbox id, buffered, and forwarded over OTLP/gRPC or
-//! OTLP/HTTP to the collector the gateway names in
+//! A sandboxed agent exports OTLP traces over HTTP/protobuf or gRPC to the
+//! reserved address [`openshell_core::sandbox_env::OTLP_RELAY_ADDR`]. The
+//! sandbox broker stages that connection to the supervisor, the network
+//! proxy hands the stream to [`receiver::OtlpConnectionServer`], and the
+//! accepted batch is enriched with the sandbox id, buffered, and forwarded
+//! over OTLP/gRPC or OTLP/HTTP to the collector the gateway names in
 //! `OPENSHELL_OTLP_AGENT_ENDPOINT`, using `OPENSHELL_OTLP_AGENT_PROTOCOL`. The
 //! gateway sets them only when `[openshell.gateway.otlp.agent]` is enabled.
 
@@ -53,12 +53,15 @@ pub const MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
 /// Every allocation is sized to its content before it is held.
 pub const MAX_ENRICHED_BYTES: usize =
     MAX_BODY_BYTES + enrichment::MAX_RESOURCE_SPANS * enrichment::ATTRIBUTION_BYTES_PER_ENTRY;
-/// How long a connection may idle before a complete request header arrives.
+/// How long an HTTP/1.1 request may take to deliver its complete header.
 pub const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a connection may stay open with no request in progress.
+pub const IDLE_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long a request may take to deliver its body once the headers are in,
 /// so a stalled sender cannot hold a connection slot indefinitely.
 pub const BODY_READ_TIMEOUT: Duration = Duration::from_secs(30);
-/// Maximum number of receiver connections served at once.
+/// Maximum number of receiver connections served at once. Each serves one
+/// request at a time, over HTTP/1.1 or HTTP/2.
 pub const MAX_CONCURRENT_CONNECTIONS: usize = 16;
 /// Requests enriched at the same time.
 ///
@@ -70,7 +73,7 @@ pub const ENRICHMENT_CONCURRENCY: usize = 2;
 pub const BUFFER_CAPACITY: usize = 32;
 /// Deadline for one export attempt to the collector.
 pub const EXPORT_TIMEOUT: Duration = Duration::from_secs(5);
-/// Bound on the graceful shutdown of in-flight receiver connections.
+/// Bound on the graceful close of a receiver connection, at idle or shutdown.
 pub const RECEIVER_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 /// Overall bound on flushing buffered batches before the exit report.
 pub const FLUSH_TIMEOUT: Duration = Duration::from_secs(5);

@@ -1,0 +1,15 @@
+# SPDX-License-Identifier: Apache-2.0
+
+[Unit]
+Description=OpenShell test corporate proxy
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+# Ready once it listens; see notify_ready().
+Type=notify
+ExecStart=/usr/bin/python3 /usr/local/libexec/openshell-test/corporate-proxy.py --port 3128 --cert /etc/openshell-test/corporate-proxy/proxy-chain.pem --key /etc/openshell-test/corporate-proxy/private/proxy-key.pem --auth-file /etc/openshell-test/corporate-proxy/auth --log /var/log/openshell-test/corporate-proxy.jsonl
+Restart=always
+
+[Install]
+WantedBy=multi-user.target

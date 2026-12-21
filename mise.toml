@@ -31,11 +31,8 @@ helm = { version = "4.2.0", version_prefix = "v" }
 helm-docs = "1.14.2"
 yq = "4.53.6"
 skaffold = { version = "2.20.0", os = ["linux", "macos"], version_prefix = "v" }
-# Creates the Kubernetes E2E cluster in CI (.github/actions/setup-e2e-kind).
-kind = { version = "0.31.0", os = ["linux", "macos"], version_prefix = "v" }
 # Keep k3d out of Linux CI images until upstream ships a release rebuilt with
-# patched Go/container dependencies. Linux Kubernetes E2E uses kind or an
-# externally provided cluster context.
+# patched Go/container dependencies.
 k3d = { version = "5.8.3", os = ["macos"] }
 "github:anchore/syft" = { version = "1.44.0" }
 "github:EmbarkStudios/cargo-about" = { version = "0.8.4", version_prefix = "" }
@@ -59,6 +56,8 @@ _.python.venv = { path = ".venv", create = true }
 _.file = [".env"]
 
 KUBECONFIG = "{{config_root}}/kubeconfig"
+# k3d needs fully qualified names to find local images in Podman's store.
+SKAFFOLD_DEFAULT_REPO = "{{ get_env(name='SKAFFOLD_DEFAULT_REPO', default='localhost/openshell') }}"
 UV_CACHE_DIR = "{{config_root}}/.cache/uv"
 
 # Enable sccache for faster Rust builds. Preserve an SCCACHE_DIR selected by the
@@ -72,7 +71,7 @@ DOCKER_BUILDKIT = "1"
 
 [vars]
 # Python paths to include in formatting/linting
-python_paths = "tasks/scripts/*.py tests/suites/drivers/kubernetes/app-listener/fixtures/*.py deploy/sbom/*.py e2e/configs/gateway/*.py"
+python_paths = "tasks/scripts/*.py tests/suites/drivers/kubernetes/app-listener/fixtures/*.py deploy/sbom/*.py nix/test-guest/*.py"
 
 [task_config]
 includes = ["tasks/*.toml"]

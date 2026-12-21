@@ -1287,6 +1287,8 @@ After a gateway restart, an existing sandbox can return to `Provisioning`
 temporarily while its supervisor reconnects. Wait for the phase to return to
 `Ready` before you connect to the sandbox or execute commands.
 
+On Kubernetes, `Ready=False` with reason `WorkspaceInitFailed` means the init container failed before the agent started. Check the condition message for the failing path or exit code. For permission errors, check the [image's workspace permissions](/how-it-works/sandboxes/runtimes).
+
 The gateway records a successful canonical main-process exit as `Ready=False`
 with reason `MainProcessCompleted`. Nonzero and signal-normalized results use
 `MainProcessFailed` and the `Error` phase. It also sets `status.exit_code`;

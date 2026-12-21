@@ -29,7 +29,8 @@ List the packages instead of the full document:
 docker buildx imagetools inspect quay.io/ai-openshell/gateway:latest --format '{{ range (index .SBOM "linux/amd64").SPDX.packages }}{{ .name }}@{{ .versionInfo }}{{ println }}{{ end }}'
 ```
 
-The same commands work for `quay.io/ai-openshell/supervisor`.
+The same commands work for `quay.io/ai-openshell/supervisor` and
+`quay.io/ai-openshell/service-router-envoy`.
 
 ## Coverage
 

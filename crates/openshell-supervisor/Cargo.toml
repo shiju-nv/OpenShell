@@ -39,7 +39,7 @@ futures = { workspace = true }
 http = { workspace = true }
 http-body-util = { workspace = true }
 hyper = { workspace = true }
-hyper-util = { workspace = true, features = ["tokio", "http1", "server", "server-graceful"] }
+hyper-util = { workspace = true, features = ["tokio", "http1", "http2", "server", "server-auto"] }
 metrics = { workspace = true }
 metrics-exporter-prometheus = { workspace = true }
 metrics-util = { workspace = true }

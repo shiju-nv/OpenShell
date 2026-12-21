@@ -19,6 +19,11 @@ on:
         required: false
         type: boolean
         default: true
+      experimental:
+        description: Build the gateway image for a gateway built with the experimental feature
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -29,6 +34,10 @@ jobs:
     env:
       COMPONENT: gateway
       BINARY: openshell-gateway
+      # Only the experimental gateway's image carries the cvc5 solver, so a
+      # stable build neither downloads its artifact nor builds its stage.
+      DOCKER_TARGET: ${{ inputs.experimental && 'gateway-experimental' || 'gateway' }}
+      EXTRA_PATTERN: ${{ inputs.experimental && 'cvc5' || '' }}
       TARGET_SUFFIX: unknown-linux-gnu
     runs-on: ubuntu-24.04
     timeout-minutes: 20
@@ -39,9 +48,12 @@ jobs:
           persist-credentials: false
 
       - uses: ./.github/actions/build-docker-image
+        if: env.COMPONENT != 'service-router-envoy' || hashFiles('crates/openshell-service-router-envoy/Cargo.toml') != ''
         with:
           component: ${{ env.COMPONENT }}
           binary: ${{ env.BINARY }}
+          docker-target: ${{ env.DOCKER_TARGET }}
+          extra-pattern: ${{ env.EXTRA_PATTERN }}
           target-suffix: ${{ env.TARGET_SUFFIX }}
           image-tag: ${{ inputs.image-tag || github.sha }}
           push: ${{ inputs.push-images }}
@@ -60,6 +72,15 @@ jobs:
     env:
       COMPONENT: supervisor
       BINARY: openshell-supervisor
+      TARGET_SUFFIX: unknown-linux-gnu
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps: *build_steps
+
+  service-router-envoy:
+    env:
+      COMPONENT: service-router-envoy
+      BINARY: libopenshell_service_router_envoy.so
       TARGET_SUFFIX: unknown-linux-gnu
     runs-on: ubuntu-24.04
     timeout-minutes: 20

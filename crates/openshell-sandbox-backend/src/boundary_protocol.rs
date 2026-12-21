@@ -582,6 +582,10 @@ pub struct BoundaryConfig {
     /// Driver-resolved environment exposed only to workload processes.
     #[serde(default)]
     pub child_env: std::collections::HashMap<String, String>,
+    /// Administrator-owned destination ports denied to workload processes.
+    /// Empty is omitted so unchanged configurations remain readable by older runtimes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub protected_ports: Vec<u16>,
 }
 
 /// Default time a runtime keeps a workload frozen, after losing its
@@ -627,8 +631,26 @@ impl fmt::Debug for BoundaryConfig {
             .field("workload_identity", &self.workload_identity)
             .field("provisioning_evidence", &self.provisioning_evidence)
             .field("child_env_keys", &self.child_env.keys().collect::<Vec<_>>())
+            .field("protected_ports", &self.protected_ports)
             .finish()
     }
+}
+
+/// Validate administrator-owned destination-port reservations.
+///
+/// Port 53 remains available for the mandatory workload DNS relay.
+///
+/// # Errors
+/// Returns an error for zero, DNS, duplicate, or more than 64 ports.
+pub fn validate_protected_ports(ports: &[u16]) -> Result<(), String> {
+    if ports.len() > 64 || ports.iter().any(|port| matches!(port, 0 | 53)) {
+        return Err("expected at most 64 nonzero ports excluding DNS port 53".into());
+    }
+    let unique: std::collections::BTreeSet<_> = ports.iter().collect();
+    if unique.len() != ports.len() {
+        return Err("protected ports must be unique".into());
+    }
+    Ok(())
 }
 
 impl BoundaryConfig {

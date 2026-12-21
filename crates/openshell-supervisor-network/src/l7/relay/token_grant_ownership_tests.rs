@@ -1077,7 +1077,7 @@ async fn token_grant_stage_describes_preparation_outcome() {
             .expect("credential preparation stage");
         for (name, value) in expected {
             assert_eq!(
-                span_attribute(stage, name).map(|value| value.as_str().into_owned()),
+                span_attribute(stage, name),
                 value.map(str::to_owned),
                 "{name} (fail={fail}, reject={reject})"
             );

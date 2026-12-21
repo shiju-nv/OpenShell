@@ -123,6 +123,14 @@ integers where practical. Reusable template resources are exposed as
 portable workload shape and driver config. Failures map to a typed `SdkError`
 with a discriminable kind.
 
+`post_mcp(body, workspace)` posts one JSON-RPC message to the gateway's
+experimental `/mcp` endpoint over the client's connection and login, and
+returns the HTTP status and body as an `McpReply`. A token near expiry is
+refreshed first. Only an HTTP 401 is retried, once, after a forced refresh; a
+timeout or server error is not, because a tool call such as `exec` may already
+have run. `openshell mcp serve` is built on it. The curated create and list
+calls do not take a parent yet, so they cannot create or list child sandboxes.
+
 Set `SandboxSpec::service_exposures` to register named or unnamed loopback HTTP
 services during creation. Each `ServiceExposure` contains a service name, a
 target port, and an authorization mode; an empty name selects the unnamed
@@ -268,3 +276,16 @@ These helpers use the raw client's authentication slot. They do not perform OIDC
 - Async-only. Tonic is async-native; callers needing a blocking call can wrap
   with their own runtime.
 - The curated surface will grow as more RPCs graduate from `raw`.
+
+## Connection errors
+
+`SdkError::Tls` covers malformed TLS material and definitive certificate
+rejection during connection establishment, preserving the underlying reason.
+`SdkError::Connect` covers TCP failures and transient handshake interruptions;
+plaintext transports always use connection-error wording. A TLS 1.3 peer can
+report rejection with the first RPC rather than during channel setup. Use
+`SdkError::is_definitive_transport_error()` to inspect either a local TLS error
+or a preserved RPC transport cause. Structured certificate rejections are
+terminal; handshake alerts such as `InternalError`/`HandshakeFailure` and
+corrupted TLS records remain transient. Untyped `InvalidData` remains terminal
+when HTTP/2 has erased the underlying TLS type.

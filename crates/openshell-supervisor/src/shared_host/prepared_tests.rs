@@ -105,6 +105,7 @@ fn activation(prepared: &PreparedRuntimeRegistration) -> SandboxInstanceRegistra
             certificate_pem: tls.certificate_chain_pem,
             private_key_pem: openshell_supervisor_control::SecretPem::new(tls.private_key_pem),
         },
+        additional_ca_bundle: None,
         trace_context: None,
     }
 }

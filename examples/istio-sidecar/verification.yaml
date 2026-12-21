@@ -1,0 +1,91 @@
+# SPDX-License-Identifier: Apache-2.0
+apiVersion: v1
+kind: Pod
+metadata:
+  name: outside
+  namespace: openshell
+  labels:
+    app: outside
+    sidecar.istio.io/inject: 'true'
+spec:
+  automountServiceAccountToken: false
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 10001
+    runAsGroup: 10001
+    seccompProfile:
+      type: RuntimeDefault
+  containers:
+  - name: agent
+    image: python:3.12-alpine
+    command:
+    - python3
+    - -u
+    - -m
+    - http.server
+    - '5500'
+    securityContext:
+      allowPrivilegeEscalation: false
+      capabilities:
+        drop:
+        - ALL
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: upstream
+  namespace: openshell
+  labels:
+    app: istio-upstream
+    sidecar.istio.io/inject: 'true'
+  annotations:
+    sidecar.istio.io/inject: 'true'
+spec:
+  automountServiceAccountToken: false
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 10001
+    runAsGroup: 10001
+    seccompProfile:
+      type: RuntimeDefault
+  containers:
+  - name: agent
+    image: python:3.12-alpine
+    command:
+    - python3
+    - -u
+    - -c
+    - "from http.server import BaseHTTPRequestHandler, HTTPServer\nclass Handler(BaseHTTPRequestHandler):\n\
+      \    def do_GET(self):\n        self.send_response(200)\n        self.end_headers()\n\
+      \        self.wfile.write(b'ISTIO_UPSTREAM_OK')\n    do_CONNECT = do_GET\nHTTPServer(('0.0.0.0',\
+      \ 8080), Handler).serve_forever()\n"
+    securityContext:
+      allowPrivilegeEscalation: false
+      capabilities:
+        drop:
+        - ALL
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: upstream
+  namespace: openshell
+spec:
+  selector:
+    app: istio-upstream
+  ports:
+  - name: http
+    port: 8080
+    targetPort: 8080
+---
+apiVersion: security.istio.io/v1
+kind: PeerAuthentication
+metadata:
+  name: upstream-strict
+  namespace: openshell
+spec:
+  selector:
+    matchLabels:
+      app: istio-upstream
+  mtls:
+    mode: STRICT

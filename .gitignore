@@ -4,7 +4,6 @@
 
 # Build output
 /target/
-e2e/rust/target/
 target/
 
 # Test result artifacts (JUnit XML, etc.)
@@ -186,9 +185,6 @@ tmp/
 temp/
 *.tmp
 tests/suites/features/gpu/images/.build/
-
-# Ansible Galaxy roles
-/tests/tmachine/ansible/.roles/
 
 # Secrets/credentials (should never be committed)
 *.pem

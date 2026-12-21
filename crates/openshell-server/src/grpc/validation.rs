@@ -14,6 +14,7 @@ use openshell_core::proto::{
 };
 use openshell_core::rpc_error::invalid_argument;
 use prost::Message;
+use std::collections::HashSet;
 use tonic::Status;
 
 use super::{
@@ -580,7 +581,10 @@ fn validate_env_entries_inner(
 // ---------------------------------------------------------------------------
 
 /// Validate field sizes on a `Provider` before persisting a new record.
-pub(super) fn validate_provider_fields(provider: &Provider) -> Result<(), Status> {
+pub(super) fn validate_provider_fields(
+    provider: &Provider,
+    broker_keys: &HashSet<String>,
+) -> Result<(), Status> {
     let name_len = provider.metadata.as_ref().map_or(0, |m| m.name.len());
     if name_len > MAX_NAME_LEN {
         return Err(invalid_argument(
@@ -597,7 +601,7 @@ pub(super) fn validate_provider_fields(provider: &Provider) -> Result<(), Status
             ),
         ));
     }
-    validate_provider_mutable_fields(provider)
+    validate_provider_mutable_fields(provider, broker_keys)
 }
 
 /// Validate field sizes on a `Provider` before persisting an update.
@@ -607,7 +611,10 @@ pub(super) fn validate_provider_fields(provider: &Provider) -> Result<(), Status
 /// legacy record whose stored `name`/`type` predates current limits (or was
 /// written by a path that bypassed validation), even though the caller never
 /// touches those fields. See #1347.
-pub(super) fn validate_provider_mutable_fields(provider: &Provider) -> Result<(), Status> {
+pub(super) fn validate_provider_mutable_fields(
+    provider: &Provider,
+    broker_keys: &HashSet<String>,
+) -> Result<(), Status> {
     validate_string_map(
         &provider.credentials,
         MAX_PROVIDER_CREDENTIALS_ENTRIES,
@@ -615,7 +622,7 @@ pub(super) fn validate_provider_mutable_fields(provider: &Provider) -> Result<()
         MAX_MAP_VALUE_LEN,
         "provider.credentials",
     )?;
-    validate_provider_credential_handles(&provider.credential_handles)?;
+    validate_provider_credential_handles(&provider.credential_handles, broker_keys)?;
     validate_provider_credential_sources(provider)?;
     validate_string_map(
         &provider.config,
@@ -676,6 +683,7 @@ fn validate_provider_credential_sources(provider: &Provider) -> Result<(), Statu
 
 fn validate_provider_credential_handles(
     credential_handles: &std::collections::HashMap<String, CredentialHandle>,
+    broker_keys: &HashSet<String>,
 ) -> Result<(), Status> {
     if credential_handles.len() > MAX_PROVIDER_CREDENTIALS_ENTRIES {
         return Err(invalid_argument(
@@ -697,7 +705,9 @@ fn validate_provider_credential_handles(
                 ),
             ));
         }
-        if !super::provider::is_valid_env_key(credential_key) {
+        if !super::provider::is_valid_env_key(credential_key)
+            && !broker_keys.contains(credential_key)
+        {
             return Err(invalid_argument(
                 "provider.credential_handles",
                 format!(
@@ -1737,7 +1747,7 @@ mod tests {
             one_credential(),
             std::iter::once(("endpoint".to_string(), "https://example.com".to_string())).collect(),
         );
-        assert!(validate_provider_fields(&provider).is_ok());
+        assert!(validate_provider_fields(&provider, &HashSet::new()).is_ok());
     }
 
     #[test]
@@ -1746,7 +1756,7 @@ mod tests {
             make_test_provider("my-provider", "claude", HashMap::new(), HashMap::new());
         provider.credential_handles = one_credential_handle();
 
-        assert!(validate_provider_fields(&provider).is_ok());
+        assert!(validate_provider_fields(&provider, &HashSet::new()).is_ok());
     }
 
     #[test]
@@ -1759,7 +1769,7 @@ mod tests {
         );
         provider.credential_handles = one_credential_handle();
 
-        let err = validate_provider_fields(&provider).unwrap_err();
+        let err = validate_provider_fields(&provider, &HashSet::new()).unwrap_err();
         assert_eq!(err.code(), Code::InvalidArgument);
         assert!(err.message().contains("provider.credentials"));
         assert!(err.message().contains("provider.credential_handles"));
@@ -1782,7 +1792,7 @@ mod tests {
         let mut provider = make_test_provider("ok", "claude", one_credential(), HashMap::new());
         provider.credential_handles = refs;
 
-        let err = validate_provider_fields(&provider).unwrap_err();
+        let err = validate_provider_fields(&provider, &HashSet::new()).unwrap_err();
         assert_eq!(err.code(), Code::InvalidArgument);
         assert!(err.message().contains("credential sources"));
     }
@@ -1801,7 +1811,7 @@ mod tests {
         ))
         .collect();
 
-        let err = validate_provider_fields(&provider).unwrap_err();
+        let err = validate_provider_fields(&provider, &HashSet::new()).unwrap_err();
         assert_eq!(err.code(), Code::InvalidArgument);
         assert!(err.message().contains("handle is required"));
     }
@@ -1814,7 +1824,7 @@ mod tests {
             one_credential(),
             HashMap::new(),
         );
-        let err = validate_provider_fields(&provider).unwrap_err();
+        let err = validate_provider_fields(&provider, &HashSet::new()).unwrap_err();
         assert_eq!(err.code(), Code::InvalidArgument);
         assert!(err.message().contains("provider.name"));
     }
@@ -1827,7 +1837,7 @@ mod tests {
             one_credential(),
             HashMap::new(),
         );
-        let err = validate_provider_fields(&provider).unwrap_err();
+        let err = validate_provider_fields(&provider, &HashSet::new()).unwrap_err();
         assert_eq!(err.code(), Code::InvalidArgument);
         assert!(err.message().contains("provider.type"));
     }
@@ -1838,7 +1848,7 @@ mod tests {
             .map(|i| (format!("K{i}"), "v".to_string()))
             .collect();
         let provider = make_test_provider("ok", "claude", creds, HashMap::new());
-        let err = validate_provider_fields(&provider).unwrap_err();
+        let err = validate_provider_fields(&provider, &HashSet::new()).unwrap_err();
         assert_eq!(err.code(), Code::InvalidArgument);
         assert!(err.message().contains("provider.credentials"));
     }
@@ -1849,7 +1859,7 @@ mod tests {
             .map(|i| (format!("K{i}"), "v".to_string()))
             .collect();
         let provider = make_test_provider("ok", "claude", one_credential(), config);
-        let err = validate_provider_fields(&provider).unwrap_err();
+        let err = validate_provider_fields(&provider, &HashSet::new()).unwrap_err();
         assert_eq!(err.code(), Code::InvalidArgument);
         assert!(err.message().contains("provider.config"));
     }
@@ -1862,7 +1872,7 @@ mod tests {
             one_credential(),
             HashMap::new(),
         );
-        assert!(validate_provider_fields(&provider).is_ok());
+        assert!(validate_provider_fields(&provider, &HashSet::new()).is_ok());
     }
 
     #[test]
@@ -1870,7 +1880,7 @@ mod tests {
         let mut creds = HashMap::new();
         creds.insert("k".repeat(MAX_MAP_KEY_LEN + 1), "v".to_string());
         let provider = make_test_provider("ok", "claude", creds, HashMap::new());
-        let err = validate_provider_fields(&provider).unwrap_err();
+        let err = validate_provider_fields(&provider, &HashSet::new()).unwrap_err();
         assert_eq!(err.code(), Code::InvalidArgument);
         assert!(err.message().contains("key"));
     }
@@ -1880,7 +1890,7 @@ mod tests {
         let mut config = HashMap::new();
         config.insert("k".to_string(), "v".repeat(MAX_MAP_VALUE_LEN + 1));
         let provider = make_test_provider("ok", "claude", one_credential(), config);
-        let err = validate_provider_fields(&provider).unwrap_err();
+        let err = validate_provider_fields(&provider, &HashSet::new()).unwrap_err();
         assert_eq!(err.code(), Code::InvalidArgument);
         assert!(err.message().contains("value"));
     }

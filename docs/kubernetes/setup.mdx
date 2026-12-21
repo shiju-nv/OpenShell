@@ -170,6 +170,31 @@ also set `gateway.allowDriverConfig=true` on every workspace release. This
 grants the namespace-scoped PVC metadata read needed to admit caller-selected
 PVC mounts. Leave both values disabled when callers do not need driver config.
 
+To also let callers select existing registry pull Secrets per request, keep
+driver config enabled (the selection travels in driver config) and enable the
+opt-in through `gatewayConfig` on the gateway release:
+
+```yaml
+gatewayConfig:
+  openshell.drivers.kubernetes:
+    allow_driver_config: true
+    allow_driver_config_image_pull_secrets: true
+```
+
+Set `gateway.allowDriverConfigImagePullSecrets=true` on every workspace release
+as well. The gateway fails to start with this opt-in unless
+`resourceAdmission.enabled` is `true` and `resourceAdmission.requiredLabels`
+contains a label with the exact value `${workspace}`; the default labels satisfy
+this. This grants a `get` on Secrets so the gateway can admit each caller-selected Secret by
+its workspace labels. Kubernetes RBAC cannot restrict `get` to metadata: it
+returns the full data of every Secret in the sandbox namespace, so the gateway's
+ServiceAccount can read every Secret there. In shared mode the sandbox namespace
+defaults to the gateway's release namespace, which also holds its TLS and
+database Secrets; give the gateway a sandbox namespace separate from its own
+Secrets to limit the blast radius. The flag has no effect in managed mode, which
+rejects caller-selected pull Secrets. Leave both values disabled when callers do
+not select pull Secrets.
+
 ### Store provider credentials in Kubernetes Secrets
 
 To store provider credentials as Kubernetes Secrets instead of in the gateway

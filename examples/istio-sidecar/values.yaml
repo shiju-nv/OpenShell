@@ -1,0 +1,36 @@
+# SPDX-License-Identifier: Apache-2.0
+gatewayConfig:
+  openshell.drivers.kubernetes:
+    image_pull_policy: if_not_present
+    trusted_sidecar:
+      name: istio-proxy
+      image: docker.io/istio/proxyv2:1.32.1
+      uid: 1337
+      gid: 1337
+      token_volume: istio-token
+      token_audience: istio-ca
+      token_path: istio-token
+      token_mount_path: /var/run/secrets/tokens
+      max_token_expiration_seconds: 43200
+      protected_ports: [15000, 15020, 15021, 15090]
+      allowed_volumes:
+      - workload-socket
+      - credential-socket
+      - workload-certs
+      - istio-envoy
+      - istio-data
+      - istio-podinfo
+      - istio-token
+      - istiod-ca-cert
+      - istio-ca-crl
+      shared_volumes:
+      - istio-podinfo
+      - istiod-ca-cert
+      - istio-ca-crl
+      pod_labels:
+        sidecar.istio.io/inject: 'true'
+      pod_annotations:
+        sidecar.istio.io/inject: 'true'
+        proxy.istio.io/config: '{"proxyMetadata":{"ISTIO_META_DNS_CAPTURE":"false"}}'
+      host_aliases:
+        istiod.istio-system.svc: REPLACE_WITH_ISTIOD_SERVICE_IP
