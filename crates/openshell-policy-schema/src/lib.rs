@@ -309,8 +309,7 @@ pub struct NetworkEndpoint {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub allow_uninspected_credentials: bool,
     /// Explicitly permits sending provider credentials to the upstream over
-    /// plaintext HTTP on an endpoint without request inspection. Defaults to
-    /// false.
+    /// plaintext HTTP. Defaults to false.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub allow_plaintext_credentials: bool,
     #[serde(default, skip_serializing_if = "String::is_empty")]

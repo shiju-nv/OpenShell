@@ -150,6 +150,9 @@ pub trait Endpoint {
     fn credential_binding(&mut self, provider: &str) -> &mut Self;
     /// `allow_uninspected_credentials: true`.
     fn allow_uninspected_credentials(&mut self) -> &mut Self;
+    /// `allow_plaintext_credentials: true`. The host test servers speak
+    /// plain HTTP, so an endpoint that delivers a credential to one sets it.
+    fn allow_plaintext_credentials(&mut self) -> &mut Self;
     /// `enforcement: enforce`.
     fn enforce(&mut self) -> &mut Self;
     /// `path: <path>`.
@@ -188,6 +191,11 @@ impl Endpoint for proto::NetworkEndpoint {
 
     fn allow_uninspected_credentials(&mut self) -> &mut Self {
         self.allow_uninspected_credentials = true;
+        self
+    }
+
+    fn allow_plaintext_credentials(&mut self) -> &mut Self {
+        self.allow_plaintext_credentials = true;
         self
     }
 
@@ -231,6 +239,7 @@ mod tests {
         )
         .websocket(Access::ReadWrite)
         .allow_uninspected_credentials()
+        .allow_plaintext_credentials()
         .enforce()
         .path("/ws");
 
@@ -251,6 +260,7 @@ mod tests {
         protocol: websocket
         access: read-write
         allow_uninspected_credentials: true
+        allow_plaintext_credentials: true
         enforcement: enforce
         path: /ws
     binaries:

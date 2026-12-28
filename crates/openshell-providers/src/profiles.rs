@@ -2169,12 +2169,48 @@ fn is_valid_profile_id(id: &str) -> bool {
         })
 }
 
+fn uninspected_credentials_diagnostic(
+    source: &str,
+    profile_id: &str,
+    index: usize,
+    endpoint: &EndpointProfile,
+    mode: &str,
+) -> ProfileValidationDiagnostic {
+    ProfileValidationDiagnostic::error(
+        source,
+        profile_id,
+        format!("endpoints[{index}].allow_uninspected_credentials"),
+        format!(
+            "credentialed endpoint '{}:{}' uses {mode}; configure L7 inspection or explicitly set allow_uninspected_credentials: true",
+            endpoint.host, endpoint.port
+        ),
+    )
+}
+
 #[must_use]
 pub fn validate_profile_set(
     profiles: &[(String, ProviderTypeProfile)],
 ) -> Vec<ProfileValidationDiagnostic> {
     let mut diagnostics = validate_catalog_profiles(profiles);
     for (source, profile) in profiles {
+        // Profiles stored before this requirement must still load, or one of
+        // them would invalidate the whole catalog. Sandbox admission and the
+        // supervisor enforce the same rule on the effective policy.
+        for (index, endpoint) in profile.endpoints.iter().enumerate() {
+            if profile.has_credentialed_endpoints()
+                && !endpoint.allow_uninspected_credentials
+                && endpoint.protocol.trim().eq_ignore_ascii_case("tcp")
+                && !endpoint.tls.trim().eq_ignore_ascii_case("skip")
+            {
+                diagnostics.push(uninspected_credentials_diagnostic(
+                    source,
+                    profile.id.trim(),
+                    index,
+                    endpoint,
+                    "protocol: tcp",
+                ));
+            }
+        }
         for credential in &profile.credentials {
             let refresh = credential
                 .refresh
@@ -3258,36 +3294,32 @@ pub fn validate_catalog_profiles(
                 }
             }
 
+            let protocol = endpoint.protocol.trim();
             if endpoint.allow_plaintext_credentials
-                && (!endpoint.protocol.trim().is_empty()
-                    || endpoint.tls.trim().eq_ignore_ascii_case("skip"))
+                && (endpoint.tls.trim().eq_ignore_ascii_case("skip")
+                    || !(protocol.is_empty() || openshell_policy::is_http_l7_protocol(protocol)))
             {
                 diagnostics.push(ProfileValidationDiagnostic::error(
                     source,
                     profile_id,
                     format!("endpoints[{index}].allow_plaintext_credentials"),
-                    "allow_plaintext_credentials requires an L4-only endpoint; remove protocol and tls: skip",
+                    openshell_policy::PLAINTEXT_CREDENTIALS_ENDPOINT_ERROR,
                 ));
             }
 
+            let uninspected_mode = if protocol.is_empty() {
+                Some("L4-only")
+            } else if endpoint.tls.trim().eq_ignore_ascii_case("skip") {
+                Some("tls: skip")
+            } else {
+                None
+            };
             if profile.has_credentialed_endpoints()
                 && !endpoint.allow_uninspected_credentials
-                && (endpoint.protocol.trim().is_empty()
-                    || endpoint.tls.trim().eq_ignore_ascii_case("skip"))
+                && let Some(mode) = uninspected_mode
             {
-                let mode = if endpoint.protocol.trim().is_empty() {
-                    "L4-only"
-                } else {
-                    "tls: skip"
-                };
-                diagnostics.push(ProfileValidationDiagnostic::error(
-                    source,
-                    profile_id,
-                    format!("endpoints[{index}].allow_uninspected_credentials"),
-                    format!(
-                        "credentialed endpoint '{}:{}' uses {mode}; configure L7 inspection or explicitly set allow_uninspected_credentials: true",
-                        endpoint.host, endpoint.port
-                    ),
+                diagnostics.push(uninspected_credentials_diagnostic(
+                    source, profile_id, index, endpoint, mode,
                 ));
             }
         }
@@ -6535,8 +6567,9 @@ endpoints:
 
     #[test]
     fn credentialed_profile_requires_opt_in_for_l4_endpoint() {
-        let profile = parse_profile_yaml(
-            r"
+        for protocol in ["", "    protocol: tcp\n"] {
+            let profile = parse_profile_yaml(&format!(
+                r"
 id: raw
 display_name: Raw
 credentials:
@@ -6545,13 +6578,17 @@ credentials:
 endpoints:
   - host: raw.example.com
     port: 443
-",
-        )
-        .expect("profile should parse");
-        let diagnostics = validate_profile_set(&[("raw.yaml".to_string(), profile)]);
-        assert!(diagnostics.iter().any(|diagnostic| {
-            diagnostic.field == "endpoints[0].allow_uninspected_credentials"
-        }));
+{protocol}"
+            ))
+            .expect("profile should parse");
+            let diagnostics = validate_profile_set(&[("raw.yaml".to_string(), profile)]);
+            assert!(
+                diagnostics.iter().any(|diagnostic| {
+                    diagnostic.field == "endpoints[0].allow_uninspected_credentials"
+                }),
+                "{protocol:?}: {diagnostics:?}"
+            );
+        }
 
         let opted_in = parse_profile_yaml(
             r"
@@ -6571,7 +6608,28 @@ endpoints:
     }
 
     #[test]
-    fn plaintext_credentials_opt_in_is_limited_to_l4_profile_endpoints() {
+    fn stored_native_tcp_profile_without_opt_in_does_not_invalidate_the_catalog() {
+        let profile = parse_profile_yaml(
+            r"
+id: raw
+display_name: Raw
+credentials:
+  - name: token
+    env_vars: [TOKEN]
+endpoints:
+  - host: raw.example.com
+    port: 5432
+    protocol: tcp
+",
+        )
+        .expect("profile should parse");
+        let profiles = [("stored".to_string(), profile)];
+        assert!(super::validate_catalog_profiles(&profiles).is_empty());
+        assert_eq!(validate_profile_set(&profiles).len(), 1);
+    }
+
+    #[test]
+    fn plaintext_credentials_opt_in_is_limited_to_http_profile_endpoints() {
         let profile = |settings: &str| {
             parse_profile_yaml(&format!(
                 r"
@@ -6594,7 +6652,14 @@ endpoints:
         assert!(validate_profile_set(&[("raw.yaml".to_string(), l4.clone())]).is_empty());
         assert!(l4.to_proto().endpoints[0].allow_plaintext_credentials);
 
-        for settings in ["    protocol: rest\n    access: full\n", "    tls: skip\n"] {
+        let inspected = profile("    protocol: rest\n    access: full\n");
+        assert!(validate_profile_set(&[("raw.yaml".to_string(), inspected)]).is_empty());
+
+        for settings in [
+            "    protocol: tcp\n",
+            "    tls: skip\n",
+            "    protocol: rest\n    access: full\n    tls: skip\n",
+        ] {
             let diagnostics = validate_profile_set(&[("raw.yaml".to_string(), profile(settings))]);
             assert!(
                 diagnostics.iter().any(|diagnostic| {

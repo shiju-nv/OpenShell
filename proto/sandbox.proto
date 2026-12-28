@@ -273,7 +273,7 @@ message NetworkEndpoint {
   // Send the supervisor request span's W3C trace context to this upstream.
   bool forward_trace_context = 29;
   // Explicitly permits sending provider credentials to this endpoint's
-  // upstream over plaintext HTTP on a route without request inspection.
+  // upstream over plaintext HTTP.
   // Defaults to false: the supervisor requires upstream TLS to deliver them.
   // This is a security-sensitive escape hatch and must be explicitly approved.
   bool allow_plaintext_credentials = 30;

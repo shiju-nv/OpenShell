@@ -322,6 +322,7 @@ async fn admitted_owners_select_grants_independently_per_header() {
             .token_grant_owners = vec!["identity-owner".into()];
         let state = fixture.provider_credentials();
         ctx.provider_credentials = Some(state.clone());
+        ctx.request_default_port = Some(443);
         let owners = admitted
             .iter()
             .map(|owner| (*owner).to_string())

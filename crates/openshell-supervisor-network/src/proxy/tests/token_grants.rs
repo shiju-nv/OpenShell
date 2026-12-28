@@ -44,13 +44,64 @@ fn forward_inspection_fixture() -> (
         Ok("grant-token"),
         false,
     );
+    ctx.request_default_port = Some(80);
     ctx.provider_credentials = Some(fixture.provider_credentials());
     ctx.token_grant_resolver = Some(fixture.resolver());
     (config, engine, ctx, fixture)
 }
 
+pub(super) fn assert_transport_refusal(error: &miette::Report) {
+    use crate::l7::token_grant_injection::TokenGrantInjectionError;
+    use openshell_core::token_grant_failure::{
+        TokenGrantFailure, TokenGrantFailureKind, TokenGrantStage,
+    };
+
+    let refusal = error
+        .downcast_ref::<TokenGrantInjectionError>()
+        .expect("typed grant refusal");
+    assert_eq!(
+        refusal.failure(),
+        TokenGrantFailure::new(
+            TokenGrantFailureKind::Configuration,
+            TokenGrantStage::Injection
+        )
+    );
+}
+
+/// Exercise credential preparation after an origin TLS handshake. The direct
+/// HTTP forwarder cannot provide this transport. The relay integration tests
+/// separately exercise the handshake and the upstream write.
+pub(super) async fn prepare_https(ctx: &crate::l7::relay::L7EvalContext) -> Result<Vec<u8>> {
+    let path = "/v1/projects";
+    let mut ctx = ctx.clone();
+    ctx.request_default_port = Some(443);
+    let (config, engine, _) =
+        forward_websocket_policy_parts(POLICY, &ctx.host, ctx.port, path, &ctx.policy_name);
+    let info = crate::l7::L7RequestInfo {
+        action: "POST".into(),
+        target: path.into(),
+        query_params: TestHashMap::new(),
+        graphql: None,
+        jsonrpc: None,
+    };
+    let raw = b"POST /v1/projects HTTP/1.1\r\nHost: api.example.test:8080\r\nAuthorization: Bearer stale-token\r\nConnection: close\r\n\r\n".to_vec();
+    let request = crate::l7::rest::request_from_buffered_http_unprotected("POST", path, path, raw)?;
+    let (prepared, _, _) = crate::l7::relay::prepare_inspected_request(
+        request,
+        &ctx,
+        &engine,
+        &config,
+        &info,
+        FORWARD_REQUEST_ID,
+        None,
+        None,
+    )
+    .await?;
+    Ok(prepared.raw_header)
+}
+
 #[tokio::test]
-async fn forward_inspection_selects_only_the_owner_admitting_the_request() {
+async fn plaintext_forward_inspection_requires_tls_only_for_an_admitted_grant() {
     for method in ["GET", "POST"] {
         let (config, engine, mut ctx, fixture) = forward_inspection_fixture();
         let info = crate::l7::L7RequestInfo {
@@ -83,8 +134,18 @@ async fn forward_inspection_selects_only_the_owner_admitting_the_request() {
             None,
             None,
         )
-        .await
-        .expect("prepare admitted forward request");
+        .await;
+        fixture.assert_no_requests();
+        if method == "POST" {
+            let error = prepared.expect_err("a selected grant requires upstream TLS");
+            assert!(
+                error
+                    .downcast_ref::<crate::l7::token_grant_injection::TokenGrantInjectionError>()
+                    .is_some()
+            );
+            continue;
+        }
+        let prepared = prepared.expect("an admitted request without a grant can use plain HTTP");
         let rewritten = rewrite_forward_request(
             &prepared,
             prepared.len(),
@@ -96,21 +157,53 @@ async fn forward_inspection_selects_only_the_owner_admitting_the_request() {
         let headers = String::from_utf8(rewritten).unwrap();
         assert!(headers.starts_with(&format!("{method} /v1/projects HTTP/1.1\r\n")));
         assert_eq!(authorization_header_count(&headers), 1);
-        if method == "POST" {
-            fixture.assert_one_request("api.example.test\t8080\t/v1/**\tprovider:access_token");
-            assert!(headers.contains("Authorization: Bearer grant-token\r\n"));
-            assert!(!headers.contains("stale-token"));
-        } else {
-            fixture.assert_no_requests();
-            assert!(headers.contains("Authorization: Bearer stale-token\r\n"));
-            assert!(!headers.contains("grant-token"));
-        }
+        assert!(headers.contains("Authorization: Bearer stale-token\r\n"));
+        assert!(!headers.contains("grant-token"));
     }
+}
+
+#[tokio::test]
+async fn plaintext_forward_inspection_injects_an_admitted_grant_when_policy_allows() {
+    let (config, engine, mut ctx, fixture) = forward_inspection_fixture();
+    ctx.allow_plaintext_credentials = true;
+    let info = crate::l7::L7RequestInfo {
+        action: "POST".into(),
+        target: "/v1/projects".into(),
+        query_params: TestHashMap::new(),
+        graphql: None,
+        jsonrpc: None,
+    };
+    let raw = b"POST http://api.example.test:8080/v1/projects HTTP/1.1\r\nHost: api.example.test:8080\r\nAuthorization: Bearer stale-token\r\nContent-Length: 0\r\n\r\n".to_vec();
+    let prepared = inject_token_grant_for_forward_request(
+        "POST",
+        "/v1/projects",
+        "/v1/projects",
+        raw,
+        &mut ctx,
+        Some(ForwardL7Reevaluation {
+            config: &config,
+            engine: &engine,
+            request_info: &info,
+        }),
+        FORWARD_REQUEST_ID,
+        None,
+        None,
+    )
+    .await
+    .expect("policy allows plaintext credentials");
+    let headers = String::from_utf8(prepared).unwrap();
+    assert!(
+        headers.contains("Authorization: Bearer grant-token\r\n"),
+        "{headers}"
+    );
+    assert!(!headers.contains("stale-token"), "{headers}");
+    fixture.assert_one_request("api.example.test\t8080\t/v1/**\tprovider:access_token");
 }
 
 #[tokio::test]
 async fn forward_inspection_retains_installation_through_guarded_write() {
     let (config, engine, mut ctx, fixture) = forward_inspection_fixture();
+    ctx.allow_plaintext_credentials = true;
     let state = ctx.provider_credentials.as_ref().unwrap().clone();
     let info = crate::l7::L7RequestInfo {
         action: "POST".into(),

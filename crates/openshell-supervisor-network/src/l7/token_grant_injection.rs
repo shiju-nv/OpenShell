@@ -186,7 +186,7 @@ pub async fn inject_for_selectors_correlated(
 ) -> Result<(L7Request, InjectedHeaders), TokenGrantInjectionError> {
     let selected =
         select_scoped(snapshot, ctx, request_path(&req.target), None).and_then(|grants| {
-            if !ctx.l4_delivers_credentials()
+            if !ctx.delivers_credentials()
                 && let Some((key, _)) = grants.first()
             {
                 return Err(TokenGrantInjectionError::for_binding(
@@ -262,7 +262,17 @@ pub(super) async fn inject_for_admitted_owners_correlated(
             key,
         ))
     } else {
-        select_scoped(snapshot, ctx, request_path, Some(admitted_owners))
+        select_scoped(snapshot, ctx, request_path, Some(admitted_owners)).and_then(|grants| {
+            if !ctx.delivers_credentials()
+                && let Some((key, _)) = grants.first()
+            {
+                return Err(TokenGrantInjectionError::for_binding(
+                    injection_configuration_failure(),
+                    key,
+                ));
+            }
+            Ok(grants)
+        })
     };
     inject_or_report(
         req,

@@ -28,7 +28,10 @@ use std::path::Path;
 
 mod ambiguity;
 
-pub use ambiguity::{EndpointAmbiguity, find_endpoint_ambiguities};
+pub use ambiguity::{EndpointAmbiguity, find_endpoint_ambiguities, is_http_l7_protocol};
+
+/// Validation message shared by sandbox policies and provider profiles.
+pub const PLAINTEXT_CREDENTIALS_ENDPOINT_ERROR: &str = "allow_plaintext_credentials requires an endpoint that carries HTTP; remove tls: skip and any non-HTTP protocol";
 
 use hickory_proto::rr::Name;
 use miette::{IntoDiagnostic, Result, WrapErr};
@@ -1986,7 +1989,7 @@ fn validate_sandbox_policy_with_mcp_presence(
                     .unwrap_or(false),
             };
             let mut l7_errors = validate_l7_endpoint_semantics(&fields);
-            if !ambiguity::is_http_l7_protocol(&ep.protocol) {
+            if !is_http_l7_protocol(&ep.protocol) {
                 for (field, enabled) in [
                     ("forward_request_id", ep.forward_request_id),
                     ("forward_trace_context", ep.forward_trace_context),
@@ -1997,12 +2000,10 @@ fn validate_sandbox_policy_with_mcp_presence(
                 }
             }
             if ep.allow_plaintext_credentials
-                && (!ep.protocol.is_empty() || network_tls_mode_to_str(ep.tls) == Some("skip"))
+                && (network_tls_mode_to_str(ep.tls) == Some("skip")
+                    || !(ep.protocol.is_empty() || is_http_l7_protocol(&ep.protocol)))
             {
-                l7_errors.push(
-                    "allow_plaintext_credentials requires an L4-only endpoint; remove protocol and tls: skip"
-                        .to_string(),
-                );
+                l7_errors.push(PLAINTEXT_CREDENTIALS_ENDPOINT_ERROR.to_string());
             }
             l7_errors.extend(validate_endpoint_mode_values(
                 ep.tls,
@@ -6610,7 +6611,7 @@ network_policies:
     }
 
     #[test]
-    fn plaintext_credentials_opt_in_is_limited_to_l4_endpoints() {
+    fn plaintext_credentials_opt_in_is_limited_to_http_endpoints() {
         let policy = |settings: &str| {
             parse_sandbox_policy(&format!(
                 r"
@@ -6634,10 +6635,25 @@ network_policies:
         let reparsed = parse_sandbox_policy(&rendered).unwrap();
         assert!(reparsed.network_policies["api"].endpoints[0].allow_plaintext_credentials);
 
+        for protocol in ["rest", "graphql", "json-rpc", "mcp", "websocket"] {
+            let inspected = policy(&format!("        protocol: {protocol}\n"));
+            let errors = validate_sandbox_policy(&inspected)
+                .err()
+                .unwrap_or_default();
+            assert!(
+                !errors
+                    .iter()
+                    .any(|error| error.to_string().contains("allow_plaintext_credentials")),
+                "{protocol}: {errors:?}"
+            );
+        }
+
         for settings in [
-            "        protocol: rest\n        access: full\n",
             "        protocol: tcp\n",
+            "        protocol: sql\n",
+            "        protocol: gopher\n",
             "        tls: skip\n",
+            "        protocol: rest\n        access: full\n        tls: skip\n",
         ] {
             let errors = validate_sandbox_policy(&policy(settings)).unwrap_err();
             assert!(

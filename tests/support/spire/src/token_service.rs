@@ -204,6 +204,7 @@ credentials:
     protocol: rest
     access: read-write
     enforcement: enforce
+    allow_plaintext_credentials: true
     allowed_ips:
       - 10.0.0.0/8
       - 172.16.0.0/12

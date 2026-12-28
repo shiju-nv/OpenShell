@@ -144,7 +144,8 @@ async fn policy_binding_rest_body_rewrite_sends_secret_upstream(
     allow_host(&mut policy, "credential_gating", server.port)
         .rest(Access::Full)
         .request_body_credential_rewrite(true)
-        .credential_binding(&provider);
+        .credential_binding(&provider)
+        .allow_plaintext_credentials();
     let sandbox = create_sandbox(cx, "rw", policy, &[&provider]).await?;
     post_token_body(&sandbox, server.port).await?;
     let request = one_request(&server).await?;
@@ -200,7 +201,8 @@ async fn profile_rest_endpoint_rewrites_header_and_body(cx: &mut Context) -> tes
         ep.rest(Access::Full)
             .path("/probe")
             .enforce()
-            .request_body_credential_rewrite(true);
+            .request_body_credential_rewrite(true)
+            .allow_plaintext_credentials();
     })
     .await?;
     let token = sandbox.env_var(TOKEN_ENV).await?;
@@ -245,7 +247,10 @@ async fn profile_rest_endpoint_rewrites_header_and_body(cx: &mut Context) -> tes
 async fn profile_websocket_endpoint_rewrites_text_frames(cx: &mut Context) -> testkit::Result {
     let server = WebSocketRecorder::start().await?;
     let sandbox = profile_endpoint_sandbox(cx, "wstxt", server.port, |ep| {
-        ep.websocket(Access::ReadWrite).path("/ws").enforce();
+        ep.websocket(Access::ReadWrite)
+            .path("/ws")
+            .enforce()
+            .allow_plaintext_credentials();
         ep.websocket_credential_rewrite = true;
     })
     .await?;
@@ -294,7 +299,7 @@ async fn profile_endpoints_bind_static_credentials(cx: &mut Context) -> testkit:
     let endpoint = |port| {
         format!(
             "{{host: {TEST_HOST}, port: {port}, path: /**, protocol: rest, access: full, \
-             enforcement: enforce}}"
+             enforcement: enforce, allow_plaintext_credentials: true}}"
         )
     };
     let policy = policy::base_with(&format!(
@@ -416,7 +421,10 @@ async fn install_bound_provider(
         .display_name("E2E static endpoint binding")
         .credential(bearer_credential("bound_token", env_var))
         .endpoint(TEST_HOST, port, |ep| {
-            ep.rest(Access::Full).path("/allowed/**").enforce();
+            ep.rest(Access::Full)
+                .path("/allowed/**")
+                .enforce()
+                .allow_plaintext_credentials();
         })
         .binaries([BASH])
         .to_yaml()?;

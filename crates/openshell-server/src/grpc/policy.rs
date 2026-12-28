@@ -3829,14 +3829,6 @@ fn find_uninspected_credentialed_endpoint(
                 continue;
             }
 
-            let mode = if endpoint.protocol.trim().is_empty() {
-                "L4-only"
-            } else if openshell_policy::network_tls_mode_to_str(endpoint.tls) == Some("skip") {
-                "tls: skip"
-            } else {
-                continue;
-            };
-
             if endpoint.allow_plaintext_credentials {
                 warn!(
                     rule_name,
@@ -3845,6 +3837,17 @@ fn find_uninspected_credentialed_endpoint(
                     "credentialed endpoint explicitly allows plaintext credentials"
                 );
             }
+
+            let protocol = endpoint.protocol.trim();
+            let mode = if protocol.is_empty() {
+                "L4-only"
+            } else if protocol.eq_ignore_ascii_case("tcp") {
+                "protocol: tcp"
+            } else if openshell_policy::network_tls_mode_to_str(endpoint.tls) == Some("skip") {
+                "tls: skip"
+            } else {
+                continue;
+            };
             if endpoint.allow_uninspected_credentials {
                 warn!(
                     rule_name,
@@ -10478,8 +10481,15 @@ mod tests {
                 .is_err()
         );
         assert!(
-            validate_uninspected_credentialed_endpoints(&policy(endpoint("", "", true))).is_ok()
+            validate_uninspected_credentialed_endpoints(&policy(endpoint("tcp", "", false)))
+                .is_err()
         );
+        for protocol in ["", "tcp"] {
+            assert!(
+                validate_uninspected_credentialed_endpoints(&policy(endpoint(protocol, "", true)))
+                    .is_ok()
+            );
+        }
 
         let mut plain = endpoint("", "", false);
         plain.provider_credentialed = false;

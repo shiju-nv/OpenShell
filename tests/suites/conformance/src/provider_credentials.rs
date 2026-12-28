@@ -105,7 +105,9 @@ async fn expect_placement(cx: &Context, suffix: &str, placement: &str) -> Result
         .display_name("E2E Credential Placement")
         .credential(credential)
         .endpoint(TEST_HOST, server.port, |ep| {
-            ep.rest(Access::Full).request_body_credential_rewrite(true);
+            ep.rest(Access::Full)
+                .request_body_credential_rewrite(true)
+                .allow_plaintext_credentials();
         })
         .binaries(PYTHON_BINARIES.iter().copied())
         .to_yaml()?;

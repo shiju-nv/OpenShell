@@ -11858,6 +11858,107 @@ pub(super) mod tests {
         assert_eq!(missing.code(), Code::NotFound);
     }
 
+    /// Earlier releases accepted this profile. It must not block the catalog,
+    /// and its owner must still be able to fix or remove it.
+    #[tokio::test]
+    async fn stored_native_tcp_profile_without_opt_in_can_be_read_repaired_and_deleted() {
+        let state = test_server_state().await;
+        let mut legacy = custom_profile("legacy-db");
+        legacy.credentials = vec![ProviderProfileCredential {
+            name: "password".to_string(),
+            env_vars: vec!["PGPASSWORD".to_string()],
+            ..Default::default()
+        }];
+        legacy.endpoints = vec![NetworkEndpoint {
+            host: "db.example.com".to_string(),
+            port: 5432,
+            protocol: "tcp".to_string(),
+            ..Default::default()
+        }];
+        for profile in [legacy.clone(), custom_profile("unrelated")] {
+            state
+                .store
+                .put_message(&stored_provider_profile(profile))
+                .await
+                .unwrap();
+        }
+        let workspace = || {
+            Some(openshell_core::proto::workspace_selector(
+                "default".to_string(),
+            ))
+        };
+
+        let mut stored = None;
+        for id in ["unrelated", "legacy-db"] {
+            stored = handle_get_provider_profile(
+                &state,
+                authed_request(GetProviderProfileRequest {
+                    id: id.to_string(),
+                    workspace_scope: workspace(),
+                }),
+            )
+            .await
+            .unwrap()
+            .into_inner()
+            .profile;
+        }
+
+        let update = |opt_in: bool| {
+            let mut profile = legacy.clone();
+            profile.resource_version = stored.as_ref().unwrap().resource_version;
+            profile.endpoints[0].allow_uninspected_credentials = opt_in;
+            handle_update_provider_profiles(
+                &state,
+                authed_request(UpdateProviderProfilesRequest {
+                    request_id: String::new(),
+                    profile: Some(ProviderProfileImportItem {
+                        profile: Some(profile),
+                        source: "legacy-db.yaml".to_string(),
+                    }),
+                    expected_resource_version: 0,
+                    id: "legacy-db".to_string(),
+                    workspace_scope: workspace(),
+                }),
+            )
+        };
+        let refused = update(false).await.unwrap().into_inner();
+        assert!(!refused.updated, "{:?}", refused.diagnostics);
+        assert!(
+            refused.diagnostics.iter().any(|diagnostic| {
+                diagnostic.field == "endpoints[0].allow_uninspected_credentials"
+            }),
+            "{:?}",
+            refused.diagnostics
+        );
+        let repaired = update(true).await.unwrap().into_inner();
+        assert!(repaired.updated, "{:?}", repaired.diagnostics);
+
+        state
+            .store
+            .put_message(&stored_provider_profile(ProviderProfile {
+                id: "legacy-db-2".to_string(),
+                ..legacy.clone()
+            }))
+            .await
+            .unwrap();
+        let deleted = handle_delete_provider_profile(
+            &state,
+            authed_request(DeleteProviderProfileRequest {
+                request_id: String::new(),
+                allow_missing: false,
+                id: "legacy-db-2".to_string(),
+                workspace_scope: workspace(),
+            }),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+        assert_eq!(
+            deleted.outcome(),
+            openshell_core::proto::DeletionOutcome::Completed
+        );
+    }
+
     #[tokio::test]
     async fn delete_provider_profile_waits_for_sandbox_mutation_in_workspace() {
         let state = test_server_state().await;

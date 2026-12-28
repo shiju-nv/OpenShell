@@ -556,7 +556,7 @@ credential declared under `credentials`. OpenShell scans the referenced
 credential's `env_vars` in order and stores the first non-empty local
 environment value under the actual environment variable key.
 
-`endpoints` contains the same endpoint object shape as sandbox network policy. A profile can use access presets, protocol-specific allow rules, deny rules, WebSocket credential rewriting, request body credential rewriting, GraphQL fields, and SSRF IP allowlists. Because profile credentials are not mapped to individual endpoints, OpenShell conservatively treats every endpoint in a profile that declares credentials as credentialed. Such endpoints require L7 inspection and cannot use `tls: skip` unless the profile explicitly sets `allow_uninspected_credentials: true`.
+`endpoints` contains the same endpoint object shape as sandbox network policy. A profile can use access presets, protocol-specific allow rules, deny rules, WebSocket credential rewriting, request body credential rewriting, GraphQL fields, and SSRF IP allowlists. Because profile credentials are not mapped to individual endpoints, OpenShell conservatively treats every endpoint in a profile that declares credentials as credentialed. Such endpoints require L7 inspection and cannot use `protocol: tcp` or `tls: skip` unless the profile explicitly sets `allow_uninspected_credentials: true`.
 
 Profile validation rejects unknown `tls`, `enforcement`, and `access` values before the profile can contribute policy to a sandbox.
 
@@ -867,9 +867,13 @@ REST, GraphQL, MCP and JSON-RPC inspection use the same credential preparation s
 
 On L4-only routes, the supervisor selects credentials by host, port and path without L7 owner admission. It requires upstream TLS to replace a static credential placeholder or inject a token grant, including inside CONNECT tunnels.
 
-To send those credentials over plaintext HTTP, set `allow_plaintext_credentials: true` on the L4-only endpoint. Anyone on the network path between the supervisor and the upstream can then read and reuse the credential, so use it only on a network you trust. Every provider-credentialed endpoint that matches the same host, port and binary must set it. When none is provider-credentialed, every matching endpoint must set it. The setting then covers every provider credential bound to that host, port and path, including one from another provider. A provider-credentialed L4-only endpoint also needs `allow_uninspected_credentials: true`. The setting has no effect on connections that use upstream TLS, and inspected endpoints do not accept it.
+To send those credentials over plaintext HTTP, set `allow_plaintext_credentials: true` on the L4-only endpoint. Anyone on the network path between the supervisor and the upstream can then read and reuse the credential, so use it only on a network you trust. Every provider-credentialed endpoint that matches the same host, port and binary must set it. When none is provider-credentialed, every matching endpoint must set it. The setting then covers every provider credential bound to that host, port and path, including one from another provider. A provider-credentialed L4-only endpoint also needs `allow_uninspected_credentials: true`. The setting has no effect on connections that use upstream TLS.
 
 `token_grant_owner` is internal metadata identifying the policy endpoint authorized to grant a credential. The gateway derives it from the provider record and profile policy, or from the active global policy. The supervisor requires that authority to admit the request before acquiring the token. User-authored owner values are ignored.
+
+Use HTTPS for inspected requests that substitute a provider credential or acquire a token grant. The supervisor requires a verified TLS connection to the upstream, including inside CONNECT tunnels. Plain HTTP still works for requests that do not need these credentials. WebSocket text credential rewriting also requires upstream TLS.
+
+To send these credentials to a plaintext HTTP upstream, set `allow_plaintext_credentials: true` on the inspected endpoint. The exposure and the matching rules are the same as for an L4-only endpoint. An inspected endpoint does not need `allow_uninspected_credentials`.
 
 Upgrade the gateway before the supervisor: inspected requests with a matching token grant but missing gateway ownership metadata fail with HTTP 502 instead of being sent without authentication.
 

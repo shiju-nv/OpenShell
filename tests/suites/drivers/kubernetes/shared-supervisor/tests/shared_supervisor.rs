@@ -173,7 +173,7 @@ async fn install_provider(cx: &Context, name: &str, port: u16, secret: &str) -> 
                 .header_name("authorization"),
         )
         .endpoint(TEST_HOST, port, |endpoint| {
-            endpoint.rest(Access::Full);
+            endpoint.rest(Access::Full).allow_plaintext_credentials();
         })
         .binaries(PYTHON_BINARIES.iter().copied())
         .to_yaml()?;

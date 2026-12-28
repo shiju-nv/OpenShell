@@ -1589,9 +1589,17 @@ fn map_rego_list<T>(
     }
 }
 
+// The guard treats an endpoint as inspected only if `parse_l7_config` accepts
+// it, so this list holds every field that can make that parser refuse one.
 const CREDENTIAL_GUARD_FIELDS: &[&str] = &[
     "protocol",
     "tls",
+    "enforcement",
+    "access",
+    "mcp_versions",
+    "credential_signing",
+    "signing_service",
+    "websocket_credential_rewrite",
     "provider_credentialed",
     "allow_uninspected_credentials",
     "allow_plaintext_credentials",
@@ -12843,6 +12851,44 @@ network_policies:
             cmdline_paths: vec![],
         }
     }
+    #[test]
+    fn queried_credential_guard_recognizes_every_inspected_protocol() {
+        for (protocol, rule) in [
+            ("rest", "method: GET, path: '/**'"),
+            ("websocket", "method: GET, path: '/**'"),
+            ("graphql", "operation_type: query"),
+            ("json-rpc", "method: ping"),
+            ("mcp", "method: initialize"),
+        ] {
+            let engine = OpaEngine::from_strings(
+                TEST_POLICY,
+                &format!(
+                    r"
+network_policies:
+  api:
+    endpoints:
+      - host: api.example.com
+        port: 443
+        protocol: {protocol}
+        enforcement: enforce
+        provider_credentialed: true
+        allow_plaintext_credentials: true
+        rules: [{{ allow: {{ {rule} }} }}]
+    binaries: [{{ path: /usr/bin/test }}]
+"
+                ),
+            )
+            .unwrap();
+            let endpoints = engine
+                .query_endpoint_credential_guards(&wildcard_input("api.example.com"))
+                .unwrap();
+            assert_eq!(endpoints.len(), 1, "{protocol}");
+            let guard = crate::l7::parse_endpoint_credential_guard(&endpoints[0]);
+            assert!(!guard.blocks_connect(), "{protocol}: {guard:?}");
+            assert!(guard.allow_plaintext_credentials, "{protocol}: {guard:?}");
+        }
+    }
+
     #[test]
     fn dns_and_credential_results_project_only_consumed_endpoint_fields() {
         let engine = OpaEngine::from_strings(

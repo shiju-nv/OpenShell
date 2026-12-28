@@ -14,11 +14,13 @@ const WORKLOAD_SPAN_ID: &str = "00f067aa0ba902b7";
 #[derive(Clone, Copy)]
 enum Outcome {
     Allowed,
+    AllowedWithReceipt,
     PolicyDenied,
     MalformedQueryPolicyDenied,
     AuditDenied,
     UnresolvedCredential,
     UnboundCredential,
+    PlaintextCredential,
     InjectedCredential,
     UpstreamClosed,
 }
@@ -342,15 +344,19 @@ async fn forward_case(ip: Ipv4Addr, outcome: Outcome, sampler: Option<Sampler>) 
     );
     let credential_failure = matches!(
         outcome,
-        Outcome::UnresolvedCredential | Outcome::UnboundCredential
+        Outcome::UnresolvedCredential | Outcome::UnboundCredential | Outcome::PlaintextCredential
     );
     let credential_injected = matches!(outcome, Outcome::InjectedCredential);
-    let forward_trace = matches!(outcome, Outcome::Allowed | Outcome::InjectedCredential);
+    let forward_receipt = credential_injected || matches!(outcome, Outcome::AllowedWithReceipt);
+    let forward_trace = forward_receipt || matches!(outcome, Outcome::Allowed);
     let tracing_enabled = sampler.is_some();
     let mut forwarded_headers = String::new();
     let (credential_env, secret_resolver) = if matches!(
         outcome,
-        Outcome::UnresolvedCredential | Outcome::InjectedCredential
+        Outcome::UnresolvedCredential
+            | Outcome::PlaintextCredential
+            | Outcome::InjectedCredential
+            | Outcome::AllowedWithReceipt
     ) {
         let (env, resolver) = SecretResolver::from_provider_env(
             [("API_KEY".into(), "injected-test-value".into())]
@@ -388,7 +394,8 @@ network_policies:
         allowed_ips: ["{ip}/32"]
         protocol: rest
         enforcement: {mode}
-        forward_request_id: {credential_injected}
+        allow_plaintext_credentials: {credential_injected}
+        forward_request_id: {forward_receipt}
         forward_trace_context: {forward_trace}
         rules:
           - allow: {{ method: GET, path: /allowed }}
@@ -423,10 +430,13 @@ network_policies:
         "token=SENTINEL-QUERY"
     };
     let target = format!("http://{ip}:{port}{path}?{query}");
-    let credential_header = if credential_failure {
-        "Authorization: Bearer openshell:resolve:env:MISSING\r\n".to_string()
-    } else if credential_injected {
+    let credential_header = if matches!(
+        outcome,
+        Outcome::PlaintextCredential | Outcome::InjectedCredential
+    ) {
         format!("Authorization: Bearer {}\r\n", credential_env["API_KEY"])
+    } else if credential_failure {
+        "Authorization: Bearer openshell:resolve:env:MISSING\r\n".to_string()
     } else {
         String::new()
     };
@@ -536,8 +546,10 @@ network_policies:
         Outcome::PolicyDenied | Outcome::MalformedQueryPolicyDenied => "deny",
         Outcome::AuditDenied => "audit",
         Outcome::Allowed
+        | Outcome::AllowedWithReceipt
         | Outcome::UnresolvedCredential
         | Outcome::UnboundCredential
+        | Outcome::PlaintextCredential
         | Outcome::InjectedCredential
         | Outcome::UpstreamClosed => "allow",
     };
@@ -607,7 +619,7 @@ network_policies:
         assert!(forwarded_headers.contains(WORKLOAD_TRACE_ID));
         assert!(forwarded_headers.contains("SENTINEL-VENDOR"));
     }
-    if credential_injected {
+    if forward_receipt {
         assert_eq!(response_request_id(forwarded_headers.as_bytes()), receipt);
     } else {
         assert!(
@@ -621,6 +633,8 @@ network_policies:
         assert!(response.contains("Connection: close\r\n"));
     }
     assert_request_record_sequence(&records, receipt);
+    assert!(!format!("{records:?}").contains("injected-test-value"));
+    assert!(!response.contains("injected-test-value"));
     assert!(!format!("{records:?}").contains("SENTINEL"));
     assert!(!format!("{records:?}").contains("forged-receipt"));
     assert!(!format!("{records:?}").contains("%ff"));
@@ -723,12 +737,7 @@ network_policies:
         );
         assert_eq!(
             matches!(root.status, opentelemetry::trace::Status::Error { .. }),
-            matches!(
-                outcome,
-                Outcome::UpstreamClosed
-                    | Outcome::UnresolvedCredential
-                    | Outcome::UnboundCredential
-            ),
+            upstream_failure || credential_failure,
             "a policy refusal is an outcome, not an operational tracing failure"
         );
         if credential_failure {
@@ -760,6 +769,21 @@ network_policies:
             );
             assert!(span_attribute(preparation, "openshell.credential.mechanism").is_none());
         }
+        if matches!(outcome, Outcome::AllowedWithReceipt) {
+            let preparation = stages
+                .iter()
+                .find(|span| span.name == "openshell.credential.prepare")
+                .expect("credential preparation stage");
+            assert_eq!(preparation.status, opentelemetry::trace::Status::Ok);
+            assert_eq!(
+                span_attribute(preparation, "openshell.credential.preparation")
+                    .unwrap()
+                    .as_str(),
+                "not_needed"
+            );
+            assert!(span_attribute(preparation, "openshell.credential.mechanism").is_none());
+            assert!(span_attribute(preparation, "openshell.credential.placement").is_none());
+        }
         if credential_injected {
             let preparation = stages
                 .iter()
@@ -777,8 +801,8 @@ network_policies:
                     "{name}"
                 );
             }
-            assert!(!format!("{spans:?}").contains("injected-test-value"));
         }
+        assert!(!format!("{spans:?}").contains("injected-test-value"));
         assert!(
             stages
                 .iter()
@@ -796,10 +820,12 @@ async fn inspected_forward_traces_all_outcomes_without_sampling_or_export_depend
         .expect("FORWARD trace qualification requires a non-loopback IPv4 address");
     for outcome in [
         Outcome::Allowed,
+        Outcome::AllowedWithReceipt,
         Outcome::PolicyDenied,
         Outcome::AuditDenied,
         Outcome::UnresolvedCredential,
         Outcome::UnboundCredential,
+        Outcome::PlaintextCredential,
         Outcome::InjectedCredential,
         Outcome::UpstreamClosed,
     ] {
