@@ -202,6 +202,7 @@ and middleware.
 | `request_body_credential_rewrite` | bool | `false` | Replaces ordinary static credential placeholders in REST bodies, including those with declared HTTP placement. |
 | `websocket_credential_rewrite` | bool | `false` | Replaces ordinary static credential placeholders in client WebSocket text messages, including those with declared HTTP placement. Requires `protocol: websocket`. |
 | `allow_uninspected_credentials` | bool | `false` | Allows a provider-credentialed endpoint to omit request inspection or use `tls: skip`. |
+| `allow_plaintext_credentials` | bool | `false` | Allows OpenShell to send provider credentials to the upstream over plaintext HTTP on an endpoint without `protocol`. Anyone on the network path to the upstream can read them. Not valid with `protocol` or `tls: skip`. Refer to [Dynamic Token Grants](/how-it-works/providers/profiles#dynamic-token-grants). |
 | `credential_signing` | string | None | AWS request signing: `sigv4`, `sigv4:body`, or `sigv4:no_body`. |
 | `signing_service` | string | None | AWS service name, such as `bedrock` or `s3`. Required with `credential_signing`. |
 | `signing_region` | string | From hostname | AWS region override, such as `us-east-1`. |

@@ -336,10 +336,17 @@ pub fn parse_tls_mode(config: &EndpointConfig) -> TlsMode {
     }
 }
 
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "Credential guard mirrors independent endpoint policy toggles."
+)]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct EndpointCredentialGuard {
     pub provider_credentialed: bool,
     pub allow_uninspected_credentials: bool,
+    /// Every endpoint that governs credentials for the route opted in to
+    /// sending them upstream over plaintext HTTP.
+    pub allow_plaintext_credentials: bool,
     pub has_l7_protocol: bool,
     pub tls: TlsMode,
 }
@@ -358,6 +365,7 @@ pub fn parse_endpoint_credential_guard(config: &EndpointConfig) -> EndpointCrede
     EndpointCredentialGuard {
         provider_credentialed: config.provider_credentialed,
         allow_uninspected_credentials: config.allow_uninspected_credentials,
+        allow_plaintext_credentials: config.allow_plaintext_credentials,
         // Any declared protocol counts, including explicit TCP.
         has_l7_protocol: config.protocol != EndpointProtocol::None,
         tls: parse_tls_mode(config),

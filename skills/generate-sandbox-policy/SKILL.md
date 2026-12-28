@@ -423,6 +423,7 @@ gateway checks.
 - [ ] If inspection by an operator-run service is mandatory, the registration requires the binding (`http_request_pre_credentials`, `http_response_pre_return`, or `websocket_message_pre_credentials`), the service advertises it, and the attachment uses `on_error: fail_closed`
 - [ ] The user understands that V1 WebSocket middleware inspects client text messages only
 - [ ] Endpoints contributed by a credentialed provider are not L4-only or `tls: skip` unless `allow_uninspected_credentials: true` explicitly records the exception
+- [ ] `allow_plaintext_credentials: true` appears only on an endpoint without `protocol` or `tls: skip`, and only when the user accepts provider credentials in plaintext HTTP
 
 ### Schema Warnings (log-only, but should be fixed)
 
@@ -458,6 +459,7 @@ Evaluate the generated policy for overly broad access and **include warnings in 
 | **`on_error: fail_open`** | "This middleware can be bypassed when it is unavailable, rejects configuration, returns an invalid result, or exceeds its body limit. Use `fail_closed` unless availability is more important than this control." |
 | **Broad middleware host selector** | "This middleware attaches independently of the admitting network rule to every matching destination. For operator-run middleware, only bindings the service advertises and the registration allows can run. Narrow `endpoints.include` or add exclusions if the attachment is not required for every matching host." |
 | **`allow_uninspected_credentials: true`** | "This endpoint may carry provider credentials on traffic OpenShell cannot inspect or rewrite. Prefer an inspected protocol and credential rewrite; keep this exception only when raw traffic is required." |
+| **`allow_plaintext_credentials: true`** | "This L4-only endpoint sends provider credentials to the upstream over plaintext HTTP, where anyone on the network path can read them. Prefer an HTTPS upstream; keep this exception only for a plaintext service on a network you trust." |
 
 Format breadth warnings clearly in the output, e.g.:
 

@@ -595,7 +595,7 @@ impl CedarOnlyEngine {
     /// The Cedar counterpart of rebuilding the OPA engine with
     /// `OpaEngine::reload_from_proto_with_pid` when the entrypoint starts:
     /// each path policies test in `context.binary_aliases`, and each
-    /// provider rule binary used to select token-grant owners, is resolved
+    /// provider rule binary used for token grants or plaintext credentials, is resolved
     /// as YAML resolves its binary paths. A no-op for 0 or for the pid the
     /// policy was already resolved with; otherwise advances the generation.
     ///
@@ -853,13 +853,21 @@ impl CedarOnlyEngine {
     /// Returns the endpoint settings the credential guard checks for `host:port`.
     ///
     /// The same configs [`Self::authorize_egress`] returns for an allowed
-    /// connection, including every path-scoped provider endpoint.
+    /// connection, including every path-scoped provider endpoint. Without
+    /// a binary identity the plaintext exception remains disabled.
     ///
     /// # Errors
     ///
     /// Returns an error if the engine lock is poisoned.
     pub fn credential_guards(&self, host: &str, port: u16) -> Result<Vec<EndpointConfig>> {
         Ok(self.read_engine()?.endpoint_configs(host, port))
+    }
+
+    pub(crate) fn credential_guards_for_input(
+        &self,
+        input: &NetworkInput,
+    ) -> Result<Vec<EndpointConfig>> {
+        Ok(self.read_engine()?.credential_guards(input))
     }
 
     /// Returns the filesystem access the active policy grants, from its

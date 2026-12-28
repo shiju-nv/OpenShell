@@ -1594,6 +1594,7 @@ const CREDENTIAL_GUARD_FIELDS: &[&str] = &[
     "tls",
     "provider_credentialed",
     "allow_uninspected_credentials",
+    "allow_plaintext_credentials",
 ];
 
 // Clone only the fields the typed result consumes. Regorus values share their
@@ -9602,6 +9603,19 @@ process:
                 .map(crate::l7::parse_endpoint_credential_guard)
                 .any(|guard| guard.provider_credentialed)
         );
+    }
+
+    #[test]
+    fn proto_plaintext_credentials_opt_in_reaches_the_credential_guard() {
+        let endpoint = NetworkEndpoint {
+            host: "api.example.com".into(),
+            port: 8080,
+            allow_plaintext_credentials: true,
+            ..Default::default()
+        };
+        let config: EndpointConfig =
+            serde_json::from_value(endpoint_policy_value(&endpoint, "")).unwrap();
+        assert!(crate::l7::parse_endpoint_credential_guard(&config).allow_plaintext_credentials);
     }
 
     #[test]

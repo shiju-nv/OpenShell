@@ -515,6 +515,9 @@ fn summarize_endpoint(endpoint: &NetworkEndpoint) -> String {
     if endpoint.allow_uninspected_credentials {
         parts.push("allow_uninspected_credentials=true".to_string());
     }
+    if endpoint.allow_plaintext_credentials {
+        parts.push("allow_plaintext_credentials=true".to_string());
+    }
     if !endpoint.allowed_ips.is_empty() {
         parts.push(format!("allowed_ips={}", endpoint.allowed_ips.len()));
     }
@@ -3835,6 +3838,14 @@ fn find_uninspected_credentialed_endpoint(
                 continue;
             };
 
+            if endpoint.allow_plaintext_credentials {
+                warn!(
+                    rule_name,
+                    host = %endpoint.host,
+                    ports = ?endpoint_ports(endpoint),
+                    "credentialed endpoint explicitly allows plaintext credentials"
+                );
+            }
             if endpoint.allow_uninspected_credentials {
                 warn!(
                     rule_name,
@@ -7541,6 +7552,11 @@ fn generate_security_notes(rule: &NetworkPolicyRule) -> String {
                 "Endpoint '{host}' explicitly allows credentials on traffic OpenShell cannot inspect or rewrite."
             ));
         }
+        if endpoint.allow_plaintext_credentials {
+            notes.push(format!(
+                "Endpoint '{host}' explicitly allows provider credentials to be sent over plaintext HTTP."
+            ));
+        }
 
         // Flag destinations that are an internal/private address. Parse the host as
         // an IP literal and defer to the canonical RFC-accurate classifier
@@ -11178,6 +11194,20 @@ mod tests {
             ..Default::default()
         });
         assert!(notes.contains("cannot inspect or rewrite"));
+    }
+
+    #[test]
+    fn security_notes_flag_allow_plaintext_credentials() {
+        let notes = generate_security_notes(&NetworkPolicyRule {
+            endpoints: vec![NetworkEndpoint {
+                host: "api.vendor.example".to_string(),
+                port: 8080,
+                allow_plaintext_credentials: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        assert!(notes.contains("over plaintext HTTP"));
     }
 
     #[test]

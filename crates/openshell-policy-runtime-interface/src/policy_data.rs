@@ -184,6 +184,9 @@ pub fn endpoint_policy_value(
     if e.allow_uninspected_credentials {
         ep["allow_uninspected_credentials"] = true.into();
     }
+    if e.allow_plaintext_credentials {
+        ep["allow_plaintext_credentials"] = true.into();
+    }
     if e.provider_credentialed {
         ep["provider_credentialed"] = true.into();
     }

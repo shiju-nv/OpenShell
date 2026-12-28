@@ -2893,6 +2893,11 @@ fn format_provider_profile_details(profile: &ProviderProfile) -> String {
             "    Allow uninspected credentials: {}",
             endpoint.allow_uninspected_credentials
         );
+        let _ = writeln!(
+            rendered,
+            "    Allow plaintext credentials: {}",
+            endpoint.allow_plaintext_credentials
+        );
         let mcp = endpoint.mcp.as_ref();
         let is_mcp = endpoint.protocol.eq_ignore_ascii_case("mcp");
         let allow_all_known_mcp_methods =
@@ -3472,6 +3477,7 @@ binaries: [/usr/bin/curl]
         );
         assert!(descriptions[0].contains("TLS: auto (default)\n"));
         assert!(descriptions[0].contains("Allow uninspected credentials: false\n"));
+        assert!(descriptions[0].contains("Allow plaintext credentials: false\n"));
         assert!(
             descriptions[2]
                 .contains("TLS: skip (raw tunnel; no L7 inspection or credential rewrite)\n")

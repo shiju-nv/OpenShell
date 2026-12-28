@@ -429,6 +429,8 @@ Providers attached to a Cedar sandbox supply credentials but never grant access.
 
 A provider endpoint that carries credentials must be inspected per request, so write an `HttpRequest` policy for it. OpenShell refuses connections to a credentialed endpoint that Cedar does not inspect, unless the provider allows uninspected credentials.
 
+For [plaintext credential delivery](/how-it-works/providers/profiles#dynamic-token-grants), the calling binary or an ancestor must match the binary list of each provider profile that supplies credentials for the host and port. If a list is empty or OpenShell cannot confirm a match, credentials require upstream TLS. This check does not change which connections Cedar permits.
+
 A provider's token grant applies to a request only when Cedar allows the request and the provider's own endpoint also allows it under the provider's rules, as in a YAML sandbox. OpenShell compiles the provider rules to Cedar and evaluates them with the same request, and any provider's deny rule withholds every token. Provider rules can only withhold a token; they never allow a request that Cedar denies. A request denied on an audit path gets no token.
 
 A few provider rule forms cannot be expressed in Cedar, and OpenShell compiles them so they withhold tokens rather than grant them: allow rules with `?` in a glob, GraphQL `fields` globs, or an endpoint `path` glob other than `*` or a trailing `/**` grant no token, and deny rules with them withhold tokens more broadly; and a glob with `[`, `{`, or `\` withholds every token. The sandbox logs each such rule when it loads the policy. JSON-RPC requests whose method is not uppercase and hash-only GraphQL persisted queries also get no token.

@@ -356,6 +356,7 @@ pub struct EndpointProfile {
     pub websocket_credential_rewrite: bool,
     pub request_body_credential_rewrite: bool,
     pub allow_uninspected_credentials: bool,
+    pub allow_plaintext_credentials: bool,
     pub persisted_queries: String,
     pub graphql_persisted_queries: HashMap<String, GraphqlOperationProfile>,
     pub graphql_max_body_bytes: u32,
@@ -411,6 +412,8 @@ struct EndpointProfileSerde {
     request_body_credential_rewrite: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     allow_uninspected_credentials: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    allow_plaintext_credentials: bool,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     persisted_queries: String,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
@@ -1694,6 +1697,7 @@ fn endpoint_to_proto(endpoint: &EndpointProfile) -> NetworkEndpoint {
         websocket_credential_rewrite: endpoint.websocket_credential_rewrite,
         request_body_credential_rewrite: endpoint.request_body_credential_rewrite,
         allow_uninspected_credentials: endpoint.allow_uninspected_credentials,
+        allow_plaintext_credentials: endpoint.allow_plaintext_credentials,
         provider_credentialed: false,
         token_grant_owner: String::new(),
         forward_request_id: false,
@@ -1753,6 +1757,7 @@ fn endpoint_from_proto(endpoint: &NetworkEndpoint) -> EndpointProfile {
         websocket_credential_rewrite: endpoint.websocket_credential_rewrite,
         request_body_credential_rewrite: endpoint.request_body_credential_rewrite,
         allow_uninspected_credentials: endpoint.allow_uninspected_credentials,
+        allow_plaintext_credentials: endpoint.allow_plaintext_credentials,
         persisted_queries: endpoint.persisted_queries.clone(),
         graphql_persisted_queries: endpoint
             .graphql_persisted_queries
@@ -3251,6 +3256,18 @@ pub fn validate_catalog_profiles(
                         "token_grant credentials require HTTP header injection, which tls: skip bypasses; remove tls: skip",
                     ));
                 }
+            }
+
+            if endpoint.allow_plaintext_credentials
+                && (!endpoint.protocol.trim().is_empty()
+                    || endpoint.tls.trim().eq_ignore_ascii_case("skip"))
+            {
+                diagnostics.push(ProfileValidationDiagnostic::error(
+                    source,
+                    profile_id,
+                    format!("endpoints[{index}].allow_plaintext_credentials"),
+                    "allow_plaintext_credentials requires an L4-only endpoint; remove protocol and tls: skip",
+                ));
             }
 
             if profile.has_credentialed_endpoints()
@@ -6551,6 +6568,41 @@ endpoints:
         )
         .expect("profile should parse");
         assert!(validate_profile_set(&[("raw.yaml".to_string(), opted_in)]).is_empty());
+    }
+
+    #[test]
+    fn plaintext_credentials_opt_in_is_limited_to_l4_profile_endpoints() {
+        let profile = |settings: &str| {
+            parse_profile_yaml(&format!(
+                r"
+id: raw
+display_name: Raw
+credentials:
+  - name: token
+    env_vars: [TOKEN]
+endpoints:
+  - host: raw.example.com
+    port: 8080
+    allow_uninspected_credentials: true
+    allow_plaintext_credentials: true
+{settings}"
+            ))
+            .expect("profile should parse")
+        };
+
+        let l4 = profile("");
+        assert!(validate_profile_set(&[("raw.yaml".to_string(), l4.clone())]).is_empty());
+        assert!(l4.to_proto().endpoints[0].allow_plaintext_credentials);
+
+        for settings in ["    protocol: rest\n    access: full\n", "    tls: skip\n"] {
+            let diagnostics = validate_profile_set(&[("raw.yaml".to_string(), profile(settings))]);
+            assert!(
+                diagnostics.iter().any(|diagnostic| {
+                    diagnostic.field == "endpoints[0].allow_plaintext_credentials"
+                }),
+                "{settings}: {diagnostics:?}"
+            );
+        }
     }
 
     #[test]

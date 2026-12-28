@@ -495,6 +495,9 @@ fn apply_add_endpoint_options(
             "allow-uninspected-credentials" => {
                 endpoint.allow_uninspected_credentials = true;
             }
+            "allow-plaintext-credentials" => {
+                endpoint.allow_plaintext_credentials = true;
+            }
             "allow-encoded-slash" => {
                 ensure_option_protocol(spec, endpoint, option, &["rest", "websocket"])?;
                 endpoint.allow_encoded_slash = true;
@@ -516,7 +519,7 @@ fn apply_add_endpoint_options(
             }
             _ => {
                 return Err(miette!(
-                    "--add-endpoint options segment supports only 'allow-uninspected-credentials', 'allow-encoded-slash', 'websocket-credential-rewrite', 'request-body-credential-rewrite', and 'allowed-ip=<CIDR-or-IP>'; got '{option}' in '{spec}'"
+                    "--add-endpoint options segment supports only 'allow-uninspected-credentials', 'allow-plaintext-credentials', 'allow-encoded-slash', 'websocket-credential-rewrite', 'request-body-credential-rewrite', and 'allowed-ip=<CIDR-or-IP>'; got '{option}' in '{spec}'"
                 ));
             }
         }
@@ -882,6 +885,29 @@ mod tests {
             panic!("expected add-rule preview");
         };
         assert!(rule.endpoints[0].allow_uninspected_credentials);
+        assert!(!rule.endpoints[0].allow_plaintext_credentials);
+    }
+
+    #[test]
+    fn parse_add_endpoint_enables_allow_plaintext_credentials() {
+        let plan = build_policy_update_plan(
+            &[
+                "api.vendor.example:8080::::allow-uninspected-credentials,allow-plaintext-credentials"
+                    .to_string(),
+            ],
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            None,
+        )
+        .expect("plan should build");
+
+        let PolicyMergeOp::AddRule { rule, .. } = &plan.preview_operations[0] else {
+            panic!("expected add-rule preview");
+        };
+        assert!(rule.endpoints[0].allow_plaintext_credentials);
     }
 
     #[test]

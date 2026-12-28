@@ -681,6 +681,16 @@ impl SecretResolver {
         }
     }
 
+    /// Keep endpoint and placement checks when the transport forbids substitution.
+    #[must_use]
+    pub fn without_values(&self) -> Self {
+        Self {
+            placements: self.placements.clone(),
+            denied_env_keys: self.denied_env_keys.clone(),
+            ..Self::default()
+        }
+    }
+
     /// Attach mandatory placement metadata to a resolver snapshot.
     pub(crate) fn with_placements(
         mut self,
@@ -2009,6 +2019,26 @@ mod tests {
                 .unwrap(),
             Some("synthetic")
         );
+    }
+
+    #[test]
+    fn resolver_without_values_preserves_custom_header_placement() {
+        let resolver =
+            placement_resolver(CredentialPlacement::Header("X-Api-Key".into())).without_values();
+        let token = "openshell:resolve:env:v1_TOKEN";
+        assert!(
+            resolver
+                .rewrite_header_value_for_name("Authorization", token)
+                .unwrap_err()
+                .is_placement_mismatch()
+        );
+        let error = resolver
+            .rewrite_header_value_for_name("X-Api-Key", token)
+            .unwrap_err();
+        assert!(matches!(
+            error.reason,
+            UnresolvedPlaceholderReason::Unavailable
+        ));
     }
 
     #[test]

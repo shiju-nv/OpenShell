@@ -526,6 +526,7 @@ pub fn network_endpoint_to_proto(e: NetworkEndpointDef) -> Result<NetworkEndpoin
         forward_request_id: e.forward_request_id,
         forward_trace_context: e.forward_trace_context,
         allow_uninspected_credentials: e.allow_uninspected_credentials,
+        allow_plaintext_credentials: e.allow_plaintext_credentials,
         // Provider credential provenance is derived by the
         // gateway and cannot be authored in policy YAML.
         provider_credentialed: false,
@@ -789,6 +790,7 @@ fn endpoint_proto_to_def(e: &NetworkEndpoint) -> Result<NetworkEndpointDef> {
         forward_request_id: e.forward_request_id,
         forward_trace_context: e.forward_trace_context,
         allow_uninspected_credentials: e.allow_uninspected_credentials,
+        allow_plaintext_credentials: e.allow_plaintext_credentials,
         persisted_queries: e.persisted_queries.clone(),
         graphql_persisted_queries: e
             .graphql_persisted_queries
@@ -1994,6 +1996,14 @@ fn validate_sandbox_policy_with_mcp_presence(
                     }
                 }
             }
+            if ep.allow_plaintext_credentials
+                && (!ep.protocol.is_empty() || network_tls_mode_to_str(ep.tls) == Some("skip"))
+            {
+                l7_errors.push(
+                    "allow_plaintext_credentials requires an L4-only endpoint; remove protocol and tls: skip"
+                        .to_string(),
+                );
+            }
             l7_errors.extend(validate_endpoint_mode_values(
                 ep.tls,
                 ep.enforcement,
@@ -2173,6 +2183,7 @@ fn endpoint_setting_rejected_fields(
         websocket_credential_rewrite,
         request_body_credential_rewrite,
         allow_uninspected_credentials,
+        allow_plaintext_credentials,
         credential_signing,
         signing_service,
         signing_region,
@@ -2247,6 +2258,11 @@ fn endpoint_setting_rejected_fields(
         (
             "allow_uninspected_credentials",
             *allow_uninspected_credentials,
+            RejectedSettingField::Credential,
+        ),
+        (
+            "allow_plaintext_credentials",
+            *allow_plaintext_credentials,
             RejectedSettingField::Credential,
         ),
         (
@@ -6594,6 +6610,46 @@ network_policies:
     }
 
     #[test]
+    fn plaintext_credentials_opt_in_is_limited_to_l4_endpoints() {
+        let policy = |settings: &str| {
+            parse_sandbox_policy(&format!(
+                r"
+version: 1
+network_policies:
+  api:
+    name: api
+    endpoints:
+      - host: example.com
+        port: 8080
+        allow_plaintext_credentials: true
+{settings}"
+            ))
+            .unwrap()
+        };
+
+        let l4 = policy("");
+        assert!(validate_sandbox_policy(&l4).is_ok());
+        let rendered = serialize_sandbox_policy(&l4).unwrap();
+        assert!(rendered.contains("allow_plaintext_credentials: true"));
+        let reparsed = parse_sandbox_policy(&rendered).unwrap();
+        assert!(reparsed.network_policies["api"].endpoints[0].allow_plaintext_credentials);
+
+        for settings in [
+            "        protocol: rest\n        access: full\n",
+            "        protocol: tcp\n",
+            "        tls: skip\n",
+        ] {
+            let errors = validate_sandbox_policy(&policy(settings)).unwrap_err();
+            assert!(
+                errors
+                    .iter()
+                    .any(|error| error.to_string().contains("allow_plaintext_credentials")),
+                "{settings}: {errors:?}"
+            );
+        }
+    }
+
+    #[test]
     fn round_trip_upstream_correlation() {
         let yaml = r"
 version: 1
@@ -6686,6 +6742,7 @@ network_policies:
         assert!(!ep.websocket_credential_rewrite);
         assert!(!ep.request_body_credential_rewrite);
         assert!(!ep.allow_uninspected_credentials);
+        assert!(!ep.allow_plaintext_credentials);
         assert!(!ep.provider_credentialed);
     }
 

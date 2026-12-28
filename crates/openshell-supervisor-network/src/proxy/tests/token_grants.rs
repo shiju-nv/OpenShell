@@ -3,7 +3,7 @@
 
 use super::*;
 
-const POLICY: &str = r#"
+pub(super) const POLICY: &str = r#"
 network_policies:
   rest_api:
     name: rest_api

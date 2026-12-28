@@ -87,7 +87,7 @@ impl PolicyBackend for CedarOnlyEngine {
         self.fail_closed_reason()
     }
     fn endpoint_credential_guards(&self, input: &NetworkInput) -> Result<Vec<EndpointConfig>> {
-        self.credential_guards(&input.host, input.port)
+        self.credential_guards_for_input(input)
     }
     fn middleware_generation(&self) -> u64 {
         self.middleware().current_generation()

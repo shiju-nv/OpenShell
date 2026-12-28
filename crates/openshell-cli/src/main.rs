@@ -2457,7 +2457,8 @@ enum PolicyCommands {
 
         /// Add or merge an endpoint: host:port[:access[:protocol[:enforcement[:options]]]].
         /// Options include allowed-ip=..., allow-encoded-slash, credential
-        /// rewrite flags, and allow-uninspected-credentials.
+        /// rewrite flags, allow-uninspected-credentials, and
+        /// allow-plaintext-credentials.
         #[arg(long = "add-endpoint")]
         add_endpoints: Vec<String>,
 

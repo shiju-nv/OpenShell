@@ -489,6 +489,7 @@ endpoints:
     websocket_credential_rewrite: false
     request_body_credential_rewrite: false
     allow_uninspected_credentials: false
+    allow_plaintext_credentials: false
     persisted_queries: deny
     graphql_max_body_bytes: 65536
     rules:
@@ -862,7 +863,11 @@ The supervisor chooses the most-specific matching binding independently for each
 
 All selected grants must succeed and return valid header values before the request is rewritten. A failed grant returns HTTP 502 without forwarding the request. An earlier successful grant may remain in its own cache for a later attempt. Injection replaces every agent-supplied instance of each selected header, including any static credential placeholder in that header, and preserves unrelated headers. Issuer error descriptions are excluded from grant-failure logs and client errors because they may contain credentials.
 
-REST, GraphQL, MCP and JSON-RPC inspection use the same credential preparation step before forwarding each request, including plaintext HTTP forward-proxy requests and CONNECT tunnels. This also applies when endpoints share a host and port or the client reuses a connection. The supervisor selects grants only from endpoints whose policy admits the current request and calling binary. It checks the body again after middleware transformations before selecting credentials. An overlapping endpoint's allow rule cannot authorize another endpoint's grant. Requests forwarded solely because enforcement is `audit` receive no grant from an endpoint that denies them. A gateway-global policy supplies the effective authorization rules when it replaces provider policies; profile host, port and path selectors still limit each credential's destination. L4-only HTTP forwarding retains host, port and path credential selection without L7 owner admission.
+REST, GraphQL, MCP and JSON-RPC inspection use the same credential preparation step before forwarding each request, including plaintext HTTP forward-proxy requests and CONNECT tunnels. This also applies when endpoints share a host and port or the client reuses a connection. The supervisor selects grants only from endpoints whose policy admits the current request and calling binary. It checks the body again after middleware transformations before selecting credentials. An overlapping endpoint's allow rule cannot authorize another endpoint's grant. Requests forwarded solely because enforcement is `audit` receive no grant from an endpoint that denies them. A gateway-global policy supplies the effective authorization rules when it replaces provider policies; profile host, port and path selectors still limit each credential's destination.
+
+On L4-only routes, the supervisor selects credentials by host, port and path without L7 owner admission. It requires upstream TLS to replace a static credential placeholder or inject a token grant, including inside CONNECT tunnels.
+
+To send those credentials over plaintext HTTP, set `allow_plaintext_credentials: true` on the L4-only endpoint. Anyone on the network path between the supervisor and the upstream can then read and reuse the credential, so use it only on a network you trust. Every provider-credentialed endpoint that matches the same host, port and binary must set it. When none is provider-credentialed, every matching endpoint must set it. The setting then covers every provider credential bound to that host, port and path, including one from another provider. A provider-credentialed L4-only endpoint also needs `allow_uninspected_credentials: true`. The setting has no effect on connections that use upstream TLS, and inspected endpoints do not accept it.
 
 `token_grant_owner` is internal metadata identifying the policy endpoint authorized to grant a credential. The gateway derives it from the provider record and profile policy, or from the active global policy. The supervisor requires that authority to admit the request before acquiring the token. User-authored owner values are ignored.
 

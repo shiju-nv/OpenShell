@@ -44,6 +44,7 @@ fn fixture(
     let ctx = L7EvalContext {
         host: "api.example.com".into(),
         port: 443,
+        request_default_port: Some(443),
         provider_credentials: Some(fixture.provider_credentials()),
         token_grant_resolver: Some(fixture.resolver()),
         ..Default::default()

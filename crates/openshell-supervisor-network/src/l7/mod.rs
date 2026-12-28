@@ -676,7 +676,15 @@ mod tests {
             r#"{"host":"api.example.com","ports":[443],"provider_credentialed":true,"allow_uninspected_credentials":true}"#,
         )
         .unwrap();
-        assert!(!parse_endpoint_credential_guard(&opted_in).blocks_connect());
+        let opted_in = parse_endpoint_credential_guard(&opted_in);
+        assert!(!opted_in.blocks_connect());
+        assert!(!opted_in.allow_plaintext_credentials);
+
+        let plaintext = serde_json::from_str::<EndpointConfig>(
+            r#"{"host":"api.example.com","ports":[8080],"allow_plaintext_credentials":true}"#,
+        )
+        .unwrap();
+        assert!(parse_endpoint_credential_guard(&plaintext).allow_plaintext_credentials);
     }
 
     #[test]

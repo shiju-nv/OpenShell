@@ -1632,6 +1632,7 @@ fn validate_supported_endpoint_extensions(
         || endpoint.websocket_credential_rewrite
         || endpoint.request_body_credential_rewrite
         || endpoint.allow_uninspected_credentials
+        || endpoint.allow_plaintext_credentials
     {
         return unsupported_endpoint_extension(context);
     }
