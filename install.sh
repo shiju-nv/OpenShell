@@ -21,6 +21,9 @@ HOMEBREW_TAP="nvidia/openshell"
 HOMEBREW_FORMULA_NAME="openshell"
 BREAKING_RELEASE_VERSION="0.0.37"
 LINUX_PACKAGE_GLIBC_MIN_VERSION="2.28"
+# Later releases moved the deb, rpm, and macOS driver artifacts out of this
+# repository. Pin until the desktop installer replaces this script.
+PINNED_RELEASE="v0.1.12"
 UPGRADE_NOTICE_ACK="${OPENSHELL_ACK_BREAKING_UPGRADE:-}"
 
 info() {
@@ -50,7 +53,7 @@ OPTIONS:
     --help       Print this help message
 
 ENVIRONMENT VARIABLES:
-    OPENSHELL_VERSION   Stable release tag to install (default: latest stable release).
+    OPENSHELL_VERSION   Stable release tag to install (default: ${PINNED_RELEASE}).
     OPENSHELL_ACK_BREAKING_UPGRADE
                         Set to 1 only after backing up and cleaning up a
                         pre-v0.0.37 or non-snap installation.
@@ -59,8 +62,6 @@ ENVIRONMENT VARIABLES:
                         selects deb or rpm from the host package manager.
 
 NOTES:
-    When OPENSHELL_VERSION is unset, this resolves the latest tagged release
-    from ${GITHUB_URL}/releases/latest.
     Desktop development builds and prereleases have moved to ${DESKTOP_URL}.
 
     Linux installs the Debian package on amd64/arm64 or the RPM packages on
@@ -385,31 +386,7 @@ guard_native_to_snap_transition() {
 }
 
 resolve_release_tag() {
-  if [ -n "${OPENSHELL_VERSION:-}" ]; then
-    echo "$OPENSHELL_VERSION"
-    return 0
-  fi
-
-  info "resolving latest version..."
-  _latest_url="${GITHUB_URL}/releases/latest"
-  _resolved="$(curl -fLsS -o /dev/null -w '%{url_effective}' "$_latest_url")" || {
-    error "failed to resolve latest release from ${_latest_url}"
-  }
-
-  case "$_resolved" in
-    https://github.com/${REPO}/releases/*)
-      ;;
-    *)
-      error "unexpected redirect target: ${_resolved} (expected https://github.com/${REPO}/releases/...)"
-      ;;
-  esac
-
-  _version="${_resolved##*/}"
-  if [ -z "$_version" ] || [ "$_version" = "latest" ]; then
-    error "could not determine latest release version (resolved URL: ${_resolved})"
-  fi
-
-  echo "$_version"
+  echo "${OPENSHELL_VERSION:-$PINNED_RELEASE}"
 }
 
 is_prerelease_tag() {

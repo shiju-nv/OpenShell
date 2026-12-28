@@ -953,4 +953,13 @@ else
   unset XDG_CONFIG_HOME
 fi
 
+if [ "$(unset OPENSHELL_VERSION; resolve_release_tag)" != "$PINNED_RELEASE" ]; then
+  echo "FAIL: unset OPENSHELL_VERSION must select ${PINNED_RELEASE}" >&2
+  exit 1
+fi
+if [ "$(OPENSHELL_VERSION=v0.1.11; resolve_release_tag)" != "v0.1.11" ]; then
+  echo "FAIL: OPENSHELL_VERSION must override the pinned release" >&2
+  exit 1
+fi
+
 echo "install.sh focused tests passed"
