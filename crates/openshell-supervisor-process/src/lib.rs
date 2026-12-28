@@ -10,7 +10,8 @@
 pub mod debug_rpc;
 pub mod delegated;
 pub mod installation_metrics;
-pub mod log_push;
+pub mod log_capture;
+pub mod log_store;
 pub mod main_session;
 pub mod skills;
 #[cfg(unix)]

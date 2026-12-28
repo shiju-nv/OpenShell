@@ -357,6 +357,11 @@ async fn forward(
         Ok(response) => response,
         Err(error) => {
             door.discard().await;
+            // CredentialChannel returns local credential refusals as typed
+            // errors, while the interceptor can return gRPC status headers.
+            if error.downcast_ref::<tonic::Status>().is_some() {
+                return Err(Forward::Refused(error.to_string()));
+            }
             return Err(Forward::Unreachable(error.to_string()));
         }
     };
@@ -953,7 +958,10 @@ pub mod tests {
         let response = door(&ctx, PING).await;
 
         assert!(response.starts_with("HTTP/1.1 502"), "{response}");
-        assert!(response.ends_with("this sandbox's gateway credentials are not available"));
+        assert!(
+            response.ends_with("this sandbox's gateway credentials are not available"),
+            "{response}"
+        );
         assert_eq!(
             gateway.requests.load(std::sync::atomic::Ordering::SeqCst),
             before,

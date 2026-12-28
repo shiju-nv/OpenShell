@@ -25,12 +25,28 @@ impl Digest for Sha256 {
 }
 
 impl CryptoBackend for AwsLc {
+    fn hmac_sha256(&self, key: &[u8], bytes: &[u8]) -> Result<[u8; 32], CryptoError> {
+        let key = aws_lc_rs::hmac::Key::new(aws_lc_rs::hmac::HMAC_SHA256, key);
+        aws_lc_rs::hmac::sign(&key, bytes)
+            .as_ref()
+            .try_into()
+            .map_err(|_| CryptoError::Operation)
+    }
+    fn verify_hmac_sha256(
+        &self,
+        key: &[u8],
+        bytes: &[u8],
+        tag: &[u8; 32],
+    ) -> Result<(), CryptoError> {
+        let key = aws_lc_rs::hmac::Key::new(aws_lc_rs::hmac::HMAC_SHA256, key);
+        aws_lc_rs::hmac::verify(&key, bytes, tag).map_err(|_| CryptoError::Authentication)
+    }
     fn capabilities(&self) -> Capabilities {
         Capabilities {
             backend: "aws-lc",
             provider_version: None,
             fips: FipsState::NotVerified,
-            primitives: &["CSPRNG", "SHA-256", "AES-256-GCM"],
+            primitives: &["CSPRNG", "SHA-256", "HMAC-SHA256", "AES-256-GCM"],
             key_algorithms: &[
                 "ECDSA-P256-SHA256",
                 "ECDSA-P384-SHA384",

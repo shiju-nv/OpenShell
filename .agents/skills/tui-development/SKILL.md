@@ -40,7 +40,7 @@ Gateway (discovered via openshell_bootstrap::list_gateways())
         ├── Policy (fetched via GetSandboxConfig)
         ├── Settings (effective settings with scope, from GetSandboxConfig)
         ├── Draft recommendations (fetched via GetDraftPolicy)
-        └── Logs (fetched via GetSandboxLogs + streamed via WatchSandbox)
+        └── Logs (history + live delivery via WatchSandbox)
 ```
 
 - **Gateways** are discovered from on-disk config via `openshell_bootstrap::list_gateways()`. Each gateway has a name, endpoint, local/remote flag, and source label.
@@ -50,7 +50,7 @@ Gateway (discovered via openshell_bootstrap::list_gateways())
 - **Global Settings** are fetched via `GetGatewayConfig` and displayed in a tabbed pane alongside providers on the dashboard. Each setting is a registered key with a typed value (bool/int/string). Platform-admin access is required; `PermissionDenied` disables the pane.
 - **Sandboxes** belong to the active gateway and workspace. Fetched via `ListSandboxes` with a periodic tick refresh.
 - **Sandbox Settings** are effective settings returned by `GetSandboxConfig`, each with a scope (sandbox, global, or unset). Globally-managed settings are blocked from sandbox-level edits.
-- **Logs** belong to a single sandbox. Initial batch fetched via `GetSandboxLogs` (500 lines), then live-tailed via `WatchSandbox` with `follow_logs: true`.
+- **Logs** belong to a single sandbox. A single `WatchSandbox` request asks for 500 recent lines and live delivery, avoiding a gap between separate history/follow requests. Display stream warnings and errors in the log panel.
 
 The **title bar** always reflects this hierarchy, reading left-to-right from general to specific:
 

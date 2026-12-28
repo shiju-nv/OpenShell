@@ -976,6 +976,8 @@ impl OpenShell for TestOpenShell {
                     let _ = tx
                         .send(Ok(SandboxStreamEvent {
                             payload: Some(sandbox_stream_event::Payload::Log(SandboxLogLine {
+                                provenance: openshell_core::proto::SandboxLogProvenance::Live
+                                    as i32,
                                 sandbox_id: sandbox_id.clone(),
                                 event_time: None,
                                 level: "INFO".to_string(),

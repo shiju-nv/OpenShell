@@ -115,6 +115,15 @@ fn selected_context_controls_application_adapters_and_cannot_be_replaced() {
     openshell_crypto::install_default_context(context.clone()).unwrap();
     openshell_crypto::install_default_context(context).unwrap();
     assert_eq!(openshell_crypto::random_bytes::<8>().unwrap(), [0x55; 8]);
+    // An unsupported selected backend must fail closed, never use AWS-LC.
+    assert_eq!(
+        openshell_crypto::hmac_sha256(b"key", b"message"),
+        Err(CryptoError::Operation)
+    );
+    assert_eq!(
+        openshell_crypto::verify_hmac_sha256(b"key", b"message", &[0; 32]),
+        Err(CryptoError::Operation)
+    );
     assert_eq!(
         openshell_crypto::aead::seal(&[0; 32], b"", b""),
         Err(CryptoError::Random)

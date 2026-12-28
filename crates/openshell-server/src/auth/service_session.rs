@@ -2097,7 +2097,7 @@ pub mod tests {
                 crate::compute::new_test_runtime(state.store.clone()).await,
                 crate::sandbox_index::SandboxIndex::new(),
                 crate::sandbox_watch::SandboxWatchBus::new(),
-                crate::tracing_bus::TracingLogBus::new(),
+                crate::record_forwarder::SandboxRecordForwarder::new(),
                 Arc::new(crate::supervisor_session::SupervisorSessionRegistry::new()),
                 state.oidc_cache.clone(),
                 state.credentials.clone(),

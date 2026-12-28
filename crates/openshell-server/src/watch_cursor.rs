@@ -1,31 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Opaque, epoch-bound cursors for the `WatchSandbox` stream.
-//!
-//! A cursor is only meaningful inside the cursor space that issued it. A
-//! gateway restart, or teardown of a sandbox's buses, starts a new space whose
-//! sequence numbers restart at 1, so a bare number cannot tell "caught up"
-//! apart from "belongs to a space that no longer exists". Binding the sequence
-//! to the space's epoch makes that distinction explicit: a cursor from a dead
-//! space is rejected instead of silently suppressing live events beneath it.
-//!
-//! # Wire contract
-//!
-//! `v1:<hyphenated-uuid>:<20-digit zero-padded seq>`
-//!
-//! The token is **opaque to clients**. The only operation a client may perform
-//! is comparing two cursors from the same stream and keeping the greater one as
-//! its resume point. That comparison is byte-wise: the version prefix and uuid
-//! are fixed width, and the sequence is zero-padded, so lexicographic order
-//! equals sequence order within one epoch. Every stream observes exactly one
-//! epoch (a reset closes the stream), so the comparison is always well defined
-//! where clients are allowed to use it.
-//!
-//! The server does **not** rely on that property. Ordering decisions on the
-//! watch path run on the raw `u64` sequence carried alongside each event in
-//! [`crate::tracing_bus::CursoredEvent`], so no server-side correctness
-//! decision depends on the encoding.
+//! Epoch-bound cursors for deprecated gateway log history.
 
 use std::fmt;
 

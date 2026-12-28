@@ -1362,6 +1362,41 @@ pub struct BoundaryLoopbackConnector {
 }
 
 impl BoundaryLoopbackConnector {
+    pub fn supports_log_mirror(&self) -> bool {
+        self.client
+            .backend_supports_log_mirror
+            .load(Ordering::Acquire)
+    }
+    pub async fn read_log_mirror(&self) -> Result<Vec<u8>, BackendError> {
+        match self.client.call_wait(Request::ReadLogMirror).await? {
+            Response::LogMirror { data }
+                if data.len() <= crate::boundary_protocol::MAX_LOG_MIRROR_BYTES =>
+            {
+                Ok(data)
+            }
+            _ => Err(BackendError::Unavailable(
+                "sandbox log mirror unavailable".into(),
+            )),
+        }
+    }
+
+    pub async fn write_log_mirror(&self, data: Vec<u8>) -> Result<(), BackendError> {
+        if data.len() > crate::boundary_protocol::MAX_LOG_MIRROR_BYTES {
+            return Err(BackendError::Unavailable(
+                "sandbox log mirror exceeds byte limit".into(),
+            ));
+        }
+        match self
+            .client
+            .call_wait(Request::WriteLogMirror { data })
+            .await?
+        {
+            Response::LogMirrorWritten => Ok(()),
+            _ => Err(BackendError::Unavailable(
+                "sandbox log mirror write unavailable".into(),
+            )),
+        }
+    }
     pub async fn connect(
         &self,
         target: LoopbackTarget,
@@ -1729,6 +1764,7 @@ struct BoundaryClient {
     launch_outcome: std::sync::OnceLock<BoundaryLaunchOutcome>,
     backend_supports_suspend: AtomicBool,
     backend_supports_process_events: AtomicBool,
+    backend_supports_log_mirror: AtomicBool,
     supervisor_instance_id: crate::boundary_protocol::SupervisorInstanceId,
     sandbox_bearer: openshell_core::jwt::SessionBearerTokenSlot,
     attach_request_timeout: Duration,
@@ -1937,6 +1973,7 @@ impl BoundaryClient {
             launch_outcome: std::sync::OnceLock::new(),
             backend_supports_suspend: AtomicBool::new(false),
             backend_supports_process_events: AtomicBool::new(false),
+            backend_supports_log_mirror: AtomicBool::new(false),
             supervisor_instance_id: crate::boundary_protocol::SupervisorInstanceId::new(),
             sandbox_bearer,
             attach_request_timeout: ATTACH_REQUEST_TIMEOUT,
@@ -2781,6 +2818,13 @@ impl BoundaryClient {
         }
         self.backend_supports_suspend
             .store(supports_suspend, Ordering::Release);
+        self.backend_supports_log_mirror.store(
+            backend
+                .supported_capabilities
+                .iter()
+                .any(|capability| capability == crate::isolation_protocol::LOG_MIRROR_CAPABILITY),
+            Ordering::Release,
+        );
         self.backend_supports_process_events.store(
             backend.supported_capabilities.iter().any(|capability| {
                 capability == crate::isolation_protocol::PROCESS_EVENTS_CAPABILITY
@@ -3876,6 +3920,8 @@ mod tests {
                     match encode_frame(&ResponseEnvelope {
                         request_id: envelope.request_id,
                         response: match envelope.request {
+                            Request::ReadLogMirror => Response::LogMirror { data: Vec::new() },
+                            Request::WriteLogMirror { .. } => Response::LogMirrorWritten,
                             Request::DiscoverPolicy => Response::ImagePolicy {
                                 yaml: None,
                                 invalid: false,

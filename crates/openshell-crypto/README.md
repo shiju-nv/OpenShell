@@ -14,7 +14,7 @@ separate work; enabling this backend is not a FIPS build or compliance claim.
 
 ## Boundaries
 
-`CryptoBackend` defines randomness, incremental SHA-256, and AES-256-GCM without
+`CryptoBackend` defines randomness, incremental SHA-256, HMAC-SHA-256, and AES-256-GCM without
 crypto-library types. `ProtocolBackend` adds Rustls, rcgen, and jsonwebtoken
 adapters. These adapters retain their protocol libraries' validation and encoding;
 they do not expose AWS-LC types. A later native OpenSSL TLS integration may need

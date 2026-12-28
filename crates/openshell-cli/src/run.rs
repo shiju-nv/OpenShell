@@ -8050,11 +8050,14 @@ pub async fn sandbox_logs(
             .into_inner();
 
         while let Some(event) = stream.next().await {
-            let event = event.into_diagnostic()?;
-            if let Some(openshell_core::proto::sandbox_stream_event::Payload::Log(log)) =
-                event.payload
-            {
-                print_log_line(&log);
+            match event.into_diagnostic()?.payload {
+                Some(openshell_core::proto::sandbox_stream_event::Payload::Log(log)) => {
+                    print_log_line(&log);
+                }
+                Some(openshell_core::proto::sandbox_stream_event::Payload::Warning(warning)) => {
+                    eprintln!("Warning: {}", warning.message);
+                }
+                _ => {}
             }
         }
     } else {
@@ -8096,6 +8099,13 @@ fn print_log_line(log: &openshell_core::proto::SandboxLogLine) {
 }
 
 fn format_log_line(log: &openshell_core::proto::SandboxLogLine) -> String {
+    let provenance = if log.provenance
+        == openshell_core::proto::SandboxLogProvenance::RecoveredUnverified as i32
+    {
+        "[RECOVERED/UNVERIFIED] "
+    } else {
+        ""
+    };
     let source = if log.source.is_empty() {
         "gateway"
     } else {
@@ -8106,7 +8116,7 @@ fn format_log_line(log: &openshell_core::proto::SandboxLogLine) -> String {
     let millis = timestamp_ms % 1000;
     if log.fields.is_empty() {
         format!(
-            "[{secs}.{millis:03}] [{source:<7}] [{:<5}] [{}] {}",
+            "[{secs}.{millis:03}] [{source:<7}] {provenance}[{:<5}] [{}] {}",
             log.level, log.target, log.message
         )
     } else {
@@ -8122,7 +8132,7 @@ fn format_log_line(log: &openshell_core::proto::SandboxLogLine) -> String {
             fields_str.push_str(v);
         }
         format!(
-            "[{secs}.{millis:03}] [{source:<7}] [{:<5}] [{}] {} {}",
+            "[{secs}.{millis:03}] [{source:<7}] {provenance}[{:<5}] [{}] {} {}",
             log.level, log.target, log.message, fields_str
         )
     }
@@ -11492,6 +11502,7 @@ mod tests {
         fields: &[(&str, &str)],
     ) -> openshell_core::proto::SandboxLogLine {
         openshell_core::proto::SandboxLogLine {
+            provenance: openshell_core::proto::SandboxLogProvenance::Live as i32,
             sandbox_id: "sb-1".to_string(),
             event_time: openshell_core::time::timestamp_from_millis(1_234_567).ok(),
             level: level.to_string(),
@@ -11512,6 +11523,13 @@ mod tests {
             format_log_line(&log),
             "[1234.567] [sandbox] [INFO ] [openshell_server] hello world"
         );
+    }
+
+    #[test]
+    fn format_log_line_labels_recovered_history() {
+        let mut log = log_line("WARN", "log_history", "recovered record", "sandbox", &[]);
+        log.provenance = openshell_core::proto::SandboxLogProvenance::RecoveredUnverified as i32;
+        assert!(format_log_line(&log).contains("[RECOVERED/UNVERIFIED]"));
     }
 
     #[test]

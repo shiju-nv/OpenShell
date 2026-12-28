@@ -2586,6 +2586,7 @@ mod linux {
     type OwnershipGuard<'a> = tokio::sync::RwLockReadGuard<'a, ()>;
 
     struct BoundaryRuntime {
+        log_mirror: Mutex<Vec<u8>>,
         config: BoundaryConfig,
         routing_handle: String,
         authenticator: SandboxProtocolAuthenticator,
@@ -2939,6 +2940,7 @@ mod linux {
             };
             Ok(Self {
                 authenticator,
+                log_mirror: Mutex::new(Vec::new()),
                 connections: SandboxConnectionRegistry::new(
                     config.session_id,
                     config.session_rotation,
@@ -3538,6 +3540,19 @@ mod linux {
             let payload_digest = envelope.payload_digest;
             let response = match envelope.request {
                 Request::DiscoverPolicy => Self::discover_image_policy(),
+                Request::ReadLogMirror => Response::LogMirror {
+                    data: lock(&self.log_mirror).clone(),
+                },
+                Request::WriteLogMirror { data } => {
+                    if data.len()
+                        > openshell_sandbox_backend::boundary_protocol::MAX_LOG_MIRROR_BYTES
+                    {
+                        guest_error(BoundaryErrorKind::Denied, "log mirror exceeds byte limit")
+                    } else {
+                        *lock(&self.log_mirror) = data;
+                        Response::LogMirrorWritten
+                    }
+                }
                 Request::Attach {
                     policy,
                     supervisor_takeover,
@@ -9758,6 +9773,31 @@ mod linux {
             // The owner is authorized for an operation and, still holding
             // that authorization, starts an exec the replacement's staged
             // snapshot does not show.
+            for request in [
+                Request::ReadLogMirror,
+                Request::WriteLogMirror {
+                    data: b"recent history".to_vec(),
+                },
+            ] {
+                assert!(boundary.authorize_request(&candidate, &request).is_err());
+                let _guard = boundary
+                    .authorize_request(&old, &request)
+                    .expect("only active owner accesses log mirror");
+                let _ = boundary.dispatch(RequestEnvelope::new(request).unwrap());
+            }
+            assert!(
+                matches!(boundary.dispatch(RequestEnvelope::new(Request::ReadLogMirror).unwrap()), Response::LogMirror { data } if data == b"recent history")
+            );
+            let oversized = Request::WriteLogMirror {
+                data: vec![
+                    0;
+                    openshell_sandbox_backend::boundary_protocol::MAX_LOG_MIRROR_BYTES + 1
+                ],
+            };
+            assert!(!matches!(
+                boundary.dispatch(RequestEnvelope::new(oversized).unwrap()),
+                Response::LogMirrorWritten
+            ));
             let authorized = boundary.owner_operation(&old).expect("owner in force");
             let exec_request = RequestEnvelope::new(Request::Exec {
                 spec: ExecSpecWire {
@@ -9828,6 +9868,8 @@ mod linux {
                     provider_files: std::collections::HashMap::new(),
                 },
                 Request::TerminateBoundary,
+                Request::ReadLogMirror,
+                Request::WriteLogMirror { data: Vec::new() },
                 read_events.clone(),
             ] {
                 assert!(boundary.authorize_request(&old, &request).is_err());

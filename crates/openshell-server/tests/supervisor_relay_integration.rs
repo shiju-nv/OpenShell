@@ -50,11 +50,26 @@ struct RelayGateway {
 
 #[tonic::async_trait]
 impl OpenShell for RelayGateway {
+    #[allow(deprecated)]
+    async fn push_sandbox_logs(
+        &self,
+        _request: tonic::Request<tonic::Streaming<openshell_core::proto::PushSandboxLogsRequest>>,
+    ) -> Result<Response<openshell_core::proto::PushSandboxLogsResponse>, Status> {
+        Err(Status::unimplemented("unused compatibility ingestion"))
+    }
+
     async fn get_sandbox_provider_access_token(
         &self,
         _request: tonic::Request<openshell_core::proto::GetSandboxProviderAccessTokenRequest>,
     ) -> Result<Response<openshell_core::proto::GetSandboxProviderAccessTokenResponse>, Status>
     {
+        Err(Status::unimplemented("not used by this test server"))
+    }
+
+    async fn peer_forward_sandbox_record(
+        &self,
+        _request: tonic::Request<openshell_core::proto::PeerForwardSandboxRecordRequest>,
+    ) -> Result<Response<openshell_core::proto::PeerForwardSandboxRecordResponse>, Status> {
         Err(Status::unimplemented("not used by this test server"))
     }
 
@@ -574,12 +589,6 @@ impl OpenShell for RelayGateway {
         &self,
         _: tonic::Request<openshell_core::proto::GetSandboxLogsRequest>,
     ) -> Result<Response<openshell_core::proto::GetSandboxLogsResponse>, Status> {
-        Err(Status::unimplemented("unused"))
-    }
-    async fn push_sandbox_logs(
-        &self,
-        _: tonic::Request<tonic::Streaming<openshell_core::proto::PushSandboxLogsRequest>>,
-    ) -> Result<Response<openshell_core::proto::PushSandboxLogsResponse>, Status> {
         Err(Status::unimplemented("unused"))
     }
     async fn submit_policy_analysis(

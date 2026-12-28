@@ -5332,6 +5332,7 @@ dependencies = [
  "openshell-supervisor-control",
  "openshell-supervisor-middleware",
  "openshell-supervisor-middleware-builtins",
+ "openshell-supervisor-process",
  "opentelemetry",
  "opentelemetry_sdk",
  "petname",
@@ -5616,13 +5617,17 @@ dependencies = [
  "metrics-exporter-prometheus",
  "miette",
  "openshell-core",
+ "openshell-crypto",
  "openshell-isolation-interface",
  "openshell-ocsf",
  "openshell-ocsf-validate",
  "openshell-sandbox-backend",
+ "prost",
+ "prost-types",
  "rand 0.10.2",
  "russh",
  "rustix 1.1.6",
+ "serde",
  "serde_json",
  "sha2 0.10.9",
  "tempfile",
@@ -5632,6 +5637,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "uuid",
+ "zeroize",
 ]
 
 [[package]]

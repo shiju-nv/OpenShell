@@ -46,21 +46,11 @@ async fn production_client_gets_unimplemented_for_every_unused_rpc_shape() {
         .watch_sandbox(proto::WatchSandboxRequest::default())
         .await
         .unwrap_err();
-    let client_stream = client
-        .push_sandbox_logs(tokio_stream::empty::<proto::PushSandboxLogsRequest>())
-        .await
-        .unwrap_err();
     let bidirectional = client
         .exec_sandbox_interactive(tokio_stream::empty::<proto::ExecSandboxInput>())
         .await
         .unwrap_err();
-    for status in [
-        unary,
-        added_rpc,
-        server_stream,
-        client_stream,
-        bidirectional,
-    ] {
+    for status in [unary, added_rpc, server_stream, bidirectional] {
         assert_eq!(status.code(), tonic::Code::Unimplemented);
     }
 

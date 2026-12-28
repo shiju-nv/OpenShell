@@ -681,8 +681,11 @@ service OpenShell {
     };
   }
 
-  // Push sandbox supervisor logs to the server (client-streaming).
+  // Deprecated compatibility ingestion for supervisors that do not own log history.
+  // Removal is scheduled for OpenShell 0.2.0; see issue #6503.
+  // Upgrade gateways before supervisors; new supervisors do not use this RPC.
   rpc PushSandboxLogs(stream PushSandboxLogsRequest) returns (PushSandboxLogsResponse) {
+    option deprecated = true;
     option (openshell.options.v1.authorization) = {
       auth_mode: "sandbox"
     };
@@ -774,6 +777,15 @@ service OpenShell {
   // The receiver rebuilds snapshots from authoritative state.
   rpc PeerNotifyConfigUpdate(PeerNotifyConfigUpdateRequest)
       returns (PeerNotifyConfigUpdateResponse) {
+    option (openshell.options.v1.authorization) = {
+      auth_mode: "peer"
+    };
+  }
+
+  // Internal best-effort forwarding to the gateway owning a supervisor session.
+  // Success means queued on its control stream, not supervisor receipt or storage.
+  rpc PeerForwardSandboxRecord(PeerForwardSandboxRecordRequest)
+      returns (PeerForwardSandboxRecordResponse) {
     option (openshell.options.v1.authorization) = {
       auth_mode: "peer"
     };
@@ -1480,6 +1492,8 @@ message PlatformEvent {
   string message = 5;
   // Optional metadata as key-value pairs.
   map<string, string> metadata = 6;
+  // Supervisor-recorded origin; recovered records do not prove freshness.
+  SandboxLogProvenance provenance = 7;
 }
 
 // Create sandbox request.
@@ -2433,6 +2447,15 @@ message SandboxLogLine {
   string source = 6;
   // Structured key-value fields from the tracing event (e.g. dst_host, action).
   map<string, string> fields = 7;
+  // Supervisor-recorded origin; recovered records do not prove freshness.
+  SandboxLogProvenance provenance = 8;
+}
+
+// Recovery authenticates a bounded snapshot, but cannot establish freshness or completeness.
+enum SandboxLogProvenance {
+  SANDBOX_LOG_PROVENANCE_UNSPECIFIED = 0;
+  SANDBOX_LOG_PROVENANCE_LIVE = 1;
+  SANDBOX_LOG_PROVENANCE_RECOVERED_UNVERIFIED = 2;
 }
 
 // Recoverable loss notification on a watch stream. Emitted when the server
@@ -3559,22 +3582,22 @@ message GetSandboxLogsRequest {
   string min_level = 5;
 }
 
-// Batch of log lines pushed from sandbox to server.
+// Deprecated compatibility batch. Its wire identity is retained for older supervisors.
 message PushSandboxLogsRequest {
-  // The sandbox ID.
+  option deprecated = true;
   string sandbox_id = 1;
-  // Log lines to ingest.
   repeated SandboxLogLine logs = 2;
 }
 
-// Push sandbox logs response.
-message PushSandboxLogsResponse {}
+message PushSandboxLogsResponse {
+  option deprecated = true;
+}
 
 // Get sandbox logs response.
 message GetSandboxLogsResponse {
   // Log lines in chronological order.
   repeated SandboxLogLine logs = 1;
-  // Total number of lines in the server's buffer for this sandbox.
+  // Number of retained log lines considered for this response.
   uint32 buffer_total = 2;
 }
 
@@ -3609,6 +3632,9 @@ message GatewayMessage {
     ConfigUpdate config_update = 7;
     ServiceRouteLease service_route_lease = 8 [deprecated = true];
     ServiceAdvertisementAck service_advertisement_ack = 9;
+    // One-way gateway record; the authenticated session binds its sandbox.
+    // The supervisor queues it locally and assigns its cursor without a reply.
+    SandboxStreamEvent forwarded_record = 10;
   }
 }
 
@@ -3641,6 +3667,8 @@ message SupervisorHello {
   // Versioned capabilities of the supervisor's compiled policy backends.
   // Missing capabilities never authorize a policy requiring that backend.
   repeated string supported_capabilities = 9;
+  // Supports supervisor-owned log reads on a log reverse relay.
+  bool supports_log_retrieval = 10;
 }
 
 // Gateway accepts the supervisor session.
@@ -3765,6 +3793,8 @@ message RelayOpen {
   oneof target {
     SshRelayTarget ssh = 2;
     TcpRelayTarget tcp = 3;
+    // Supervisor-owned logs, outside the workload boundary. Gateway-only.
+    SupervisorLogRequest logs = 6;
   }
   // Optional service identifier for audit/correlation.
   string service_id = 5;
@@ -3772,6 +3802,35 @@ message RelayOpen {
 
 // Built-in SSH relay target.
 message SshRelayTarget {}
+
+// Internal reverse-relay operations, bound to the authenticated supervisor's
+// sandbox. Public authorization and name resolution happen at the gateway.
+message SupervisorLogRequest {
+  reserved 3;
+  reserved "append";
+  oneof operation {
+    GetSandboxLogsRequest history = 1;
+    WatchSandboxRequest watch = 2;
+    // Internal durable handoff of bounded pre-session platform events.
+    SupervisorProvisioningEvents provisioning_events = 4;
+  }
+}
+
+// Internal gateway-to-supervisor outbox delivery. IDs in event metadata are
+// stable across retry. A successful reply follows a local disk sync.
+message SupervisorProvisioningEvents {
+  repeated PlatformEvent events = 1;
+}
+
+// Length-prefixed protobuf frames on a supervisor log relay. Each frame has a
+// four-byte big-endian length, limited to 1 MiB. Errors terminate the read.
+message SupervisorLogReply {
+  SandboxStreamEvent event = 1;
+  uint32 buffer_total = 2;
+  int32 error_code = 3;
+  string error = 4;
+  bool end = 5;
+}
 
 // TCP target dialed by the supervisor from inside the sandbox.
 message TcpRelayTarget {
@@ -3816,6 +3875,16 @@ message PeerRelayFrame {
     bytes data = 2;
   }
 }
+
+// Gateway-peer transport only. Records are never authorized by a workload bearer.
+message PeerForwardSandboxRecordRequest {
+  string sandbox_id = 1;
+  SandboxStreamEvent record = 2;
+  // Authenticated peer forwarding of deprecated PushSandboxLogs ingestion.
+  bool legacy_ingestion = 3;
+}
+
+message PeerForwardSandboxRecordResponse {}
 
 message PeerConfigSandboxTarget {
   string sandbox_id = 1;

@@ -15,8 +15,8 @@ use crate::poll::{Poll, poll_until};
 
 /// The most lines [`Sandbox::logs`] returns, as `openshell logs -n 500`.
 const LINES: u32 = 500;
-/// How long [`Sandbox::logs_until`] waits. The supervisor pushes its logs to
-/// the gateway in batches, so a line can appear a few seconds after the event.
+/// How long [`Sandbox::logs_until`] waits for asynchronous supervisor capture
+/// and the gateway's read relay to observe an event.
 pub const LOGS_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Log lines from a sandbox's supervisor, oldest first.

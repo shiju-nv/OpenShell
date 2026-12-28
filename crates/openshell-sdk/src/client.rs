@@ -940,6 +940,9 @@ impl OpenShellClient {
                     Err(err) => Err(err)?,
                 };
                 let mut clean_eof = true;
+                // The server can wrap a caller's cursor in a different cursor
+                // space. Compare only cursors delivered on this connection.
+                let mut stream_cursor = String::new();
                 while let Some(item) = stream.next().await {
                     match item {
                         Ok(event) => {
@@ -947,7 +950,10 @@ impl OpenShellClient {
                             // again; reset the reconnect backoff so a later drop
                             // retries promptly instead of at the capped delay.
                             backoff = Duration::from_millis(100);
-                            if let Some(ev) = convert_event(event, &mut cursor) {
+                            if let Some(ev) = convert_event(event, &mut stream_cursor) {
+                                if !stream_cursor.is_empty() {
+                                    cursor.clone_from(&stream_cursor);
+                                }
                                 yield ev;
                             }
                         }
@@ -2211,7 +2217,8 @@ fn with_message_suffix(err: SdkError, suffix: &str) -> SdkError {
 /// it. Status snapshots and draft-policy updates are not part of the log/event
 /// stream and are dropped (`None`).
 ///
-/// `cursor` is a high-water mark, not the last cursor seen. The gateway reads
+/// `cursor` is a per-connection high-water mark, initialized empty after each
+/// successful dial, not from the request's resume token. The gateway reads
 /// the log and platform sources independently during live delivery, so arrival
 /// order can differ from cursor order. Taking the max keeps the resume point
 /// monotonic; assigning directly would let a later lower-cursor event rewind it
@@ -2219,9 +2226,11 @@ fn with_message_suffix(err: SdkError, suffix: &str) -> SdkError {
 ///
 /// The comparison is a plain byte-wise string compare on an opaque token. That
 /// is the one operation the gateway permits on a cursor, and it is well defined
-/// here because both cursors come from the same stream: the encoding is fixed
+/// here because both cursors come from the same connection: the encoding is fixed
 /// width within a cursor space, and a stream never spans two spaces (a reset
-/// ends it). Never parse the token — its layout is not part of the contract.
+/// ends it). A resume token from a previous connection can belong to another
+/// cursor space and must not participate in this comparison. Never parse the
+/// token — its layout is not part of the contract.
 fn convert_event(event: proto::SandboxStreamEvent, cursor: &mut String) -> Option<WatchEvent> {
     match event.payload? {
         proto::sandbox_stream_event::Payload::Log(line) => {

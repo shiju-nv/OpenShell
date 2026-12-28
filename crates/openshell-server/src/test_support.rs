@@ -32,10 +32,10 @@ use crate::auth::identity::{Identity, IdentityProvider};
 use crate::auth::principal::{Principal, UserPrincipal};
 use crate::compute::{new_test_runtime, new_test_runtime_for_driver};
 use crate::persistence::Store;
+use crate::record_forwarder::SandboxRecordForwarder;
 use crate::sandbox_index::SandboxIndex;
 use crate::sandbox_watch::SandboxWatchBus;
 use crate::supervisor_session::SupervisorSessionRegistry;
-use crate::tracing_bus::TracingLogBus;
 use futures::{Stream, stream};
 use openshell_core::Config;
 #[cfg(any(unix, windows))]
@@ -92,7 +92,7 @@ pub async fn gateway_service_with_driver(driver_name: &str) -> crate::OpenShellS
         compute,
         SandboxIndex::new(),
         SandboxWatchBus::new(),
-        TracingLogBus::new(),
+        SandboxRecordForwarder::new(),
         Arc::new(SupervisorSessionRegistry::new()),
         None,
     ));

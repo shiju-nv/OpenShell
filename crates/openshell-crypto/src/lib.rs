@@ -90,6 +90,19 @@ pub trait CryptoBackend: Send + Sync {
     fn fill_random(&self, output: &mut [u8]) -> Result<(), CryptoError>;
     /// Create an incremental SHA-256 computation.
     fn sha256_digest(&self) -> Result<Box<dyn Digest>, CryptoError>;
+    /// Compute HMAC-SHA256 without exposing implementation types.
+    fn hmac_sha256(&self, _key: &[u8], _bytes: &[u8]) -> Result<[u8; 32], CryptoError> {
+        Err(CryptoError::Operation)
+    }
+    /// Authenticate a fixed-size tag using constant-time backend verification.
+    fn verify_hmac_sha256(
+        &self,
+        _key: &[u8],
+        _bytes: &[u8],
+        _tag: &[u8; 32],
+    ) -> Result<(), CryptoError> {
+        Err(CryptoError::Operation)
+    }
     /// Encrypt with a fresh random 96-bit nonce, appending the 128-bit GCM tag.
     fn seal(
         &self,
@@ -241,6 +254,22 @@ pub fn sha256(bytes: &[u8]) -> Result<[u8; 32], CryptoError> {
     digest.finish()
 }
 
+/// Authenticate bytes with HMAC-SHA256 through the selected backend.
+pub fn hmac_sha256(key: &[u8], bytes: &[u8]) -> Result<[u8; 32], CryptoError> {
+    default_context().backend().hmac_sha256(key, bytes)
+}
+
+/// Authenticate a tag without a data-dependent comparison.
+pub fn verify_hmac_sha256(
+    key: &[u8],
+    bytes: &[u8],
+    expected: &[u8; 32],
+) -> Result<(), CryptoError> {
+    default_context()
+        .backend()
+        .verify_hmac_sha256(key, bytes, expected)
+}
+
 /// Install the JWT adapter if no provider has been installed.
 ///
 /// jsonwebtoken 10 does not expose its installed provider. A false return means
@@ -257,6 +286,21 @@ pub fn install_jwt_provider() -> bool {
 #[cfg(all(test, feature = "aws-lc"))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hmac_known_answer_authenticates_and_rejects_tampering() {
+        let key = [0x0b; 20];
+        let tag = hmac_sha256(&key, b"Hi There").unwrap();
+        let known = "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7";
+        let expected: Vec<u8> = (0..known.len())
+            .step_by(2)
+            .map(|offset| u8::from_str_radix(&known[offset..offset + 2], 16).unwrap())
+            .collect();
+        assert_eq!(tag.as_slice(), expected);
+        verify_hmac_sha256(&key, b"Hi There", &tag).unwrap();
+        assert!(verify_hmac_sha256(&key, b"Hi there", &tag).is_err());
+        assert!(verify_hmac_sha256(&[0x0c; 20], b"Hi There", &tag).is_err());
+    }
 
     #[test]
     fn digest_known_answer_and_streaming_agree() {
@@ -389,6 +433,17 @@ mod tests {
 
     struct NoEntropy;
     impl CryptoBackend for NoEntropy {
+        fn hmac_sha256(&self, key: &[u8], bytes: &[u8]) -> Result<[u8; 32], CryptoError> {
+            aws_lc::AwsLc.hmac_sha256(key, bytes)
+        }
+        fn verify_hmac_sha256(
+            &self,
+            key: &[u8],
+            bytes: &[u8],
+            tag: &[u8; 32],
+        ) -> Result<(), CryptoError> {
+            aws_lc::AwsLc.verify_hmac_sha256(key, bytes, tag)
+        }
         fn capabilities(&self) -> Capabilities {
             let mut caps = aws_lc::AwsLc.capabilities();
             caps.backend = "test-no-entropy";

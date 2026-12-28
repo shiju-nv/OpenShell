@@ -45,7 +45,7 @@ pub(super) async fn state_for(store: Store) -> Arc<ServerState> {
         compute,
         crate::sandbox_index::SandboxIndex::new(),
         crate::sandbox_watch::SandboxWatchBus::new(),
-        crate::tracing_bus::TracingLogBus::new(),
+        crate::record_forwarder::SandboxRecordForwarder::new(),
         Arc::new(crate::supervisor_session::SupervisorSessionRegistry::new()),
         None,
     ))

@@ -822,7 +822,7 @@ pub async fn run_network_proxy(
 /// [`run_sandbox_instance`] owns everything else. The caller loads `config`
 /// from the process's arguments and environment and prepares `bindings` once,
 /// sharing their gateway credentials and OCSF JSON settings with the
-/// process's log push and logging layers.
+/// process's log capture and logging layers.
 ///
 /// Trusted composition chooses the setup before shared admission, policy, and
 /// lifecycle handling. Payload contents never select a backend implementation.
@@ -996,10 +996,10 @@ impl SandboxInstanceConfig {
 
 /// Live state bound to one sandbox instance, prepared once by its owner.
 ///
-/// A dedicated supervisor shares these with its process-wide logging and log
-/// push; a hosted instance binds them to every thread of its runtime. Every
-/// gateway client of the instance, including log push and credential renewal,
-/// uses the same `gateway_credentials`, so renewal by one keeps all current.
+/// A dedicated supervisor shares these with its process-wide logging;
+/// a hosted instance binds them to every thread of its runtime. Every gateway
+/// client of the instance uses the same `gateway_credentials`, so credential
+/// renewal by one keeps all current.
 #[derive(Clone)]
 pub struct SandboxInstanceBindings {
     /// Gateway credentials issued from the instance's auth bundle.
@@ -1007,17 +1007,16 @@ pub struct SandboxInstanceBindings {
     pub event_context: Arc<EventContext>,
     /// OCSF JSON output settings this instance's gateway configuration controls.
     pub ocsf_json: openshell_ocsf::OcsfJsonSettings,
-    /// Log push destination of a hosted instance's threads. A dedicated
-    /// process pushes through its process-wide layer instead.
-    pub log_sink: Option<openshell_supervisor_process::log_push::LogSink>,
+    /// Local log destination of a hosted instance's threads. A dedicated
+    /// process captures through its process-wide layer instead.
+    pub log_sink: Option<openshell_supervisor_process::log_capture::LogSink>,
     /// Source of `policy.local` recent denials.
     pub denial_log: openshell_supervisor_network::policy_local::DenialLogSource,
 }
 
 impl SandboxInstanceBindings {
     /// Bindings of a process dedicated to the instance `config` launches. Its
-    /// process-wide log push and the shorthand log files in `log_dir` serve
-    /// the instance.
+    /// process-wide log capture and shorthand log files serve the instance.
     #[must_use]
     pub fn dedicated(
         config: &SandboxInstanceConfig,
@@ -1156,6 +1155,7 @@ pub async fn run_sandbox_instance(
         event_context,
         ocsf_json,
         denial_log,
+        log_sink,
         ..
     } = bindings;
     let SandboxInstanceControls {
@@ -1849,6 +1849,7 @@ pub async fn run_sandbox_instance(
             app_routes
                 .as_ref()
                 .map(app_listener::Routes::installation_source),
+            log_sink.as_ref().and_then(|sink| sink.runtime.clone()),
         )
         .instrument(tracing::info_span!(parent: &startup, "supervisor.access.start"))
         .await?;

@@ -566,10 +566,10 @@ mod tests {
     };
     use crate::compute::new_test_runtime;
     use crate::persistence::Store;
+    use crate::record_forwarder::SandboxRecordForwarder;
     use crate::sandbox_index::SandboxIndex;
     use crate::sandbox_watch::SandboxWatchBus;
     use crate::supervisor_session::SupervisorSessionRegistry;
-    use crate::tracing_bus::TracingLogBus;
     use openshell_bootstrap::jwt::generate_jwt_key;
     use openshell_core::Config;
     use openshell_core::proto::datamodel::v1::ObjectMeta;
@@ -593,7 +593,7 @@ mod tests {
             compute,
             SandboxIndex::new(),
             SandboxWatchBus::new(),
-            TracingLogBus::new(),
+            SandboxRecordForwarder::new(),
             Arc::new(SupervisorSessionRegistry::new()),
             None,
         );
@@ -1537,7 +1537,7 @@ mod tests {
             compute,
             SandboxIndex::new(),
             SandboxWatchBus::new(),
-            TracingLogBus::new(),
+            SandboxRecordForwarder::new(),
             Arc::new(SupervisorSessionRegistry::new()),
             None,
         ));

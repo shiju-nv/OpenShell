@@ -12,7 +12,7 @@ OpenShell produces three kinds of logs for a sandbox. They come from different c
 
 | Log | What it contains | Who reads it | Where to read it | What it keeps |
 |---|---|---|---|---|
-| Supervisor log | Diagnostic tracing, and a one-line shorthand of each OCSF event, from the sandbox supervisor and the gateway | People and agents investigating a sandbox | `openshell logs`, the TUI, or the supervisor's files and stderr | The gateway keeps the latest 2,000 lines per sandbox in memory, and the supervisor keeps three daily files. Lines can be dropped under load. |
+| Supervisor log | Diagnostic tracing, and a one-line shorthand of each OCSF event, from the sandbox supervisor and the gateway | People and agents investigating a sandbox | `openshell logs`, the TUI, or the supervisor's files and stderr | The supervisor keeps bounded memory and disk history, plus three daily shorthand files. Records can be dropped under load. |
 | Workload output | The main process's stdout and stderr, and sandbox-runtime events such as process launches and Landlock setup | People debugging the workload | The container runtime's logs | Whatever the Docker daemon or kubelet retains. |
 | OCSF events | The full record of each security decision and state change | SIEM, audit, and compliance tooling | JSONL files or OTLP log records, each enabled separately | Both outputs are best-effort. OTLP export retries failed batches, which can duplicate records, and reports dropped records. |
 
@@ -257,7 +257,13 @@ grep "\[MED\]\|\[HIGH\]\|\[CRIT\]\|\[FATAL\]" ./supervisor-logs/openshell.*.log
 
 ## Where Logs Live
 
-The supervisor's files and stderr, the workload container's output, and the gateway's in-memory buffer behind `openshell logs` are not durable archives. For durable retention, collect supervisor output or files and workload container logs into an external log store, or export OCSF events with [OTLP log export](/observability/ocsf-events#otlp-log-export).
+Log reads first use retained gateway history from the deprecated `PushSandboxLogs` path. If the gateway has no history for that sandbox, it reads from the owning supervisor, whether dedicated or shared. Filters apply after choosing the source; an empty filtered gateway response does not fall back to supervisor history. Each follow stream stays on its selected source and cursor space.
+
+Legacy pushes and accepted legacy supervisor sessions create gateway buffers. An accepted legacy session starts with empty history, so watches can wait for its first pushed record after gateway restart or rollback. These buffers retain up to 2,000 log lines and 50 platform events per sandbox, subject to a 1 MiB encoded-record budget per sandbox and 64 MiB across the gateway. Oldest histories can be evicted under capacity pressure. Gateway history is memory-only and is lost on gateway restart. Supervisors using the new protocol keep their history on the supervisor. During migration, retained gateway history takes priority; the two sources are not merged. Once a supervisor supporting log ownership is accepted, its legacy gateway buffer is retired and late pushes cannot recreate it. An accepted legacy supervisor can reopen ingestion on rollback. Watches on retired gateway history end with `OUT_OF_RANGE`; restart them with an empty cursor.
+
+Upgrade all gateways before upgrading supervisors; reverse that order for rollback. New supervisors do not push logs to old gateways. The Windows host-supervisor migration is tracked in [windows#1](https://github.com/ai-openshell/windows/issues/1). Removal of the compatibility path is planned for OpenShell 0.2.0 in [#6503](https://github.com/ai-openshell/openshell/issues/6503).
+
+The supervisor's files and stderr, the workload container's output, and the supervisor-owned history behind `openshell logs` are not durable archives. For durable retention, collect supervisor output or files and workload container logs into an external log store, or export OCSF events with [OTLP log export](/observability/ocsf-events#otlp-log-export).
 
 ### Supervisor Files
 
@@ -268,7 +274,7 @@ The supervisor writes shorthand and standard tracing to `openshell.YYYY-MM-DD.lo
 | Compute driver | Supervisor log location | Local storage lifetime |
 |---|---|---|
 | Kubernetes | `/var/log` in the separate supervisor pod's `supervisor` container | An `emptyDir` volume with no size limit, removed with the pod. The driver deletes the pod when it stops the sandbox. |
-| Docker / Podman | `/var/log` in the separate supervisor container | A tmpfs mount, 64 MiB on Docker, lost when the container stops. The Docker driver removes the supervisor container when the sandbox stops or is deleted or when the supervisor exits. |
+| Docker / Podman | The configured log directory in the separate supervisor container, `/var/log` by default; API history in its `history/` subdirectory | Lifetime and capacity follow the backing mount supplied by the desktop driver. Mount the log directory on persistent storage to retain files across container replacement. |
 | VM | `/var/log` on the host running the supervisor, if writable | Host-managed storage. The driver also captures stderr in `supervisor.err.log` in the sandbox's driver state directory. |
 | Windows MXC | Gateway-local JSONL output | See [Windows MXC gateways](/observability/ocsf-events#windows-mxc-gateways). |
 
@@ -313,11 +319,33 @@ When the container runtime falls behind reading the log, the main process blocks
 
 OpenShell sets no log options for container stdout and stderr, so their retention follows the Docker daemon or kubelet configuration.
 
-### Gateway Log Buffer
+### Supervisor Log Storage
 
-The supervisor pushes logs to the gateway over gRPC in real time, and `openshell logs` and the TUI read them from the gateway. The gateway stores up to 2,000 recent log lines per sandbox in memory. This buffer is not persisted to disk. It is lost when the gateway restarts and when the sandbox is deleted, so a `--no-keep` sandbox leaves no log in the gateway after it exits. Each gateway replica keeps its own buffer. The push channel is bounded and can drop events under load or during disconnection.
+For sandboxes without legacy gateway history, the supervisor owns log and platform-event history. The gateway authorizes requests and opens a read relay to the owning supervisor, including when the request arrives at another gateway replica. A gateway restart does not clear history retained by a running supervisor.
 
-The gateway's separate `ocsf_log` configuration writes gateway-produced OCSF events to JSONL. It does not persist supervisor log lines received over gRPC or main process output.
+The supervisor writes versioned NDJSON segments under `/var/log/history/<sandbox-id>/`. History, watch replay, and handoff snapshots read from these journals; the supervisor retains no in-memory history cache. Disk replay uses bounded pages (512 KiB by default), independently of how much history remains on disk. The history directory follows the supervisor’s configured log directory. Segments rotate at 4 MiB or one hour and retain at most eight segments and 32 MiB per sandbox. These limits apply to the structured history, separately from shorthand and OCSF JSONL file rotation. Writes and capture queues are bounded and can drop records; readers receive loss warnings. Local files require a surviving backing filesystem and do not guarantee complete audit history.
+
+Set the supervisor process's `--log-dir` or `OPENSHELL_LOG_DIR` to select one absolute directory for native rotated files and API history. For example, `--log-dir /data/logs` writes text/OCSF files directly under `/data/logs` and journals under `/data/logs/history/<sandbox-id>/`. Dedicated and shared supervisors use the same setting. Kubernetes uses the supervisor Pod's `/var/log` `emptyDir`, retaining history across an in-place supervisor container restart but removing it when the Pod is deleted. Docker, Podman, and VM persistence depends on the installed [desktop drivers](https://github.com/ai-openshell/desktop) and their backing mounts; mount the configured log directory on storage with the required lifetime. This does not add automatic supervisor restart or replacement recovery. Storage behavior follows the configured path and mount. Built-in object storage is not available.
+
+Use `--log-settings` or `OPENSHELL_SUPERVISOR_LOG_SETTINGS` to set bounded retention and mirror settings as JSON. For example:
+
+```shell
+export OPENSHELL_SUPERVISOR_LOG_SETTINGS='{"total_disk_bytes":1073741824,"inactive_retention_secs":86400,"mirror_bytes":131072,"mirror_interval_secs":5}'
+```
+
+The defaults cap the history root at 1 GiB per supervisor process and collect inactive sandbox directories after 24 hours. Active stores are protected from collection. The optional `limits` object adjusts per-sandbox `memory_bytes`, `max_record_bytes`, `segment_bytes`, `segment_age_secs`, `disk_bytes`, and `max_segments`. `memory_bytes` bounds temporary disk replay pages, not retained history. Invalid or unknown settings fail startup. Lowered write limits do not reject previously valid history. If a journal cannot be opened, supervision continues without structured history, preserves existing files, and reports a diagnostic and `openshell_supervisor_log_startup_failures_total`. Disk exhaustion and capture overflow can drop records and produce warnings.
+
+The supervisor mirrors a recent window into sandbox memory every five seconds when the sandbox protocol supports it. A replacement supervisor with the same private sandbox identity can authenticate and import that window if it has no retained local history. Recovery is best-effort: a sandbox can withhold the mirror or replay an older authentic snapshot. Recovered records appear as `[RECOVERED/UNVERIFIED]` in the CLI and TUI and carry recovered provenance in the API and history files. Surviving supervisor history always takes precedence. This mirror is not durable storage.
+
+Set `--metrics-bind-address` to expose optional Prometheus logging counters at `/metrics`. The listener is disabled by default; bind it to an operator-controlled interface. Counters cover captured records, drops, recovered records, mirror outcomes, collection errors, and root disk usage without per-sandbox labels.
+
+When no gateway history exists, a log-only request without a live supervisor returns `UNAVAILABLE`, and an incompatible supervisor returns `UNIMPLEMENTED`. Watches used during sandbox creation keep reporting status when logs disconnect or are unavailable. They retry transient log failures from the last delivered cursor; terminal log errors disable log delivery while status observation continues.
+
+Driver platform events emitted before a supervisor connects are retained in a small shared database journal, so scheduling and image-pull progress is available through any gateway. These events continue to refresh the CLI's provisioning idle timeout. The journal retains up to 50 events of at most 8 KiB each per sandbox for one hour. Compatible supervisors import the events into their disk history; database copies expire one minute after confirmed disk persistence. Sandbox deletion removes its journal. This journal does not retain ordinary gateway tracing or OCSF logs. After the supervisor is removed, inspect surviving files or externally collected logs.
+
+The gateway forwards sandbox-associated gateway logs and driver events best-effort through bounded transport. `openshell_log_forward_dropped_total{reason}` counts rejected or unconfirmed forwarding outcomes, using the failure-stage labels listed in [sandbox logging metrics](/observability/metrics#sandbox-logging). It is not a delivery-completeness guarantee. The gateway's separate `ocsf_log` configuration writes gateway-produced OCSF events to JSONL; it does not archive supervisor history or main-process output.
+
+Collect supervisor output/files and workload container logs into an external log store for longer retention, or use independently configured [OTLP log export](/observability/overview#otlp-log-export). See [Supervisor Files](#supervisor-files) for collection limits.
 
 ## Loss and Resume
 
@@ -325,18 +353,16 @@ The watch stream behind `openshell logs` is loss-aware. Each resumable event (lo
 
 Do not parse a cursor. The only supported operation is comparing two cursors observed on the same stream and keeping the greater one as the resume point. That comparison is a plain string comparison in any language.
 
-The gateway distinguishes recoverable from unrecoverable loss:
+The stream distinguishes recoverable from unrecoverable loss:
 
-- **Recoverable lag.** When a consumer falls behind and the gateway skips ahead in its buffer, the stream emits a warning event and keeps running. The warning is the signal that events were skipped.
-- **Unrecoverable gap.** When a client reconnects and asks to resume after a cursor the gateway has already trimmed from its buffer, the stream ends with an `OUT_OF_RANGE` status. The client should restart observation and, if it needs the missing lines, check collected logs or any remaining supervisor files. Those sources may also have gaps.
+- **Recoverable lag.** When a consumer falls behind live supervisor delivery, the stream emits a warning event and keeps running. Resume from the last received cursor to replay any skipped records still retained on disk.
+- **Unrecoverable gap.** When a client asks to resume after a cursor outside the supervisor's retained history, the stream ends with an `OUT_OF_RANGE` status. Restart observation and check collected logs for missing lines. Those sources may also have gaps.
 
-A cursor is bound to the cursor space that issued it. A gateway restart, teardown of the sandbox's buffers, or a reconnect that lands on a different gateway replica starts a new space, and cursors from the previous one no longer refer to anything. The gateway rejects them with `OUT_OF_RANGE` instead of treating them as caught up — which would silently suppress the new space's events. A malformed cursor is rejected with `INVALID_ARGUMENT`.
+A cursor is bound to the history source that issued it. Gateway-buffer cursors expire when that memory history is lost or evicted. A change between gateway and supervisor history requires restarting the watch with an empty cursor. For supervisor-owned history, reopening the same retained history preserves its cursor space; restarting a gateway does not allocate a new one. Mirror recovery starts a new cursor space because an authentic mirror may omit records delivered by the previous owner. Cursors from that previous space return `OUT_OF_RANGE` rather than silently skipping new records. Losing both local history and the authenticated mirror also starts a new space. Foreign, expired, and future positions return `OUT_OF_RANGE`; malformed positions return `INVALID_ARGUMENT`.
 
-`OUT_OF_RANGE` is terminal for that cursor. Restart the watch with an empty resume cursor; retrying the same one fails identically.
+`OUT_OF_RANGE` is terminal for that cursor. Restart observation with an empty resume cursor and investigate any gap in collected files or your log backend. Replaying with the same rejected cursor fails again.
 
-On reconnect, a client passes the highest cursor it processed as the resume point. The gateway replays only events after that cursor — logs and platform events merged in order — then resumes live delivery. The handoff from replay to live delivery is exact: an event buffered while the stream was reopening is delivered once, never twice. It is not a guarantee that nothing was lost — a warning event or an `OUT_OF_RANGE` status still reports loss, both before and after a reconnect.
-
-The gateway merges the log and platform event sources before emitting, so events normally arrive in ascending cursor order. That applies to the buffered tail you receive when the stream opens, to a replay after a resume, and to live delivery. The gateway does not delay an event to wait for a lower cursor that has not been published yet, so a cursor can still arrive late under concurrent publication. Track the highest cursor seen as the resume point rather than the last one received.
+The supervisor orders log lines and platform events in a shared ingestion sequence, replays retained records after the supplied cursor, and then follows live delivery. This is ingestion order, not a guarantee of chronological order across event sources. Cursor continuity and live delivery do not guarantee lossless ingestion or durable retention.
 
 ## Console Colors
 

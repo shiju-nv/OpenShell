@@ -114,7 +114,7 @@ async fn registered_runtime(factory: impl ComputeDriverFactory + 'static) -> cra
         store,
         crate::sandbox_index::SandboxIndex::new(),
         crate::sandbox_watch::SandboxWatchBus::new(),
-        crate::tracing_bus::TracingLogBus::new(),
+        crate::record_forwarder::SandboxRecordForwarder::new(),
         Arc::new(crate::supervisor_session::SupervisorSessionRegistry::new()),
         tokio::sync::watch::channel(false).1,
     )

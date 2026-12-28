@@ -196,6 +196,7 @@ fn log_event(seq: u64, msg: &str) -> proto::SandboxStreamEvent {
                 message: msg.into(),
                 source: "sandbox".into(),
                 fields: HashMap::new(),
+                provenance: 0,
             },
         )),
         cursor: test_cursor(seq),
@@ -268,10 +269,25 @@ fn workload_template_proto(name: &str, workspace: &str) -> proto::SandboxWorkloa
 
 #[tonic::async_trait]
 impl OpenShell for TestOpenShell {
+    #[allow(deprecated)]
+    async fn push_sandbox_logs(
+        &self,
+        _request: tonic::Request<tonic::Streaming<proto::PushSandboxLogsRequest>>,
+    ) -> Result<Response<proto::PushSandboxLogsResponse>, Status> {
+        Err(Status::unimplemented("unused compatibility ingestion"))
+    }
+
     async fn get_sandbox_provider_access_token(
         &self,
         _request: tonic::Request<proto::GetSandboxProviderAccessTokenRequest>,
     ) -> Result<Response<proto::GetSandboxProviderAccessTokenResponse>, Status> {
+        Err(Status::unimplemented("not used by this test server"))
+    }
+
+    async fn peer_forward_sandbox_record(
+        &self,
+        _request: tonic::Request<proto::PeerForwardSandboxRecordRequest>,
+    ) -> Result<Response<proto::PeerForwardSandboxRecordResponse>, Status> {
         Err(Status::unimplemented("not used by this test server"))
     }
 
@@ -1076,13 +1092,6 @@ impl OpenShell for TestOpenShell {
         &self,
         _: tonic::Request<proto::GetSandboxLogsRequest>,
     ) -> Result<Response<proto::GetSandboxLogsResponse>, Status> {
-        Err(Status::unimplemented("unused"))
-    }
-
-    async fn push_sandbox_logs(
-        &self,
-        _: tonic::Request<tonic::Streaming<proto::PushSandboxLogsRequest>>,
-    ) -> Result<Response<proto::PushSandboxLogsResponse>, Status> {
         Err(Status::unimplemented("unused"))
     }
 
@@ -3561,6 +3570,61 @@ async fn watch_logs_resumes_after_reconnect() {
     assert_eq!(reqs[0].resume_after_cursor, "");
     // Resumed from the highest delivered cursor, forwarded verbatim.
     assert_eq!(reqs[1].resume_after_cursor, test_cursor(2));
+}
+
+#[tokio::test]
+async fn watch_logs_resumes_from_wrapped_cursor_after_reconnect() {
+    let raw = "sl1:11111111-1111-4111-8111-111111111111:00000000000000000001";
+    let wrapped = |seq| {
+        format!("pj1:00000000000000000000:sl1:11111111-1111-4111-8111-111111111111:{seq:020}")
+    };
+    let mut latest = log_event(3, "latest");
+    latest.cursor = wrapped(3);
+    let mut earlier = log_event(2, "earlier");
+    earlier.cursor = wrapped(2);
+    let state = Arc::new(MockState {
+        phase_sequence: vec![proto::SandboxPhase::Ready],
+        watch_script: vec![
+            WatchDial {
+                events: vec![warning_event("no resumable payload yet")],
+                end: DialEnd::Err(tonic::Code::Unavailable),
+            },
+            WatchDial {
+                events: vec![latest, earlier],
+                end: DialEnd::Err(tonic::Code::Unavailable),
+            },
+            WatchDial {
+                events: vec![],
+                end: DialEnd::Clean,
+            },
+        ],
+        ..Default::default()
+    });
+    let endpoint = start_mock(state.clone()).await;
+    let client = connect(&endpoint).await;
+    let opts = WatchOptions {
+        follow_events: true,
+        resume_after_cursor: raw.into(),
+        ..watch_opts()
+    };
+    let stream = client.watch_logs("my-box", opts);
+    tokio::pin!(stream);
+    assert!(matches!(
+        stream.next().await.unwrap().unwrap(),
+        WatchEvent::Warning { .. }
+    ));
+    for seq in [3, 2] {
+        assert!(matches!(
+            stream.next().await.unwrap().unwrap(),
+            WatchEvent::Log { cursor, .. } if cursor == wrapped(seq)
+        ));
+    }
+    assert!(stream.next().await.is_none());
+    let reqs = state.last_watch_requests.lock().await;
+    assert_eq!(reqs.len(), 3);
+    assert_eq!(reqs[0].resume_after_cursor, raw);
+    assert_eq!(reqs[1].resume_after_cursor, raw);
+    assert_eq!(reqs[2].resume_after_cursor, wrapped(3));
 }
 
 #[tokio::test]

@@ -11,7 +11,7 @@ and downstream packaging/qualification remain separate OpenSSL integration work.
 
 Application code owns protocol choices, authorization policy, and persisted
 formats. The backend owns cryptographic implementations and key resources.
-`CryptoBackend` provides randomness, incremental SHA-256, and AES-256-GCM;
+`CryptoBackend` provides randomness, incremental SHA-256, HMAC-SHA-256, and AES-256-GCM;
 `ProtocolBackend` adapts Rustls, certificate signing, key import/generation, and
 JWT operations. Backend neutrality preserves explicit algorithm choices required
 by existing protocols and stored data.

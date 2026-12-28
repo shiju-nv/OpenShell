@@ -13,6 +13,31 @@ use openshell_crypto::{CryptoBackend, CryptoError, ProtocolBackend, aead, jwt, p
 use std::io::{Read, Write};
 
 #[test]
+fn hmac_known_answer_and_backend_compatibility() {
+    init_openssl();
+    let key = [0x0b; 20];
+    let tag = openshell_crypto::hmac_sha256(&key, b"Hi There").unwrap();
+    assert_eq!(
+        tag,
+        [
+            0xb0, 0x34, 0x4c, 0x61, 0xd8, 0xdb, 0x38, 0x53, 0x5c, 0xa8, 0xaf, 0xce, 0xaf, 0x0b,
+            0xf1, 0x2b, 0x88, 0x1d, 0xc2, 0x00, 0xc9, 0x83, 0x3d, 0xa7, 0x26, 0xe9, 0x37, 0x6c,
+            0x2e, 0x32, 0xcf, 0xf7
+        ]
+    );
+    openshell_crypto::verify_hmac_sha256(&key, b"Hi There", &tag).unwrap();
+    assert_eq!(
+        openshell_crypto::verify_hmac_sha256(&key, b"Hi there", &tag),
+        Err(CryptoError::Authentication)
+    );
+    #[cfg(feature = "aws-lc")]
+    CryptoContext::default()
+        .backend()
+        .verify_hmac_sha256(&key, b"Hi There", &tag)
+        .unwrap();
+}
+
+#[test]
 fn primitives_and_posture() {
     init_openssl();
     assert_eq!(

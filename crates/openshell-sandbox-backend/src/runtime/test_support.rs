@@ -102,6 +102,7 @@ type Handler = Arc<dyn Fn(Request) -> Result<Response, BackendError> + Send + Sy
 
 #[derive(Default)]
 struct Peer {
+    log_mirror: Option<Arc<Mutex<Vec<u8>>>>,
     handler: Mutex<Option<Handler>>,
     process: Option<Arc<dyn BoundaryProcess>>,
     exec: Option<Arc<dyn BoundaryExec>>,
@@ -208,6 +209,27 @@ impl Peer {
             return Ok(());
         }
         let response = match request.request {
+            Request::ReadLogMirror => Response::LogMirror {
+                data: self
+                    .log_mirror
+                    .as_ref()
+                    .ok_or_else(unsupported)?
+                    .lock()
+                    .unwrap()
+                    .clone(),
+            },
+            Request::WriteLogMirror { data } => {
+                if data.len() > w::MAX_LOG_MIRROR_BYTES {
+                    return Err(unsupported());
+                }
+                *self
+                    .log_mirror
+                    .as_ref()
+                    .ok_or_else(unsupported)?
+                    .lock()
+                    .unwrap() = data;
+                Response::LogMirrorWritten
+            }
             Request::Wait { process_id } => Response::Exited {
                 status: self.process(&process_id)?.wait().await?.into(),
             },
@@ -692,6 +714,7 @@ impl super::BoundaryTransportConnector for Connector {
     }
 }
 fn client(peer: Peer) -> Arc<BoundaryClient> {
+    let supports_log_mirror = peer.log_mirror.is_some();
     let session_id = "550e8400-e29b-41d4-a716-446655440000".parse().unwrap();
     let material = w::generate_sandbox_tls_material(session_id).unwrap();
     let certs = CertificateDer::pem_reader_iter(&mut material.certificate_chain_pem.as_bytes())
@@ -771,6 +794,9 @@ fn client(peer: Peer) -> Arc<BoundaryClient> {
     // Fixtures stand for an attached, confirmed boundary, whose mediation
     // sources accept at once.
     client.confirmed.send_replace(true);
+    client
+        .backend_supports_log_mirror
+        .store(supports_log_mirror, std::sync::atomic::Ordering::Release);
     Arc::new(client)
 }
 pub fn process(process: Arc<dyn BoundaryProcess>) -> Arc<crate::BoundaryProcess> {
@@ -818,6 +844,15 @@ pub fn loopback(
     Arc::new(crate::BoundaryLoopbackConnector {
         client: client(Peer {
             loopback: Some(loopback),
+            ..Peer::default()
+        }),
+    })
+}
+
+pub fn log_mirror(storage: Arc<Mutex<Vec<u8>>>) -> Arc<crate::BoundaryLoopbackConnector> {
+    Arc::new(crate::BoundaryLoopbackConnector {
+        client: client(Peer {
+            log_mirror: Some(storage),
             ..Peer::default()
         }),
     })

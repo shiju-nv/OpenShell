@@ -12,6 +12,7 @@ mod mutation_admission;
 pub mod mutation_lock;
 pub mod object_view;
 mod postgres;
+pub mod provisioning_events;
 #[cfg(test)]
 mod refresh_lock_tests;
 mod sandbox_image;

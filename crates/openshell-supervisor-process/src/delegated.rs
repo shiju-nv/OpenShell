@@ -26,6 +26,7 @@ pub struct BoundaryAccess {
     terminating: Arc<AtomicBool>,
     ssh_task: Option<tokio::task::JoinHandle<()>>,
     session_task: Option<tokio::task::JoinHandle<()>>,
+    mirror_task: Option<tokio::task::JoinHandle<()>>,
     session_readiness: Option<tokio::sync::watch::Receiver<bool>>,
     main_session: Option<Arc<crate::main_session::MainSession>>,
 }
@@ -74,6 +75,9 @@ impl Drop for BoundaryAccess {
         if let Some(task) = self.session_task.take() {
             task.abort();
         }
+        if let Some(task) = self.mirror_task.take() {
+            task.abort();
+        }
     }
 }
 
@@ -96,6 +100,7 @@ pub async fn start_boundary_access(
     host_key: Option<russh::keys::PrivateKey>,
     gateway_home: Option<tokio::sync::watch::Receiver<Option<String>>>,
     app_installations: Option<openshell_core::app_listener::InstallationSource>,
+    logs: Option<crate::log_store::runtime::LogRuntime>,
 ) -> Result<BoundaryAccess> {
     let instance_id = uuid::Uuid::new_v4().to_string();
     let terminating = Arc::new(AtomicBool::new(false));
@@ -116,6 +121,13 @@ pub async fn start_boundary_access(
     )
     .await?;
 
+    // Start after fallible attachment/SSH setup, so a failed launch cannot
+    // detach a mirror task that keeps the instance's writer lock alive.
+    let mirror_task = match &logs {
+        Some(logs) => logs.start_mirroring(port_forward.clone()).await,
+        None => None,
+    };
+
     // Gateway authentication, forwarding, and readiness do not depend on SSH
     // or the host OS. Acceptance remains false until the gateway authenticates
     // this supervisor, and reconnects retain main's retry behavior.
@@ -129,6 +141,7 @@ pub async fn start_boundary_access(
                 None,
                 terminating.clone(),
                 crate::supervisor_session::SessionRuntimeContext {
+                    logs,
                     instance_id: instance_id.clone(),
                     app_installations,
                     session_id_updates: supervisor_session_updates,
@@ -143,6 +156,7 @@ pub async fn start_boundary_access(
         _ => (None, None),
     };
     Ok(BoundaryAccess {
+        mirror_task,
         instance_id,
         terminating,
         ssh_task,
@@ -383,6 +397,7 @@ mod tests {
             None,
             None,
             None,
+            None,
         )
         .await
         .expect("access without SSH is portable");
@@ -427,6 +442,7 @@ mod tests {
             None,
             None,
             None,
+            None,
         )
         .await;
         assert!(
@@ -442,6 +458,7 @@ mod tests {
     async fn expected_post_exit_attachment_is_preserved_for_remote_main() {
         let main_session = crate::main_session::MainSession::inert();
         let access = BoundaryAccess {
+            mirror_task: None,
             instance_id: "instance".to_string(),
             terminating: Arc::new(AtomicBool::new(false)),
             ssh_task: None,

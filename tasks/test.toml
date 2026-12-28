@@ -159,3 +159,11 @@ hide = true
 ["e2e:cedar"]
 description = "Run the focused Cedar suite against an already running development gateway and supervisor"
 run = "bash e2e/cedar/test.sh"
+
+["e2e:kubernetes:logging-compatibility"]
+description = "Run logging compatibility against an existing disposable Helm gateway using the testkit environment"
+run = "bash tasks/scripts/run-logging-tests.sh compatibility"
+
+["e2e:kubernetes:logging"]
+description = "Run logging recovery against an existing disposable shared-supervisor Helm gateway"
+run = "bash tasks/scripts/run-logging-tests.sh recovery"

@@ -99,14 +99,14 @@ pub fn clear_current_event() {
 ///
 /// The event is picked up by the structured OCSF layers
 /// (via the thread-local bridge → `OcsfJsonlLayer` writes full JSON) AND
-/// routed by the gateway's `TracingLogBus` (via the `sandbox_id` + `message`
-/// tracing fields → per-sandbox stream / stdout shorthand).
+/// forwarded by the gateway's tracing layer to the owning supervisor
+/// (using the `sandbox_id` + `message` tracing fields).
 ///
 /// This is the gateway/multi-sandbox counterpart of [`emit_ocsf_event`]: the
 /// Linux in-sandbox supervisor uses the process-wide `ctx()` singleton and the
 /// bare `emit_ocsf_event`, but the gateway hosts many sandboxes, so it stamps a
 /// per-event `sandbox_id` field here instead. One tracing event feeds both the
-/// JSONL audit file and the routing bus.
+/// JSONL audit file and the forwarding layer.
 pub fn emit_ocsf_event_routed(sandbox_id: &str, mut event: OcsfEvent) {
     enrich(&mut event);
     let message = event.format_shorthand();

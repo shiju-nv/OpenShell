@@ -2020,6 +2020,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "kubernetes-logging"
+version = "0.0.0"
+dependencies = [
+ "base64 0.22.1",
+ "kube-support",
+ "openshell-core",
+ "openshell-testkit",
+ "serde_json",
+ "shared-supervisor-support",
+ "tokio",
+ "tokio-stream",
+ "tonic",
+]
+
+[[package]]
 name = "lazy_static"
 version = "1.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"

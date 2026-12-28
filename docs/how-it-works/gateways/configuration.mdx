@@ -3178,3 +3178,7 @@ All three values must be positive. Size the watch budgets for the number of cons
 replicas multiplied by their workspace subscriptions, allowing for reconnects.
 Identities sharing a certificate share the per-principal budget. Unary snapshot
 requests and per-workspace tenant quotas retain separate admission budgets.
+
+## Supervisor log history
+
+Sandbox log/event history lives on the owning supervisor. Gateways proxy reads and do not cache that history. Supervisor processes accept `--log-dir` or `OPENSHELL_LOG_DIR` to select one absolute log directory (default `/var/log`) for rotated text/OCSF files and per-sandbox API journals in its `history/` subdirectory. Use `--log-settings` / `OPENSHELL_SUPERVISOR_LOG_SETTINGS` for JSON history quotas, retention, and mirror settings, and `--metrics-bind-address` for an optional Prometheus listener. These are supervisor startup settings, not gateway TOML fields. It applies to dedicated and shared supervisors. An operator-provided persistent mount is required to retain files across container/pod replacement. See [Logs](/observability/logs#supervisor-log-storage) for quotas, errors, and collection limits. Older supervisors can continue using the deprecated gateway ingestion fallback; upgrading to supervisor-owned logs retires that sandbox’s gateway history.

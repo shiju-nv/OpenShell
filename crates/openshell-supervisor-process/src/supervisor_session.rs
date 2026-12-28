@@ -128,6 +128,7 @@ fn unapplied_update(update_id: String, code: &str, message: &str) -> ConfigUpdat
 
 /// Runtime identity and status channel shared with a supervisor session task.
 pub struct SessionRuntimeContext {
+    pub logs: Option<crate::log_store::runtime::LogRuntime>,
     pub app_installations: Option<openshell_core::app_listener::InstallationSource>,
     /// Identifies the local supervisor process across gateway reconnects.
     pub instance_id: String,
@@ -219,6 +220,7 @@ fn relay_target_endpoint(open: &RelayOpen) -> Option<Endpoint> {
 fn relay_target_kind(open: &RelayOpen) -> &'static str {
     match open.target.as_ref() {
         Some(relay_open::Target::Tcp(_)) => "tcp relay",
+        Some(relay_open::Target::Logs(_)) => "supervisor log relay",
         Some(relay_open::Target::Ssh(_)) | None => "ssh relay",
     }
 }
@@ -229,6 +231,7 @@ fn relay_target_message(
     ssh_socket_path: &std::path::Path,
 ) -> String {
     let target = match open.target.as_ref() {
+        Some(relay_open::Target::Logs(_)) => "supervisor-log-store".to_string(),
         Some(relay_open::Target::Tcp(target)) => {
             format!("{}:{}", target.host.trim(), target.port)
         }
@@ -427,6 +430,7 @@ pub fn spawn_with_readiness(
 ) -> (tokio::task::JoinHandle<()>, watch::Receiver<bool>) {
     let (ready_tx, ready_rx) = watch::channel(false);
     let config = SessionConfig {
+        logs: runtime.logs,
         app_installations: runtime.app_installations,
         gateway,
         sandbox_id,
@@ -446,6 +450,7 @@ pub fn spawn_with_readiness(
 }
 
 struct SessionConfig {
+    logs: Option<crate::log_store::runtime::LogRuntime>,
     app_installations: Option<openshell_core::app_listener::InstallationSource>,
     gateway: grpc_client::GatewayEndpoint,
     sandbox_id: String,
@@ -786,6 +791,7 @@ fn supervisor_hello(
         supports_session_redirect: true,
         supports_config_push: true,
         supports_service_advertisements: config.app_installations.is_some(),
+        supports_log_retrieval: config.logs.is_some(),
         supported_capabilities: config.supported_capabilities.clone(),
     }
 }
@@ -941,6 +947,7 @@ async fn run_single_session(
                     continue;
                 }
                 let context = GatewayMessageContext {
+                    logs: config.logs.as_ref(),
                     sandbox_id: &config.sandbox_id,
                     ssh_socket_path: &config.ssh_socket_path,
                     port_forward: &config.port_forward,
@@ -1108,6 +1115,7 @@ pub async fn finalize_main_process_exit(
 }
 
 struct GatewayMessageContext<'a> {
+    logs: Option<&'a crate::log_store::runtime::LogRuntime>,
     sandbox_id: &'a str,
     ssh_socket_path: &'a std::path::Path,
     port_forward: &'a Arc<BoundaryLoopbackConnector>,
@@ -1139,6 +1147,13 @@ fn handle_gateway_message(msg: &GatewayMessage, context: &GatewayMessageContext<
                 context.sandbox_id,
             );
         }
+        Some(gateway_message::Payload::ForwardedRecord(record)) => {
+            if let Some(runtime) = context.logs {
+                runtime.forward_record(record.clone());
+            } else {
+                metrics::counter!("openshell_supervisor_log_dropped_total", "reason" => "forward_storage_unavailable").increment(1);
+            }
+        }
         Some(gateway_message::Payload::RelayOpen(open)) => {
             let channel_id = open.channel_id.clone();
             let relay_open = open.clone();
@@ -1148,26 +1163,33 @@ fn handle_gateway_message(msg: &GatewayMessage, context: &GatewayMessageContext<
             let tx = context.tx.clone();
             let port_forward = context.port_forward.clone();
             let expected_ssh_peer_pid = context.expected_ssh_peer_pid;
+            let logs = context.logs.cloned();
             let terminating = Arc::clone(context.terminating);
 
-            let event =
-                relay_open_event(&openshell_ocsf::ctx::ctx(), &relay_open, &ssh_socket_path);
-            ocsf_emit!(event);
+            let log_relay = matches!(relay_open.target, Some(relay_open::Target::Logs(_)));
+            if !log_relay {
+                let event =
+                    relay_open_event(&openshell_ocsf::ctx::ctx(), &relay_open, &ssh_socket_path);
+                ocsf_emit!(event);
+            }
 
             tokio::spawn(async move {
                 let event_open = relay_open.clone();
                 match handle_relay_open(
                     relay_open,
-                    &ssh_socket_path,
-                    port_forward,
-                    expected_ssh_peer_pid,
+                    LocalRelayTarget {
+                        logs,
+                        ssh_socket_path: ssh_socket_path.clone(),
+                        port_forward,
+                        expected_ssh_peer_pid,
+                    },
                     channel,
                     tx,
                     terminating,
                 )
                 .await
                 {
-                    Ok(()) => {
+                    Ok(()) if !log_relay => {
                         let event = relay_closed_event(
                             &openshell_ocsf::ctx::ctx(),
                             &event_open,
@@ -1175,14 +1197,17 @@ fn handle_gateway_message(msg: &GatewayMessage, context: &GatewayMessageContext<
                         );
                         ocsf_emit!(event);
                     }
+                    Ok(()) => {}
                     Err(e) => {
-                        let event = relay_failed_event(
-                            &openshell_ocsf::ctx::ctx(),
-                            &event_open,
-                            &ssh_socket_path,
-                            &e.to_string(),
-                        );
-                        ocsf_emit!(event);
+                        if !log_relay {
+                            let event = relay_failed_event(
+                                &openshell_ocsf::ctx::ctx(),
+                                &event_open,
+                                &ssh_socket_path,
+                                &e.to_string(),
+                            );
+                            ocsf_emit!(event);
+                        }
                         warn!(
                             sandbox_id = %sandbox_id,
                             channel_id = %channel_id,
@@ -1207,37 +1232,48 @@ fn handle_gateway_message(msg: &GatewayMessage, context: &GatewayMessageContext<
     }
 }
 
-/// Handle a `RelayOpen` by initiating a `RelayStream` RPC on the gateway and
-/// bridging that stream to the local SSH daemon.
-///
-/// This opens a new HTTP/2 stream on the existing `Channel` — no new TCP or
-/// TLS handshake. The first `RelayFrame` we send is a `RelayInit`; subsequent
-/// frames carry raw SSH bytes in `data`.
-async fn handle_relay_open(
-    relay_open: RelayOpen,
-    ssh_socket_path: &std::path::Path,
+struct LocalRelayTarget {
+    logs: Option<crate::log_store::runtime::LogRuntime>,
+    ssh_socket_path: std::path::PathBuf,
     port_forward: Arc<BoundaryLoopbackConnector>,
     expected_ssh_peer_pid: Option<u32>,
+}
+
+/// Open a reverse relay to the local log store, SSH daemon, or TCP target.
+/// The existing authenticated channel carries the relay without a new handshake.
+async fn handle_relay_open(
+    relay_open: RelayOpen,
+    target: LocalRelayTarget,
     channel: grpc_client::AuthedChannel,
     tx: mpsc::Sender<SupervisorMessage>,
     terminating: Arc<AtomicBool>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let channel_id = relay_open.channel_id.clone();
-    let target = match open_target(
-        &relay_open,
-        ssh_socket_path,
-        &port_forward,
-        expected_ssh_peer_pid,
-    )
-    .await
-    {
-        Ok(target) => target,
-        Err(err) => {
-            send_relay_open_result(&tx, &channel_id, false, err.to_string()).await;
-            return Err(err);
-        }
-    };
-
+    let target: Box<dyn TargetStream> =
+        if let Some(relay_open::Target::Logs(request)) = &relay_open.target {
+            let runtime = target.logs.ok_or("supervisor log storage unavailable")?;
+            let (local, remote) = tokio::io::duplex(64 * 1024);
+            let request = request.clone();
+            tokio::spawn(async move {
+                runtime.serve(request, local).await;
+            });
+            Box::new(remote)
+        } else {
+            match open_target(
+                &relay_open,
+                &target.ssh_socket_path,
+                &target.port_forward,
+                target.expected_ssh_peer_pid,
+            )
+            .await
+            {
+                Ok(target) => target,
+                Err(err) => {
+                    send_relay_open_result(&tx, &channel_id, false, err.to_string()).await;
+                    return Err(err);
+                }
+            }
+        };
     send_relay_open_result(&tx, &channel_id, true, String::new()).await;
 
     let mut client = OpenShellClient::new(channel);
@@ -1422,6 +1458,7 @@ async fn open_target(
     #[cfg(not(unix))]
     let _ = (ssh_socket_path, expected_ssh_peer_pid);
     match relay_open.target.as_ref() {
+        Some(relay_open::Target::Logs(_)) => Err("log target requires the supervisor store".into()),
         Some(relay_open::Target::Tcp(target)) => open_tcp_target(target, port_forward).await,
         Some(relay_open::Target::Ssh(_)) | None => {
             if ssh_socket_path.as_os_str().is_empty() {
@@ -1659,6 +1696,7 @@ mod ocsf_event_tests {
             vec![openshell_core::extension_protocol::POLICY_CEDAR_V1.to_string()],
         ] {
             let config = SessionConfig {
+                logs: None,
                 app_installations: None,
                 gateway: grpc_client::GatewayEndpoint::new(
                     "http://127.0.0.1:1",

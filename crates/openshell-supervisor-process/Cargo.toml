@@ -11,7 +11,8 @@ repository.workspace = true
 rust-version.workspace = true
 
 [dependencies]
-metrics = { workspace = true }
+openshell-crypto = { workspace = true }
+zeroize = { workspace = true }
 openshell-sandbox-backend = { path = "../openshell-sandbox-backend" }
 openshell-core = { path = "../openshell-core", features = ["jwt"] }
 openshell-isolation-interface = { path = "../openshell-isolation-interface" }
@@ -23,8 +24,12 @@ base64 = { workspace = true }
 bytes = { workspace = true }
 hex = "0.4"
 miette = { workspace = true }
+metrics = { workspace = true }
+prost = { workspace = true }
+prost-types = { workspace = true }
 rand = "0.10"
 russh = { workspace = true }
+serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
 tokio = { workspace = true }

@@ -1523,7 +1523,7 @@ impl KubernetesComputeDriver {
         }
         if shared_supervisor.is_some() && !config.supervisor_otlp.is_empty() {
             warn!(
-                "the gateway supervisor topology does not export supervisor OTLP traces or OCSF events or relay workload traces; shared sandbox instances keep console logs and gateway log push"
+                "the gateway supervisor topology does not export supervisor OTLP traces or OCSF events or relay workload traces; shared sandbox instances keep console logs and supervisor-owned history"
             );
         }
         let driver = Self {

@@ -143,6 +143,7 @@ windows = { workspace = true, features = ["Win32_Security_Authorization", "Win32
 
 [dev-dependencies]
 openshell-sdk = { path = "../openshell-sdk" }
+openshell-supervisor-process = { path = "../openshell-supervisor-process" }
 openshell-credential-issuer = { path = "../openshell-credential-issuer", features = ["test-support"] }
 tracing-core = "0.1"
 rustls-pki-types = "1.9"

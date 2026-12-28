@@ -143,6 +143,14 @@ Multi-architecture release builds use Buildx and its image cache;
 `setup-buildx` must not export the runtime token. See `CI.md#envoy-service-router-images`
 for the cache and builder configuration.
 
+Logging E2E uses the testkit suites `drivers/kubernetes/logging` (dedicated
+and shared supervisor compatibility) and `destructive/kubernetes-logging`
+(gateway restart, in-place supervisor restart, and mirror recovery). Inspect
+their `e2e-results-drivers-kubernetes-logging-*` and
+`e2e-results-destructive-kubernetes-logging-*` artifacts. Recovery uses the
+installer's `OPENSHELL_TEST_KILL_CONTAINER` hook and a disposable gateway;
+it does not use the legacy `e2e/rust` harness.
+
 For Branch Checks `Reviewer Roster` failures, the log lists non-collaborators in
 `REVIEWERS.md`. Remove those entries or arrange repository access before rerunning.
 Lookup errors fail the check rather than treating missing results as eligibility.

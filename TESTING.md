@@ -196,6 +196,22 @@ next to the script they test. `mise run test:python-scripts` runs the release,
 test-guest gateway config, and license header script tests; other script tests
 have their own `test:*` tasks in `tasks/test.toml`.
 
+## Logging tests
+
+Logging compatibility runs in `drivers/kubernetes/logging` with the `k3s` and
+`k3s-shared-supervisor` installers. The destructive
+`destructive/kubernetes-logging` suite checks history and cursor retention
+across gateway/supervisor restarts and mirror recovery after replacement.
+
+For an existing disposable Helm fixture, set `OPENSHELL_TEST_KUBECONFIG`,
+`OPENSHELL_TEST_KUBE_NAMESPACE`, `OPENSHELL_TEST_KUBE_RELEASE`, and
+`OPENSHELL_TEST_DISPOSABLE_GATEWAY=1`. Run
+`mise run e2e:kubernetes:logging-compatibility` or
+`mise run e2e:kubernetes:logging`. These tasks do not provision a fixture.
+Recovery requires shared supervisors and a gateway port-forward that reconnects
+after replacement. The helper locates containers across the selected k3d/kind
+nodes; other environments must supply `OPENSHELL_TEST_KILL_CONTAINER`.
+
 ## Testing exposed services
 
 Exposed service URLs use virtual hostnames for gateway routing. Host-side tests

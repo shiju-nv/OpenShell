@@ -56,9 +56,191 @@ pub fn grpc_status_error(status: Status) -> miette::Report {
     GrpcStatusError(status).into()
 }
 
-/// Channel type after the [`AuthInterceptor`] is applied. Aliased so the
-/// generated client type signatures stay readable.
-pub type AuthedChannel = InterceptedService<Channel, AuthInterceptor>;
+/// Authenticated transport coordinated with this sandbox's credential renewal.
+pub type AuthedChannel = CredentialChannel<InterceptedService<Channel, AuthInterceptor>>;
+
+const CREDENTIAL_REFRESH_TIMEOUT: Duration = Duration::from_secs(30);
+// The gateway replays a committed rotation for 30 seconds. Reserve time to
+// recover a lost first response before that window closes.
+const CREDENTIAL_REFRESH_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(10);
+const CREDENTIAL_ROTATION_WAIT_TIMEOUT: Duration = Duration::from_mins(1);
+
+struct CredentialRotation {
+    gate: Arc<tokio::sync::RwLock<()>>,
+    pending: std::sync::Mutex<Option<Vec<String>>>,
+    revoked: tokio::sync::watch::Sender<bool>,
+}
+
+impl CredentialRotation {
+    fn new() -> Self {
+        Self {
+            gate: Arc::new(tokio::sync::RwLock::new(())),
+            pending: std::sync::Mutex::new(None),
+            revoked: tokio::sync::watch::channel(false).0,
+        }
+    }
+
+    fn completed(&self) {
+        *self
+            .pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    }
+
+    fn has_pending(&self) -> bool {
+        self.pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some()
+    }
+}
+
+/// Coordinate RPC authentication with token rotation.
+///
+/// Hold off rotation from bearer selection through RPC response headers.
+/// Authentication has completed at that boundary; streaming bodies must
+/// not hold up renewal for the lifetime of a relay or supervisor session.
+#[derive(Clone)]
+pub struct CredentialChannel<S> {
+    inner: S,
+    rotation: Arc<CredentialRotation>,
+    bearer: TokenSlot,
+}
+
+impl<S, B> tonic::codegen::Service<tonic::codegen::http::Request<B>> for CredentialChannel<S>
+where
+    S: tonic::codegen::Service<tonic::codegen::http::Request<B>> + Clone + Send + 'static,
+    S::Future: Send,
+    S::Error: Into<tonic::codegen::StdError>,
+    B: Send + 'static,
+{
+    type Response = S::Response;
+    type Error = tonic::codegen::StdError;
+    type Future = std::pin::Pin<
+        Box<dyn Future<Output = std::result::Result<S::Response, Self::Error>> + Send>,
+    >;
+
+    fn poll_ready(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::result::Result<(), Self::Error>> {
+        self.inner.poll_ready(cx).map_err(Into::into)
+    }
+
+    fn call(&mut self, request: tonic::codegen::http::Request<B>) -> Self::Future {
+        // Use the ready service, rather than its potentially unready clone.
+        let clone = self.inner.clone();
+        let mut inner = std::mem::replace(&mut self.inner, clone);
+        let rotation = self.rotation.clone();
+        let bearer = self.bearer.clone();
+        Box::pin(async move {
+            // Refresh callers already hold the exclusive guard through response
+            // validation and slot installation. This marker stays local to the
+            // transport; it is never sent as metadata to the gateway.
+            let mut revoked = rotation.revoked.subscribe();
+            tokio::select! {
+                biased;
+                _ = revoked.wait_for(|revoked| *revoked) => {
+                    Err(Status::unauthenticated("sandbox instance gateway credentials were revoked").into())
+                }
+                result = async {
+                    let _authentication = if request.extensions().get::<CredentialRefresh>().is_some() {
+                        None
+                    } else {
+                        Some(tokio::time::timeout(CREDENTIAL_ROTATION_WAIT_TIMEOUT, rotation.gate.read())
+                            .await.map_err(|_| tonic::codegen::StdError::from(Status::deadline_exceeded("credential rotation wait timed out")))?)
+                    };
+                    // Check again after waiting: revocation may have happened
+                    // before this future subscribed or acquired its guard.
+                    if bearer.read().unwrap_or_else(std::sync::PoisonError::into_inner).is_none() {
+                        return Err(Status::unauthenticated("sandbox instance gateway credentials were revoked").into());
+                    }
+                    inner.call(request).await.map_err(Into::into)
+                } => result,
+            }
+        })
+    }
+}
+
+#[derive(Clone)]
+struct CredentialRefresh;
+
+#[cfg(test)]
+#[path = "grpc_client/credential_rotation_tests.rs"]
+mod credential_rotation_tests;
+
+async fn credential_refresh_request(
+    rotation: &Arc<CredentialRotation>,
+    extension_service_names: Vec<String>,
+) -> std::result::Result<
+    (
+        tokio::sync::OwnedRwLockWriteGuard<()>,
+        tonic::Request<RefreshSandboxTokenRequest>,
+    ),
+    Status,
+> {
+    let mut revoked = rotation.revoked.subscribe();
+    let guard = tokio::select! {
+        biased;
+        _ = revoked.wait_for(|revoked| *revoked) => {
+            return Err(Status::unauthenticated("sandbox instance gateway credentials were revoked"));
+        }
+        guard = tokio::time::timeout(CREDENTIAL_ROTATION_WAIT_TIMEOUT, rotation.gate.clone().write_owned()) => {
+            guard.map_err(|_| Status::deadline_exceeded("credential refresh lock timed out"))?
+        }
+    };
+    // A timed-out or cancelled exchange may already have committed at the
+    // gateway. Its replay must use the original extension selection.
+    let extension_service_names = rotation
+        .pending
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get_or_insert(extension_service_names)
+        .clone();
+    let mut request = tonic::Request::new(RefreshSandboxTokenRequest {
+        extension_service_names,
+    });
+    request.extensions_mut().insert(CredentialRefresh);
+    Ok((guard, request))
+}
+
+async fn bounded_credential_refresh(
+    client: &mut OpenShellClient<AuthedChannel>,
+    rotation: &CredentialRotation,
+    request: tonic::Request<RefreshSandboxTokenRequest>,
+) -> std::result::Result<tonic::Response<crate::proto::RefreshSandboxTokenResponse>, Status> {
+    let body = request.into_inner();
+    for attempt in 0..2 {
+        let mut request = tonic::Request::new(body.clone());
+        request.extensions_mut().insert(CredentialRefresh);
+        request.set_timeout(CREDENTIAL_REFRESH_ATTEMPT_TIMEOUT);
+        let result = tokio::time::timeout(
+            CREDENTIAL_REFRESH_ATTEMPT_TIMEOUT,
+            client.refresh_sandbox_token(request),
+        )
+        .await
+        .unwrap_or_else(|_| Err(Status::deadline_exceeded("credential refresh timed out")));
+        match result {
+            Err(status)
+                if matches!(
+                    status.code(),
+                    tonic::Code::Unauthenticated
+                        | tonic::Code::PermissionDenied
+                        | tonic::Code::InvalidArgument
+                        | tonic::Code::FailedPrecondition
+                ) =>
+            {
+                rotation.completed();
+                return Err(status);
+            }
+            // Keep the rotation guard and original request shape while replaying
+            // an ambiguous result. Ordinary calls must not use the predecessor.
+            Err(_) if attempt == 0 => {}
+            result => return result,
+        }
+    }
+    unreachable!("bounded refresh returns after its second attempt")
+}
 
 /// Largest gateway message a supervisor accepts on its `ConnectSupervisor`
 /// stream. The gateway keeps configuration updates below it.
@@ -93,6 +275,7 @@ pub struct GatewayCredentials {
 
 struct CredentialState {
     bearer: TokenSlot,
+    rotation: Arc<CredentialRotation>,
     source: TokenSource,
     #[cfg(feature = "jwt")]
     sandbox_bearer: Option<crate::jwt::SessionBearerTokenSlot>,
@@ -131,6 +314,7 @@ impl GatewayCredentials {
         Self {
             inner: Arc::new(CredentialState {
                 bearer: Arc::new(RwLock::new(Some(bearer))),
+                rotation: Arc::new(CredentialRotation::new()),
                 source,
                 #[cfg(feature = "jwt")]
                 sandbox_bearer: None,
@@ -152,6 +336,7 @@ impl GatewayCredentials {
         Ok(Self {
             inner: Arc::new(CredentialState {
                 bearer: Arc::new(RwLock::new(Some(bearer))),
+                rotation: Arc::new(CredentialRotation::new()),
                 source: TokenSource::File,
                 sandbox_bearer: Some(sandbox_bearer),
                 renewal: std::sync::Mutex::new(Renewal::Idle),
@@ -203,6 +388,7 @@ impl GatewayCredentials {
         if let Some(sandbox_bearer) = &self.inner.sandbox_bearer {
             sandbox_bearer.clear();
         }
+        self.inner.rotation.revoked.send_replace(true);
     }
 
     /// Start the renewal task once for these credentials, on the caller's
@@ -219,6 +405,7 @@ impl GatewayCredentials {
         let task = tokio::spawn(refresh_token_loop(RenewalTarget {
             channel: channel.clone(),
             bearer: self.inner.bearer.clone(),
+            rotation: self.inner.rotation.clone(),
             #[cfg(feature = "jwt")]
             sandbox_bearer: self.inner.sandbox_bearer.clone(),
             source: self.inner.source,
@@ -237,6 +424,17 @@ impl GatewayCredentials {
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
             Renewal::Revoked
         )
+    }
+
+    fn authenticate_channel(&self, channel: Channel) -> AuthedChannel {
+        CredentialChannel {
+            inner: InterceptedService::new(
+                channel,
+                AuthInterceptor::new(self.inner.bearer.clone()),
+            ),
+            rotation: self.inner.rotation.clone(),
+            bearer: self.inner.bearer.clone(),
+        }
     }
 
     fn install_gateway_bearer(&self, bearer: AsciiMetadataValue) {
@@ -590,10 +788,7 @@ async fn connect_channel(gateway: &GatewayEndpoint) -> Result<AuthedChannel> {
         ));
     }
     let channel = build_plain_channel(gateway.url()).await?;
-    let intercepted = InterceptedService::new(
-        channel.clone(),
-        AuthInterceptor::new(gateway.credentials.inner.bearer.clone()),
-    );
+    let intercepted = gateway.credentials.authenticate_channel(channel.clone());
     gateway
         .credentials
         .start_renewal(&intercepted, &channel, gateway.url());
@@ -701,11 +896,15 @@ async fn exchange_k8s_sandbox_token(
     let interceptor = AuthInterceptor::new(bootstrap_slot);
     let bootstrap = InterceptedService::new(plain_channel.clone(), interceptor);
     let mut client = OpenShellClient::new(bootstrap);
-    let resp = client
-        .issue_sandbox_token(IssueSandboxTokenRequest {})
-        .await
-        .into_diagnostic()
-        .wrap_err("IssueSandboxToken bootstrap exchange failed")?;
+    let resp = tokio::time::timeout(
+        CREDENTIAL_REFRESH_TIMEOUT,
+        client.issue_sandbox_token(IssueSandboxTokenRequest {}),
+    )
+    .await
+    .into_diagnostic()
+    .wrap_err("IssueSandboxToken bootstrap exchange timed out")?
+    .into_diagnostic()
+    .wrap_err("IssueSandboxToken bootstrap exchange failed")?;
     Ok(resp)
 }
 
@@ -829,6 +1028,7 @@ pub async fn report_provider_readiness(
 struct RenewalTarget {
     channel: AuthedChannel,
     bearer: TokenSlot,
+    rotation: Arc<CredentialRotation>,
     #[cfg(feature = "jwt")]
     sandbox_bearer: Option<crate::jwt::SessionBearerTokenSlot>,
     source: TokenSource,
@@ -845,6 +1045,7 @@ async fn refresh_token_loop(target: RenewalTarget) {
     let RenewalTarget {
         channel,
         bearer: slot,
+        rotation,
         #[cfg(feature = "jwt")]
         sandbox_bearer,
         source,
@@ -853,17 +1054,30 @@ async fn refresh_token_loop(target: RenewalTarget) {
     } = target;
     let mut client = OpenShellClient::new(channel);
     loop {
-        let Some(sleep) = compute_refresh_delay(&slot) else {
-            debug!("gateway sandbox JWT does not expire; stopping periodic renewal");
-            return;
-        };
-        tokio::time::sleep(sleep).await;
-        match client
-            .refresh_sandbox_token(RefreshSandboxTokenRequest {
-                extension_service_names: Vec::new(),
-            })
-            .await
-        {
+        if !rotation.has_pending() {
+            let Some(sleep) = compute_refresh_delay(&slot) else {
+                debug!("gateway sandbox JWT does not expire; stopping periodic renewal");
+                return;
+            };
+            tokio::time::sleep(sleep).await;
+        }
+        let (rotation_guard, request) =
+            match credential_refresh_request(&rotation, Vec::new()).await {
+                Ok(request) => request,
+                Err(status) => {
+                    if slot
+                        .read()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .is_none()
+                    {
+                        return;
+                    }
+                    warn!(%status, "credential refresh lock unavailable; will retry");
+                    tokio::time::sleep(Duration::from_secs(10)).await;
+                    continue;
+                }
+            };
+        match bounded_credential_refresh(&mut client, &rotation, request).await {
             Ok(resp) => {
                 let response = resp.into_inner();
                 #[cfg(feature = "jwt")]
@@ -871,6 +1085,8 @@ async fn refresh_token_loop(target: RenewalTarget) {
                     Ok(refresh) => refresh,
                     Err(error) => {
                         warn!(%error, "gateway returned an invalid Sandbox Protocol credential");
+                        drop(rotation_guard);
+                        tokio::time::sleep(Duration::from_secs(10)).await;
                         continue;
                     }
                 };
@@ -878,6 +1094,8 @@ async fn refresh_token_loop(target: RenewalTarget) {
                     Ok(value) => value,
                     Err(error) => {
                         warn!(%error, "refreshed JWT contained invalid header bytes");
+                        drop(rotation_guard);
+                        tokio::time::sleep(Duration::from_secs(10)).await;
                         continue;
                     }
                 };
@@ -903,6 +1121,7 @@ async fn refresh_token_loop(target: RenewalTarget) {
                     warn!(%error, "gateway returned an invalid Sandbox Protocol credential");
                 }
                 info!("renewed gateway and Sandbox Protocol credentials in-place");
+                rotation.completed();
             }
             Err(status) => {
                 if status.code() == tonic::Code::Unauthenticated
@@ -920,6 +1139,7 @@ async fn refresh_token_loop(target: RenewalTarget) {
                                             && guard.is_some()
                                         {
                                             *guard = Some(value);
+                                            rotation.completed();
                                             info!(
                                                 "rebootstrapped gateway sandbox JWT after refresh authentication failure"
                                             );
@@ -949,6 +1169,7 @@ async fn refresh_token_loop(target: RenewalTarget) {
                     );
                 }
                 warn!(error = %status, "RefreshSandboxToken failed; will retry");
+                drop(rotation_guard);
                 // Backoff so we don't spin against a sustained failure.
                 tokio::time::sleep(Duration::from_secs(10)).await;
             }
@@ -989,84 +1210,95 @@ async fn refresh_extension_credentials_with_client(
         return Ok(HashMap::new());
     }
 
-    let response = client
-        .refresh_sandbox_token(RefreshSandboxTokenRequest {
-            extension_service_names: names.clone(),
-        })
-        .await
-        .into_diagnostic()
-        .wrap_err("failed to refresh extension service credentials")?
-        .into_inner();
-
-    let gateway_bearer = validate_gateway_bearer(&response.token)?;
-    #[cfg(feature = "jwt")]
-    let sandbox_refresh = validate_sandbox_refresh(&response)
-        .into_diagnostic()
-        .wrap_err("gateway returned an invalid Sandbox Protocol credential")?;
-
-    // Validate the whole response before mutating any slot, so a malformed or
-    // partial reply cannot leave the store half-rotated.
-    let expected = names
-        .iter()
-        .map(String::as_str)
-        .collect::<std::collections::HashSet<_>>();
-    let mut validated = HashMap::with_capacity(response.extension_credentials.len());
-    for credential in response.extension_credentials {
-        if !expected.contains(credential.service_name.as_str())
-            || validated.contains_key(&credential.service_name)
-        {
-            return Err(miette::miette!(
-                "gateway returned an unexpected or duplicate extension credential"
-            ));
-        }
-        let expiration_time = credential.expiration_time.as_ref().ok_or_else(|| {
-            miette::miette!("gateway returned an extension credential without an expiration time")
-        })?;
-        let expires_at_ms = timestamp_to_millis(expiration_time).into_diagnostic()?;
-        validated.insert(credential.service_name, (credential.token, expires_at_ms));
-    }
-    if validated.len() != expected.len() {
-        return Err(miette::miette!(
-            "gateway omitted one or more requested extension credentials"
-        ));
-    }
-
-    let now_ms = now_ms();
-    for (token, expires_at_ms) in validated.values() {
-        BearerTokenSlot::new(token, *expires_at_ms)
+    loop {
+        let (_rotation, request) =
+            credential_refresh_request(&credentials.inner.rotation, names.clone())
+                .await
+                .map_err(grpc_status_error)?;
+        let requested_names = request.get_ref().extension_service_names.clone();
+        let response = bounded_credential_refresh(client, &credentials.inner.rotation, request)
+            .await
             .into_diagnostic()
-            .wrap_err("gateway returned an invalid extension credential")?;
-    }
+            .wrap_err("failed to refresh extension service credentials")?
+            .into_inner();
 
-    // Commit only after the gateway, Sandbox Protocol, and extension
-    // credentials have all been parsed and validated. The remaining updates
-    // repeat those validations but cannot fail for the validated inputs.
-    credentials.install_gateway_bearer(gateway_bearer);
-    #[cfg(feature = "jwt")]
-    if let Some(sandbox_slot) = credentials.inner.sandbox_bearer.as_ref() {
-        match sandbox_slot.update(
-            sandbox_refresh.token,
-            sandbox_refresh.expires_at,
-            sandbox_refresh.credential_epoch,
-        ) {
-            Ok(()) | Err(crate::jwt::SessionJwtError::StaleCredentialEpoch) => {}
-            Err(error) => {
+        let gateway_bearer = validate_gateway_bearer(&response.token)?;
+        #[cfg(feature = "jwt")]
+        let sandbox_refresh = validate_sandbox_refresh(&response)
+            .into_diagnostic()
+            .wrap_err("gateway returned an invalid Sandbox Protocol credential")?;
+
+        // Validate the whole response before mutating any slot, so a malformed or
+        // partial reply cannot leave the store half-rotated.
+        let expected = requested_names
+            .iter()
+            .map(String::as_str)
+            .collect::<std::collections::HashSet<_>>();
+        let mut validated = HashMap::with_capacity(response.extension_credentials.len());
+        for credential in response.extension_credentials {
+            if !expected.contains(credential.service_name.as_str())
+                || validated.contains_key(&credential.service_name)
+            {
                 return Err(miette::miette!(
-                    "validated Sandbox Protocol credential could not be installed: {error}"
+                    "gateway returned an unexpected or duplicate extension credential"
                 ));
             }
+            let expiration_time = credential.expiration_time.as_ref().ok_or_else(|| {
+                miette::miette!(
+                    "gateway returned an extension credential without an expiration time"
+                )
+            })?;
+            let expires_at_ms = timestamp_to_millis(expiration_time).into_diagnostic()?;
+            validated.insert(credential.service_name, (credential.token, expires_at_ms));
         }
-    }
+        if validated.len() != expected.len() {
+            return Err(miette::miette!(
+                "gateway omitted one or more requested extension credentials"
+            ));
+        }
 
-    let mut selected = HashMap::with_capacity(validated.len());
-    for (name, (token, expires_at_ms)) in validated {
-        let slot = store
-            .install(&name, &token, expires_at_ms, now_ms)
-            .into_diagnostic()
-            .wrap_err("gateway returned an invalid extension credential")?;
-        selected.insert(name, slot);
+        let now_ms = now_ms();
+        for (token, expires_at_ms) in validated.values() {
+            BearerTokenSlot::new(token, *expires_at_ms)
+                .into_diagnostic()
+                .wrap_err("gateway returned an invalid extension credential")?;
+        }
+
+        // Commit only after the gateway, Sandbox Protocol, and extension
+        // credentials have all been parsed and validated. The remaining updates
+        // repeat those validations but cannot fail for the validated inputs.
+        credentials.install_gateway_bearer(gateway_bearer);
+        #[cfg(feature = "jwt")]
+        if let Some(sandbox_slot) = credentials.inner.sandbox_bearer.as_ref() {
+            match sandbox_slot.update(
+                sandbox_refresh.token,
+                sandbox_refresh.expires_at,
+                sandbox_refresh.credential_epoch,
+            ) {
+                Ok(()) | Err(crate::jwt::SessionJwtError::StaleCredentialEpoch) => {}
+                Err(error) => {
+                    return Err(miette::miette!(
+                        "validated Sandbox Protocol credential could not be installed: {error}"
+                    ));
+                }
+            }
+        }
+
+        let mut selected = HashMap::with_capacity(validated.len());
+        for (name, (token, expires_at_ms)) in validated {
+            let slot = store
+                .install(&name, &token, expires_at_ms, now_ms)
+                .into_diagnostic()
+                .wrap_err("gateway returned an invalid extension credential")?;
+            selected.insert(name, slot);
+        }
+        credentials.inner.rotation.completed();
+        if requested_names == names {
+            return Ok(selected);
+        }
+        // The pending exchange belonged to an interrupted caller. Complete its
+        // replay before rotating again for this caller's current configuration.
     }
-    Ok(selected)
 }
 
 /// Compute the next refresh delay: 80 % of the time remaining until the
@@ -1910,10 +2142,7 @@ impl SandboxProviderTokenClient {
                 .client
                 .get_or_try_init(|| async {
                     let channel = build_plain_endpoint(gateway.url())?.connect_lazy();
-                    let intercepted = InterceptedService::new(
-                        channel.clone(),
-                        AuthInterceptor::new(gateway.credentials.inner.bearer.clone()),
-                    );
+                    let intercepted = gateway.credentials.authenticate_channel(channel.clone());
                     gateway
                         .credentials
                         .start_renewal(&intercepted, &channel, gateway.url());

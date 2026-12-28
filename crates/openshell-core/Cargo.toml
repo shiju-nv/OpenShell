@@ -73,6 +73,7 @@ tonic-prost-build = { workspace = true }
 protoc-bin-vendored = { workspace = true }
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
 h2 = "0.4"
 rcgen = { workspace = true }
 tempfile = "3"

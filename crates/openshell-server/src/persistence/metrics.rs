@@ -34,6 +34,7 @@ pub fn describe() {
 fn object_label(object_type: &str) -> &'static str {
     match object_type {
         "sandbox" => "sandbox",
+        "sandbox_provisioning_event" => "sandbox_provisioning_event",
         "workspace" => "workspace",
         "workspace_member" => "workspace_member",
         "workspace_secret" => "workspace_secret",

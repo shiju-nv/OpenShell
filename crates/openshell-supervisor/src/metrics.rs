@@ -42,6 +42,10 @@ const HISTOGRAM_BUCKETS: &[openshell_otel::HistogramBuckets] = &[
         &DISCOVERY_REPORT_BUCKETS_SECONDS,
     ),
     (&LATENCY_HISTOGRAMS, &EGRESS_LATENCY_BUCKETS_SECONDS),
+    (
+        &openshell_supervisor_process::log_store::runtime::LATENCY_METRICS,
+        &EGRESS_LATENCY_BUCKETS_SECONDS,
+    ),
 ];
 
 #[derive(Clone, Copy)]
@@ -71,6 +75,14 @@ impl RemovalReason {
 }
 
 fn describe_and_initialize() {
+    openshell_supervisor_process::log_store::runtime::describe_metrics();
+    describe_gauge!(
+        "openshell_supervisor_sandboxes_managed",
+        Unit::Count,
+        "Distinct admitted sandboxes owned by this replica, including starting/removing instances until release; excludes prepared runtimes."
+    );
+    set_managed_sandboxes(0);
+
     describe_gauge!(
         REGISTERED,
         Unit::Count,
@@ -128,6 +140,12 @@ pub(crate) fn record_removal(count: u32, reason: RemovalReason) {
 
 pub(crate) fn record_install_failure(reason: InstallRejection) {
     counter!(FAILURES, "reason" => reason.metric_label()).increment(1);
+}
+
+pub fn set_managed_sandboxes(count: usize) {
+    #[allow(clippy::cast_precision_loss)]
+    let count = count as f64;
+    gauge!("openshell_supervisor_sandboxes_managed").set(count);
 }
 
 pub(crate) fn change_registered(delta: f64) {
@@ -411,6 +429,17 @@ mod tests {
 
                     record_install(3, 1);
                     change_registered(3.0);
+                    set_managed_sandboxes(2);
+                    let root = tempfile::tempdir().unwrap();
+                    let (sink, worker) = openshell_supervisor_process::log_store::runtime::LogRuntime::prepare(root.path(), "metrics-log-sandbox").unwrap();
+                    let writer = tokio::spawn(worker.run());
+                    sink.capture(openshell_core::proto::SandboxLogLine {
+                        sandbox_id: "metrics-log-sandbox".into(),
+                        message: "logging uses the supervisor metrics recorder".into(),
+                        ..Default::default()
+                    });
+                    drop(sink);
+                    writer.await.unwrap();
                     let duration = installation_metrics::REPORT_DURATION;
                     ::metrics::histogram!(duration, "operation" => "install", "outcome" => "accepted").record(120.5);
                     ::metrics::histogram!(duration, "operation" => "install", "outcome" => "failed").record(30.5);
@@ -423,7 +452,11 @@ mod tests {
                     if let Some(address) = address {
                         let text = scrape(address).await;
                         assert!(text.contains(&format!("{REGISTERED} 3")));
+                        assert!(text.contains("openshell_supervisor_sandboxes_managed 2\n"));
+                        assert!(text.contains("openshell_supervisor_log_written_records_total{kind=\"log\"} 1"));
+                        assert!(text.contains("# TYPE openshell_supervisor_log_append_duration_seconds histogram"));
                         assert!(text.contains(&format!("{ADDITIONS} 3")));
+                        assert!(text.contains("openshell_supervisor_log_records_total{origin=\"capture\"} 1"));
                         assert!(text.contains(&format!("{REMOVALS}{{reason=\"teardown\"}} 0\n")));
                         assert!(text.contains(&format!("{FAILURES}{{reason=\"invalid_route\"}} 0\n")));
                         assert!(text.contains(&format!("# TYPE {duration} histogram")));
@@ -462,9 +495,18 @@ mod tests {
                             .find(|metric| metric.name == name).unwrap().data.as_ref().unwrap();
                         let Data::Gauge(gauge) = find(REGISTERED) else { panic!("registered gauge") };
                         assert_eq!(gauge.data_points[0].value, Some(Value::AsDouble(3.0)));
+                        let Data::Gauge(managed) = find("openshell_supervisor_sandboxes_managed") else { panic!("managed sandbox gauge") };
+                        assert_eq!(managed.data_points[0].value, Some(Value::AsDouble(2.0)));
+                        let Data::Sum(written) = find("openshell_supervisor_log_written_records_total") else { panic!("live written counter") };
+                        assert_eq!(written.data_points[0].value, Some(Value::AsInt(1)));
+                        let Data::Histogram(appends) = find("openshell_supervisor_log_append_duration_seconds") else { panic!("log append histogram") };
+                        assert_eq!(appends.data_points[0].count, 1);
+                        assert_eq!(appends.data_points[0].explicit_bounds, EGRESS_LATENCY_BUCKETS_SECONDS);
                         let Data::Sum(counter) = find(ADDITIONS) else { panic!("additions counter") };
                         assert!(counter.is_monotonic);
                         assert_eq!(counter.data_points[0].value, Some(Value::AsInt(3)));
+                        let Data::Sum(logs) = find("openshell_supervisor_log_records_total") else { panic!("logging counter") };
+                        assert_eq!(logs.data_points[0].value, Some(Value::AsInt(1)));
                         for (name, series_count) in [(REMOVALS, 4), (FAILURES, 9)] {
                             let Data::Sum(counter) = find(name) else { panic!("{name} counter") };
                             assert_eq!(counter.data_points.len(), series_count);

@@ -1451,6 +1451,8 @@ attest enforcement. Run sandboxes only in a trusted namespace
 where tenants cannot create Pods, copy OpenShell role labels, or read the
 bootstrap Secret.
 
+Dedicated supervisor Pods carry `OPENSHELL_MAIN_PROCESS_SPEC` in its `base64url:` transport form so kubelet environment expansion preserves literal shell dollar expressions. Stored JSON specs are encoded when the Pod is rendered, including during runtime recovery.
+
 The workload Pod runs `/openshell-sandbox`. It has no gateway credentials and
 no direct egress. One namespace-wide workload NetworkPolicy is created before
 the suspended Sandbox resource. It denies all workload egress and allows
@@ -2393,3 +2395,27 @@ The application Gateway listener derives its port from `app_listener.base_url`
 unless `proxy.gateway.port` overrides external port mapping. Check TLSRoute
 `v1` support (Standard Gateway API v1.5+); the chart falls back to `v1alpha2`
 only if cluster API discovery advertises that version alone.
+
+## Supervisor-owned sandbox logs
+
+Pre-session driver progress uses a shared database outbox, not the gateway's
+legacy log buffer. It retains at most 50 events of 8 KiB each per sandbox for
+one hour. Any gateway can serve this progress while the supervisor attaches.
+The supervisor imports and syncs the events before acknowledging handoff;
+database copies then expire after a one-minute grace period. Sandbox deletion
+cascades to the outbox. For missing startup progress, inspect database metrics
+with `object_type="sandbox_provisioning_event"`,
+`openshell_provisioning_journal_events_total{outcome}` and
+`openshell_provisioning_journal_handoffs_total{outcome}`. A journal `synced`
+handoff confirms disk persistence; ordinary forwarding metrics confirm queue
+admission only. Normal OCSF/tracing forwarding does not use the journal.
+
+Mirror recovery starts a new cursor space: restart observation without the old cursor after `OUT_OF_RANGE`. An intact local journal preserves its cursors. If history cannot open, supervision continues without structured history; inspect stderr and `openshell_supervisor_log_startup_failures_total`, and preserve the journal for operator recovery. Combined status/log watches warn on log failure and continue reporting provisioning status.
+
+`openshell logs` prefers retained gateway history populated by deprecated `PushSandboxLogs` ingestion, then reads from the owning dedicated or shared supervisor when gateway history is absent. An accepted legacy supervisor initializes empty gateway history, so reads are empty and watches wait for the first push after gateway restart or rollback; gateway-origin records can join immediately. Filters do not change the selected source, and a follow stream stays in one cursor space. Legacy gateway history is memory-only, bounded to 2,000 log lines and 50 events / 1 MiB per sandbox and 64 MiB per replica. Inspect `openshell_gateway_legacy_log_sandboxes`, `openshell_gateway_legacy_log_buffer_bytes` and `openshell_gateway_legacy_log_reads_total{operation}` to identify fallback use. An accepted supervisor supporting log retrieval retires its legacy buffer and fences late pushes; legacy rollback reopens ingestion. Restart retired watches without their old cursor. Gateway restart or capacity eviction also loses that history. Without gateway history, a missing supervisor returns `UNAVAILABLE`. Upgrade all gateways before supervisors and roll back supervisors first; new supervisors do not push to old gateways. Provisioning watches continue reporting status while log ownership is unavailable.
+
+Validate locally with the testkit task `mise run e2e:kubernetes:logging-compatibility` against an existing disposable Helm release. Set `OPENSHELL_TEST_KUBECONFIG`, `OPENSHELL_TEST_KUBE_NAMESPACE`, `OPENSHELL_TEST_KUBE_RELEASE`, and `OPENSHELL_TEST_DISPOSABLE_GATEWAY=1`, and select the gateway with `OPENSHELL_GATEWAY`. Run against dedicated and shared-supervisor fixtures to test supervisor history/follow/resume, legacy ingestion, gateway priority and filters. `mise run e2e:kubernetes:logging` runs the destructive testkit suite for gateway and supervisor restarts and mirror recovery on a disposable shared-supervisor release. These tasks do not provision a fixture; see `TESTING.md` for setup and container-restart hook requirements.
+
+Scrape each supervisor's `openshell_supervisor_sandboxes_managed` gauge for admitted sandbox count, including starting/removing instances until release and excluding unclaimed warm runtimes. Use `openshell_supervisor_log_written_records_total` and `openshell_supervisor_log_written_bytes_total` for live logging volume. Inspect gateway `openshell_log_forward_records_total{kind,outcome,stage,code}` with queue depth and in-flight gauges to locate forwarding pressure. `sent` means handed to the owning supervisor control-stream queue, without a receipt/storage acknowledgment. Compare it with supervisor `log_forward_received_total` and `log_records_total{origin="forwarded"}`. An `unconfirmed` peer-transport outcome may already have reached the supervisor; do not add forwarding failures, supervisor drops, and reader skips as unique losses. See the published [Metrics](https://docs.nvidia.com/openshell/latest/observability/metrics) guide and the gateway/supervisor README logging catalogs for collection and aggregation guidance.
+
+Inspect supervisor console output, its shorthand/OCSF files, and the history directory (default `/var/log/history/<sandbox-id>/`). The supervisor's `--log-dir` / `OPENSHELL_LOG_DIR` selects the shared root for native rotated files and the `history/` subdirectory in either dedicated or shared mode. Kubernetes history uses the supervisor Pod's emptyDir, retaining files across in-place container restarts but not Pod deletion. Docker, Podman, and VM persistence requires a compatible driver version from `ai-openshell/desktop` and its configured log mount. Verify the actual backing mount. `OPENSHELL_SUPERVISOR_LOG_SETTINGS` configures quotas, inactive retention, and mirror bounds. The sandbox memory mirror provides best-effort authenticated recovery; `[RECOVERED/UNVERIFIED]` records do not prove freshness or completeness. `--metrics-bind-address` optionally exposes `/metrics` on an operator-controlled interface. Use native compute-platform events for events emitted before supervisor attachment, and collect workload stdout/stderr separately. Gateway forwarding drops are counted by `openshell_log_forward_dropped_total{reason}`; supervisor read warnings also report local capture loss and reader lag. See the published Accessing Logs documentation for retention and collection limits.

@@ -9,6 +9,29 @@ The server owns control-plane RPCs, authentication, provider credential delivery
 and sandbox lifecycle orchestration. The `openshell-gateway` crate composes the
 server with selected compute drivers.
 
+Sandbox log forwarding uses live local supervisor sessions and the existing
+three-second peer owner cache. Cache misses read persistence; peer delivery
+uses the receiving gateway's local session without another owner read. A peer
+failure evicts the route for the next record without retrying a potentially
+delivered record. This is best-effort routing; authorization and readiness
+reports continue to validate durable ownership.
+
+Pre-session driver platform events use a separate database outbox, keyed by
+immutable sandbox ID. Each sandbox retains at most 50 events of at most 8 KiB
+each for one hour. Native-event fingerprints deduplicate observations from
+different gateway replicas. Driver watches persist these events directly,
+without competing with tracing in the best-effort forwarding queue. Ordinary
+gateway OCSF/tracing records still use direct forwarding.
+
+Any gateway can serve pending startup progress. An opaque watch cursor carries
+both the database position and the original supervisor cursor. The authenticated
+log relay imports events idempotently into supervisor disk history and syncs
+before acknowledging them. Database copies expire one minute after handoff;
+unacknowledged entries remain eligible for retry until retention expires. A
+bounded, paginated sweep retries unattended outboxes. Deleting the sandbox
+cascades to its journal in the database, including bulk/workspace deletion;
+late events cannot recreate entries for a deleted or deleting sandbox.
+
 ## Sandbox launch identity
 
 A new start, including an automatic restart, commits a fresh runtime generation
@@ -753,3 +776,75 @@ Each refresh has the same ten-second deadline. Each workspace scan retains its
 4-MiB installation payload bound. Overflow and storage failures are errors, never
 partial successful views. A workspace-set change during collection requires a
 retry; this is not a cross-resource transactional snapshot.
+
+## Legacy sandbox logging compatibility
+
+`PushSandboxLogs` is deprecated but retains its original wire contract. Authenticated pushes or an accepted legacy supervisor allocate bounded gateway history; ordinary forwarding does not create buffers. An accepted legacy session starts with empty history so watches can subscribe before its first push, including after gateway restart or rollback. Gateway-origin records can join that history immediately. `GetSandboxLogs` and `WatchSandbox` prefer that history before routing to the owning dedicated or shared supervisor. Filtering happens after source selection. An accepted supervisor supporting log retrieval retires existing gateway history and fences late legacy writes; an accepted legacy supervisor reopens ingestion on rollback. Gateway history and supervisor history have separate cursor spaces and are not merged.
+
+The compatibility bus retains up to 2,000 log lines and 50 platform events per sandbox, limited to 1 MiB of encoded records per sandbox and 64 MiB per gateway. It shares records between replay and broadcast, limits concurrent stream readers to 64, rejects records over 32 KiB and reconciles deleted idle histories. Gateway-origin records join existing compatibility histories. Peer gateways route legacy ingestion and reads through the supervisor owner when one is available. With no owner, history remains on the receiving replica; it is not replicated or durable.
+
+Upgrade gateways before supervisors and roll back in reverse order. New supervisors do not use the deprecated ingestion RPC. Follow the [Windows migration](https://github.com/ai-openshell/windows/issues/1) before retiring compatibility support.
+
+## Sandbox logging metrics
+
+Gateway-origin sandbox logs and driver/platform events are forwarded to the owning
+supervisor. Supervisor-generated logs stay local to the supervisor. These metrics
+describe the bounded forwarding transport, which holds no sandbox history.
+
+| Metric | Type | Meaning |
+| --- | --- | --- |
+| `openshell_log_forward_submitted_total{kind}` | Counter | Records offered, including enqueue rejections. |
+| `openshell_log_forward_submitted_bytes_total{kind}` | Counter | Encoded protobuf event bytes offered. |
+| `openshell_log_forward_records_total{kind,outcome,stage,code}` | Counter | Control-stream handoff or forwarding failure outcomes. |
+| `openshell_log_forward_sent_bytes_total{kind}` | Counter | Encoded event bytes handed to the supervisor control stream; not a receipt or storage guarantee. |
+| `openshell_log_forward_queue_wait_seconds{kind}` | Histogram | Queue wait for dequeued records. |
+| `openshell_log_forward_duration_seconds{kind,outcome}` | Histogram | Enqueue-to-terminal duration for attempted deliveries, including queue wait. |
+| `openshell_log_forward_queue_depth` | Gauge | Queued records across all sandboxes. |
+| `openshell_log_forward_in_flight` | Gauge | Active forwarding attempts. |
+| `openshell_log_forward_queue_capacity` | Gauge | Queue capacity, currently 64 records per gateway process. |
+| `openshell_log_forward_concurrency_limit` | Gauge | Forwarding concurrency limit, currently 8 per gateway process. |
+| `openshell_log_forward_dropped_total{reason}` | Counter | Compatibility counter for rejected or unconfirmed outcomes. Overlaps terminal outcomes. |
+
+`kind` is `log`, `event`, or `other`. `code` is the gRPC status name.
+`outcome="sent"` means the owning gateway accepted the record into its supervisor
+control-stream queue, its deprecated gateway history, or the provisioning journal. Local compatibility writes use `stage="legacy_buffer"`; remote owner handoffs use `stage="peer"`. It does not confirm supervisor receipt or storage. Records
+use the existing authenticated stream without a per-record acknowledgment or
+reverse relay. A remote owner is reached through an authenticated gateway-peer
+request; its response confirms queue admission only.
+
+`outcome="rejected"` covers validation, unavailable owners, full/closed queues,
+and shutdown. `outcome="unconfirmed"` covers peer transport failures, forwarding
+timeouts, or cancellation where queue admission may already have happened.
+The compatibility drop counter overlaps these failure outcomes. Compare sender
+handoffs with supervisor receipt, stored-record, and drop counters; do not add
+these overlapping counters as unique lost records.
+
+`stage` identifies `invalid_record`, `owner_lookup`, `peer`, `control_stream`,
+`legacy_buffer`, `provisioning_journal`, `journal`, `sandbox_deleted`, `no_owner`, `shutdown`, `oversize`, `not_started`, `queue_full`, `queue_closed`,
+`forward_timeout`, or `cancelled`. The compatibility drop counter's `reason`
+uses the same stage value for rejected and unconfirmed outcomes.
+
+Pre-session driver events are persisted directly to the provisioning journal.
+Database operation metrics classify its calls as
+`object_type="sandbox_provisioning_event"`, with operations `journal_append`,
+`journal_read`, `journal_pending`, and `journal_ack`.
+`openshell_provisioning_journal_events_total{outcome}` counts `retained` and
+`duplicate` observations; `openshell_provisioning_journal_trimmed_total` counts
+entries removed by append-time retention enforcement.
+`openshell_provisioning_journal_handoffs_total{outcome}` counts `synced`, `retry`,
+and `database_error` handoff outcomes. A `synced` handoff confirms supervisor
+disk persistence, unlike ordinary control-stream forwarding. A platform event
+which races with session loss can also reach the journal through the forwarding
+pipeline, using `stage="provisioning_journal"`; it is not counted as sent bytes
+to a supervisor.
+
+A forwarding failure fraction is:
+
+```promql
+sum(rate(openshell_log_forward_records_total{outcome!="sent"}[5m]))
+  / clamp_min(sum(rate(openshell_log_forward_records_total[5m])), 0.000001)
+```
+
+### Deprecated gateway history
+
+Only `PushSandboxLogs` ingestion creates compatibility buffers. `openshell_gateway_legacy_log_sandboxes` counts retained sandbox histories and `openshell_gateway_legacy_log_buffer_bytes` reports their encoded record bytes, excluding container and broadcast overhead. `openshell_gateway_legacy_log_records_total{kind}` counts retained log/event appends, and `openshell_gateway_legacy_log_reads_total{operation}` counts history/watch reads. `openshell_gateway_legacy_log_push_streams_total` counts opened ingestion streams. `openshell_gateway_legacy_log_dropped_total{reason}` counts oversize records and batch truncation; `openshell_gateway_legacy_log_evictions_total{reason}` counts whole histories evicted for `capacity` or retired on `upgrade`. These counters have no sandbox labels. Gateway buffers are memory-only; supervisor logging metrics describe the separate supervisor-owned path.

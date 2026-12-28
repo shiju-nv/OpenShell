@@ -55,6 +55,22 @@ Use the `/metrics` output to find available Prometheus series and labels.
 
 Use `histogram_quantile` on histogram buckets for percentiles across replicas. Prometheus summary quantiles, such as those from gateway API request durations, apply to individual replicas.
 
+### Sandbox Logging
+
+Use gateway forwarding metrics together with supervisor storage metrics to monitor the [sandbox logging path](/observability/logs).
+
+| Signal | Metrics |
+|---|---|
+| Gateway forwarding | `openshell_log_forward_records_total{kind,outcome,stage,code}` reports control-stream handoff or failure. Queue depth, in-flight counts, and queue wait metrics show forwarding pressure. |
+| Startup progress | `openshell_provisioning_journal_events_total{outcome}`, `openshell_provisioning_journal_handoffs_total{outcome}`, and `openshell_provisioning_journal_trimmed_total` cover the bounded database journal for pre-session platform events. Database metrics classify its calls as `sandbox_provisioning_event`. |
+| Deprecated gateway history | `openshell_gateway_legacy_log_*` covers retained compatibility history, reads, and evictions. Modern supervisors use their own disk history. |
+
+A forwarding `sent` outcome means handoff to the owning gateway's supervisor control-stream queue, deprecated history, or provisioning journal; it does not acknowledge supervisor receipt or storage. An `unconfirmed` attempt may have reached the supervisor. Compare forwarding outcomes with supervisor receipt and write counters instead of adding overlapping counters as unique losses.
+
+A provisioning-journal `synced` handoff acknowledges the imported events on supervisor disk. The database copy expires after a short grace period. This acknowledgement applies to the startup journal; ordinary forwarded log lines have no per-record storage acknowledgement.
+
+See the [gateway logging metric catalog](https://github.com/ai-openshell/openshell/tree/main/crates/openshell-server#sandbox-logging-metrics) for labels, queue limits, and compatibility counters.
+
 ### Capacity and Autoscaling
 
 Monitor supervisor session placement, relay saturation, peer routing, and mutation lock contention per gateway replica. See [Monitor Capacity](/kubernetes/high-availability#monitor-capacity) for metrics and alerts.
@@ -92,6 +108,11 @@ Each supervisor reports metrics across the sandboxes it serves.
 
 | Metric | Measures |
 |---|---|
+| `openshell_supervisor_sandboxes_managed` | Admitted sandboxes on this replica, including starting/removing instances until release and excluding unclaimed warm runtimes. |
+| `openshell_supervisor_log_written_records_total`, `openshell_supervisor_log_written_bytes_total` | Live log/event appends and encoded disk volume. |
+| `openshell_supervisor_log_dropped_total`, `openshell_supervisor_log_write_failures_total` | Capture/storage drops and append errors. |
+| `openshell_supervisor_log_disk_bytes`, `openshell_supervisor_log_evicted_records_total` | Local history footprint and retention evictions. |
+| `openshell_supervisor_log_provisioning_import_total{outcome}` | Appended or deduplicated provisioning-journal imports. |
 | `openshell_supervisor_policy_evaluation_duration_seconds` | Time to evaluate connection, request, or message policy. |
 | `openshell_supervisor_request_inspection_duration_seconds` | Time to inspect HTTP requests and WebSocket text messages, including middleware and credential preparation. |
 | `openshell_supervisor_upstream_connect_duration_seconds` | Time to establish a new direct or proxied upstream connection. |
@@ -100,6 +121,10 @@ Each supervisor reports metrics across the sandboxes it serves.
 | `openshell_supervisor_service_discovery_reports_total` | Service discovery report attempts by operation, outcome, and reason. |
 
 Compare registered and advertised services per supervisor to spot configurations waiting for acknowledgement. Use `reason="ack_timeout"` to track missed acknowledgements. The gateway's `openshell_server_service_discovery_report_failures_total` tracks gateway rejections and processing timeouts. The same report attempt can contribute to both counters.
+
+Sum `openshell_supervisor_sandboxes_managed` across scrape targets for the fleet count; ownership handoff can briefly count an instance on two replicas. The gauge measures admitted ownership, not readiness.
+
+`openshell_supervisor_log_forward_received_total` counts receipt before validation and queue admission. Successful writes do not imply fsync, and reader skips count missed live deliveries across readers rather than records lost from storage. See the [supervisor logging metric catalog](https://github.com/ai-openshell/openshell/tree/main/crates/openshell-supervisor#sandbox-logging-metrics) for logging labels, recovery counters, and aggregation queries.
 
 ## Next Steps
 

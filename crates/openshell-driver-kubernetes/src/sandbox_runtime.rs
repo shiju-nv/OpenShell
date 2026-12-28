@@ -383,7 +383,13 @@ pub fn supervisor_pod(
         env_var("OPENSHELL_ENDPOINT", grpc_endpoint),
         env_var("OPENSHELL_SANDBOX_ID", sandbox_id),
         env_var("OPENSHELL_SANDBOX", sandbox_name),
-        env_var("OPENSHELL_MAIN_PROCESS_SPEC", main_process_spec),
+        // Kubelet expands dollar expressions in literal environment values.
+        env_var(
+            "OPENSHELL_MAIN_PROCESS_SPEC",
+            &openshell_core::sandbox_env::MainProcessConfig::encode_transport_base64url(
+                main_process_spec,
+            ),
+        ),
         env_var(
             "OPENSHELL_K8S_SA_TOKEN_FILE",
             "/var/run/secrets/openshell/token",
@@ -1222,11 +1228,11 @@ mod tests {
     /// The supervisor reads the sandbox's command from an environment variable.
     /// Kubernetes rewrites environment values before the container starts: `$$`
     /// becomes `$`, and `$(NAME)` becomes the value of an earlier variable. Left
-    /// unescaped, `echo $$` would run as `echo $`, and `$(OPENSHELL_SANDBOX)`
-    /// would become the sandbox name instead of reaching the shell. Kubernetes
-    /// turns each escaped `$$` back into `$`, so the command arrives unchanged.
+    /// unprotected, `echo $$` would run as `echo $`, and `$(OPENSHELL_SANDBOX)`
+    /// would become the sandbox name instead of reaching the shell. The
+    /// base64url transport contains no dollars for Kubernetes to expand.
     #[test]
-    fn supervisor_pod_escapes_dollars_in_the_main_process_spec() {
+    fn supervisor_pod_preserves_dollars_in_the_main_process_spec() {
         let spec = r#"{"version":1,"command":["sh","-c","echo $$ $HOME $(OPENSHELL_SANDBOX)"],"tty":false}"#;
         let pod = supervisor_pod(
             "sandbox",
@@ -1266,12 +1272,15 @@ mod tests {
         let value = environment
             .iter()
             .find(|variable| variable.name == openshell_core::sandbox_env::MAIN_PROCESS_SPEC)
-            .and_then(|variable| variable.value.as_deref());
+            .and_then(|variable| variable.value.as_deref())
+            .expect("main process spec environment");
+        assert!(value.starts_with("base64url:"));
+        assert!(!value.contains('$'), "Kubernetes must not expand the spec");
+        let decoded = openshell_core::sandbox_env::MainProcessConfig::decode(value)
+            .expect("decode supervisor main process spec");
         assert_eq!(
-            value,
-            Some(
-                r#"{"version":1,"command":["sh","-c","echo $$$$ $$HOME $$(OPENSHELL_SANDBOX)"],"tty":false}"#
-            )
+            decoded.command,
+            ["sh", "-c", "echo $$ $HOME $(OPENSHELL_SANDBOX)"]
         );
     }
 

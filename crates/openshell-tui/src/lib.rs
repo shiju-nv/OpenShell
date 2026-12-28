@@ -722,96 +722,87 @@ fn gateway_mtls_dir(name: &str) -> Option<PathBuf> {
 
 /// Spawn a background task that streams logs for the currently selected sandbox.
 ///
-/// Uses `WatchSandbox` with `follow_logs: true` for live streaming. Initial
-/// history is fetched via `GetSandboxLogs`, then live events are appended.
+/// One `WatchSandbox` request supplies history and live logs with one handoff.
 fn spawn_log_stream(app: &mut App, tx: mpsc::UnboundedSender<Event>) {
-    // Cancel any previous stream.
     app.cancel_log_stream();
-
-    let sandbox_name = match app.selected_sandbox_name() {
-        Some(name) => name.to_string(),
-        None => return,
+    let Some(sandbox_name) = app.selected_sandbox_name().map(str::to_owned) else {
+        return;
     };
     let workspace = app.selected_sandbox_workspace();
-
     let mut client = app.client.clone();
     let handle = tokio::spawn(async move {
-        // Phase 1: Fetch initial history via unary RPC.
-        let req = openshell_core::proto::GetSandboxLogsRequest {
-            sandbox: sandbox_name.clone(),
-            workspace_scope: Some(openshell_core::proto::workspace_selector(workspace.clone())),
-            lines: 500,
-            since_time: None,
-            sources: vec![],
-            min_level: String::new(),
-        };
-
-        match tokio::time::timeout(Duration::from_secs(5), client.get_sandbox_logs(req)).await {
-            Ok(Ok(resp)) => {
-                let logs = resp.into_inner().logs;
-                let lines: Vec<LogLine> = logs.into_iter().map(proto_to_log_line).collect();
-                if !lines.is_empty() {
-                    let _ = tx.send(Event::LogLines(lines));
-                }
-            }
-            Ok(Err(e)) => {
-                let _ = tx.send(Event::LogLines(vec![LogLine {
-                    timestamp_ms: 0,
-                    level: "ERROR".into(),
-                    source: String::new(),
-                    target: String::new(),
-                    message: format!("Failed to fetch logs: {}", e.message()),
-                    fields: HashMap::default(),
-                }]));
-                return;
-            }
-            Err(_) => {
-                let _ = tx.send(Event::LogLines(vec![LogLine {
-                    timestamp_ms: 0,
-                    level: "ERROR".into(),
-                    source: String::new(),
-                    target: String::new(),
-                    message: "Timed out fetching logs.".into(),
-                    fields: HashMap::default(),
-                }]));
-                return;
-            }
-        }
-
-        // Phase 2: Stream live logs via WatchSandbox.
-        let req = openshell_core::proto::WatchSandboxRequest {
+        let request = openshell_core::proto::WatchSandboxRequest {
             sandbox: sandbox_name,
-            workspace_scope: Some(openshell_core::proto::workspace_selector(workspace.clone())),
-            follow_status: false,
+            workspace_scope: Some(openshell_core::proto::workspace_selector(workspace)),
             follow_logs: true,
-            follow_events: false,
-            log_tail_lines: 0, // Don't re-fetch tail, we already have history.
+            log_tail_lines: 500,
             ..Default::default()
         };
-
-        // Silently stop — user can re-enter logs.
-        let Ok(Ok(resp)) =
-            tokio::time::timeout(Duration::from_secs(5), client.watch_sandbox(req)).await
-        else {
-            return;
-        };
-
-        let mut stream = resp.into_inner();
-        while let Ok(Some(event)) = stream.message().await {
-            if let Some(openshell_core::proto::sandbox_stream_event::Payload::Log(log)) =
-                event.payload
+        let mut stream =
+            match tokio::time::timeout(Duration::from_secs(5), client.watch_sandbox(request)).await
             {
-                let line = proto_to_log_line(log);
-                let _ = tx.send(Event::LogLines(vec![line]));
+                Ok(Ok(response)) => response.into_inner(),
+                Ok(Err(error)) => {
+                    let _ = tx.send(Event::LogLines(vec![log_stream_notice(
+                        "ERROR",
+                        format!("Logs unavailable: {}", error.message()),
+                    )]));
+                    return;
+                }
+                Err(_) => {
+                    let _ = tx.send(Event::LogLines(vec![log_stream_notice(
+                        "ERROR",
+                        "Timed out opening logs.".into(),
+                    )]));
+                    return;
+                }
+            };
+        loop {
+            let line = match stream.message().await {
+                Ok(Some(event)) => match event.payload {
+                    Some(openshell_core::proto::sandbox_stream_event::Payload::Log(log)) => {
+                        proto_to_log_line(log)
+                    }
+                    Some(openshell_core::proto::sandbox_stream_event::Payload::Warning(
+                        warning,
+                    )) => log_stream_notice("WARN", warning.message),
+                    _ => continue,
+                },
+                Ok(None) => return,
+                Err(error) => {
+                    let _ = tx.send(Event::LogLines(vec![log_stream_notice(
+                        "ERROR",
+                        format!("Log stream ended: {}", error.message()),
+                    )]));
+                    return;
+                }
+            };
+            if tx.send(Event::LogLines(vec![line])).is_err() {
+                return;
             }
         }
     });
-
     app.log_stream_handle = Some(handle);
 }
 
+fn log_stream_notice(level: &str, message: String) -> LogLine {
+    LogLine {
+        timestamp_ms: 0,
+        level: level.into(),
+        source: "gateway".into(),
+        target: "log_stream".into(),
+        message,
+        fields: HashMap::default(),
+    }
+}
+
 /// Convert a proto `SandboxLogLine` to our display `LogLine`.
-fn proto_to_log_line(log: openshell_core::proto::SandboxLogLine) -> LogLine {
+fn proto_to_log_line(mut log: openshell_core::proto::SandboxLogLine) -> LogLine {
+    if log.provenance == openshell_core::proto::SandboxLogProvenance::RecoveredUnverified as i32 {
+        log.message = format!("[RECOVERED/UNVERIFIED] {}", log.message);
+        log.fields
+            .insert("log_provenance".into(), "recovered_unverified".into());
+    }
     let source = if log.source.is_empty() {
         "gateway".to_string()
     } else {
@@ -828,6 +819,20 @@ fn proto_to_log_line(log: openshell_core::proto::SandboxLogLine) -> LogLine {
         target: log.target,
         message: log.message,
         fields: log.fields,
+    }
+}
+
+#[cfg(test)]
+mod log_provenance_tests {
+    #[test]
+    fn recovered_logs_are_identifiable_in_the_log_panel_and_fields() {
+        let log = super::proto_to_log_line(openshell_core::proto::SandboxLogLine {
+            message: "historical record".into(),
+            provenance: openshell_core::proto::SandboxLogProvenance::RecoveredUnverified as i32,
+            ..Default::default()
+        });
+        assert_eq!(log.message, "[RECOVERED/UNVERIFIED] historical record");
+        assert_eq!(log.fields["log_provenance"], "recovered_unverified");
     }
 }
 

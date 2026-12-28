@@ -232,7 +232,7 @@ Configure `[openshell.gateway.ocsf_log]` in `gateway.toml` to collect gateway-or
 
 The gateway writes OCSF events to a local JSONL file. Give each replica its own path and configure the shipper to follow renamed rotation segments. See [OCSF JSONL configuration](/how-it-works/gateways/configuration#ocsf-jsonl-output) for queue bounds, retention, loss metrics, and best-effort delivery limits.
 
-The gateway JSONL sink does not archive supervisor log lines pushed to the gateway; those lines carry OCSF shorthand text, not the full structured record.
+The gateway JSONL sink does not archive supervisor log history. Gateway-backed log reads prefer retained legacy gateway history, then proxy the supervisor; both return OCSF shorthand text.
 
 Gateway records use the configured gateway name for both `device.uid` and `device.name`. Replicas of one installation share that identity; `device.hostname` identifies the emitting replica. Assign distinct gateway names to installations whose events are collected together. Reusing a name, including the default name, groups those installations under the same identity. Renaming a gateway changes its audit identity.
 
@@ -282,6 +282,8 @@ kubectl -n <sandbox-namespace> logs <supervisor-pod> -c supervisor --follow
 JSON stderr output works independently of writable log storage and the diagnostic log filter. Disabling the setting stops new JSON records. The console writer uses a bounded queue of 1,024 complete lines shared by diagnostics, shorthand, and JSON; when the queue is full, new lines are dropped rather than blocking enforcement. Delivery is best-effort, and retention depends on your runtime and external collector. The gateway log API and `openshell logs` continue to return shorthand.
 
 When file logging is available, supervisors also write plain JSONL to `openshell-ocsf.YYYY-MM-DD.jsonl` in their log directory (`/var/log` unless the driver sets another), in their own filesystem, separate from the workload. `openshell sandbox exec` cannot read those files. File output requires a writable log directory; a missing file sink does not disable JSON stderr output.
+
+The supervisor-owned history under `/var/log/history/<sandbox-id>/` is a separate NDJSON envelope containing log lines and platform events. OCSF entries contain shorthand messages and log metadata, matching the logs API format. Full JSON remains on the existing configured OCSF console and file outputs. Use the OCSF JSONL file when configuring a native OCSF collector. Older history segments may also contain a native payload in `entry.ocsf`.
 
 This file contains supervisor-originated events, not the [sandbox-runtime events](/observability/logs#main-process-output) emitted into workload container logs. For where it is stored on each compute driver, its rotation, and how to copy it, refer to [Supervisor Files](/observability/logs#supervisor-files).
 

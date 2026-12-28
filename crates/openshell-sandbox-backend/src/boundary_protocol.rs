@@ -33,6 +33,7 @@ use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 pub const MAX_CONTROL_FRAME_BYTES: usize = 1024 * 1024;
+pub const MAX_LOG_MIRROR_BYTES: usize = 512 * 1024;
 /// Exec admission and recovery share one deadline; it never limits process runtime.
 pub const EXEC_REQUEST_RETRY_WINDOW: Duration = Duration::from_secs(30);
 pub const STREAM_STDIN: u8 = 0;
@@ -886,6 +887,10 @@ pub enum Request {
     /// plane.
     OpenMediation,
     AcceptNetwork,
+    ReadLogMirror,
+    WriteLogMirror {
+        data: Vec<u8>,
+    },
     ReadProcessEvents {
         /// `None` resumes after the last sequence a reader acknowledged.
         after_sequence: Option<u64>,
@@ -1004,6 +1009,11 @@ impl fmt::Debug for Request {
                 .finish(),
             Self::OpenMediation => formatter.write_str("OpenMediation"),
             Self::AcceptNetwork => formatter.write_str("AcceptNetwork"),
+            Self::ReadLogMirror => formatter.write_str("ReadLogMirror"),
+            Self::WriteLogMirror { data } => formatter
+                .debug_struct("WriteLogMirror")
+                .field("bytes", &data.len())
+                .finish(),
             Self::ReadProcessEvents {
                 after_sequence,
                 wait,
@@ -1057,6 +1067,10 @@ pub enum Response {
     Signaled,
     Terminated,
     BoundaryTerminated,
+    LogMirror {
+        data: Vec<u8>,
+    },
+    LogMirrorWritten,
     ExecStarted {
         process_id: String,
         pty: bool,

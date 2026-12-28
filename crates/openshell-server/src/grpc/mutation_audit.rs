@@ -529,7 +529,7 @@ pub(super) fn record_forward_relay(
         relay_open::Target::Ssh(_) if authenticated_by_principal => {
             Some(serde_json::json!({ "target": "ssh", "admission": "gateway_principal" }))
         }
-        relay_open::Target::Ssh(_) => None,
+        relay_open::Target::Ssh(_) | relay_open::Target::Logs(_) => None,
     };
     record_relay("forward", sandbox, channel_id, data);
 }

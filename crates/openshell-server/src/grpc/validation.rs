@@ -1186,33 +1186,8 @@ fn validate_filesystem_additive(
 // Log filtering helpers
 // ---------------------------------------------------------------------------
 
-/// Check if a log line's source matches the filter list.
-/// Empty source is treated as "gateway" for backward compatibility.
-pub(super) fn source_matches(log_source: &str, filters: &[String]) -> bool {
-    let effective = if log_source.is_empty() {
-        "gateway"
-    } else {
-        log_source
-    };
-    filters.iter().any(|f| f == effective)
-}
-
-/// Check if a log line's level meets the minimum level threshold.
-/// Empty `min_level` means no filtering (all levels pass).
-pub(super) fn level_matches(log_level: &str, min_level: &str) -> bool {
-    if min_level.is_empty() {
-        return true;
-    }
-    let to_num = |s: &str| match s.to_uppercase().as_str() {
-        "ERROR" => 0,
-        "WARN" => 1,
-        "INFO" | "OCSF" => 2,
-        "DEBUG" => 3,
-        "TRACE" => 4,
-        _ => 5, // unknown levels always pass
-    };
-    to_num(log_level) <= to_num(min_level)
-}
+#[cfg(test)]
+use openshell_core::supervisor_logs::level_matches;
 
 // ---------------------------------------------------------------------------
 // Tests

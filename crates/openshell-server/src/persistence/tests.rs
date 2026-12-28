@@ -417,6 +417,109 @@ async fn sqlite_connect_runs_embedded_migrations() {
     assert!(records.is_empty());
 }
 
+#[test]
+fn embedded_migration_versions_are_unique() {
+    for (backend, migrator) in [
+        ("postgres", sqlx::migrate!("./migrations/postgres")),
+        ("sqlite", sqlx::migrate!("./migrations/sqlite")),
+    ] {
+        let mut versions = std::collections::HashSet::new();
+        for migration in migrator.iter() {
+            assert!(
+                versions.insert(migration.version),
+                "{backend} has duplicate migration version {}",
+                migration.version
+            );
+        }
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database in OPENSHELL_TEST_POSTGRES_URL"]
+async fn postgres_provisioning_journal_migrates_fresh_and_main_schemas() {
+    for upgrade in [false, true] {
+        let schema = super::test_postgres::TestSchema::create("journal_migration").await;
+        let pool = sqlx::PgPool::connect(schema.url()).await.unwrap();
+        let sandbox = Sandbox {
+            metadata: Some(ProtoObjectMeta {
+                id: "migration-sandbox".into(),
+                name: "migration-sandbox".into(),
+                workspace: "default".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        if upgrade {
+            // Main already owns PostgreSQL version 13. Seed its schema and
+            // migration checksums before connecting the logging gateway.
+            sqlx::migrate!("./migrations/postgres")
+                .run_to(13, &pool)
+                .await
+                .unwrap();
+            sqlx::query("INSERT INTO objects (object_type, id, name, workspace, payload, created_at_ms, updated_at_ms) VALUES ('sandbox', 'migration-sandbox', 'migration-sandbox', 'default', $1, 0, 0)")
+                .bind(sandbox.encode_to_vec())
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        let store = schema.connect_store().await;
+        let versions: Vec<i64> = sqlx::query_scalar(
+            "SELECT version FROM _sqlx_migrations WHERE version IN (13, 14) AND success ORDER BY version",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(versions, [13, 14]);
+        let index: Option<String> =
+            sqlx::query_scalar("SELECT to_regclass('objects_service_fallback_hostname_idx')::text")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            index.as_deref(),
+            Some("objects_service_fallback_hostname_idx")
+        );
+        let events: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM sandbox_provisioning_events")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(events, 0);
+        if upgrade {
+            let retained = store
+                .get_message::<Sandbox>("migration-sandbox")
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(retained.metadata.unwrap().name, "migration-sandbox");
+        } else {
+            store.put_message(&sandbox).await.unwrap();
+        }
+        assert!(
+            store
+                .journal_provisioning_event(
+                    "migration-sandbox",
+                    &openshell_core::proto::PlatformEvent {
+                        reason: "Scheduled".into(),
+                        ..Default::default()
+                    }
+                )
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            store
+                .provisioning_events("migration-sandbox")
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        store.close().await;
+        pool.close().await;
+        schema.drop_schema().await;
+    }
+}
+
 #[tokio::test]
 async fn sqlite_inference_route_removal_migration_deletes_only_managed_routes() {
     use sqlx::{Connection, SqliteConnection};

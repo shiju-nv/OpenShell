@@ -10779,7 +10779,7 @@ pub(super) mod tests {
                 crate::compute::new_test_runtime(Arc::clone(&first_state.store)).await,
                 crate::sandbox_index::SandboxIndex::new(),
                 crate::sandbox_watch::SandboxWatchBus::new(),
-                crate::tracing_bus::TracingLogBus::new(),
+                crate::record_forwarder::SandboxRecordForwarder::new(),
                 Arc::new(crate::supervisor_session::SupervisorSessionRegistry::new()),
                 None,
                 first_state.credentials.clone(),

@@ -1983,6 +1983,34 @@ dependencies = [
 ]
 
 [[package]]
+name = "kubernetes-logging"
+version = "0.0.0"
+dependencies = [
+ "base64 0.22.1",
+ "kube-support",
+ "openshell-core",
+ "openshell-testkit",
+ "serde_json",
+ "shared-supervisor-support",
+ "tokio",
+ "tokio-stream",
+ "tonic",
+]
+
+[[package]]
+name = "kubernetes-logging-recovery"
+version = "0.0.0"
+dependencies = [
+ "kube-support",
+ "kubernetes-logging",
+ "openshell-core",
+ "openshell-testkit",
+ "serde_json",
+ "tokio",
+ "tonic",
+]
+
+[[package]]
 name = "kubernetes-naming-upgrade"
 version = "0.0.0"
 dependencies = [

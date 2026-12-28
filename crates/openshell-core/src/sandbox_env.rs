@@ -32,7 +32,7 @@ pub const SSH_SOCKET_PATH: &str = "OPENSHELL_SSH_SOCKET_PATH";
 /// Log level for the sandbox supervisor (e.g. `"debug"`, `"info"`, `"warn"`).
 pub const LOG_LEVEL: &str = "OPENSHELL_LOG_LEVEL";
 
-/// Directory where the supervisor writes its rotated log files.
+/// Directory where the supervisor writes rotated logs and per-sandbox history.
 pub const LOG_DIR: &str = "OPENSHELL_LOG_DIR";
 
 /// Supervisor log directory when [`LOG_DIR`] is not set.
@@ -294,8 +294,8 @@ impl SupervisorOtlpArgs {
 
 /// Versioned specification for the exact canonical main process.
 ///
-/// Most drivers use JSON directly. Transports that cannot preserve spaces in
-/// environment values may use the `base64url:`-prefixed representation.
+/// Most drivers use JSON directly. Transports that change environment values
+/// may use the `base64url:`-prefixed representation.
 pub const MAIN_PROCESS_SPEC: &str = "OPENSHELL_MAIN_PROCESS_SPEC";
 
 const MAIN_PROCESS_SPEC_BASE64URL_PREFIX: &str = "base64url:";
@@ -389,8 +389,18 @@ impl MainProcessConfig {
         spec: Option<&crate::proto::compute::v1::DriverSandboxSpec>,
     ) -> Result<String, serde_json::Error> {
         let json = Self::encode_driver_spec(spec)?;
-        let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(json);
-        Ok(format!("{MAIN_PROCESS_SPEC_BASE64URL_PREFIX}{payload}"))
+        Ok(Self::encode_transport_base64url(&json))
+    }
+
+    /// Preserve a serialized spec through transports that expand environment
+    /// values. Already encoded specs pass through unchanged.
+    #[must_use]
+    pub fn encode_transport_base64url(encoded: &str) -> String {
+        if encoded.starts_with(MAIN_PROCESS_SPEC_BASE64URL_PREFIX) {
+            return encoded.to_string();
+        }
+        let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(encoded);
+        format!("{MAIN_PROCESS_SPEC_BASE64URL_PREFIX}{payload}")
     }
 }
 

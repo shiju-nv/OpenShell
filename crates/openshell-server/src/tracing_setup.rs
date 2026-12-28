@@ -14,7 +14,7 @@ use tracing_subscriber::filter::{FilterExt, filter_fn};
 use tracing_subscriber::prelude::*;
 
 use crate::otel_tracing::{GatewayResourceAttributes, OtlpExport, SetupError};
-use crate::tracing_bus::TracingLogBus;
+use crate::record_forwarder::SandboxRecordForwarder;
 
 pub struct TracingHandle {
     driver_tracer_provider: Option<SdkTracerProvider>,
@@ -63,7 +63,7 @@ where
 
 pub struct TracingConfig<'a> {
     pub filter_directives: &'a str,
-    pub tracing_log_bus: &'a TracingLogBus,
+    pub record_forwarder: &'a SandboxRecordForwarder,
     pub ocsf_log: Option<&'a crate::ocsf_log::OcsfLog>,
     pub otlp: Option<&'a OtlpExport>,
     pub driver: Option<openshell_otel::ComputeDriverTracing>,
@@ -73,7 +73,7 @@ pub struct TracingConfig<'a> {
 pub fn install(
     TracingConfig {
         filter_directives,
-        tracing_log_bus,
+        record_forwarder,
         ocsf_log,
         otlp,
         driver,
@@ -109,7 +109,7 @@ pub fn install(
         .event_format(GatewayEventFormat)
         .with_ansi(openshell_core::color::stdout_ansi())
         .with_filter(filter_from(filter_directives));
-    let routed_logs = tracing_log_bus
+    let routed_logs = record_forwarder
         .layer()
         .with_filter(filter_from(filter_directives).or(ocsf_only()));
     let gateway_traces = otlp

@@ -47,6 +47,29 @@ impl Digest for Sha256 {
 }
 
 impl CryptoBackend for OpenSsl {
+    fn hmac_sha256(&self, key: &[u8], bytes: &[u8]) -> Result<[u8; 32], CryptoError> {
+        let key = PKey::hmac(key).map_err(|_| CryptoError::Operation)?;
+        let mut signer =
+            Signer::new(MessageDigest::sha256(), &key).map_err(|_| CryptoError::Operation)?;
+        signer.update(bytes).map_err(|_| CryptoError::Operation)?;
+        signer
+            .sign_to_vec()
+            .map_err(|_| CryptoError::Operation)?
+            .try_into()
+            .map_err(|_| CryptoError::Operation)
+    }
+    fn verify_hmac_sha256(
+        &self,
+        key: &[u8],
+        bytes: &[u8],
+        tag: &[u8; 32],
+    ) -> Result<(), CryptoError> {
+        if openssl::memcmp::eq(&self.hmac_sha256(key, bytes)?, tag) {
+            Ok(())
+        } else {
+            Err(CryptoError::Authentication)
+        }
+    }
     fn capabilities(&self) -> Capabilities {
         Capabilities {
             backend: "openssl",
@@ -54,7 +77,7 @@ impl CryptoBackend for OpenSsl {
             // module that performed an operation in the default context.
             provider_version: None,
             fips: FipsState::NotVerified,
-            primitives: &["CSPRNG", "SHA-256", "AES-256-GCM"],
+            primitives: &["CSPRNG", "SHA-256", "HMAC-SHA256", "AES-256-GCM"],
             key_algorithms: &["ECDSA-P256-SHA256", "ECDSA-P384-SHA384", "Ed25519", "RSA"],
         }
     }

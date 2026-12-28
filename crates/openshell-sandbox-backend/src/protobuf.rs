@@ -586,6 +586,10 @@ impl WireMessage for w::RequestEnvelope {
             }),
             W::OpenMediation => P::OpenMediation(p::OpenMediation {}),
             W::AcceptNetwork => P::AcceptNetwork(p::AcceptNetwork {}),
+            W::ReadLogMirror => P::ReadLogMirror(p::ReadLogMirror {}),
+            W::WriteLogMirror { data } => {
+                P::WriteLogMirror(p::WriteLogMirror { data: data.clone() })
+            }
             W::ReadProcessEvents {
                 after_sequence,
                 wait,
@@ -661,6 +665,13 @@ impl WireMessage for w::RequestEnvelope {
             },
             P::OpenMediation(_) => W::OpenMediation,
             P::AcceptNetwork(_) => W::AcceptNetwork,
+            P::ReadLogMirror(_) => W::ReadLogMirror,
+            P::WriteLogMirror(value) => {
+                if value.data.len() > w::MAX_LOG_MIRROR_BYTES {
+                    return Err(invalid("log mirror exceeds byte limit"));
+                }
+                W::WriteLogMirror { data: value.data }
+            }
             P::ReadProcessEvents(v) => W::ReadProcessEvents {
                 after_sequence: v.after_sequence,
                 wait: v.wait,
@@ -722,6 +733,8 @@ impl WireMessage for w::ResponseEnvelope {
             W::Signaled => P::Signaled(p::Signaled {}),
             W::Terminated => P::Terminated(p::Terminated {}),
             W::BoundaryTerminated => P::BoundaryTerminated(p::BoundaryTerminated {}),
+            W::LogMirror { data } => P::LogMirror(p::LogMirror { data: data.clone() }),
+            W::LogMirrorWritten => P::LogMirrorWritten(p::LogMirrorWritten {}),
             W::ExecStarted { process_id, pty } => P::ExecStarted(p::ExecStarted {
                 process_id: process_id.clone(),
                 pty: *pty,
@@ -798,6 +811,13 @@ impl WireMessage for w::ResponseEnvelope {
             P::Signaled(_) => W::Signaled,
             P::Terminated(_) => W::Terminated,
             P::BoundaryTerminated(_) => W::BoundaryTerminated,
+            P::LogMirror(value) => {
+                if value.data.len() > w::MAX_LOG_MIRROR_BYTES {
+                    return Err(invalid("log mirror exceeds byte limit"));
+                }
+                W::LogMirror { data: value.data }
+            }
+            P::LogMirrorWritten(_) => W::LogMirrorWritten,
             P::ExecStarted(v) => W::ExecStarted {
                 process_id: v.process_id,
                 pty: v.pty,
