@@ -1983,6 +1983,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "kubernetes-naming-upgrade"
+version = "0.0.0"
+dependencies = [
+ "kube-support",
+ "openshell-testkit",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "kubernetes-shared-supervisor"
 version = "0.0.0"
 dependencies = [

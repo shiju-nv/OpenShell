@@ -2774,7 +2774,7 @@ enum WorkspaceCommands {
     /// Create a workspace.
     #[command(help_template = LEAF_HELP_TEMPLATE, next_help_heading = "FLAGS")]
     Create {
-        /// Workspace name (DNS-1123 label: lowercase alphanumeric and hyphens, max 19 chars).
+        /// Workspace name (DNS-1123 label, up to 63 characters).
         #[arg(long)]
         name: String,
 

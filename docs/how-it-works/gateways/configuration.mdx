@@ -731,20 +731,22 @@ services on two such gateways produce identical composite hostnames, so the
 shared ingress cannot select the correct gateway. Set the format to `hashed`
 with `[openshell.gateway].service_hostname_format`,
 `--service-hostname-format`, or `OPENSHELL_SERVICE_HOSTNAME_FORMAT`. The
-field defaults to `readable` (the composite hostname). Its precedence is
+field defaults to `readable`. Workspace, sandbox, and service names can each
+be up to 63 characters. In readable mode, the gateway uses the composite
+hostname when its label fits in 63 characters and a hash otherwise. Precedence is
 `--service-hostname-format` > `OPENSHELL_SERVICE_HOSTNAME_FORMAT` > TOML >
 default.
 
-In hashed mode the discriminator hashed into every service hostname is the
+The discriminator for hashed service hostnames is the
 gateway installation `name` — the operator- or platform-assigned value used
-for telemetry identity. It must match `[a-z0-9]([-a-z0-9]*[a-z0-9])?` and be
+for telemetry identity. In `hashed` mode it must match `[a-z0-9]([-a-z0-9]*[a-z0-9])?` and be
 at most 63 bytes, and it must be unique among all gateways sharing the
 service base domain; that uniqueness is an operational contract enforced by
 the deploying platform, since a single gateway cannot observe its siblings.
 `gateway_jwt.gateway_id` is unrelated: it carries the sandbox JWT issuer and
 Kubernetes ownership semantics and must not be reused here.
 
-With the format set, service URLs replace the readable composite label with a
+When hashing is used, service URLs replace the readable composite label with a
 deterministic 16-character hash of the installation name, workspace, sandbox,
 and service name: `https://<hash>.<base-domain>/` (for example,
 `https://enh47uqyj7bpyttz.apps.example.com/`, the label a gateway named
@@ -756,10 +758,12 @@ The gateway still accepts requests for legacy composite hostnames while
 hashed format is configured.
 
 Service Get/List URLs are computed from the current configuration. Idempotent
-mutation receipts retain the URLs originally returned.
-Changing the installation name, the hostname format, or both changes every
-hash URL issued before the change; previously issued URLs stop resolving
-until callers request a fresh URL.
+mutation receipts retain the URLs originally returned. On a PostgreSQL-backed
+gateway in readable mode, re-expose services whose URLs use a hash after
+changing the installation name. This registers their new hostnames.
+Renaming the installation changes its hashed URLs. Changing the hostname
+format can also change the canonical URLs. Use service Get or List to obtain
+the current URLs.
 
 ## Sandbox Updates
 
@@ -1772,7 +1776,7 @@ client_ca_path = "/etc/openshell-tls/client-ca/ca.crt"
 [openshell.drivers.kubernetes]
 # Workspace isolation mode. "shared" renders all sandboxes into a single
 # namespace. "managed" auto-creates a K8s namespace per workspace
-# (openshell-{gateway_id}-{workspace}). "operator" maps each workspace to a
+# (readable or hashed). "operator" maps each workspace to a
 # pre-provisioned namespace discovered via label selector or drop-in file.
 workspace_mode                 = "shared"
 # Gateway identity used in managed-mode namespace naming. Defaults to the
@@ -2963,8 +2967,8 @@ listener has no separate naming mode. Keeping the same installation name and
 public HTTPS domain/port preserves the URL when switching between gateway and
 app-listener ingress.
 
-With `[openshell.gateway].service_hostname_format = "hashed"`, application URLs
-and discovery use the same 16-character label as gateway-mediated URLs. The
+When a service hostname uses a hash, application URLs and discovery use the
+same 16-character label as gateway-mediated URLs. The
 label includes the gateway installation name, workspace, sandbox, and service;
 application and gateway origins may still have different domains and ports.
 Use a unique gateway `name` among installations sharing an application domain.

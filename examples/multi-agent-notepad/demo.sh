@@ -15,9 +15,8 @@ DEMO_AGENT_COUNT="${DEMO_AGENT_COUNT:-5}"
 DEMO_AGENT_IMAGE="${DEMO_AGENT_IMAGE:-}"
 DEMO_BRANCH="${DEMO_BRANCH:-main}"
 DEMO_RUN_ID="${DEMO_RUN_ID:-$(date +%Y%m%d-%H%M%S)}"
-# Sandbox names are capped at 19 characters. Derive a short tag from the
-# run ID for sandbox naming while keeping the full ID for providers and
-# GitHub paths.
+# Derive a short sandbox tag for older gateways. Keep the full run ID for
+# providers and GitHub paths.
 SANDBOX_TAG="${DEMO_RUN_ID:2:12}"  # e.g. "260718-12345" (12 chars)
 DEMO_KEEP_SANDBOXES="${DEMO_KEEP_SANDBOXES:-0}"
 DEMO_CODEX_PROVIDER_NAME="${DEMO_CODEX_PROVIDER_NAME:-codex-oauth-${DEMO_RUN_ID}}"

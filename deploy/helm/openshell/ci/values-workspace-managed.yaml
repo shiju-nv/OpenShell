@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 #
 # E2E overlay: deploy the gateway in managed workspace mode.
-# Sandbox namespaces are auto-created as openshell-{gateway_id}-{workspace}.
+# New managed namespaces use the os-ws-v1-<hash> format.
 gatewayConfig:
   openshell.drivers.kubernetes:
     image_pull_secrets:

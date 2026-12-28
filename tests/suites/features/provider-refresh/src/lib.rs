@@ -176,8 +176,6 @@ pub async fn check_rotations_and_revocation(
     .enforce()
     .path(case.path);
     let sandbox = cx
-        // The gateway allows sandbox names of at most 5 characters after the
-        // `test-<run-id>-` prefix.
         .sandbox("probe")
         .image(testkit::python_image())
         .providers([provider.as_str()])

@@ -32,7 +32,8 @@ subagents. They should not contain `harnesses/codex`, `harnesses/opencode`, or
 similar runtime code.
 
 Sandbox names supplied through `--name`, `GATOR_SANDBOX_NAME`, or generated
-from the manifest prefix must be DNS-1123 labels of at most 19 characters.
+from the manifest prefix must be DNS-1123 labels of at most 19 characters for
+compatibility with older gateways.
 The launcher validates them before building images or changing gateway state.
 For example, use `gtr-pr-4633-watch` for a supervised Gator watcher. Generated
 names append a hyphen and a 14-digit timestamp, leaving four characters for

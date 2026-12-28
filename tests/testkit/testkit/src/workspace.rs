@@ -17,7 +17,7 @@ use crate::provider::profile_id;
 use crate::yaml_file::YamlFile;
 
 /// The longest workspace name the gateway accepts.
-const MAX_WORKSPACE_NAME_LEN: usize = 19;
+const MAX_WORKSPACE_NAME_LEN: usize = 63;
 
 /// How long cleanup waits for a workspace's resources to go before giving
 /// up on deleting it. Under [`crate::CLEANUP_TIMEOUT`], so the failure
@@ -27,10 +27,9 @@ const DELETE_RETRY_INTERVAL: Duration = Duration::from_secs(2);
 
 impl Context {
     /// Create a workspace named [`Context::name`]`(suffix)`, as the gateway
-    /// client testkit connects with. The suffix is at most five characters,
-    /// to fit the gateway's limit on workspace names. Cleanup deletes the
-    /// workspace after the test's sandboxes, waiting for resources still in
-    /// it to go.
+    /// client testkit connects with. Keep the suffix to five characters when
+    /// testing gateways with the legacy workspace name limit. Cleanup deletes
+    /// the workspace after the test's sandboxes.
     pub async fn workspace(&self, suffix: &str) -> Result<Workspace> {
         let name = self.name(suffix);
         crate::ensure!(

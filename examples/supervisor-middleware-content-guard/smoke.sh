@@ -129,8 +129,8 @@ UPSTREAM_LOG="$LOG_DIR/upstream.log"
 SANDBOX_LOG="$LOG_DIR/sandbox.log"
 RUN_ID="content-guard-smoke-$$-$RANDOM"
 SUPERVISOR_IMAGE="localhost/openshell-content-guard/supervisor:$RUN_ID"
-# Sandbox names are capped at 19 characters. Use a short prefix with
-# the PID for uniqueness; keep the full RUN_ID for gateway identity.
+# Use a short sandbox name for older gateways. Keep the full RUN_ID for
+# gateway identity.
 SANDBOX_NAME="cg-$$-$RANDOM"
 SANDBOX_CREATED=0
 

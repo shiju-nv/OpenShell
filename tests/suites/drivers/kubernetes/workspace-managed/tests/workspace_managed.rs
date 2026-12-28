@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Managed workspace mode: the driver creates a namespace,
-//! `openshell-{gateway ID}-{workspace}`, when a workspace gets its first
-//! sandbox. It provisions the namespace's ServiceAccount, SSH NetworkPolicy,
+//! Managed workspace mode: the driver reuses owned namespaces and hashes
+//! new namespace names. It provisions the namespace's ServiceAccount, SSH NetworkPolicy,
 //! and per-generation copies of the Secrets sandboxes need, keeps the
 //! workspace's `Sandbox` objects there, and deletes the namespace with the
 //! workspace. The gateway's ID is its Helm release name.
@@ -11,7 +10,7 @@ use std::time::Duration;
 
 use k8s_openapi::api::core::v1::{ConfigMap, Namespace, Secret, ServiceAccount};
 use k8s_openapi::api::networking::v1::NetworkPolicy;
-use kube_support::kube::api::ListParams;
+use kube_support::kube::{Api, api::ListParams};
 use kube_support::{Cluster, KubeResultExt as _, k8s_openapi};
 use testkit::sdk::SandboxPhase;
 use testkit::{Context, Error, Poll, ResultExt as _, Workspace};
@@ -23,6 +22,7 @@ fn main() -> std::process::ExitCode {
 const IMAGE_PULL_SECRET_ENV: &str = "OPENSHELL_TEST_KUBE_IMAGE_PULL_SECRET";
 const MANAGED_BY: &str = "openshell.ai/managed-by";
 const MANAGED_BY_VALUE: &str = "openshell";
+const WORKSPACE_LABEL: &str = "openshell.ai/sandbox-workspace";
 const GATEWAY_ID: &str = "openshell.ai/gateway-id";
 const COMPONENT: &str = "openshell.ai/component";
 const CLIENT_TLS_SECRET: &str = "openshell-client-tls";
@@ -33,9 +33,29 @@ const SANDBOX_SERVICE_ACCOUNT: &str = "openshell-sandbox";
 const REMOVE_TIMEOUT: Duration = Duration::from_secs(45);
 const POLL_INTERVAL: Duration = Duration::from_secs(2);
 
-/// The namespace the driver manages for `workspace`.
-fn managed_namespace(cluster: &Cluster, workspace: &str) -> String {
-    format!("openshell-{}-{workspace}", cluster.release())
+/// Find the existing namespace using the same ownership labels as the driver.
+async fn managed_namespace(cluster: &Cluster, workspace: &Workspace) -> testkit::Result<String> {
+    let selector = format!(
+        "{MANAGED_BY}={MANAGED_BY_VALUE},{GATEWAY_ID}={},{WORKSPACE_LABEL}={}",
+        cluster.release(),
+        workspace.name()
+    );
+    let namespaces: Api<Namespace> = Api::all(cluster.client().clone());
+    let list = namespaces
+        .list(&ListParams::default().labels(&selector))
+        .await
+        .kube_context("list managed namespaces for workspace")?;
+    let [namespace] = list.items.as_slice() else {
+        return Err(Error::msg(format!(
+            "expected one namespace for {}",
+            workspace.name()
+        )));
+    };
+    namespace
+        .metadata
+        .name
+        .clone()
+        .ok_or_else(|| Error::msg("managed namespace has no name"))
 }
 
 /// The configured image-pull Secret, which the installer labels attachable
@@ -45,20 +65,6 @@ fn image_pull_secret() -> testkit::Result<String> {
         IMAGE_PULL_SECRET_ENV,
         "the image-pull Secret the gateway is configured with",
     )
-}
-
-/// Create workspace `cx.name(suffix)` and return it with its managed
-/// namespace. Cleanup deletes the namespace after the workspace, in case the
-/// gateway leaves it behind.
-async fn managed_workspace(
-    cx: &Context,
-    cluster: &Cluster,
-    suffix: &str,
-) -> testkit::Result<(Workspace, String)> {
-    let namespace = managed_namespace(cluster, &cx.name(suffix));
-    cluster.delete_namespace_on_cleanup(cx, &namespace);
-    let workspace = cx.workspace(suffix).await?;
-    Ok((workspace, namespace))
 }
 
 /// Fail unless the gateway lists `own` and not `other` in `workspace`.
@@ -119,8 +125,13 @@ async fn managed_creates_namespace_with_labels(cx: &mut Context) -> testkit::Res
     cx.expect_compute_driver("kubernetes").await?;
     let cluster = Cluster::from_env().await?;
     let regcred = image_pull_secret()?;
-    let (workspace, namespace) = managed_workspace(cx, &cluster, "mgd").await?;
+    let workspace = cx.workspace("mgd").await?;
     let sandbox = workspace.sandbox("sb").create_ready().await?;
+    let namespace = managed_namespace(&cluster, &workspace).await?;
+    testkit::ensure!(
+        namespace.starts_with("os-ws-v1-"),
+        "expected hashed namespace: {namespace}"
+    );
 
     let found = expect_namespace(&cluster, &namespace).await?;
     let labels = found.metadata.labels.unwrap_or_default();
@@ -216,7 +227,9 @@ async fn managed_creates_namespace_with_labels(cx: &mut Context) -> testkit::Res
         "sandbox get returned {}; expected {name}",
         got.name
     );
-    sandbox.delete().await
+    sandbox.delete().await?;
+    workspace.delete().await?;
+    wait_namespace_gone(&cluster, &namespace).await
 }
 
 /// Two workspaces get separate namespaces, each holding only its own
@@ -226,11 +239,15 @@ async fn managed_creates_namespace_with_labels(cx: &mut Context) -> testkit::Res
 async fn managed_isolates_workspaces_into_separate_namespaces(cx: &mut Context) -> testkit::Result {
     cx.expect_compute_driver("kubernetes").await?;
     let cluster = Cluster::from_env().await?;
-    let (ws_a, ns_a) = managed_workspace(cx, &cluster, "isoa").await?;
-    let (ws_b, ns_b) = managed_workspace(cx, &cluster, "isob").await?;
+    let ws_a = cx.workspace("isoa").await?;
+    let ws_b = cx.workspace("isob").await?;
     let (sb_a, sb_b) = tokio::try_join!(
         ws_a.sandbox("sba").create_ready(),
         ws_b.sandbox("sbb").create_ready(),
+    )?;
+    let (ns_a, ns_b) = tokio::try_join!(
+        managed_namespace(&cluster, &ws_a),
+        managed_namespace(&cluster, &ws_b)
     )?;
     let (sb_a, sb_b) = (sb_a.name(), sb_b.name());
 
@@ -285,8 +302,9 @@ async fn managed_supervisor_reads_client_tls_from_its_bootstrap_secret(
         .and_then(|data| data.get("ca.crt"))
         .ok_or_else(|| Error::msg(format!("Secret {CLIENT_TLS_SECRET} has no ca.crt")))?;
 
-    let (workspace, namespace) = managed_workspace(cx, &cluster, "mtls").await?;
+    let workspace = cx.workspace("mtls").await?;
     workspace.sandbox("tlssb").create_ready().await?;
+    let namespace = managed_namespace(&cluster, &workspace).await?;
 
     let secrets = cluster.api_in::<Secret>(&namespace);
     let copied = secrets
@@ -328,7 +346,7 @@ async fn managed_gateway_cannot_read_or_modify_workspace_secrets(
     cx.expect_compute_driver("kubernetes").await?;
     let cluster = Cluster::from_env().await?;
     let regcred = image_pull_secret()?;
-    let namespace = managed_namespace(&cluster, &cx.name("rbac"));
+    let namespace = cx.name("rbac");
 
     for verb in ["get", "patch"] {
         testkit::ensure!(
@@ -368,54 +386,72 @@ async fn managed_gateway_cannot_read_or_modify_workspace_secrets(
     Ok(())
 }
 
-/// Creating a sandbox fails when the workspace's namespace already exists,
-/// labelled as managed by another gateway.
+/// Another gateway's legacy namespace remains separate from the new workspace.
 #[testkit::test]
-async fn managed_rejects_namespace_owned_by_different_gateway(cx: &mut Context) -> testkit::Result {
+async fn managed_keeps_foreign_legacy_namespace_separate(cx: &mut Context) -> testkit::Result {
     cx.expect_compute_driver("kubernetes").await?;
     let cluster = Cluster::from_env().await?;
-    let namespace = managed_namespace(&cluster, &cx.name("own"));
+    let workspace_name = cx.name("own");
+    let foreign = format!("openshell-{}-{workspace_name}", cluster.release());
     cluster
         .create_namespace(
             cx,
-            &namespace,
+            &foreign,
             &[
                 (MANAGED_BY, MANAGED_BY_VALUE),
                 (GATEWAY_ID, "wrong-gateway"),
+                (WORKSPACE_LABEL, &workspace_name),
             ],
         )
         .await?;
     let workspace = cx.workspace("own").await?;
-
-    match workspace.sandbox("ownsb").create().await {
-        Ok(created) => Err(Error::msg(format!(
-            "sandbox {} was created in namespace {namespace}, owned by another gateway",
-            created.name()
-        ))),
-        Err(error) => {
-            testkit::ensure!(
-                error.to_string().contains("not owned by this gateway"),
-                "sandbox create failed for another reason than namespace ownership: {error}"
-            );
-            Ok(())
-        }
-    }
+    let sandbox = workspace.sandbox("ownsb").create_ready().await?;
+    let namespace = managed_namespace(&cluster, &workspace).await?;
+    testkit::ensure!(
+        namespace.starts_with("os-ws-v1-"),
+        "expected hashed namespace: {namespace}"
+    );
+    sandbox.delete().await?;
+    workspace.delete().await?;
+    wait_namespace_gone(&cluster, &namespace).await?;
+    expect_namespace(&cluster, &foreign).await?;
+    Ok(())
 }
 
 /// A managed namespace stays while any of its workspace's sandboxes remain,
 /// keeping the remaining `Sandbox` object, and deleting the emptied
 /// workspace deletes the namespace.
 #[testkit::test]
-async fn managed_full_lifecycle_with_multiple_sandboxes(cx: &mut Context) -> testkit::Result {
+async fn managed_reuses_legacy_namespace_for_multiple_sandboxes(
+    cx: &mut Context,
+) -> testkit::Result {
     cx.expect_compute_driver("kubernetes").await?;
     let cluster = Cluster::from_env().await?;
-    let (workspace, namespace) = managed_workspace(cx, &cluster, "lc").await?;
+    let workspace_name = cx.name("lc");
+    let namespace = format!("openshell-{}-{workspace_name}", cluster.release());
+    cluster
+        .create_namespace(
+            cx,
+            &namespace,
+            &[
+                (MANAGED_BY, MANAGED_BY_VALUE),
+                (GATEWAY_ID, cluster.release()),
+                (WORKSPACE_LABEL, &workspace_name),
+            ],
+        )
+        .await?;
+    let original_uid = expect_namespace(&cluster, &namespace).await?.metadata.uid;
+    let workspace = cx.workspace("lc").await?;
     let (first, second) = tokio::try_join!(
         workspace.sandbox("lca").create_ready(),
         workspace.sandbox("lcb").create_ready(),
     )?;
-    expect_namespace(&cluster, &namespace).await?;
-
+    let resolved = managed_namespace(&cluster, &workspace).await?;
+    let uid = expect_namespace(&cluster, &resolved).await?.metadata.uid;
+    testkit::ensure!(
+        resolved == namespace && uid.is_some() && uid == original_uid,
+        "workspace must preserve the legacy namespace name and UID"
+    );
     first.delete().await?;
     let remaining = second.name();
     expect_namespace(&cluster, &namespace)

@@ -15,6 +15,32 @@ tests:
           path: metadata.name
           value: openshell-node-reader-my-namespace
 
+  - it: scopes managed namespace permissions to named reads and lifecycle
+    set:
+      server.drivers.kubernetes.workspaceMode: managed
+    asserts:
+      - equal:
+          path: rules[?(@.resources[0] == "namespaces")].verbs
+          value: ["get", "create", "delete"]
+
+  - it: permits namespace discovery for operator label allowlists
+    set:
+      server.drivers.kubernetes.workspaceMode: operator
+      server.drivers.kubernetes.operatorNamespaceLabel: openshell.ai/workspace=true
+    asserts:
+      - equal:
+          path: rules[?(@.resources[0] == "namespaces")].verbs
+          value: ["get", "list", "watch"]
+
+  - it: uses only named namespace reads for operator file allowlists
+    set:
+      server.drivers.kubernetes.workspaceMode: operator
+      server.drivers.kubernetes.operatorNamespaceFile: /etc/openshell/namespaces.json
+    asserts:
+      - equal:
+          path: rules[?(@.resources[0] == "namespaces")].verbs
+          value: ["get"]
+
   - it: restricts managed SSH policy mutation to its fixed name
     set:
       server.drivers.kubernetes.workspaceMode: managed

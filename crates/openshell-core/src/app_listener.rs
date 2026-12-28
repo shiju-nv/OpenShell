@@ -3,8 +3,9 @@
 
 //! Experimental driver-independent application listener configuration.
 
+use crate::config::ServiceHostnameFormat;
+use crate::naming::dns_name_hash;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 pub const DEFAULT_APP_MAX_CONNECTIONS: usize = 1024;
 pub const DEFAULT_APP_MAX_CONNECTIONS_PER_SANDBOX: usize = 64;
@@ -116,13 +117,13 @@ impl AppListenerConfig {
         workspace: &str,
         sandbox: &str,
         service: &str,
-        discriminator: Option<&str>,
+        hostname: ServiceHostname<'_>,
     ) -> Option<String> {
         if !self.enabled {
             return None;
         }
         let origin = self.parsed_base_url().ok()?;
-        let label = service_route_label(discriminator, workspace, sandbox, service);
+        let label = hostname.label(workspace, sandbox, service);
         Some(format!("{label}.{}", origin.host_str()?))
     }
 
@@ -132,19 +133,16 @@ impl AppListenerConfig {
         workspace: &str,
         sandbox: &str,
         service: &str,
-        discriminator: Option<&str>,
+        hostname: ServiceHostname<'_>,
     ) -> Option<String> {
         if !self.enabled {
             return None;
         }
         let mut origin = self.parsed_base_url().ok()?;
         origin
-            .set_host(Some(&self.service_hostname(
-                workspace,
-                sandbox,
-                service,
-                discriminator,
-            )?))
+            .set_host(Some(
+                &self.service_hostname(workspace, sandbox, service, hostname)?,
+            ))
             .ok()?;
         Some(origin.into())
     }
@@ -152,22 +150,35 @@ impl AppListenerConfig {
 
 /// Shared naming policy for gateway-mediated and direct application URLs.
 /// The ingress implementation does not participate in the public service identity.
-pub fn service_route_label(
-    discriminator: Option<&str>,
-    workspace: &str,
-    sandbox: &str,
-    service: &str,
-) -> String {
-    discriminator.map_or_else(
-        || {
-            if service.is_empty() {
-                format!("{workspace}--{sandbox}")
-            } else {
-                format!("{workspace}--{sandbox}--{service}")
-            }
-        },
-        |gateway| service_route_hash_label(gateway, workspace, sandbox, Some(service)),
-    )
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ServiceHostname<'a> {
+    pub gateway_name: &'a str,
+    pub format: ServiceHostnameFormat,
+}
+
+impl ServiceHostname<'_> {
+    pub fn label(self, workspace: &str, sandbox: &str, service: &str) -> String {
+        self.hash_label(workspace, sandbox, service)
+            .unwrap_or_else(|| {
+                if service.is_empty() {
+                    format!("{workspace}--{sandbox}")
+                } else {
+                    format!("{workspace}--{sandbox}--{service}")
+                }
+            })
+    }
+
+    /// Returns a hash only when this route uses one as its canonical hostname.
+    pub fn hash_label(self, workspace: &str, sandbox: &str, service: &str) -> Option<String> {
+        let service_len = if service.is_empty() {
+            0
+        } else {
+            2 + service.len()
+        };
+        let readable_len = workspace.len() + 2 + sandbox.len() + service_len;
+        (self.format == ServiceHostnameFormat::Hashed || readable_len > 63)
+            .then(|| service_route_hash_label(self.gateway_name, workspace, sandbox, Some(service)))
+    }
 }
 
 /// Returns the stable, one-label DNS name for a service route.
@@ -180,39 +191,7 @@ pub fn service_route_hash_label(
     sandbox: &str,
     service: Option<&str>,
 ) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(gateway_name.as_bytes());
-    hasher.update([0]);
-    hasher.update(workspace.as_bytes());
-    hasher.update([0]);
-    hasher.update(sandbox.as_bytes());
-    hasher.update([0]);
-    hasher.update(service.unwrap_or("").as_bytes());
-    let digest = hasher.finalize();
-    base32_lower_no_padding(&digest[..10])
-}
-
-fn base32_lower_no_padding(bytes: &[u8]) -> String {
-    const ALPHABET: &[u8; 32] = b"abcdefghijklmnopqrstuvwxyz234567";
-    let mut output = String::with_capacity(16);
-    let mut accumulator = 0_u32;
-    let mut bits = 0_u8;
-    for byte in bytes {
-        accumulator = (accumulator << 8) | u32::from(*byte);
-        bits += 8;
-        while bits >= 5 {
-            bits -= 5;
-            output.push(char::from(
-                ALPHABET[((accumulator >> bits) & 0x1f) as usize],
-            ));
-        }
-    }
-    if bits > 0 {
-        output.push(char::from(
-            ALPHABET[((accumulator << (5 - bits)) & 0x1f) as usize],
-        ));
-    }
-    output
+    dns_name_hash(&[gateway_name, workspace, sandbox, service.unwrap_or("")])
 }
 
 /// Installation identity within one attachment and its wire advertisement.
@@ -262,6 +241,31 @@ impl InstallationSource {
 mod tests {
     use super::*;
 
+    const READABLE: ServiceHostname<'_> = ServiceHostname {
+        gateway_name: "gateway-a",
+        format: ServiceHostnameFormat::Readable,
+    };
+    const HASHED: ServiceHostname<'_> = ServiceHostname {
+        format: ServiceHostnameFormat::Hashed,
+        ..READABLE
+    };
+
+    #[test]
+    fn readable_hostnames_hash_only_after_the_dns_label_limit() {
+        let hostname = READABLE;
+        let workspace = "w".repeat(57);
+        assert_eq!(
+            hostname.label(&workspace, "s", "t"),
+            format!("{workspace}--s--t")
+        );
+        let label = hostname.label(&workspace, "s", "tt");
+        assert_eq!(
+            label,
+            service_route_hash_label("gateway-a", &workspace, "s", Some("tt"))
+        );
+        assert!(valid_dns_label(&label));
+    }
+
     #[test]
     fn legacy_service_route_wire_payload_keeps_readable_routing_default() {
         use prost::Message as _;
@@ -282,19 +286,27 @@ mod tests {
         };
         assert_eq!(
             config
-                .service_url("default", "my-sandbox", "web", Some("gateway-a"))
+                .service_url("default", "my-sandbox", "web", HASHED)
                 .unwrap(),
             "https://enh47uqyj7bpyttz.apps.example.com:10443/"
         );
         assert_eq!(
             config
-                .service_url("default", "my-sandbox", "", Some("gateway-a"))
+                .service_url("default", "my-sandbox", "", HASHED)
                 .unwrap(),
             "https://eiud2z5apv3yeucg.apps.example.com:10443/"
         );
         assert_ne!(
-            config.service_hostname("default", "my-sandbox", "web", Some("gateway-a")),
-            config.service_hostname("default", "my-sandbox", "web", Some("gateway-b"))
+            config.service_hostname("default", "my-sandbox", "web", HASHED),
+            config.service_hostname(
+                "default",
+                "my-sandbox",
+                "web",
+                ServiceHostname {
+                    gateway_name: "gateway-b",
+                    format: ServiceHostnameFormat::Hashed
+                }
+            )
         );
     }
 
@@ -309,13 +321,15 @@ mod tests {
         assert_eq!(config.domain(), "services.example.com");
         assert_eq!(
             config
-                .service_url("default", "demo", "web", None)
+                .service_url("default", "demo", "web", READABLE)
                 .as_deref(),
             Some("https://default--demo--web.services.example.com:10443/")
         );
         config.base_url = Some("https://services.example.com:443/".into());
         assert_eq!(
-            config.service_url("default", "demo", "", None).as_deref(),
+            config
+                .service_url("default", "demo", "", READABLE)
+                .as_deref(),
             Some("https://default--demo.services.example.com/")
         );
         for bad in [
@@ -336,7 +350,11 @@ mod tests {
         config.base_url = Some("https://services.example.com".into());
         config.enabled = false;
         assert!(config.validate().is_ok());
-        assert!(config.service_url("default", "demo", "web", None).is_none());
+        assert!(
+            config
+                .service_url("default", "demo", "web", READABLE)
+                .is_none()
+        );
     }
 
     #[test]
@@ -386,11 +404,11 @@ mod tests {
             config.enabled = false;
             assert!(
                 config
-                    .service_hostname("default", "demo", "web", None)
+                    .service_hostname("default", "demo", "web", READABLE)
                     .is_none()
             );
             config.enabled = true;
-            let hostname = config.service_hostname("default", "demo", "web", None);
+            let hostname = config.service_hostname("default", "demo", "web", READABLE);
             assert_eq!(
                 hostname.as_deref(),
                 (base_url == Some("https://services.example.com"))

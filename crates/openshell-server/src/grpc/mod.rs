@@ -162,10 +162,8 @@ pub fn extract_principal<T>(
 
 /// Maximum length for a sandbox or provider name (Kubernetes name limit).
 const MAX_NAME_LEN: usize = 253;
-/// Maximum length for DNS-routable names (workspace, sandbox, service).
-/// Three segments plus two `--` delimiters must fit a 63-char DNS label:
-/// 19 + 2 + 19 + 2 + 19 = 61.
-const MAX_ROUTABLE_NAME_LEN: usize = 19;
+/// Maximum length of an individual workspace, sandbox or service DNS label.
+const MAX_ROUTABLE_NAME_LEN: usize = 63;
 /// Maximum number of providers that can be attached to a sandbox.
 const MAX_PROVIDERS: usize = 32;
 /// Maximum length for the `log_level` field.

@@ -5,9 +5,10 @@
 
 use crate::config::{
     DEFAULT_SANDBOX_SERVICE_ACCOUNT_NAME, DEFAULT_SANDBOX_UID, DEFAULT_WORKSPACE_STORAGE_SIZE,
-    KubernetesComputeConfig, KubernetesControlConnection, OperatorNamespaceAllowlist,
-    SupervisorTopology, WorkspaceMode, WorkspaceVolume, is_dns_1123_label, managed_namespace,
-    managed_namespace_prefix, parse_quantity_bytes, validate_managed_namespace_name,
+    HASHED_MANAGED_NAMESPACE_PREFIX, KubernetesComputeConfig, KubernetesControlConnection,
+    OperatorNamespaceAllowlist, SupervisorTopology, WorkspaceMode, WorkspaceVolume,
+    is_dns_1123_label, managed_namespace, managed_namespace_prefix, parse_quantity_bytes,
+    validate_managed_namespace_name,
 };
 use crate::isolation::{
     BOUNDARY_PAIR_LABEL, BOUNDARY_ROLE_LABEL, KubernetesControlPath,
@@ -1605,6 +1606,8 @@ impl KubernetesComputeDriver {
             .map_err(|_| tonic::Status::internal("failed to read Sandbox resource"))?
             .ok_or_else(|| tonic::Status::permission_denied("sandbox owner not found"))?;
         validate_sandbox_owner_identity(&owner, &sandbox_id, &sandbox)?;
+        self.validate_managed_auth_namespace(&identity.namespace, &sandbox)
+            .await?;
         if warm_pool::claimed_supervisor_pair(&pod, &sandbox_id).is_some() {
             warm_pool::validate_claimed_supervisor(&pod, &sandbox, &sandbox_id)?;
         } else if sandbox
@@ -1638,6 +1641,32 @@ impl KubernetesComputeDriver {
                 application_endpoint,
             },
         )
+    }
+
+    async fn validate_managed_auth_namespace(
+        &self,
+        namespace: &str,
+        sandbox: &DynamicObject,
+    ) -> Result<(), tonic::Status> {
+        if self.config.workspace_mode != WorkspaceMode::Managed {
+            return Ok(());
+        }
+        let denied = || {
+            tonic::Status::permission_denied("sandbox workspace does not own the managed namespace")
+        };
+        let workspace = annotation_or_label(sandbox, LABEL_SANDBOX_WORKSPACE).ok_or_else(denied)?;
+        let managed =
+            self.find_managed_namespace(&workspace)
+                .await
+                .map_err(|error| match error {
+                    KubernetesDriverError::InvalidArgument(_)
+                    | KubernetesDriverError::Precondition(_) => denied(),
+                    _ => tonic::Status::unavailable("managed namespace lookup is unavailable"),
+                })?;
+        if managed.as_ref().and_then(|ns| ns.metadata.name.as_deref()) != Some(namespace) {
+            return Err(denied());
+        }
+        Ok(())
     }
 
     async fn authenticate_supervisor_pod(
@@ -1783,7 +1812,7 @@ impl KubernetesComputeDriver {
         workspace: &str,
     ) -> Result<(), KubernetesDriverError> {
         if self.config.workspace_mode == WorkspaceMode::Managed {
-            validate_managed_namespace_name(&self.config.gateway_id, workspace)
+            validate_managed_namespace_name(workspace)
                 .map_err(KubernetesDriverError::InvalidArgument)?;
         }
         Ok(())
@@ -1854,6 +1883,53 @@ impl KubernetesComputeDriver {
         Ok(())
     }
 
+    /// Check only the two names this gateway could have provisioned for the workspace.
+    pub(super) async fn find_managed_namespace(
+        &self,
+        workspace: &str,
+    ) -> Result<Option<Namespace>, KubernetesDriverError> {
+        validate_managed_namespace_name(workspace)
+            .map_err(KubernetesDriverError::InvalidArgument)?;
+        let namespaces: Api<Namespace> = Api::all(self.client.clone());
+        let gateway_id = &self.config.gateway_id;
+        let hashed_name = managed_namespace(gateway_id, workspace);
+        let legacy_name = format!("{}{workspace}", managed_namespace_prefix(gateway_id));
+        let candidates = tokio::time::timeout(KUBE_API_TIMEOUT, async {
+            let hashed = namespaces.get_opt(&hashed_name).await?;
+            let legacy = if is_dns_1123_label(&legacy_name) {
+                namespaces.get_opt(&legacy_name).await?
+            } else {
+                None
+            };
+            Ok::<_, KubeError>([hashed, legacy])
+        })
+        .await
+        .map_err(|_| KubernetesDriverError::Message("timeout looking up managed namespace".into()))?
+        .map_err(KubernetesDriverError::from_kube)?;
+        let mut owned = candidates.into_iter().flatten().filter(|ns| {
+            is_namespace_owned_by_workspace(ns.metadata.labels.as_ref(), gateway_id, workspace)
+        });
+        let Some(namespace) = owned.next() else {
+            return Ok(None);
+        };
+        if owned.next().is_some() {
+            return Err(KubernetesDriverError::Precondition(format!(
+                "multiple managed namespaces belong to workspace {workspace} on this gateway"
+            )));
+        }
+        if !namespace
+            .metadata
+            .name
+            .as_ref()
+            .is_some_and(|name| name == &hashed_name || name == &legacy_name)
+        {
+            return Err(KubernetesDriverError::Precondition(format!(
+                "managed namespace for workspace {workspace} has an unexpected name"
+            )));
+        }
+        Ok(Some(namespace))
+    }
+
     /// Ensure the K8s namespace for a workspace exists (managed mode only).
     ///
     /// Idempotent: returns the namespace name whether it was just created or
@@ -1861,7 +1937,6 @@ impl KubernetesComputeDriver {
     /// namespace.
     ///
     pub async fn ensure_namespace(&self, workspace: &str) -> Result<String, KubernetesDriverError> {
-        let ns_name = managed_namespace(&self.config.gateway_id, workspace);
         let ns_api: Api<Namespace> = Api::all(self.client.clone());
 
         let gateway_ns_annotations = match tokio::time::timeout(
@@ -1887,6 +1962,31 @@ impl KubernetesComputeDriver {
         .iter()
         .any(|key| gateway_ns_annotations.contains_key(*key));
 
+        let initial_namespace = match self.find_managed_namespace(workspace).await? {
+            Some(namespace) => namespace,
+            None => self.create_managed_namespace(&ns_api, workspace).await?,
+        };
+        let ns_name = initial_namespace.metadata.name.clone().ok_or_else(|| {
+            KubernetesDriverError::Message("managed namespace has no name".into())
+        })?;
+
+        if openshift_scc_allocator_enabled {
+            self.wait_for_openshift_scc_annotations(&ns_api, &ns_name, initial_namespace)
+                .await?;
+        }
+
+        self.ensure_service_account(&ns_name).await?;
+        self.ensure_managed_ssh_network_policy(&ns_name).await?;
+
+        Ok(ns_name)
+    }
+
+    async fn create_managed_namespace(
+        &self,
+        ns_api: &Api<Namespace>,
+        workspace: &str,
+    ) -> Result<Namespace, KubernetesDriverError> {
+        let ns_name = managed_namespace(&self.config.gateway_id, workspace);
         let mut labels = BTreeMap::new();
         labels.insert(
             LABEL_MANAGED_BY.to_string(),
@@ -1904,15 +2004,12 @@ impl KubernetesComputeDriver {
             ..Default::default()
         };
 
-        let initial_namespace = match tokio::time::timeout(
-            KUBE_API_TIMEOUT,
-            ns_api.create(&PostParams::default(), &ns),
-        )
-        .await
+        match tokio::time::timeout(KUBE_API_TIMEOUT, ns_api.create(&PostParams::default(), &ns))
+            .await
         {
             Ok(Ok(created)) => {
                 info!(namespace = %ns_name, workspace = %workspace, "created managed namespace");
-                created
+                Ok(created)
             }
             Ok(Err(KubeError::Api(api))) if api.code == 409 => {
                 let existing =
@@ -1925,34 +2022,23 @@ impl KubernetesComputeDriver {
                             )));
                         }
                     };
-                if !is_namespace_owned_by_gateway(
+                if !is_namespace_owned_by_workspace(
                     existing.metadata.labels.as_ref(),
                     &self.config.gateway_id,
+                    workspace,
                 ) {
                     return Err(KubernetesDriverError::Precondition(format!(
-                        "namespace {ns_name} exists but is not owned by this gateway"
+                        "namespace {ns_name} exists but is not owned by workspace {workspace} on this gateway"
                     )));
                 }
                 debug!(namespace = %ns_name, "managed namespace already exists");
-                existing
+                Ok(existing)
             }
-            Ok(Err(e)) => return Err(KubernetesDriverError::from_kube(e)),
-            Err(_) => {
-                return Err(KubernetesDriverError::Message(format!(
-                    "timeout creating namespace {ns_name}"
-                )));
-            }
-        };
-
-        if openshift_scc_allocator_enabled {
-            self.wait_for_openshift_scc_annotations(&ns_api, &ns_name, initial_namespace)
-                .await?;
+            Ok(Err(e)) => Err(KubernetesDriverError::from_kube(e)),
+            Err(_) => Err(KubernetesDriverError::Message(format!(
+                "timeout creating namespace {ns_name}"
+            ))),
         }
-
-        self.ensure_service_account(&ns_name).await?;
-        self.ensure_managed_ssh_network_policy(&ns_name).await?;
-
-        Ok(ns_name)
     }
 
     async fn wait_for_openshift_scc_annotations(
@@ -2157,30 +2243,13 @@ impl KubernetesComputeDriver {
     /// Called via the `DeleteWorkspace` RPC after workspace deletion.
     /// Kubernetes cascades namespace deletion to all resources within it.
     pub async fn delete_namespace(&self, workspace: &str) -> Result<(), KubernetesDriverError> {
-        let ns_name = managed_namespace(&self.config.gateway_id, workspace);
-        let ns_api: Api<Namespace> = Api::all(self.client.clone());
-
-        let ns = match tokio::time::timeout(KUBE_API_TIMEOUT, ns_api.get(&ns_name)).await {
-            Ok(Ok(ns)) => ns,
-            Ok(Err(KubeError::Api(api))) if api.code == 404 => {
-                debug!(namespace = %ns_name, "managed namespace already deleted");
-                return Ok(());
-            }
-            Ok(Err(e)) => return Err(KubernetesDriverError::from_kube(e)),
-            Err(_) => {
-                return Err(KubernetesDriverError::Message(format!(
-                    "timeout getting namespace {ns_name}"
-                )));
-            }
-        };
-
-        if !is_namespace_owned_by_gateway(ns.metadata.labels.as_ref(), &self.config.gateway_id) {
-            debug!(
-                namespace = %ns_name,
-                "namespace not owned by this gateway, skipping delete"
-            );
+        let Some(ns) = self.find_managed_namespace(workspace).await? else {
             return Ok(());
-        }
+        };
+        let ns_name = ns.metadata.name.ok_or_else(|| {
+            KubernetesDriverError::Message("managed namespace has no name".into())
+        })?;
+        let ns_api: Api<Namespace> = Api::all(self.client.clone());
 
         let namespace_uid = ns.metadata.uid.ok_or_else(|| {
             KubernetesDriverError::Message(format!(
@@ -2512,14 +2581,11 @@ impl KubernetesComputeDriver {
         .map_err(tonic::Status::invalid_argument)?;
         self.validate_pod_metadata_for_sandbox(sandbox)
             .map_err(tonic::Status::invalid_argument)?;
-        match self.config.workspace_mode {
-            WorkspaceMode::Shared => {
-                validate_kube_resource_name_length(&sandbox.workspace, &sandbox.name)?;
-            }
-            WorkspaceMode::Managed | WorkspaceMode::Operator => {
-                validate_kubernetes_dns1123_label(&sandbox.name, "sandbox name")
-                    .map_err(tonic::Status::invalid_argument)?;
-            }
+        validate_kubernetes_dns1123_label(&sandbox.name, "sandbox name")
+            .map_err(tonic::Status::invalid_argument)?;
+        if self.config.workspace_mode == WorkspaceMode::Shared {
+            validate_kubernetes_dns1123_label(&sandbox.workspace, "workspace name")
+                .map_err(tonic::Status::invalid_argument)?;
         }
         let gpu_requirements = sandbox
             .spec
@@ -2541,6 +2607,7 @@ impl KubernetesComputeDriver {
     async fn admit_requested_resources(
         &self,
         sandbox: &Sandbox,
+        namespace: &str,
     ) -> Result<crate::resource_admission::Identities, tonic::Status> {
         self.validate_sidecar_user_namespaces(sandbox)?;
         openshell_core::resource_admission::check_sandbox_driver_config(
@@ -2548,13 +2615,6 @@ impl KubernetesComputeDriver {
             sandbox,
         )?;
         self.check_caller_image_pull_secrets_for_sandbox(sandbox)?;
-        self.validate_workspace_namespace(&sandbox.workspace)
-            .map_err(|error| tonic::Status::failed_precondition(error.to_string()))?;
-        self.wait_for_operator_allowlist().await?;
-        let namespace = self
-            .config
-            .namespace_for_workspace(&sandbox.workspace, self.operator_allowlist.as_ref())
-            .map_err(tonic::Status::failed_precondition)?;
         let caller_pull_secrets = caller_image_pull_secrets(sandbox);
         let image_pull_secrets = Self::effective_image_pull_secrets(
             &self.config.image_pull_secrets,
@@ -2572,7 +2632,7 @@ impl KubernetesComputeDriver {
             &self.client,
             &self.config.resource_admission,
             &sandbox.workspace,
-            &namespace,
+            namespace,
             &rendered["spec"]["podTemplate"]["spec"],
             params.sandbox_secret_name,
             &gateway_pull_secrets,
@@ -2864,19 +2924,14 @@ impl KubernetesComputeDriver {
                 self.wait_for_operator_allowlist()
                     .await
                     .map_err(admission_error)?;
-                if let Some(ref allowlist) = self.operator_allowlist
-                    && !allowlist.contains(workspace)
-                {
-                    return Err(KubernetesDriverError::Precondition(format!(
-                        "workspace '{workspace}' is not in the operator namespace allowlist"
-                    )));
-                }
-                workspace.to_string()
+                self.config
+                    .namespace_for_workspace(workspace, self.operator_allowlist.as_ref())
+                    .map_err(KubernetesDriverError::Precondition)?
             }
         };
 
         let resource_identities = self
-            .admit_requested_resources(sandbox)
+            .admit_requested_resources(sandbox, &target_namespace)
             .await
             .map_err(admission_error)?;
 
@@ -7227,19 +7282,6 @@ fn validate_gpu_request(
     Ok(())
 }
 
-const MAX_KUBE_NAME_LEN: usize = 63;
-
-fn validate_kube_resource_name_length(workspace: &str, name: &str) -> Result<(), tonic::Status> {
-    let combined = workspace.len() + 2 + name.len(); // "--" separator
-    if combined > MAX_KUBE_NAME_LEN {
-        return Err(tonic::Status::invalid_argument(format!(
-            "combined Kubernetes resource name '{workspace}--{name}' is {combined} characters, \
-             exceeding the DNS-1123 limit of {MAX_KUBE_NAME_LEN}"
-        )));
-    }
-    Ok(())
-}
-
 fn is_namespace_owned_by_gateway(
     labels: Option<&BTreeMap<String, String>>,
     gateway_id: &str,
@@ -7250,6 +7292,17 @@ fn is_namespace_owned_by_gateway(
         && labels
             .and_then(|l| l.get(LABEL_GATEWAY_ID))
             .is_some_and(|v| v == gateway_id)
+}
+
+fn is_namespace_owned_by_workspace(
+    labels: Option<&BTreeMap<String, String>>,
+    gateway_id: &str,
+    workspace: &str,
+) -> bool {
+    is_namespace_owned_by_gateway(labels, gateway_id)
+        && labels
+            .and_then(|labels| labels.get(LABEL_SANDBOX_WORKSPACE))
+            .is_some_and(|label| label == workspace)
 }
 
 fn gateway_id_label_needs_backfill(
@@ -7710,6 +7763,7 @@ fn accepts_auth_namespace(
         WorkspaceMode::Shared => namespace == config.namespace,
         WorkspaceMode::Managed => {
             namespace.starts_with(&managed_namespace_prefix(&config.gateway_id))
+                || namespace.starts_with(HASHED_MANAGED_NAMESPACE_PREFIX)
         }
         WorkspaceMode::Operator => {
             operator_allowlist.is_some_and(|allowlist| allowlist.contains(namespace))
@@ -10929,7 +10983,7 @@ mod tests {
         );
         assert!(
             driver
-                .admit_requested_resources(&sandbox)
+                .admit_requested_resources(&sandbox, &driver.config.namespace)
                 .await
                 .unwrap_err()
                 .message()
@@ -11188,7 +11242,7 @@ mod tests {
         };
         assert!(
             driver
-                .admit_requested_resources(&sandbox)
+                .admit_requested_resources(&sandbox, "openshell")
                 .await
                 .unwrap()
                 .is_empty()
@@ -17481,20 +17535,6 @@ mod tests {
     }
 
     #[test]
-    fn kube_resource_name_length_validation_accepts_short_names() {
-        validate_kube_resource_name_length("default", "my-sandbox").unwrap();
-    }
-
-    #[test]
-    fn kube_resource_name_length_validation_rejects_oversized_names() {
-        let long_ws = "a".repeat(40);
-        let long_name = "b".repeat(25);
-        let err = validate_kube_resource_name_length(&long_ws, &long_name).unwrap_err();
-        assert_eq!(err.code(), tonic::Code::InvalidArgument);
-        assert!(err.message().contains("67"));
-    }
-
-    #[test]
     fn sandbox_from_object_reads_annotations() {
         let obj = DynamicObject {
             types: None,
@@ -17910,6 +17950,34 @@ mod tests {
         }
     }
 
+    const TEAM_A_HASHED_NAMESPACE: &str = "os-ws-v1-6lohameelgbtwpmv";
+    const TEAM_A_LEGACY_NAMESPACE: &str = "openshell-gateway-a-team-a";
+
+    fn managed_namespace_reads(
+        hashed: Option<serde_json::Value>,
+        legacy: Option<serde_json::Value>,
+    ) -> [KubeTestStep; 2] {
+        [
+            (
+                "/api/v1/namespaces/os-ws-v1-6lohameelgbtwpmv",
+                TEAM_A_HASHED_NAMESPACE,
+                hashed,
+            ),
+            (
+                "/api/v1/namespaces/openshell-gateway-a-team-a",
+                TEAM_A_LEGACY_NAMESPACE,
+                legacy,
+            ),
+        ]
+        .map(|(path, name, namespace)| {
+            let response = namespace.map_or_else(
+                || kube_test_not_found("namespaces", name),
+                |namespace| kube_test_response(http::StatusCode::OK, namespace),
+            );
+            (http::Method::GET, path, response)
+        })
+    }
+
     async fn call_ensure_workspace(
         service: &crate::ComputeDriverService,
     ) -> Result<
@@ -17926,8 +17994,141 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn managed_namespace_lookup_rejects_duplicate_ownership() {
+        let owned_namespace = |name: &str| {
+            serde_json::json!({
+                "apiVersion": "v1",
+                "kind": "Namespace",
+                "metadata": {
+                    "name": name,
+                    "labels": {
+                        LABEL_MANAGED_BY: LABEL_MANAGED_BY_VALUE,
+                        LABEL_GATEWAY_ID: "gateway-a",
+                        LABEL_SANDBOX_WORKSPACE: "team-a"
+                    }
+                }
+            })
+        };
+        let (driver, steps, _) = scripted_driver(
+            managed_config(&[]),
+            managed_namespace_reads(
+                Some(owned_namespace(TEAM_A_HASHED_NAMESPACE)),
+                Some(owned_namespace(TEAM_A_LEGACY_NAMESPACE)),
+            )
+            .into(),
+        );
+
+        let error = driver.find_managed_namespace("team-a").await.unwrap_err();
+        assert!(matches!(error, KubernetesDriverError::Precondition(_)));
+        assert!(steps.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn managed_namespace_lookup_ignores_a_legacy_name_owned_by_another_gateway() {
+        let namespace = |name: &str, gateway: &str, workspace: &str| {
+            serde_json::json!({
+                "apiVersion": "v1",
+                "kind": "Namespace",
+                "metadata": {
+                    "name": name,
+                    "labels": {
+                        LABEL_MANAGED_BY: LABEL_MANAGED_BY_VALUE,
+                        LABEL_GATEWAY_ID: gateway,
+                        LABEL_SANDBOX_WORKSPACE: workspace,
+                    }
+                }
+            })
+        };
+        let (driver, steps, _) = scripted_driver(
+            managed_config(&[]),
+            managed_namespace_reads(
+                Some(namespace(TEAM_A_HASHED_NAMESPACE, "gateway-a", "team-a")),
+                Some(namespace(TEAM_A_LEGACY_NAMESPACE, "gateway", "a-team-a")),
+            )
+            .into(),
+        );
+        let owned = driver
+            .find_managed_namespace("team-a")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            owned.metadata.name.as_deref(),
+            Some(TEAM_A_HASHED_NAMESPACE)
+        );
+        assert!(steps.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn managed_authentication_requires_owned_namespace_and_distinguishes_lookup_errors() {
+        let namespace = managed_namespace("gateway-a", "team-a");
+        let mut sandbox = DynamicObject {
+            types: None,
+            metadata: ObjectMeta::default(),
+            data: serde_json::Value::Null,
+        };
+        sandbox.metadata.labels = Some(BTreeMap::from([(
+            LABEL_SANDBOX_WORKSPACE.into(),
+            "team-a".into(),
+        )]));
+        let owned = serde_json::json!({
+            "apiVersion": "v1",
+            "kind": "Namespace",
+            "metadata": {
+                "name": namespace,
+                "labels": {
+                    LABEL_MANAGED_BY: LABEL_MANAGED_BY_VALUE,
+                    LABEL_GATEWAY_ID: "gateway-a",
+                    LABEL_SANDBOX_WORKSPACE: "team-a"
+                }
+            }
+        });
+        let unavailable = kube_test_response(
+            http::StatusCode::SERVICE_UNAVAILABLE,
+            serde_json::json!({
+                "apiVersion": "v1", "kind": "Status",
+                "status": "Failure", "code": 503, "reason": "ServiceUnavailable"
+            }),
+        );
+        let (driver, steps, _) = scripted_driver(
+            managed_config(&[]),
+            managed_namespace_reads(Some(owned.clone()), None)
+                .into_iter()
+                .chain(managed_namespace_reads(Some(owned.clone()), None))
+                .chain([
+                    (
+                        http::Method::GET,
+                        "/api/v1/namespaces/os-ws-v1-6lohameelgbtwpmv",
+                        kube_test_response(http::StatusCode::OK, owned),
+                    ),
+                    (
+                        http::Method::GET,
+                        "/api/v1/namespaces/openshell-gateway-a-team-a",
+                        unavailable,
+                    ),
+                ])
+                .collect(),
+        );
+        driver
+            .validate_managed_auth_namespace(&namespace, &sandbox)
+            .await
+            .unwrap();
+        let error = driver
+            .validate_managed_auth_namespace("os-ws-v1-other", &sandbox)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), tonic::Code::PermissionDenied);
+        let error = driver
+            .validate_managed_auth_namespace(&namespace, &sandbox)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), tonic::Code::Unavailable);
+        assert!(steps.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
     async fn managed_openshift_namespace_waits_for_allocator_without_copying_annotations() {
-        let namespace = "openshell-gateway-a-team-a";
+        let namespace = "os-ws-v1-6lohameelgbtwpmv";
         let gateway_namespace = serde_json::json!({
             "apiVersion": "v1",
             "kind": "Namespace",
@@ -17977,16 +18178,17 @@ mod tests {
                     ),
                 ),
             ];
+            steps.splice(1..1, managed_namespace_reads(None, None));
             if !allocated_on_create {
                 steps.push((
                     http::Method::GET,
-                    "/api/v1/namespaces/openshell-gateway-a-team-a",
+                    "/api/v1/namespaces/os-ws-v1-6lohameelgbtwpmv",
                     kube_test_response(http::StatusCode::OK, allocated_namespace.clone()),
                 ));
             }
             steps.push((
                 http::Method::POST,
-                "/api/v1/namespaces/openshell-gateway-a-team-a/serviceaccounts",
+                "/api/v1/namespaces/os-ws-v1-6lohameelgbtwpmv/serviceaccounts",
                 kube_test_response(
                     http::StatusCode::CREATED,
                     serde_json::json!({
@@ -18040,33 +18242,13 @@ mod tests {
         });
         let (driver, steps, _) = scripted_driver(
             managed_config(&[]),
-            vec![
-                (
-                    http::Method::GET,
-                    "/api/v1/namespaces/openshell",
-                    kube_test_response(http::StatusCode::OK, gateway_namespace),
-                ),
-                (
-                    http::Method::POST,
-                    "/api/v1/namespaces",
-                    kube_test_response(
-                        http::StatusCode::CONFLICT,
-                        serde_json::json!({
-                            "apiVersion": "v1",
-                            "kind": "Status",
-                            "status": "Failure",
-                            "reason": "AlreadyExists",
-                            "message": format!("namespaces {namespace:?} already exists"),
-                            "code": 409
-                        }),
-                    ),
-                ),
-                (
-                    http::Method::GET,
-                    "/api/v1/namespaces/openshell-gateway-a-team-a",
-                    kube_test_response(http::StatusCode::OK, existing_namespace),
-                ),
-            ],
+            std::iter::once((
+                http::Method::GET,
+                "/api/v1/namespaces/openshell",
+                kube_test_response(http::StatusCode::OK, gateway_namespace),
+            ))
+            .chain(managed_namespace_reads(None, Some(existing_namespace)))
+            .collect(),
         );
 
         let service = crate::ComputeDriverService::new(driver);
@@ -18096,12 +18278,13 @@ mod tests {
                 "/api/v1/namespaces/openshell",
                 kube_test_not_found("namespaces", "openshell"),
             )],
-            vec![
-                (
-                    http::Method::GET,
-                    "/api/v1/namespaces/openshell",
-                    kube_test_response(http::StatusCode::OK, gateway_namespace),
-                ),
+            std::iter::once((
+                http::Method::GET,
+                "/api/v1/namespaces/openshell",
+                kube_test_response(http::StatusCode::OK, gateway_namespace),
+            ))
+            .chain(managed_namespace_reads(None, None))
+            .chain([
                 (
                     http::Method::POST,
                     "/api/v1/namespaces",
@@ -18110,16 +18293,17 @@ mod tests {
                         serde_json::json!({
                             "apiVersion": "v1",
                             "kind": "Namespace",
-                            "metadata": {"name": "openshell-gateway-a-team-a"}
+                            "metadata": {"name": "os-ws-v1-6lohameelgbtwpmv"}
                         }),
                     ),
                 ),
                 (
                     http::Method::GET,
-                    "/api/v1/namespaces/openshell-gateway-a-team-a",
-                    kube_test_not_found("namespaces", "openshell-gateway-a-team-a"),
+                    "/api/v1/namespaces/os-ws-v1-6lohameelgbtwpmv",
+                    kube_test_not_found("namespaces", "os-ws-v1-6lohameelgbtwpmv"),
                 ),
-            ],
+            ])
+            .collect(),
         ] {
             let (driver, steps, _) = scripted_driver(managed_config(&[]), steps);
             let service = crate::ComputeDriverService::new(driver);
@@ -18135,7 +18319,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn ensure_workspace_reports_scc_allocator_timeout_as_internal() {
-        let namespace = "openshell-gateway-a-team-a";
+        let namespace = "os-ws-v1-6lohameelgbtwpmv";
         let gateway_namespace = serde_json::json!({
             "apiVersion": "v1",
             "kind": "Namespace",
@@ -18165,11 +18349,16 @@ mod tests {
                         (&http::Method::GET, "/api/v1/namespaces/openshell") => {
                             kube_test_response(http::StatusCode::OK, gateway_namespace)
                         }
+                        (&http::Method::GET, "/api/v1/namespaces/openshell-gateway-a-team-a") => {
+                            kube_test_not_found("namespaces", TEAM_A_LEGACY_NAMESPACE)
+                        }
                         (&http::Method::POST, "/api/v1/namespaces") => {
                             kube_test_response(http::StatusCode::CREATED, pending_namespace)
                         }
-                        (&http::Method::GET, "/api/v1/namespaces/openshell-gateway-a-team-a") => {
-                            reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        (&http::Method::GET, "/api/v1/namespaces/os-ws-v1-6lohameelgbtwpmv") => {
+                            if reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0 {
+                                return Ok(kube_test_not_found("namespaces", namespace));
+                            }
                             if stalled_get {
                                 std::future::pending::<()>().await;
                             }
@@ -18202,10 +18391,11 @@ mod tests {
             assert_eq!(error.code(), tonic::Code::Internal);
             assert!(error.message().contains("timed out"));
             let reads = reads.load(std::sync::atomic::Ordering::Relaxed);
+            // Count the initial existence check as well as allocator reads.
             if stalled_get {
-                assert_eq!(reads, 1);
+                assert_eq!(reads, 2);
             } else {
-                assert!(reads > 1);
+                assert!(reads > 2);
             }
         }
     }

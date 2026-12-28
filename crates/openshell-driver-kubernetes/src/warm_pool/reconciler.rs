@@ -282,10 +282,9 @@ impl KubernetesComputeDriver {
         if pool.target_size() > 0
             && self.config.workspace_mode == WorkspaceMode::Managed
             && (snapshot.is_none()
-                || Api::<Namespace>::all(self.client.clone())
-                    .get_opt(&managed_namespace(&self.config.gateway_id, &pool.workspace))
-                    .await
-                    .map_err(KubernetesDriverError::from_kube)?
+                || self
+                    .find_managed_namespace(&pool.workspace)
+                    .await?
                     .is_none())
         {
             self.ensure_namespace(&pool.workspace).await?;

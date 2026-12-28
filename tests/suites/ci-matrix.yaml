@@ -42,6 +42,8 @@ installers:
   k3s-external-driver:        { kubernetes_driver: true }
   k3s-ha:                     {}
   k3s-middleware-http-hooks:  {}
+  k3s-naming-upgrade-managed: {}
+  k3s-naming-upgrade-shared:  {}
   k3s-shared-supervisor:      {}
   k3s-shared-supervisor-ha:   {}
   k3s-shared-supervisor-node: {}
@@ -64,6 +66,7 @@ suites:
   destructive/kubernetes-additional-ca: { family: destructive, package: kubernetes-additional-ca, test_threads: 1, test_timeout: 600 }
   destructive/kubernetes-autoscaling: { family: destructive, package: kubernetes-autoscaling, test_threads: 1, test_timeout: 1200 }
   destructive/kubernetes-ha:          { family: destructive, package: kubernetes-ha, test_threads: 1, test_timeout: 300 }
+  destructive/kubernetes-naming-upgrade: { family: destructive, package: kubernetes-naming-upgrade, test_threads: 1, test_timeout: 900 }
   destructive/kubernetes-shared-supervisor: { family: destructive, package: kubernetes-shared-supervisor, test_threads: 1, test_timeout: 300 }
   destructive/kubernetes-shared-supervisor-node: { family: destructive, package: kubernetes-shared-supervisor-node, test_threads: 1, test_timeout: 720 }
   destructive/kubernetes-shared-supervisor-scaling: { family: destructive, package: kubernetes-shared-supervisor-scaling, test_threads: 1, test_timeout: 300 }
@@ -142,6 +145,8 @@ rows:
   - { suite: features/host-gateway,              environment: ubuntu-k3s,                                  installer: k3s-ha }
   - { suite: features/routable-host-ip,          environment: ubuntu-k3s,                                  installer: k3s-ha }
   - { suite: features/middleware-http-hooks,     environment: ubuntu-k3s,                                  installer: k3s-middleware-http-hooks }
+  - { suite: destructive/kubernetes-naming-upgrade, environment: ubuntu-k3s,                           installer: k3s-naming-upgrade-managed }
+  - { suite: destructive/kubernetes-naming-upgrade, environment: ubuntu-k3s,                           installer: k3s-naming-upgrade-shared }
   - { suite: drivers/kubernetes/shared-supervisor, environment: ubuntu-k3s,                                installer: k3s-shared-supervisor }
   - { suite: destructive/kubernetes-shared-supervisor, environment: ubuntu-k3s,                            installer: k3s-shared-supervisor-ha }
   # The k3s-shared-supervisor-node, k3s-spire-node-local, k3s-warm-pool and

@@ -3,9 +3,8 @@
 
 use std::path::PathBuf;
 
+use openshell_core::app_listener::valid_dns_label;
 use serde::Deserialize;
-
-use crate::cache;
 
 pub const DEFAULT_MAX_CONNECTIONS_PER_HOST: usize = 64;
 pub const DEFAULT_MAX_ROUTES: usize = 4096;
@@ -104,10 +103,7 @@ impl ProxyConfig {
             return Err("invalid gateway origin or workspace".to_string());
         }
         if self.all_workspaces != self.workspaces.is_empty()
-            || self
-                .workspaces
-                .iter()
-                .any(|name| !cache::valid_workspace(name))
+            || self.workspaces.iter().any(|name| !valid_dns_label(name))
         {
             return Err("select workspaces or all_workspaces".to_string());
         }
@@ -185,6 +181,25 @@ mod tests {
                 expected,
             );
         }
+    }
+
+    #[test]
+    fn named_workspace_configuration_accepts_up_to_63_characters() {
+        let workspace = "w".repeat(63);
+        let mut config = serde_json::json!({
+            "gateway_endpoint": "https://gateway.example.com",
+            "discovery_client_cert": "/client/tls.crt",
+            "discovery_client_key": "/client/tls.key",
+            "workspaces": [&workspace],
+        });
+        let cfg = ProxyConfig::parse_and_validate(&serde_json::to_vec(&config).unwrap()).unwrap();
+        assert_eq!(
+            cfg.selection(),
+            openshell_core::proto::workspace_selector(&workspace)
+        );
+
+        config["workspaces"][0] = "w".repeat(64).into();
+        assert!(ProxyConfig::parse_and_validate(&serde_json::to_vec(&config).unwrap()).is_err());
     }
 
     #[test]

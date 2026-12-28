@@ -433,7 +433,6 @@ async fn image_update_retains_workspace_and_identity(cx: &mut Context) -> testki
     assert_image_update_supported(&mut client).await;
 
     let sandbox = cx
-        // The testkit's unique prefix leaves five characters of the name limit.
         .sandbox("image")
         .image(ORIGINAL_IMAGE)
         .create_ready()

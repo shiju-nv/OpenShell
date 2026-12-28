@@ -358,7 +358,7 @@ struct RunArgs {
     enable_gateway_service_auth: bool,
 
     /// Hostname format for exposed sandbox services: `readable` (default)
-    /// keeps `<workspace>--<sandbox>[--<service>]` hostnames; `hashed` mints
+    /// uses readable labels up to 63 characters and hashes longer labels. `hashed` always mints
     /// opaque one-label hostnames discriminated by the gateway installation
     /// name.
     #[arg(long, env = "OPENSHELL_SERVICE_HOSTNAME_FORMAT")]
@@ -5978,8 +5978,8 @@ enable_loopback_service_http = false
                     .expect("server config is prepared");
                 assert!(!prepared.config.service_routing.enabled);
                 assert_eq!(
-                    prepared.config.service_routing_discriminator(),
-                    Some("gateway-west")
+                    prepared.config.service_hostname().gateway_name,
+                    "gateway-west"
                 );
 
                 let invalid_path = state.path().join("invalid-gateway-name.toml");

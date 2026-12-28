@@ -1,0 +1,18 @@
+# SPDX-License-Identifier: Apache-2.0
+
+# Pre-hash images, replaced by the candidate tmachine images during the test.
+gateway:
+  image:
+    tag: c85fb8b98ecb26cabd64a09f32933fffefd056fe
+    pullPolicy: IfNotPresent
+sandboxRuntime:
+  image:
+    tag: c85fb8b98ecb26cabd64a09f32933fffefd056fe
+    pullPolicy: if_not_present
+supervisor:
+  image:
+    tag: c85fb8b98ecb26cabd64a09f32933fffefd056fe
+    pullPolicy: if_not_present
+gatewayConfig:
+  openshell.gateway:
+    enable_gateway_service_routing: true

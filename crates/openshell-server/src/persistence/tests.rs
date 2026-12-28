@@ -197,6 +197,70 @@ EXECUTE sandbox_services('service_endpoint', 'team-a', 'sandbox-1000', '{"sandbo
     schema.drop_schema().await;
 }
 
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database in OPENSHELL_TEST_POSTGRES_URL"]
+async fn postgres_fallback_hostname_lookup_uses_its_index() {
+    use sqlx::Connection;
+
+    let schema = super::test_postgres::TestSchema::create("fallback_index").await;
+    let store = schema.connect_store().await;
+    let mut connection = sqlx::PgConnection::connect(schema.url()).await.unwrap();
+    sqlx::raw_sql(
+        r"
+INSERT INTO objects (object_type, id, name, workspace, payload, created_at_ms, updated_at_ms, labels)
+SELECT 'service_endpoint', 'endpoint-' || i, 'endpoint-' || i, 'default',
+       decode(repeat('ab', 256), 'hex'), i, i,
+       jsonb_build_object('service-fallback-hostname', 'route-' || i)
+FROM generate_series(0, 7999) AS i;
+ANALYZE objects;
+SET plan_cache_mode = force_generic_plan;
+",
+    )
+    .execute(&mut connection)
+    .await
+    .unwrap();
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "PREPARE fallback_route AS {}",
+        super::postgres::SERVICE_FALLBACK_HOSTNAME_QUERY
+    )))
+    .execute(&mut connection)
+    .await
+    .unwrap();
+    let plan: serde_json::Value = sqlx::query_scalar(
+        "EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) EXECUTE fallback_route('route-4000')",
+    )
+    .fetch_one(&mut connection)
+    .await
+    .unwrap();
+    let root = &plan[0]["Plan"];
+    assert_eq!(root["Actual Rows"], 1);
+    assert_eq!(
+        root["Plans"][0]["Index Name"], "objects_service_fallback_hostname_idx",
+        "{plan}"
+    );
+    assert!(
+        root["Shared Hit Blocks"].as_u64().unwrap() + root["Shared Read Blocks"].as_u64().unwrap()
+            < 16,
+        "{plan}"
+    );
+    let collision = store
+        .put_if(
+            "service_endpoint",
+            "collision",
+            "collision",
+            "other-workspace",
+            b"",
+            Some(r#"{"service-fallback-hostname":"route-4000"}"#),
+            super::WriteCondition::MustCreate,
+        )
+        .await
+        .unwrap_err();
+    assert!(collision.is_unique_violation_on(crate::service_routing::FALLBACK_HOSTNAME_INDEX));
+    connection.close().await.unwrap();
+    store.close().await;
+    schema.drop_schema().await;
+}
+
 /// A failed store call must be visible as a failure in the trace, not as a
 /// span that merely happened to return nothing.
 #[tokio::test]

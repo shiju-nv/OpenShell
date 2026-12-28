@@ -345,6 +345,8 @@ impl KubernetesComputeDriver {
             .await
             .map_err(registration_read_error)?;
         let record = read_record(&object, &self.config.gateway_id).map_err(|_| denied())?;
+        self.validate_managed_auth_namespace(&identity.namespace, &object)
+            .await?;
         let names = record.names();
         if object.metadata.uid.as_deref() != Some(&owner.uid)
             || object.metadata.deletion_timestamp.is_some()

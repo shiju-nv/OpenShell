@@ -47,16 +47,15 @@ rules:
       - list
       - watch
   # Read namespace annotations for OpenShift SCC UID/GID range resolution.
-  # Managed/operator modes additionally need list+watch for cluster-wide
-  # namespace discovery. Managed mode needs create+delete for namespace
-  # lifecycle.
+  # Operator label discovery needs list and watch. Managed mode looks up
+  # namespaces by name and needs create and delete for namespace lifecycle.
   - apiGroups:
       - ""
     resources:
       - namespaces
     verbs:
       - get
-      {{- if ne $workspaceMode "shared" }}
+      {{- if and (eq $workspaceMode "operator") (get $kubernetesConfig "operator_namespace_label") }}
       - list
       - watch
       {{- end }}

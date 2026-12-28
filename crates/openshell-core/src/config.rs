@@ -543,10 +543,10 @@ pub struct ServiceRoutingConfig {
     /// Format used for newly generated service hostnames.
     ///
     /// `Readable` (the default) generates
-    /// `<workspace>--<sandbox>[--<service>]` hostnames. `Hashed` generates a
+    /// `<workspace>--<sandbox>[--<service>]` hostnames when the label fits. `Hashed` always generates a
     /// stable, one-label opaque hash derived from the gateway installation
     /// name plus the workspace, sandbox, and service — see
-    /// [`Config::service_routing_discriminator`].
+    /// [`Config::service_hostname`].
     pub service_hostname_format: ServiceHostnameFormat,
 }
 
@@ -554,7 +554,7 @@ pub struct ServiceRoutingConfig {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ServiceHostnameFormat {
-    /// Readable `<workspace>--<sandbox>[--<service>]` hostnames.
+    /// Readable hostnames with hashed fallback when the label exceeds 63 bytes.
     #[default]
     Readable,
     /// Opaque one-label hashed hostnames, discriminated by the gateway
@@ -1624,30 +1624,20 @@ impl Config {
     ///
     /// [`ServiceHostnameFormat::Hashed`] derives its discriminator from the
     /// gateway installation name ([`Config::name`]); see
-    /// [`Self::service_routing_discriminator`].
+    /// [`Self::service_hostname`].
     #[must_use]
     pub fn with_service_hostname_format(mut self, format: ServiceHostnameFormat) -> Self {
         self.service_routing.service_hostname_format = format;
         self
     }
 
-    /// The discriminator hashed into exposed-service hostnames when
-    /// [`ServiceHostnameFormat::Hashed`] is selected: the gateway
-    /// installation name.
-    ///
-    /// Returns `None` while readable hostnames are in use, in which case no
-    /// hashed service hosts exist. The name is an operator- or
-    /// platform-assigned value; it must be unique among all gateways sharing
-    /// the service base domain, an operational contract enforced by the
-    /// deploying platform rather than the gateway itself. Renaming the
-    /// installation changes every minted hostname.
-    ///
-    /// Unrelated to [`GatewayJwtConfig::gateway_id`], which carries security
-    /// and Kubernetes-ownership semantics.
+    /// Hostname policy for both ingress paths. Hashes use the installation name.
     #[must_use]
-    pub fn service_routing_discriminator(&self) -> Option<&str> {
-        (self.service_routing.service_hostname_format == ServiceHostnameFormat::Hashed)
-            .then_some(self.name.as_str())
+    pub fn service_hostname(&self) -> crate::app_listener::ServiceHostname<'_> {
+        crate::app_listener::ServiceHostname {
+            gateway_name: &self.name,
+            format: self.service_routing.service_hostname_format,
+        }
     }
 
     /// Enable gateway-mediated application routing independently of app listeners.
@@ -2320,7 +2310,10 @@ mod tests {
             cfg.service_routing.service_hostname_format,
             ServiceHostnameFormat::Readable
         );
-        assert_eq!(cfg.service_routing_discriminator(), None);
+        assert_eq!(
+            cfg.service_hostname().hash_label("default", "demo", "web"),
+            None
+        );
         cfg.service_routing
             .validate("any name")
             .expect("readable is valid");
@@ -2331,7 +2324,7 @@ mod tests {
         let cfg = Config::new(None)
             .with_name("gateway-west")
             .with_service_hostname_format(ServiceHostnameFormat::Hashed);
-        assert_eq!(cfg.service_routing_discriminator(), Some("gateway-west"));
+        assert_eq!(cfg.service_hostname().gateway_name, "gateway-west");
         cfg.service_routing
             .validate("gateway-west")
             .expect("DNS-label installation name is valid");

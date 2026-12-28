@@ -1429,11 +1429,19 @@ next reconciliation pass. If restart still loses its supervisor, compare the
 Sandbox and Pod UIDs and identify which gateway or external driver process
 performed cleanup; the local mutation gate does not coordinate separate processes.
 
+Find the Sandbox resource by its workspace and sandbox labels. New shared-mode
+Sandbox resources and managed namespaces use hashed names. Managed namespaces
+also carry the workspace label. The driver checks the hashed and legacy names
+with named namespace reads and verifies the ownership labels. Managed namespace
+lifecycle needs namespace get, create, and delete permissions. Operator label
+discovery also needs namespace list and watch permissions.
+
 ```bash
+kubectl get sandbox -A -l 'openshell.ai/sandbox-workspace=<workspace>,openshell.ai/sandbox-name=<sandbox-name>'
 helm -n openshell get values openshell | grep -A3 sandboxServiceAccount
 kubectl -n <sandbox-namespace> get serviceaccount openshell-sandbox
 kubectl -n openshell get configmap openshell-config -o jsonpath='{.data.gateway\.toml}'
-kubectl -n <sandbox-namespace> get sandbox <sandbox-name> -o jsonpath='{.spec.template.spec.serviceAccountName}{"\n"}'
+kubectl -n <sandbox-namespace> get sandbox <sandbox-resource-name> -o jsonpath='{.spec.template.spec.serviceAccountName}{"\n"}'
 ```
 
 The Kubernetes driver creates a sandbox workload Pod and a separate, directly
@@ -1474,7 +1482,7 @@ their current connection until replaced. Check the mode first when a sandbox
 never becomes ready, especially after changing images:
 
 ```bash
-kubectl -n <sandbox-namespace> get sandbox <sandbox-name> \
+kubectl -n <sandbox-namespace> get sandbox <sandbox-resource-name> \
   -o jsonpath='{.metadata.annotations.openshell\.ai/sandbox-runtime-control-connection}{"\n"}'
 kubectl -n <sandbox-namespace> get service os-boundary-<sandbox-id> -o jsonpath='{.spec.selector}{"\n"}'
 kubectl -n <sandbox-namespace> get service os-supervisor-<sandbox-id> -o jsonpath='{.spec.selector}{"\n"}'
@@ -2245,6 +2253,13 @@ Do not reconstruct it from sandbox names. Distinct gateway installations sharing
 an app domain need distinct gateway names; replicas of one installation share
 its name. Changing the mode or installation name requires fresh route
 installation before discovery can advertise the replacement.
+
+On PostgreSQL-backed gateways in readable mode, a service URL with a hashed
+label uses an indexed endpoint lookup on a cache miss. HTTP 503 with
+`Service route lookup temporarily unavailable` indicates a throttled or failed
+lookup. Retry the request and check database health if the response persists.
+Re-expose affected services after changing the gateway installation name to
+register their new hashed hostnames.
 
 When `enable_gateway_service_auth` is true, gateway-mediated service HTTP requests and
 WebSocket upgrades require configured gateway authentication and workspace user

@@ -30,6 +30,12 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 static POSTGRES_MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations/postgres");
 
+pub(super) const SERVICE_FALLBACK_HOSTNAME_QUERY: &str = "
+SELECT object_type, id, name, workspace, payload, created_at_ms, updated_at_ms, labels, resource_version
+FROM objects
+WHERE object_type = 'service_endpoint' AND labels ->> 'service-fallback-hostname' = $1
+LIMIT 2";
+
 #[cfg(test)]
 pub(super) fn embedded_migration_sql(version: i64) -> Option<&'static str> {
     POSTGRES_MIGRATOR
@@ -1461,6 +1467,18 @@ WHERE object_type = $1 AND workspace = $2 AND name = $3
         .map_err(|e| map_db_error(&e))?;
 
         Ok(row.map(row_to_object_record))
+    }
+
+    pub(super) async fn find_service_endpoints_by_fallback_hostname(
+        &self,
+        hostname: &str,
+    ) -> PersistenceResult<Vec<ObjectRecord>> {
+        let rows = sqlx::query(SERVICE_FALLBACK_HOSTNAME_QUERY)
+            .bind(hostname)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|error| map_db_error(&error))?;
+        Ok(rows.into_iter().map(row_to_object_record).collect())
     }
 
     pub(super) async fn object_stamps(

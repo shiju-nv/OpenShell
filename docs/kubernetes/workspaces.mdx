@@ -16,12 +16,18 @@ see [Workspaces](/how-it-works/workspaces) to create workspaces and assign membe
 | Mode | Namespace mapping | Namespace owner |
 |---|---|---|
 | `shared` (default) | All workspaces use one sandbox namespace. | The platform operator. |
-| `managed` | Each workspace uses `openshell-{gateway_id}-{workspace}`. | The OpenShell Kubernetes driver. |
+| `managed` | The driver reuses the workspace’s existing managed namespace or creates one with a deterministic hashed name. | The OpenShell Kubernetes driver. |
 | `operator` | Each workspace maps to a pre-provisioned namespace on an operator allowlist. | The platform operator. |
 
 [RFC 0011](https://github.com/ai-openshell/openshell/tree/main/rfc/0011-multi-player-design#kubernetes-compute-driver-workspace-mapping)
 explains the workspace-to-namespace design. The table above reflects the current
 driver modes and default.
+
+In shared mode, new sandbox resources use deterministic hashed names. Use the
+`openshell.ai/sandbox-workspace` and `openshell.ai/sandbox-name` labels to find
+Kubernetes resources by their OpenShell names. Existing resources keep their
+names. Finish upgrading all gateway replicas and standalone Kubernetes drivers
+before creating workspaces or sandboxes under the new naming rules.
 
 ## Configure Managed Workspaces
 
@@ -52,7 +58,7 @@ helm upgrade --install openshell \
 Keep the chart-managed cluster RBAC enabled, or have a cluster administrator
 apply the rendered `ClusterRole` and `ClusterRoleBinding` before installing as
 a namespace administrator. Managed mode needs cluster-scoped permissions to
-create and delete namespaces and to manage sandbox resources in them. See
+get, create, and delete namespaces and to manage sandbox resources in them. See
 [Installing without cluster-admin](/kubernetes/setup#installing-without-cluster-admin)
 for the separate RBAC procedure. The driver creates the sandbox
 `ServiceAccount` in each managed namespace; do not install the
@@ -64,13 +70,17 @@ migration before changing `workspace_mode`. The new mode maps workspaces to
 different Kubernetes namespaces; it does not move existing sandbox resources.
 </Note>
 
-The chart uses its fullname as the default `gateway_id`. With the default
-fullname `openshell`, workspace `team-ml` uses namespace
-`openshell-openshell-team-ml`. Keep the gateway ID stable after creating
-workspaces because it is part of their namespace names. The gateway ID and
-resulting namespace name must satisfy the Kubernetes DNS-1123 label limit of
-63 characters. See the [gateway configuration reference](/how-it-works/gateways/configuration#kubernetes)
+The chart uses its fullname as the default `gateway_id`. Keep the gateway ID
+stable because it identifies namespace ownership and contributes to the hash.
+The gateway ID must be a valid Kubernetes DNS label. See the
+[gateway configuration reference](/how-it-works/gateways/configuration#kubernetes)
 for the driver fields.
+
+During an upgrade, update all gateway replicas and standalone Kubernetes
+drivers before provisioning new managed namespaces. An older driver can
+create a second namespace for a workspace that already has a hashed namespace.
+If you might roll back, defer provisioning new managed namespaces until the
+upgrade is final.
 
 ## Create and Verify a Workspace
 
@@ -91,12 +101,12 @@ before that person uses the workspace. See
 Check the namespace after the sandbox is provisioned:
 
 ```shell
-kubectl get namespace openshell-openshell-team-ml
-kubectl -n openshell-openshell-team-ml get serviceaccount openshell-sandbox
+kubectl get namespaces -l openshell.ai/gateway-id=openshell,openshell.ai/sandbox-workspace=team-ml
+kubectl -n <workspace-namespace> get serviceaccount openshell-sandbox
 ```
 
-Replace the namespace name if you use another chart fullname or gateway ID.
-The gateway labels managed namespaces with `openshell.ai/managed-by=openshell`,
+Use your configured gateway ID in the selector. Managed namespaces carry
+`openshell.ai/managed-by=openshell`,
 `openshell.ai/gateway-id`, and `openshell.ai/sandbox-workspace`.
 
 ### Pull Images from a Private Registry

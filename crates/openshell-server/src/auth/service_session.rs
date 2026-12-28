@@ -12,6 +12,7 @@ use super::{
 use crate::{
     ServerState,
     persistence::{AtomicWrite, ObjectRecord, PersistenceError, WriteCondition},
+    service_routing::{ServiceRouteTarget, verify_fallback_service_origin},
 };
 use axum::{
     body::{Body, to_bytes},
@@ -625,10 +626,12 @@ async fn retire_session(
 
 async fn service_origin(state: &ServerState, value: &str) -> Result<(url::Url, String), Status> {
     let origin = origin(value)?;
-    let target =
-        crate::service_routing::resolve_service_host(state, origin.host_str().unwrap_or_default())
-            .await
-            .ok_or_else(|| Status::invalid_argument("unknown service origin"))?;
+    let host = origin.host_str().unwrap_or_default();
+    let target = crate::service_routing::resolve_service_host(state, host)
+        .await
+        .map_err(|_| Status::unavailable("service route lookup temporarily unavailable"))?
+        .ok_or_else(|| Status::invalid_argument("unknown service origin"))?;
+    verify_fallback_service_origin(state, host, &target).await?;
     Ok((origin, target.workspace))
 }
 fn parameters(req: &Request<Body>) -> Result<std::collections::HashMap<String, String>, Status> {
@@ -802,16 +805,24 @@ struct LoginBody {
 pub async fn handle(
     state: &ServerState,
     req: &mut Request<Body>,
-    workspace: &str,
+    target: &ServiceRouteTarget,
 ) -> Result<Response, Status> {
     secure(req)?;
+    let workspace = target.workspace.as_str();
     let path = req.uri().path().to_string();
+    if req.method() == Method::GET
+        && matches!(path.strip_prefix(PREFIX), Some("/start" | "/redeem"))
+    {
+        let host = crate::service_routing::request_host(req).unwrap_or_default();
+        verify_fallback_service_origin(state, host, target).await?;
+    }
     if path == format!("{PREFIX}/start") && req.method() == Method::GET {
         let params = parameters(req)?;
         let mut login =
             trusted_login_origin(state, params.get("login_origin").map_or("", String::as_str))?;
         if crate::service_routing::resolve_service_host(state, login.host_str().unwrap_or_default())
             .await
+            .map_err(|_| Status::unavailable("service route lookup temporarily unavailable"))?
             .is_some()
         {
             return Err(Status::invalid_argument(
@@ -1668,6 +1679,120 @@ pub mod tests {
             .unwrap();
     }
 
+    #[tokio::test]
+    #[ignore = "requires a disposable PostgreSQL database in OPENSHELL_TEST_POSTGRES_URL"]
+    async fn postgres_deleted_cached_fallback_rejects_browser_sign_in() {
+        let schema = crate::persistence::test_postgres::TestSchema::create("stale_login").await;
+        let store = Arc::new(schema.connect_store().await);
+        let (_issuer, mut state, token) = fixture().await;
+        crate::ensure_default_workspace(&store).await.unwrap();
+        let member = state
+            .store
+            .get_message::<WorkspaceMember>("member-user-42")
+            .await
+            .unwrap()
+            .unwrap();
+        store.put_message(&member).await.unwrap();
+        Arc::get_mut(&mut state).unwrap().store = store.clone();
+
+        let sandbox = "s".repeat(63);
+        let target = ServiceRouteTarget::new("default", &sandbox, "web");
+        let label = state
+            .config
+            .service_hostname()
+            .hash_label("default", &sandbox, "web")
+            .unwrap();
+        let app_origin = format!("https://{label}.services.example.com");
+        let mut url = url::Url::parse(&format!("{GATEWAY}{CONTROL}")).unwrap();
+        url.query_pairs_mut()
+            .append_pair("service_origin", &app_origin);
+
+        let endpoint = openshell_core::proto::ServiceEndpoint {
+            metadata: Some(ObjectMeta {
+                id: "fallback-web".into(),
+                name: crate::service_routing::endpoint_key(&sandbox, "web"),
+                workspace: "default".into(),
+                ..Default::default()
+            }),
+            sandbox,
+            name: "web".into(),
+            target_port: 8080,
+            domain: true,
+            ..Default::default()
+        };
+        let labels = serde_json::json!({(crate::service_routing::FALLBACK_HOSTNAME_LABEL): label});
+        store
+            .put_if(
+                "service_endpoint",
+                "fallback-web",
+                &crate::service_routing::endpoint_key(&target.sandbox, "web"),
+                "default",
+                &endpoint.encode_to_vec(),
+                Some(&labels.to_string()),
+                WriteCondition::MustCreate,
+            )
+            .await
+            .unwrap();
+        let redirect = send(&state, request(Method::GET, url.as_str())).await;
+        assert_eq!(redirect.status(), StatusCode::SEE_OTHER);
+        let start = send(&state, request(Method::GET, &location(&redirect))).await;
+        assert_eq!(start.status(), StatusCode::SEE_OTHER);
+        let nonce_cookie = response_cookie(&start, LOGIN_COOKIE);
+        let login_url = url::Url::parse(&location(&start)).unwrap();
+        let login_state = login_url
+            .query_pairs()
+            .find(|(key, _)| key == "state")
+            .unwrap()
+            .1;
+        let login = || {
+            let mut req = request(Method::POST, &format!("{GATEWAY}{CONTROL}"));
+            req.headers_mut()
+                .insert(header::ORIGIN, GATEWAY.parse().unwrap());
+            req.headers_mut().insert(
+                header::AUTHORIZATION,
+                format!("Bearer {token}").parse().unwrap(),
+            );
+            *req.body_mut() = Body::from(
+                serde_json::json!({"service_origin":app_origin,"state":login_state}).to_string(),
+            );
+            req
+        };
+        let pending = send(&state, login()).await;
+        assert_eq!(pending.status(), StatusCode::OK);
+        let json: serde_json::Value =
+            serde_json::from_slice(&pending.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        let redeem_url = json["redirect"].as_str().unwrap();
+
+        let writer = schema.connect_store().await;
+        state
+            .service_route_index
+            .cache_fallback(label, target, std::time::Instant::now());
+        writer
+            .delete("service_endpoint", "fallback-web")
+            .await
+            .unwrap();
+
+        // The peer delete has not reached the cached host mapping. A new
+        // login and a valid pending redemption must still reject that host.
+        assert_eq!(
+            send(&state, login()).await.status(),
+            StatusCode::BAD_REQUEST
+        );
+        let mut redeem = request(Method::GET, redeem_url);
+        redeem
+            .headers_mut()
+            .insert(header::COOKIE, nonce_cookie.parse().unwrap());
+        let rejected = send(&state, redeem).await;
+        assert_eq!(rejected.status(), StatusCode::BAD_REQUEST);
+        assert!(!rejected.headers().contains_key(header::SET_COOKIE));
+
+        drop(state);
+        writer.close().await;
+        store.close().await;
+        schema.drop_schema().await;
+    }
+
     async fn browser_login_for(state: &Arc<ServerState>, token: &str, app_origin: &str) -> String {
         let mut url = url::Url::parse(&format!("{GATEWAY}{CONTROL}")).unwrap();
         url.query_pairs_mut()
@@ -1777,9 +1902,10 @@ pub mod tests {
         let inner = Arc::get_mut(&mut state).unwrap();
         inner.config.name = "gateway-a".into();
         inner.config.service_routing.service_hostname_format = ServiceHostnameFormat::Hashed;
-        inner.service_route_index = Arc::new(crate::service_routing::ServiceRouteIndex::new(Some(
+        inner.service_route_index = Arc::new(crate::service_routing::ServiceRouteIndex::new(
             "gateway-a".into(),
-        )));
+            ServiceHostnameFormat::Hashed,
+        ));
         inner
             .service_route_index
             .register("default", "demo", "web")
@@ -1830,10 +1956,14 @@ pub mod tests {
             &format!("{app_origin}{PREFIX}/start?login_origin={app_origin}"),
         );
         assert_eq!(
-            handle(&state, &mut start, "default")
-                .await
-                .unwrap_err()
-                .code(),
+            handle(
+                &state,
+                &mut start,
+                &ServiceRouteTarget::new("default", "demo", "web"),
+            )
+            .await
+            .unwrap_err()
+            .code(),
             tonic::Code::PermissionDenied
         );
         let cookie = browser_login_for(&state, &token, &app_origin).await;

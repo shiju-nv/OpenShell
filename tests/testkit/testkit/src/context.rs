@@ -177,8 +177,8 @@ impl Context {
 
     /// A resource name unique to this run: `test-<run-id>-<suffix>`.
     ///
-    /// Sandbox names can't exceed [`MAX_SANDBOX_NAME_LEN`], so a sandbox
-    /// suffix can have at most 5 characters.
+    /// Keep the suffix to five characters when testing a gateway with the
+    /// legacy 19-character sandbox name limit.
     pub fn name(&self, suffix: &str) -> String {
         format!("test-{}-{suffix}", self.run_id)
     }
@@ -1175,10 +1175,9 @@ impl Context {
     }
 }
 
-/// The longest sandbox name the gateway accepts, the server's
-/// `MAX_ROUTABLE_NAME_LEN` in `crates/openshell-server/src/grpc/mod.rs`. With
-/// `test-<run-id>-`, a sandbox suffix can have at most 5 characters.
-pub const MAX_SANDBOX_NAME_LEN: usize = 19;
+/// The current gateway's sandbox name limit, matching `MAX_ROUTABLE_NAME_LEN`
+/// in `crates/openshell-server/src/grpc/mod.rs`.
+pub const MAX_SANDBOX_NAME_LEN: usize = 63;
 
 /// Panic, at the test's call, on a sandbox name the gateway would reject, so
 /// the test fails with this message instead of the gateway's.
@@ -1186,7 +1185,7 @@ pub const MAX_SANDBOX_NAME_LEN: usize = 19;
 pub(crate) fn check_sandbox_name(name: &str) {
     assert!(
         name.len() <= MAX_SANDBOX_NAME_LEN,
-        "sandbox name {name:?} has {} characters; the gateway allows {MAX_SANDBOX_NAME_LEN}, so a suffix after `test-<run-id>-` can have at most 5",
+        "sandbox name {name:?} has {} characters and exceeds the {MAX_SANDBOX_NAME_LEN}-character limit",
         name.len()
     );
 }

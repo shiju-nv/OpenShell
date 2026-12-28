@@ -234,10 +234,12 @@ impl KubernetesComputeDriver {
             request.spec.resource_requirements.as_ref(),
         ))
         .map_err(|status| KubernetesDriverError::InvalidArgument(status.message().into()))?;
-        let namespace = self.warm_runtime_namespace(&request.workspace).await?;
-        if self.config.workspace_mode == WorkspaceMode::Managed {
-            self.ensure_namespace(&request.workspace).await?;
-        }
+        let namespace = if self.config.workspace_mode == WorkspaceMode::Managed {
+            self.validate_workspace_namespace(&request.workspace)?;
+            self.ensure_namespace(&request.workspace).await?
+        } else {
+            self.warm_runtime_namespace(&request.workspace).await?
+        };
         let sandbox = Sandbox {
             workspace: request.workspace.clone(),
             spec: Some(request.spec.clone()),
@@ -251,7 +253,7 @@ impl KubernetesComputeDriver {
         self.validate_pod_metadata_for_sandbox(&sandbox)
             .map_err(KubernetesDriverError::InvalidArgument)?;
         let identities = self
-            .admit_requested_resources(&sandbox)
+            .admit_requested_resources(&sandbox, &namespace)
             .await
             .map_err(admission_error)?;
         let (uid, gid) = self.warm_namespace_identity(&namespace).await?;
@@ -592,6 +594,14 @@ impl KubernetesComputeDriver {
         self.wait_for_operator_allowlist()
             .await
             .map_err(admission_error)?;
+        if self.config.workspace_mode == WorkspaceMode::Managed
+            && let Some(namespace) = self.find_managed_namespace(workspace).await?
+        {
+            return namespace
+                .metadata
+                .name
+                .ok_or_else(|| invalid("managed namespace has no name"));
+        }
         self.config
             .namespace_for_workspace(workspace, self.operator_allowlist.as_ref())
             .map_err(KubernetesDriverError::Precondition)

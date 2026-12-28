@@ -32,10 +32,11 @@ custom resources. It runs in-process with the gateway server and supports three
 workspace namespace modes via `workspace_mode`:
 
 - **Shared** (default): All sandboxes render into a single static namespace.
-  Resource names use `{workspace}--{name}` for collision avoidance.
+  New sandbox resources use deterministic hashed names.
 - **Managed**: The driver auto-creates/deletes a K8s namespace per workspace
-  (`openshell-{gateway_id}-{workspace_name}`) and creates a ServiceAccount in
-  each. On OpenShift, it leaves SCC annotations to the namespace allocator and
+  and creates a ServiceAccount in each. It reuses owned namespaces and uses
+  deterministic hashed names when it creates namespaces. On OpenShift, it
+  leaves SCC annotations to the namespace allocator and
   waits for the namespace's own MCS, UID-range, and supplemental-group
   annotations before provisioning sandbox resources. An existing namespace with
   a UID range but no MCS must be recreated so OpenShift can allocate a complete

@@ -8,6 +8,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::config::ProxyConfig;
 use envoy_proxy_dynamic_modules_rust_sdk::EnvoyNetworkFilterScheduler;
+use openshell_core::app_listener::valid_dns_label;
 use openshell_core::proto::ServiceRouteSnapshot;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
@@ -209,7 +210,7 @@ impl RouteRegistry {
                     .saturating_add(route.name.len());
                 metadata_bytes = metadata_bytes.saturating_add(route_bytes);
                 if metadata_bytes > MAX_METADATA_BYTES
-                    || !valid_workspace(&route.workspace)
+                    || !valid_dns_label(&route.workspace)
                     || !cfg.allows_workspace(&route.workspace)
                     || !valid_hostname(&route.hostname)
                     || route.installation_version.is_empty()
@@ -362,10 +363,6 @@ pub fn valid_hostname(host: &str) -> bool {
         })
 }
 
-pub fn valid_workspace(name: &str) -> bool {
-    valid_hostname(name) && name.len() <= 19 && !name.contains('.')
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -413,6 +410,26 @@ mod tests {
                 ..Default::default()
             }],
         }
+    }
+
+    #[test]
+    fn all_workspaces_snapshot_accepts_a_63_character_workspace() {
+        let mut cfg = test_config();
+        cfg.workspaces.clear();
+        cfg.all_workspaces = true;
+
+        let mut snapshot = make_snapshot("accepted", 10_000);
+        let mut long_workspace_route = snapshot.routes[0].clone();
+        long_workspace_route.workspace = "w".repeat(63);
+        long_workspace_route.hostname = "long.example.com".into();
+        snapshot.routes.push(long_workspace_route);
+
+        let registry = RouteRegistry::new(64, 8, Duration::from_secs(15), true, 1);
+        registry.replace_snapshot(snapshot, &cfg).unwrap();
+
+        let state = registry.state.lock().unwrap();
+        assert!(state.routes.contains_key("demo.example.com"));
+        assert_eq!(state.routes["long.example.com"].workspace, "w".repeat(63));
     }
 
     #[test]

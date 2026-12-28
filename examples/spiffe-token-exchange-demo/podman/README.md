@@ -117,8 +117,8 @@ KEEP_DEMO=1
 KEEP_SANDBOX=1
 ```
 
-Keep `SANDBOX_NAME` at 19 characters or fewer for the Podman driver. The
-default `spiffe-podman-demo` is 18 characters.
+Keep `SANDBOX_NAME` at 19 characters or fewer when using an older gateway
+with the legacy name limit.
 
 `PODMAN_STOP_TIMEOUT_SECS` controls how long the managed gateway asks Podman to
 wait for sandbox containers to stop before Podman force-kills them during

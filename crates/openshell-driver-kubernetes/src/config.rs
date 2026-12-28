@@ -302,11 +302,10 @@ impl KubernetesSandboxRuntimeConfig {
 #[serde(rename_all = "kebab-case")]
 pub enum WorkspaceMode {
     /// All sandboxes render into a single statically-configured namespace.
-    /// Resource names use `{workspace}--{name}` for collision avoidance.
+    /// New sandbox resources use deterministic hashed names.
     #[default]
     Shared,
-    /// The driver creates and deletes K8s namespaces on demand using the
-    /// convention `openshell-{gateway_id}-{workspace_name}`.
+    /// The driver manages a namespace per workspace and hashes new names.
     Managed,
     /// Sandboxes render into pre-existing K8s namespaces. The driver has no
     /// namespace create/delete permissions. Platform teams manage namespaces
@@ -603,8 +602,7 @@ pub struct KubernetesComputeConfig {
     /// renders all sandboxes into `namespace`; `"managed"` creates per-workspace
     /// namespaces on demand; `"operator"` uses pre-provisioned namespaces.
     pub workspace_mode: WorkspaceMode,
-    /// Stable gateway identity used in managed-mode namespace naming
-    /// (`openshell-{gateway_id}-{workspace}`). Propagated from
+    /// Stable Kubernetes ownership and naming identity from
     /// `gateway_jwt.gateway_id`.
     pub gateway_id: String,
     pub namespace: String,
@@ -1423,7 +1421,7 @@ impl KubernetesComputeConfig {
     /// Resolve the K8s namespace for a workspace.
     ///
     /// - **Shared:** returns the static `namespace` config field.
-    /// - **Managed:** computes `openshell-{gateway_id}-{workspace_name}`.
+    /// - **Managed:** returns the name for a new managed namespace.
     /// - **Operator:** looks up `workspace` in the dynamic allowlist. Fails
     ///   closed if the workspace is not found.
     pub fn namespace_for_workspace(
@@ -1471,12 +1469,20 @@ impl KubernetesComputeConfig {
 
     /// Compute the K8s resource name for a sandbox.
     ///
-    /// - **Shared:** `{workspace}--{name}` (namespace doesn't provide isolation).
+    /// - **Shared:** a deterministic hash of gateway, workspace and sandbox.
     /// - **Managed/Operator:** bare sandbox name (namespace provides isolation).
     #[must_use]
     pub fn kube_resource_name(&self, workspace: &str, name: &str) -> String {
         match self.workspace_mode {
-            WorkspaceMode::Shared => format!("{workspace}--{name}"),
+            WorkspaceMode::Shared => {
+                let digest = openshell_core::naming::dns_name_hash(&[
+                    "kubernetes-shared-sandbox-v1",
+                    &self.gateway_id,
+                    workspace,
+                    name,
+                ]);
+                format!("os-sbx-v1-{digest}")
+            }
             WorkspaceMode::Managed | WorkspaceMode::Operator => name.to_string(),
         }
     }
@@ -1493,21 +1499,6 @@ impl KubernetesComputeConfig {
                     return Err(format!(
                         "gateway_id '{}' is not a valid DNS-1123 label",
                         self.gateway_id
-                    ));
-                }
-                // Workspace names can be up to 19 chars (MAX_ROUTABLE_NAME_LEN
-                // in the server crate). The managed namespace prefix +
-                // workspace must fit within 63 chars.
-                let prefix = managed_namespace_prefix(&self.gateway_id);
-                if prefix.len() + 19 > 63 {
-                    return Err(format!(
-                        "gateway_id '{}' is too long for managed mode; \
-                         the namespace prefix '{}' ({} chars) plus the \
-                         maximum workspace name (19 chars) exceeds the \
-                         63-char K8s namespace limit",
-                        self.gateway_id,
-                        prefix,
-                        prefix.len()
                     ));
                 }
                 if self.managed_ssh_ingress.enabled {
@@ -1553,13 +1544,20 @@ impl KubernetesComputeConfig {
     }
 }
 
+pub(crate) const HASHED_MANAGED_NAMESPACE_PREFIX: &str = "os-ws-v1-";
+
 /// Compute the managed-mode namespace name for a workspace.
 #[must_use]
 pub fn managed_namespace(gateway_id: &str, workspace: &str) -> String {
-    format!("openshell-{gateway_id}-{workspace}")
+    let digest = openshell_core::naming::dns_name_hash(&[
+        "kubernetes-managed-namespace-v1",
+        gateway_id,
+        workspace,
+    ]);
+    format!("{HASHED_MANAGED_NAMESPACE_PREFIX}{digest}")
 }
 
-/// The managed-mode namespace prefix used for SA token validation.
+/// The prefix of readable managed namespaces from earlier versions.
 #[must_use]
 pub fn managed_namespace_prefix(gateway_id: &str) -> String {
     format!("openshell-{gateway_id}-")
@@ -1585,13 +1583,11 @@ pub fn is_dns_1123_label(s: &str) -> bool {
         .all(|&b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
-/// Validate that a workspace name produces a valid K8s namespace name in
-/// managed mode (combined length <= 63, DNS-1123 compliant).
-pub fn validate_managed_namespace_name(gateway_id: &str, workspace: &str) -> Result<(), String> {
-    let ns = managed_namespace(gateway_id, workspace);
-    if !is_dns_1123_label(&ns) {
+/// Validate the workspace name used in managed namespace labels.
+pub fn validate_managed_namespace_name(workspace: &str) -> Result<(), String> {
+    if !is_dns_1123_label(workspace) {
         return Err(format!(
-            "managed namespace '{ns}' (from workspace '{workspace}') is not a valid DNS-1123 label"
+            "workspace '{workspace}' is not a valid DNS-1123 label"
         ));
     }
     Ok(())
@@ -3037,7 +3033,7 @@ mod tests {
         };
         assert_eq!(
             cfg.namespace_for_workspace("team-a", None).unwrap(),
-            "openshell-gw1-team-a"
+            managed_namespace("gw1", "team-a")
         );
     }
 
@@ -3075,7 +3071,20 @@ mod tests {
     #[test]
     fn kube_resource_name_shared_prefixes_workspace() {
         let cfg = KubernetesComputeConfig::default();
-        assert_eq!(cfg.kube_resource_name("ws", "box1"), "ws--box1");
+        assert!(
+            cfg.kube_resource_name("ws", "box1")
+                .starts_with("os-sbx-v1-")
+        );
+    }
+
+    #[test]
+    fn shared_resource_names_are_stable_and_scoped_to_workspace() {
+        let cfg = KubernetesComputeConfig::default();
+        let hashed = cfg.kube_resource_name("ws", "s");
+        assert_eq!(hashed, cfg.kube_resource_name("ws", "s"));
+        assert!(is_dns_1123_label(&hashed));
+        assert_ne!(hashed, cfg.kube_resource_name("other", "s"));
+        assert_ne!(hashed, cfg.kube_resource_name("ws", "t"));
     }
 
     #[test]
@@ -3144,27 +3153,23 @@ mod tests {
     }
 
     #[test]
-    fn validate_workspace_mode_managed_rejects_long_gateway_id() {
-        // prefix = "openshell-{id}-" = 11 + id.len()
-        // 11 + 34 + 19 = 64 > 63 → rejected
+    fn validate_workspace_mode_managed_accepts_dns_label_gateway_id() {
         let cfg = KubernetesComputeConfig {
             workspace_mode: WorkspaceMode::Managed,
-            gateway_id: "a".repeat(34),
-            ..KubernetesComputeConfig::default()
-        };
-        let err = cfg.validate_workspace_mode().unwrap_err();
-        assert!(err.contains("too long for managed mode"), "{err}");
-    }
-
-    #[test]
-    fn validate_workspace_mode_managed_accepts_max_gateway_id() {
-        // 11 + 33 + 19 = 63 → accepted
-        let cfg = KubernetesComputeConfig {
-            workspace_mode: WorkspaceMode::Managed,
-            gateway_id: "a".repeat(33),
+            gateway_id: "a".repeat(63),
             ..KubernetesComputeConfig::default()
         };
         cfg.validate_workspace_mode().unwrap();
+        let workspace = "b".repeat(63);
+        let namespace = managed_namespace(&cfg.gateway_id, &workspace);
+        assert!(namespace.starts_with(HASHED_MANAGED_NAMESPACE_PREFIX));
+        assert!(is_dns_1123_label(&namespace));
+        assert_ne!(namespace, managed_namespace("another-gateway", &workspace));
+        let invalid = KubernetesComputeConfig {
+            gateway_id: "a".repeat(64),
+            ..cfg
+        };
+        assert!(invalid.validate_workspace_mode().is_err());
     }
 
     #[test]
@@ -3256,28 +3261,29 @@ mod tests {
 
     #[test]
     fn managed_namespace_naming() {
-        assert_eq!(
-            managed_namespace("openshell", "default"),
-            "openshell-openshell-default"
-        );
-        assert_eq!(managed_namespace("gw1", "team-a"), "openshell-gw1-team-a");
+        let name = managed_namespace("openshell", "default");
+        assert!(name.starts_with(HASHED_MANAGED_NAMESPACE_PREFIX));
+        assert!(is_dns_1123_label(&name));
+        assert_eq!(name, managed_namespace("openshell", "default"));
+        assert_ne!(name, managed_namespace("gw1", "default"));
+        assert_ne!(name, managed_namespace("openshell", "team-a"));
     }
 
     #[test]
     fn validate_managed_namespace_name_accepts_valid() {
-        validate_managed_namespace_name("gw1", "team-a").unwrap();
+        validate_managed_namespace_name("team-a").unwrap();
     }
 
     #[test]
     fn validate_managed_namespace_name_rejects_invalid_workspace_characters() {
-        let err = validate_managed_namespace_name("gw1", "INVALID").unwrap_err();
+        let err = validate_managed_namespace_name("INVALID").unwrap_err();
         assert!(err.contains("not a valid DNS-1123 label"));
     }
 
     #[test]
     fn validate_managed_namespace_name_rejects_too_long() {
-        let long_workspace = "a".repeat(50);
-        assert!(validate_managed_namespace_name("openshell", &long_workspace).is_err());
+        let long_workspace = "a".repeat(64);
+        assert!(validate_managed_namespace_name(&long_workspace).is_err());
     }
 
     #[test]

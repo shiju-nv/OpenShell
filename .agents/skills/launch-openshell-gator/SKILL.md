@@ -150,10 +150,9 @@ pr_number="<digits-only>"
 [[ "$pr_number" =~ ^[0-9]+$ ]] || { echo "invalid PR number" >&2; exit 1; }
 ```
 
-Sandbox names must be DNS-1123 labels of at most **19 characters**, including
-any suffix. The gateway reserves room for workspace, sandbox, and service
-segments in one DNS label; this limit applies to every compute driver. Use
-short names and validate them before launching:
+The launcher accepts DNS-1123 labels of at most **19 characters**, including
+any suffix, for compatibility with older gateways. Use short names and
+validate them before launching.
 
 ```bash
 sandbox_name="gtr-pr-${pr_number}-watch"
@@ -337,8 +336,8 @@ CODEX_MODEL=gpt-5.6-sol \
 ```
 
 If the installed Codex CLI is too old for a model, create a temporary copy of `.agents/agents/gator/`, adjust only that temporary Dockerfile, and launch with that generated context. Keep the repo Dockerfile unchanged unless the version bump is the intended code change.
-The short `-exp` suffix below identifies an experimental watcher; keep its full
-name within 19 characters.
+The short `-exp` suffix below identifies an experimental watcher. Keep its full
+name within the launcher's 19-character limit.
 
 Example shape:
 

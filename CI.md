@@ -229,6 +229,11 @@ One opt-in label enables the long-running E2E suites:
 `Branch E2E Checks` builds each generic multi-architecture artifact set once and fans out enabled suites in parallel. Each lane depends only on the artifact categories it consumes, and reuses the prebuilt gateway, CLI and test binaries instead of compiling them in test jobs.
 The `OpenShell / E2E` required status is evaluated from the `Core E2E result` job inside that workflow.
 
+The Kubernetes resource naming testkit suite upgrades shared and managed Helm releases
+from a pinned pre-hash gateway to the PR images. It checks that sandboxes,
+workspace data, and service URLs survive, and that the upgraded gateway
+provisions new 63-character names.
+
 The continuity suites (`tests/suites/continuity`) check that state created before
 a disruption survives it. Each continuity suite in `tests/suites/ci-matrix.yaml`
 names one disruption. CI runs `gateway-restart` on k3s, which rolls out the

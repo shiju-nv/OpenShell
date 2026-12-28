@@ -22,7 +22,7 @@ pub fn id() -> Result<String> {
 }
 
 /// The name of a resource a scenario creates in `seed` and reads in
-/// `verify`. Sandbox names are at most 19 characters.
+/// `verify`. Keep names short for tests that use older gateways.
 pub fn name(suffix: &str) -> Result<String> {
     Ok(format!("cont-{}-{suffix}", id()?))
 }

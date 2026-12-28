@@ -285,6 +285,20 @@ in
     testEnv.OPENSHELL_TEST_BASE_IMAGE = "openshell/e2e-python:dev";
   })
   (k3sInstaller {
+    name = "k3s-naming-upgrade-shared";
+    values = [ "${ansible}/playbooks/files/k3s-values-naming-upgrade.yaml" ];
+    testEnv.OPENSHELL_TEST_KUBE_NAMING_UPGRADE_MODE = "shared";
+  })
+  (k3sInstaller {
+    name = "k3s-naming-upgrade-managed";
+    fixtures = [ "regcred" ];
+    values = [
+      "${ansible}/playbooks/files/k3s-values-naming-upgrade.yaml"
+      (chartValues "values-workspace-managed.yaml")
+    ];
+    testEnv.OPENSHELL_TEST_KUBE_NAMING_UPGRADE_MODE = "managed";
+  })
+  (k3sInstaller {
     name = "k3s-workspace-managed";
     fixtures = [ "regcred" ];
     values = [
