@@ -557,7 +557,12 @@ fn solve_network_mode(
         // leaving the cancellation flag unset even when the solve is interrupted.
         params.set_bool("ctrl_c", false);
     }
-    solver.set_params(&params);
+    if let Err(error) = solver.set_params(&params) {
+        return NetworkSolve::Incomplete(CheckResult::Inconclusive(ReasonEvidence {
+            code: ReasonCode::SolverUnknown,
+            reason: format!("failed to configure Z3 solver: {error}"),
+        }));
+    }
     let solve_result = solver_check(&solver, cancelled);
     if cancelled.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
         return NetworkSolve::Incomplete(cancelled_result());

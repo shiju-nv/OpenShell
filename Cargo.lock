@@ -10145,9 +10145,9 @@ dependencies = [
 
 [[package]]
 name = "z3"
-version = "0.22.0"
+version = "0.25.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "602314e47f55c051a0844ae386f20fdb22a36d8475bea38a2c222eb411749f58"
+checksum = "ede7383c1d90b654ec09b15eb797b84fba67e35cde051daebd5d803a65c07ad0"
 dependencies = [
  "log",
  "z3-sys",

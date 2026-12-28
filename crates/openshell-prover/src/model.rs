@@ -281,11 +281,7 @@ impl ReachabilityModel {
 
     /// Check satisfiability of an expression against the base constraints.
     pub fn check_sat(&self, expr: &Bool) -> SatResult {
-        self.solver.push();
-        self.solver.assert(expr);
-        let result = self.solver.check();
-        self.solver.pop(1);
-        result
+        self.solver.check_assumptions(std::slice::from_ref(expr))
     }
 }
 
@@ -304,6 +300,22 @@ pub fn build_model(
 mod tests {
     use super::*;
     use crate::queries::{check_credential_safety, run_all_queries};
+
+    #[test]
+    fn reachability_queries_share_only_the_base_constraints() {
+        let model = build_model(
+            PolicyModel::default(),
+            CredentialSet::default(),
+            crate::registry::load_embedded_binary_registry().unwrap(),
+        );
+        let allowed = Bool::new_const("allowed");
+        let write = Bool::new_const("write");
+        model.solver.assert(&allowed);
+
+        assert_eq!(model.check_sat(&!allowed), SatResult::Unsat);
+        assert_eq!(model.check_sat(&write), SatResult::Sat);
+        assert_eq!(model.check_sat(&!write), SatResult::Sat);
+    }
 
     #[test]
     fn inconsistent_base_model_is_an_error_even_without_query_paths() {
@@ -327,7 +339,7 @@ mod tests {
         model.solver.assert(Bool::new_const("resource_limited"));
         let mut params = z3::Params::new();
         params.set_u32("rlimit", 1);
-        model.solver.set_params(&params);
+        model.solver.set_params(&params).unwrap();
         assert_eq!(model.solver.check(), SatResult::Unknown);
         assert!(run_all_queries(&model).is_err());
     }
