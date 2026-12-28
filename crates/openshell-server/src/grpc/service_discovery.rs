@@ -1809,6 +1809,21 @@ mod tests {
             response.routes[0].hostname,
             "default--demo--web.services.example.com"
         );
+        let stable_routes = |snapshot: &ServiceRouteSnapshot| {
+            assert_eq!(snapshot.routes.len(), 1);
+            assert!(snapshot.routes.iter().all(route_is_live));
+            assert_eq!(
+                *snapshot,
+                finish_snapshot(snapshot.routes.clone()).unwrap(),
+                "each response must carry the revision of its own fresh routes"
+            );
+            let mut routes = snapshot.routes.clone();
+            for route in &mut routes {
+                route.expires_at = None;
+            }
+            routes
+        };
+        let expected_routes = stable_routes(&response);
         let mut stream = client
             .watch_service_routes(WatchServiceRoutesRequest {
                 workspace_scope: request().workspace_scope,
@@ -1816,10 +1831,23 @@ mod tests {
             .await
             .unwrap()
             .into_inner();
-        assert_eq!(
-            stream.message().await.unwrap().unwrap().snapshot.unwrap(),
-            response
-        );
+        // Freshness can advance between the unary and watch requests, changing
+        // both expires_at and the revision without changing the installed route.
+        let initial = stream.message().await.unwrap().unwrap().snapshot.unwrap();
+        assert_eq!(stable_routes(&initial), expected_routes);
+
+        // Exercise a renewal on every run, rather than depending on whether the
+        // two requests happened to straddle a five-second freshness boundary.
+        let renewed = tokio::time::timeout(Duration::from_secs(15), stream.message())
+            .await
+            .expect("watch must publish renewed freshness")
+            .unwrap()
+            .unwrap()
+            .snapshot
+            .unwrap();
+        assert_eq!(stable_routes(&renewed), expected_routes);
+        assert_ne!(renewed.routes[0].expires_at, initial.routes[0].expires_at);
+        assert_ne!(renewed.revision, initial.revision);
         drop(stream);
         drop(client);
         stop.send(()).unwrap();
