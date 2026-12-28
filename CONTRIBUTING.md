@@ -41,6 +41,12 @@ Feature requests must also propose a user-facing workflow and describe alternati
 
 The project includes optional [agent skills](#agent-skills) for using OpenShell and contributing to the repository. Use them when they help you, but summarize any useful result in your own words rather than pasting a diagnostic transcript.
 
+### Where to Open an Issue
+
+Report problems with the Docker, Podman, and VM compute drivers, and propose changes to them, in [ai-openshell/desktop](https://github.com/ai-openshell/desktop/issues), where their code lives. Use this repository for OpenShell core, including the Kubernetes driver, gateway, supervisor, and CLI.
+
+If you are not sure which component is responsible, open the issue here. Maintainers can transfer it.
+
 ### When to Open an Issue
 
 - A workflow behaves differently from what you need or reasonably expect.

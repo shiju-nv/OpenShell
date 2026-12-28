@@ -5,6 +5,11 @@ contact_links:
     about: >
       Install the public OpenShell skills for CLI usage, cluster and inference
       debugging, and policy generation. See CONTRIBUTING.md for details.
+  - name: Docker, Podman, or VM driver issue?
+    url: https://github.com/ai-openshell/desktop/issues
+    about: >
+      The Docker, Podman, and VM compute drivers live in ai-openshell/desktop.
+      Report driver bugs and requests there.
   - name: Python SDK issue?
     url: https://github.com/ai-openshell/sdk-python/issues
     about: >
