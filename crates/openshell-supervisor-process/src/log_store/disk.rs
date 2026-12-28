@@ -36,6 +36,34 @@ impl TailSelection {
 }
 
 impl LocalLogStore {
+    /// A journal-only cursor has not delivered any supervisor records yet.
+    /// Replay retained disk history, leaving journal-ID deduplication to the
+    /// gateway. Starting after the imported anchor would omit native events
+    /// written before the import. Refuse a missing anchor rather than silently
+    /// turning a resume into a fresh tail.
+    pub(super) fn provisioning_replay_start(&self, journal: i64) -> io::Result<(String, bool)> {
+        if journal == 0 {
+            self.check_disk_position(0)?;
+        } else {
+            let expected = journal.to_string();
+            let mut found = false;
+            self.visit_reverse(|record, _| {
+                if let Entry::Platform { metadata, .. } = record.entry {
+                    found = metadata.get("openshell.provisioning_event_id") == Some(&expected);
+                }
+                !found
+            })?;
+            if !found {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "provisioning resume position is outside retained history",
+                ));
+            }
+        }
+        let first = self.segments.front().map_or(1, |segment| segment.first);
+        Ok((format!("sl1:{}:{:020}", self.epoch, first - 1), first > 1))
+    }
+
     /// Read a temporary tail from disk, bounded by the configured read budget.
     pub fn tail(&self, limit: usize) -> io::Result<Vec<Arc<Record>>> {
         self.tail_with_bytes(limit, self.limits.memory_bytes)

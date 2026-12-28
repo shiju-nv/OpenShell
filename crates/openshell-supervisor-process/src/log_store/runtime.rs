@@ -670,7 +670,12 @@ impl LogRuntime {
                 } else {
                     req.log_tail_lines.min(2000)
                 };
-                let resume = req.resume_after_cursor.clone();
+                let cursor = openshell_core::supervisor_logs::ProvisioningCursor::parse(
+                    &req.resume_after_cursor,
+                )?;
+                let journal_resume =
+                    req.resume_after_cursor.starts_with("pj1:") && cursor.supervisor.is_empty();
+                let resume = cursor.supervisor;
                 let logs = if req.follow_logs {
                     log_tail as usize
                 } else {
@@ -681,9 +686,14 @@ impl LogRuntime {
                 } else {
                     0
                 };
-                let (mut subscription, mut page, watermark, selection) = self
+                let (mut subscription, mut page, watermark, selection, trimmed) = self
                     .access(move |store| {
                         let subscription = store.subscribe(None, 0)?;
+                        let (resume, trimmed) = if journal_resume {
+                            store.provisioning_replay_start(cursor.journal)?
+                        } else {
+                            (resume, false)
+                        };
                         let (selection, cursor) = if resume.is_empty() {
                             let selection = store.select_tail(logs, events)?;
                             let cursor = selection.after(&store.epoch);
@@ -694,9 +704,12 @@ impl LogRuntime {
                         let page = cursor
                             .map(|cursor| store.read_after(Some(&cursor), 256))
                             .transpose()?;
-                        Ok((subscription, page, store.sequence, selection))
+                        Ok((subscription, page, store.sequence, selection, trimmed))
                     })
                     .await?;
+                if trimmed {
+                    send_warning(stream, "Supervisor history before journal handoff was trimmed; some records may be missing").await?;
+                }
                 while let Some(current) = page {
                     let cursor = current.records.last().map(|r| r.cursor());
                     for record in &current.records {

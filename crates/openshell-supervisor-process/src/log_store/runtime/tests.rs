@@ -43,6 +43,62 @@ async fn provisioning_handoff_is_synced_and_idempotent_after_restart() {
     }
 }
 
+#[tokio::test]
+async fn journal_resume_warns_when_unseen_supervisor_history_was_trimmed() {
+    let root = tempfile::tempdir().unwrap();
+    let (sink, worker) = LogRuntime::prepare(root.path(), "sb-a").unwrap();
+    let runtime = sink.runtime.clone().unwrap();
+    let writer = tokio::spawn(worker.run());
+    runtime
+        .access(|store| {
+            store.limits = Limits {
+                max_record_bytes: 1024,
+                memory_bytes: 2048,
+                segment_bytes: 2048,
+                disk_bytes: 4096,
+                max_segments: 2,
+                ..Limits::default()
+            };
+            for _ in 0..20 {
+                store.append_log(
+                    SandboxLogLine {
+                        sandbox_id: "sb-a".into(),
+                        message: "x".repeat(300),
+                        ..Default::default()
+                    },
+                    None,
+                )?;
+            }
+            store.import_provisioning_events(vec![PlatformEvent {
+                reason: "Scheduled".into(),
+                metadata: [("openshell.provisioning_event_id".into(), "1".into())].into(),
+                ..Default::default()
+            }])
+        })
+        .await
+        .unwrap();
+    let (mut stream, task) = serve(
+        &runtime,
+        Operation::Watch(WatchSandboxRequest {
+            follow_events: true,
+            resume_after_cursor: openshell_core::supervisor_logs::ProvisioningCursor {
+                journal: 1,
+                ..Default::default()
+            }
+            .encode(),
+            ..Default::default()
+        }),
+    );
+    let warning = read_reply(&mut stream).await.unwrap().event.unwrap();
+    assert!(matches!(warning.payload, Some(Payload::Warning(w)) if w.message.contains("trimmed")));
+    assert!(warning.cursor.is_empty());
+    drop(stream);
+    task.await.unwrap();
+    drop(runtime);
+    drop(sink);
+    writer.await.unwrap();
+}
+
 #[test]
 fn request_metrics_release_active_gauge_on_completion_and_cancellation() {
     let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();

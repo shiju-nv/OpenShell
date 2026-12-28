@@ -10,6 +10,48 @@ use crate::proto::SupervisorLogReply;
 
 pub const MAX_FRAME_BYTES: usize = 1024 * 1024;
 
+/// Paired startup-journal and supervisor positions carried by a watch cursor.
+#[derive(Default)]
+pub struct ProvisioningCursor {
+    pub journal: i64,
+    pub supervisor: String,
+}
+
+impl ProvisioningCursor {
+    pub fn parse(raw: &str) -> Result<Self, Status> {
+        if raw.len() > 256 {
+            return Err(Status::invalid_argument(
+                "invalid provisioning watch cursor",
+            ));
+        }
+        let Some(rest) = raw.strip_prefix("pj1:") else {
+            return Ok(Self {
+                journal: 0,
+                supervisor: raw.into(),
+            });
+        };
+        let (sequence, supervisor) = rest
+            .split_once(':')
+            .ok_or_else(|| Status::invalid_argument("invalid provisioning watch cursor"))?;
+        if sequence.len() != 20 || !sequence.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(Status::invalid_argument(
+                "invalid provisioning watch cursor",
+            ));
+        }
+        let journal = sequence
+            .parse::<i64>()
+            .map_err(|_| Status::invalid_argument("invalid provisioning watch cursor"))?;
+        Ok(Self {
+            journal,
+            supervisor: supervisor.into(),
+        })
+    }
+
+    pub fn encode(&self) -> String {
+        format!("pj1:{:020}:{}", self.journal, self.supervisor)
+    }
+}
+
 pub async fn write_reply(
     writer: &mut (impl AsyncWrite + Unpin),
     reply: SupervisorLogReply,

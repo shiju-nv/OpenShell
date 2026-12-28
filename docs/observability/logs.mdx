@@ -364,6 +364,8 @@ A cursor is bound to the history source that issued it. Gateway-buffer cursors e
 
 The supervisor orders log lines and platform events in a shared ingestion sequence, replays retained records after the supplied cursor, and then follows live delivery. This is ingestion order, not a guarantee of chronological order across event sources. Cursor continuity and live delivery do not guarantee lossless ingestion or durable retention.
 
+Startup-event cursors also resume across the database journal's handoff to the supervisor. `event_tail` controls only the initial replay of a new watch. A new watch of an established sandbox still honors its tail limits if it waits for the supervisor to reconnect. If the supervisor no longer retains the journal resume position, the watch ends with `OUT_OF_RANGE` instead of silently skipping events. If earlier supervisor records were trimmed but the journal position remains, replay continues with a loss warning.
+
 ## Console Colors
 
 The gateway and compute drivers color their console logs only when the output stream is a terminal that renders ANSI, so logs collected from containers and services are plain text. Set `NO_COLOR` to any non-empty value to disable color on a terminal, or `FORCE_COLOR` to keep it when piping output.

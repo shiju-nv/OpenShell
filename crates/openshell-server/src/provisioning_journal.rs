@@ -11,54 +11,13 @@ use openshell_core::proto::{
     SandboxStreamEvent, SupervisorLogReply, SupervisorProvisioningEvents, WatchSandboxRequest,
     sandbox_stream_event::Payload, supervisor_log_request::Operation,
 };
-use openshell_core::supervisor_logs::{read_reply, write_reply};
+use openshell_core::supervisor_logs::{ProvisioningCursor as Cursor, read_reply, write_reply};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tonic::Status;
 
 use crate::ServerState;
 use crate::persistence::provisioning_events::{EVENT_ID_KEY, JournalEvent};
 use crate::supervisor_drain::RelayStream;
-
-#[derive(Default)]
-struct Cursor {
-    journal: i64,
-    supervisor: String,
-}
-
-impl Cursor {
-    fn parse(raw: &str) -> Result<Self, Status> {
-        if raw.len() > 256 {
-            return Err(Status::invalid_argument(
-                "invalid provisioning watch cursor",
-            ));
-        }
-        let Some(rest) = raw.strip_prefix("pj1:") else {
-            return Ok(Self {
-                journal: 0,
-                supervisor: raw.into(),
-            });
-        };
-        let (sequence, supervisor) = rest
-            .split_once(':')
-            .ok_or_else(|| Status::invalid_argument("invalid provisioning watch cursor"))?;
-        if sequence.len() != 20 || !sequence.bytes().all(|b| b.is_ascii_digit()) {
-            return Err(Status::invalid_argument(
-                "invalid provisioning watch cursor",
-            ));
-        }
-        let journal = sequence
-            .parse::<i64>()
-            .map_err(|_| Status::invalid_argument("invalid provisioning watch cursor"))?;
-        Ok(Self {
-            journal,
-            supervisor: supervisor.into(),
-        })
-    }
-
-    fn encode(&self) -> String {
-        format!("pj1:{:020}:{}", self.journal, self.supervisor)
-    }
-}
 
 fn db_error(_: crate::persistence::PersistenceError) -> Status {
     Status::unavailable("provisioning event journal unavailable")
@@ -140,6 +99,24 @@ pub async fn watch(
     request: WatchSandboxRequest,
 ) -> Result<RelayStream, Status> {
     let cursor = Cursor::parse(&request.resume_after_cursor)?;
+    // Capture this before reading the journal or waiting for a session. A
+    // durable last-owner marker survives disconnects, gateway changes, and
+    // restarts; an absent live session alone does not mean first startup.
+    let startup_watch = if request.resume_after_cursor.is_empty() {
+        state
+            .store
+            .get_message::<openshell_core::proto::Sandbox>(id)
+            .await
+            .map_err(db_error)?
+            .and_then(|sandbox| sandbox.metadata)
+            .is_none_or(|metadata| {
+                !metadata
+                    .annotations
+                    .contains_key(crate::supervisor_owner::SUPERVISOR_INSTANCE_ANNOTATION)
+            })
+    } else {
+        false
+    };
     let records = state
         .store
         .provisioning_events(id)
@@ -153,7 +130,7 @@ pub async fn watch(
         let (mut closed, mut writer) = tokio::io::split(writer);
         tokio::select! {
             _ = closed.read_u8() => {},
-            result = serve_watch(&state, &sandbox_id, request, cursor, records, &mut writer) => {
+            result = serve_watch(&state, &sandbox_id, request, cursor, records, startup_watch, &mut writer) => {
                 if let Err(error) = result {
                     let _ = write_reply(&mut writer, SupervisorLogReply {
                         error_code: error.code() as i32,
@@ -173,6 +150,7 @@ async fn serve_watch(
     mut request: WatchSandboxRequest,
     mut cursor: Cursor,
     mut records: Vec<JournalEvent>,
+    startup_watch: bool,
     writer: &mut (impl tokio::io::AsyncWrite + Unpin),
 ) -> Result<(), Status> {
     let fresh = request.resume_after_cursor.is_empty();
@@ -184,6 +162,7 @@ async fn serve_watch(
     if skip > 0 {
         cursor.journal = records[skip - 1].sequence;
     }
+    let mut resume_from_journal = !fresh;
     loop {
         // Import before opening the supervisor snapshot. A racing late append
         // is also picked up by the independent handoff worker and appears live.
@@ -192,11 +171,21 @@ async fn serve_watch(
                 tokio::time::timeout(Duration::from_secs(12), handoff(state, id, &records)).await,
                 Ok(Ok(()))
             );
-        request.resume_after_cursor.clone_from(&cursor.supervisor);
+        // An established startup watch is a resume even before its first
+        // supervisor cursor. Preserve that position instead of applying a
+        // fresh supervisor tail, which can omit events around the handoff.
+        if resume_from_journal
+            && cursor.supervisor.is_empty()
+            && !state.supervisor_sessions.legacy_logs.contains(id)
+        {
+            request.resume_after_cursor = cursor.encode();
+        } else {
+            request.resume_after_cursor.clone_from(&cursor.supervisor);
+        }
         match crate::log_proxy::open(state, id, Operation::Watch(request.clone())).await {
             Ok(mut stream) => {
-                // A live modern supervisor supplies the selected event tail
-                // from disk, including imports. Do not add a second DB tail.
+                // A live modern supervisor supplies replay from disk,
+                // including imports. Do not add a second DB replay.
                 if !imported {
                     emit_journal(&records, &request, &mut cursor, writer).await?;
                 }
@@ -231,6 +220,7 @@ async fn serve_watch(
                 }
             }
             Err(error) if error.code() == tonic::Code::Unavailable => {
+                resume_from_journal |= startup_watch;
                 // Deletion cascades to the journal. An empty journal can also
                 // mean provisioning has not emitted an event yet, so confirm
                 // deletion before ending an events-only watch. Use the shared
