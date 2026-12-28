@@ -18,6 +18,7 @@
 //! - `ready [--timeout SECS]` waits for the gateway, as `testkit-ready` does.
 //! - `run [FILTER]...` runs tests one at a time, each in its own process with
 //!   a timeout, and can write a `JUnit` report. Unix only.
+//! - `nextest [ARGS]...` runs the program with an installed cargo-nextest.
 //! - `nextest-metadata DIR` describes the executable to nextest, so it can
 //!   run the prebuilt program without Cargo.
 //!
@@ -78,7 +79,7 @@ pub fn main_with(tests: &'static [Test]) -> ExitCode {
 }
 
 fn dispatch(tests: &'static [Test], identity: Option<(&str, &str)>) -> ExitCode {
-    let args: Vec<OsString> = std::env::args_os().collect();
+    let mut args: Vec<OsString> = std::env::args_os().collect();
     let program = program_name(&args);
     // A suite crate that the program never names is not linked, and its
     // tests are silently missing. Fail instead of passing with nothing.
@@ -102,6 +103,10 @@ fn dispatch(tests: &'static [Test], identity: Option<(&str, &str)>) -> ExitCode 
     };
     let first = args.get(1).and_then(|arg| arg.to_str());
     if first.is_some_and(|arg| RESERVED_NAMES.contains(&arg) || arg == "-h" || arg == "--help") {
+        // Preserve even a leading `--` for nextest's libtest filters.
+        if first == Some("nextest") {
+            args.insert(2, "--".into());
+        }
         let cli = match Cli::try_parse_from(&args) {
             Ok(cli) => cli,
             Err(error) => {
@@ -131,6 +136,8 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Run with cargo-nextest, forwarding arguments to nextest run.
+    Nextest { args: Vec<OsString> },
     /// Write metadata to run the prebuilt executable with cargo-nextest.
     NextestMetadata {
         #[arg(value_name = "DIR")]
@@ -187,21 +194,25 @@ fn command(
     command: Command,
     identity: Option<(&str, &str)>,
 ) -> ExitCode {
+    let (package, binary) = identity.unwrap_or_else(|| (tests[0].package(), program));
     match command {
-        Command::NextestMetadata { dir } => {
-            let package = tests[0].package();
-            let (package, binary) = identity.unwrap_or((package, program));
-            match nextest::write(&dir, package, binary) {
-                Ok(()) => ExitCode::SUCCESS,
-                Err(error) => {
-                    eprintln!(
-                        "{program}: write nextest metadata to {}: {error}",
-                        dir.display()
-                    );
-                    ExitCode::from(ERROR_EXIT)
-                }
+        Command::Nextest { args } => match nextest::run(package, binary, args) {
+            Ok(code) => code,
+            Err(error) => {
+                eprintln!("{program}: {error}");
+                ExitCode::from(ERROR_EXIT)
             }
-        }
+        },
+        Command::NextestMetadata { dir } => match nextest::write(&dir, package, binary) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!(
+                    "{program}: write nextest metadata to {}: {error}",
+                    dir.display()
+                );
+                ExitCode::from(ERROR_EXIT)
+            }
+        },
         Command::List { filters } => {
             list(tests, &unsupported, filters);
             ExitCode::SUCCESS

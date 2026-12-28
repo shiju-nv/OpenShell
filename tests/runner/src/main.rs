@@ -110,7 +110,8 @@ struct RunArgs {
     bundle: Option<PathBuf>,
     /// Run this prebuilt testkit program, such as `openshell-conformance`,
     /// instead of building the family's tests. It must be a static binary for
-    /// the guest's architecture (a `*-unknown-linux-musl` build).
+    /// the guest's architecture (a `*-unknown-linux-musl` build) with the
+    /// `nextest` subcommand.
     #[arg(long, value_name = "PATH", conflicts_with = "packages")]
     program: Option<PathBuf>,
     /// Maximum number of tests nextest runs at once [default: 1].

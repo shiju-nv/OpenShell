@@ -137,7 +137,10 @@ mod unix {
         },
     ];
 
-    pub static CHECKS: [Test; 14] = [
+    pub static CHECKS: [Test; 15] = [
+        check("nextest_foreground_job", || {
+            Box::pin(async { nextest_foreground_job() })
+        }),
         check("nextest_interface", || {
             Box::pin(async { nextest_interface() })
         }),
@@ -418,6 +421,51 @@ mod unix {
         assert!(elapsed >= Duration::from_millis(700), "{elapsed:?}");
         assert!(elapsed < Duration::from_secs(10), "{elapsed:?}");
         assert!(stderr(&run).contains("TIMEOUT fixture::ignores_sigterm"));
+    }
+
+    fn nextest_foreground_job() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let scratch = dir.path().join("scratch");
+        std::fs::create_dir(&scratch).unwrap();
+        let runner = dir.path().join("cargo-nextest");
+        // Simulate Ctrl-Z and, after foreground resume, Ctrl-C for the job.
+        std::fs::write(
+            &runner,
+            r#"#!/bin/sh
+trap 'test -f "$4" && exit 42; exit 1' INT
+echo running > progress
+kill -TSTP -$PPID
+echo resumed >> progress
+kill -INT -$PPID
+exit 1
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&runner, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut child = program("fixtures", &["nextest"])
+            .process_group(0)
+            .current_dir(dir.path())
+            .env("PATH", dir.path())
+            .env("TMPDIR", &scratch)
+            .spawn()
+            .unwrap();
+        let pid = libc::pid_t::try_from(child.id()).unwrap();
+        let mut status = 0;
+        // SAFETY: wait for our child with a valid status pointer.
+        assert_eq!(
+            unsafe { libc::waitpid(pid, &raw mut status, libc::WUNTRACED) },
+            pid
+        );
+        assert!(libc::WIFSTOPPED(status));
+        let progress = || std::fs::read_to_string(dir.path().join("progress")).unwrap();
+        let paused = progress();
+        // SAFETY: resume the process group we created above.
+        unsafe { libc::kill(-pid, libc::SIGCONT) };
+        assert_eq!(child.wait().unwrap().code(), Some(42));
+        assert_eq!(paused, "running\n");
+        assert_eq!(progress(), "running\nresumed\n");
+        assert!(scratch.read_dir().unwrap().next().is_none());
     }
 
     fn interrupt_stops_the_test_and_the_run() {

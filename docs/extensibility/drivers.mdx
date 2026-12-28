@@ -19,6 +19,10 @@ external compute driver communicates with the gateway over a Unix domain
 socket, or over a local named pipe on Windows, and negotiates its protocol version and capabilities before serving
 requests.
 
+To test your compute driver, run the
+[conformance suite](https://github.com/ai-openshell/openshell/blob/main/tests/suites/conformance/README.md#running-it)
+with a gateway configured to use your driver.
+
 For built-in driver configuration and behavior, refer to
 [Runtimes](/how-it-works/sandboxes/runtimes). For implementation details, refer
 to each driver crate:

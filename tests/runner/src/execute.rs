@@ -388,53 +388,30 @@ async fn run_selected(
         .test_threads
         .map_or(1, std::num::NonZeroUsize::get)
         .to_string();
-    let metadata = format!("{guest}/metadata");
-    let cargo_metadata = format!("{metadata}/cargo-metadata.json");
-    let binaries_metadata = format!("{metadata}/binaries-metadata.json");
     let export = test_env::export_script(test_env::ENV_DIR);
     let mut args: Vec<&str> = vec!["--config-file", GUEST_CONFIG, "--profile", PROFILE];
     let env_args = std::iter::once("env").chain(env.iter().map(String::as_str));
     let mut tests: Vec<_> = env_args.clone().collect();
-    tests.extend([
-        "cargo-nextest",
-        "nextest",
-        "run",
-        "--test-threads",
-        &test_threads,
-        "--no-tests",
-        "fail",
-    ]);
     match kind {
-        Kind::Nextest => {
-            args.extend([
-                "--archive-file",
-                &archive,
-                "--workspace-remap",
-                guest,
-                "--extract-to",
-                &extract,
-                "--extract-overwrite",
-            ]);
-            for filter in filters {
-                args.extend(["-E", filter]);
-            }
-            if run.test_threads.is_none_or(|count| count.get() == 1) {
-                tests.push("--no-capture");
-            }
+        Kind::Nextest => tests.extend(["cargo-nextest", "nextest", "run"]),
+        Kind::Program => tests.extend([program.as_str(), "nextest"]),
+    }
+    tests.extend(["--test-threads", &test_threads, "--no-tests", "fail"]);
+    if kind == Kind::Nextest {
+        args.extend([
+            "--archive-file",
+            &archive,
+            "--workspace-remap",
+            guest,
+            "--extract-to",
+            &extract,
+            "--extract-overwrite",
+        ]);
+        for filter in filters {
+            args.extend(["-E", filter]);
         }
-        Kind::Program => {
-            checked(
-                "write nextest metadata",
-                session
-                    .exec(&[&program, "nextest-metadata", &metadata])
-                    .await?,
-            )?;
-            args.extend([
-                "--cargo-metadata",
-                &cargo_metadata,
-                "--binaries-metadata",
-                &binaries_metadata,
-            ]);
+        if run.test_threads.is_none_or(|count| count.get() == 1) {
+            tests.push("--no-capture");
         }
     }
     tests.extend(&args);
