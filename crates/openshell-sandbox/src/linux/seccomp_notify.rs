@@ -218,13 +218,18 @@ impl NotificationListener {
     }
 
     /// Verify that a notification still refers to a blocked live task.
+    ///
+    /// Fails with `ENOENT` once the task stops waiting. An interrupted check
+    /// is retried, since `EINTR` says nothing about the task.
     pub fn validate_id(&self, id: u64) -> io::Result<()> {
         let mut id = id;
-        ioctl_ptr(
-            self.fd.as_raw_fd(),
-            SECCOMP_IOCTL_NOTIF_ID_VALID,
-            std::ptr::addr_of_mut!(id).cast(),
-        )?;
+        retry_interrupted(|| {
+            ioctl_ptr(
+                self.fd.as_raw_fd(),
+                SECCOMP_IOCTL_NOTIF_ID_VALID,
+                std::ptr::addr_of_mut!(id).cast(),
+            )
+        })?;
         Ok(())
     }
 
@@ -918,11 +923,35 @@ fn ioctl_ptr(fd: RawFd, request: libc::c_ulong, argument: *mut libc::c_void) -> 
     }
 }
 
+fn retry_interrupted<T>(mut operation: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    loop {
+        match operation() {
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            result => return result,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::process::Command;
 
     use super::*;
+
+    #[test]
+    fn retry_interrupted_retries_only_eintr() {
+        let mut errors = vec![libc::ENOENT, libc::EINTR, libc::EINTR].into_iter();
+        let mut next = || {
+            errors
+                .next_back()
+                .map_or(Ok(()), |raw| Err(io::Error::from_raw_os_error(raw)))
+        };
+        assert_eq!(
+            retry_interrupted(&mut next).unwrap_err().raw_os_error(),
+            Some(libc::ENOENT)
+        );
+        assert!(retry_interrupted(&mut next).is_ok());
+    }
 
     const NONDUMPABLE_PROBE_CHILD: &str = "OPENSHELL_NONDUMPABLE_PROBE_CHILD";
     const REJECTED_INSTALL_PROBE_CHILD: &str = "OPENSHELL_REJECTED_INSTALL_PROBE_CHILD";
