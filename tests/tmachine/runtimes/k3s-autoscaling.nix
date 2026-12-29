@@ -73,20 +73,11 @@ in
       src = guestInputs.k3sAirgapImages;
     }
   ]
-  ++
-    map
-      (image: {
-        path = "k3s-airgap-images/${image.name}.zst";
-        src = image;
-        zstd = true;
-      })
-      (
-        [
-          guestInputs.agentSandboxImage
-          guestInputs.postgresImage
-        ]
-        ++ controllerImages
-      );
+  ++ map (image: {
+    path = "k3s-airgap-images/${image.name}.zst";
+    src = image;
+    zstd = true;
+  }) ([ guestInputs.agentSandboxImage ] ++ controllerImages);
   fixtures = layers.mkLayer {
     name = "k3s-autoscaling";
     files = [

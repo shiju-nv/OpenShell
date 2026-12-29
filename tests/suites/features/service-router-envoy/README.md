@@ -15,11 +15,11 @@ The same suite runs against dedicated and shared supervisors:
 
 ```shell
 nix run .#openshell-test-runner -- run --matrix tests/suites/ci-matrix.yaml \
-  --suite features/service-router-envoy --environment ubuntu-k3s \
+  --suite features/service-router-envoy --environment ubuntu-k3s-app-listener-tls \
   --installer k3s-service-router-envoy-dedicated
 
 nix run .#openshell-test-runner -- run --matrix tests/suites/ci-matrix.yaml \
-  --suite features/service-router-envoy --environment ubuntu-k3s \
+  --suite features/service-router-envoy --environment ubuntu-k3s-app-listener-tls \
   --installer k3s-service-router-envoy
 ```
 

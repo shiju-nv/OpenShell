@@ -5,8 +5,8 @@
 This testkit suite owns gateway scale and rollout changes in an exclusive
 Kubernetes installation. It requires one gateway Deployment, external
 PostgreSQL, four shared supervisors, metrics on port 9090, TLS, and the default
-rollout/drain settings. The `k3s-session-migration` tmachine installer provides
-this fixture; `features/gateway-session-migration` selects it in the CI matrix.
+rollout/drain settings. The CI matrix pairs `ubuntu-k3s-postgres` with the
+`k3s-session-migration` installer.
 The installer selects its preloaded workload image through
 `OPENSHELL_TEST_BASE_IMAGE`, so the suite needs no workload image pull.
 
@@ -20,7 +20,7 @@ Run it in the tmachine environment CI uses:
 ```shell
 nix run .#openshell-test-runner -- run --matrix tests/suites/ci-matrix.yaml \
   --suite features/gateway-session-migration \
-  --environment ubuntu-k3s --installer k3s-session-migration
+  --environment ubuntu-k3s-postgres --installer k3s-session-migration
 ```
 
 The test creates sandboxes with testkit, checks established session counts

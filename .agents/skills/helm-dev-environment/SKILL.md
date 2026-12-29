@@ -92,7 +92,7 @@ four shared hosts, scales gateways from one to two to three, and verifies that
 each gateway receives established sessions. It rolls the gateway Deployment
 with active local and peer relays, checks that terminating gateways wait for
 those streams, and verifies unchanged workload PIDs and data-plane Pod UIDs.
-It runs in the E2E matrix on the `k3s-session-migration` tmachine installer,
+The E2E matrix pairs `k3s-session-migration` with `ubuntu-k3s-postgres`,
 which provides the external PostgreSQL fixture.
 
 ### Gateway metrics
@@ -240,7 +240,7 @@ and in-memory state:
 ```shell
 nix run .#openshell-test-runner -- run --matrix tests/suites/ci-matrix.yaml \
   --suite destructive/kubernetes-shared-supervisor \
-  --environment ubuntu-k3s --installer k3s-shared-supervisor-ha
+  --environment ubuntu-k3s-postgres --installer k3s-shared-supervisor-ha
 ```
 
 The rendered gateway configuration and supervisor Pod template do not
@@ -945,7 +945,7 @@ nix run .#openshell-test-runner -- run --matrix tests/suites/ci-matrix.yaml \
 The opt-in `deploy/helm/openshell/ci/values-app-listener.yaml` enables the
 supervisor listener at port 9443 without discovery or a proxy. Provision the
 operator TLS Secret and an ingress-client NetworkPolicy first
-(`tests/tmachine/ansible/playbooks/k3s-app-listener-tls.yaml` shows the
+(`tests/tmachine/features/app-listener-tls/generate.sh` shows the
 Secret). Keep the fixture disabled
 in default profiles. Dedicated and shared supervisors expose app ports on their
 Pod IPs without app Services. Select the member owning the sandbox; automatic

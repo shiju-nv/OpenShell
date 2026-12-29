@@ -242,13 +242,15 @@ Implementation fields go beside `name` for universal features or inside the sele
    - Use only `tmachineLib`, so the feature works from another repository as is. Run `git add` on new files so Nix flakes can see them.
 2. Core builds `ubuntu-k3s-<feature>` for each feature automatically. Reference the environment in `tests/suites/ci-matrix.yaml`.
 
-On `ubuntu-k3s`, `additional-ca`, `ipv6`, `keycloak`, `mcp-conformance`, `oidc` and `otlp` are features. PostgreSQL, OpenBao, SPIRE, the corporate proxy and the content guard are still set up with Ansible at install time (`ansible/playbooks/k3s-*.yaml` and the `k3s-*` installers). Installers stay for choices made at install time: TLS, HA, the Agent Sandbox release, things built from the commit under test.
+Use `ubuntu-k3s-postgres` for `k3s-ha`, `k3s-shared-supervisor-ha`, `k3s-spire-node-local` and `k3s-session-migration`. For IPv6 HA, use `ubuntu-k3s-ipv6-postgres`. The `postgres` feature waits for PostgreSQL before the installer runs. Ansible still sets up OpenBao, SPIRE, the corporate proxy and the content guard at install time.
+
+`ubuntu-k3s-regcred` supplies the image pull Secret for managed workspaces and naming upgrades. `ubuntu-k3s-app-listener-tls` supplies the wildcard TLS Secret and test CA for the app-listener and service-router installers. The generated key is test-only and available to anyone with access to the cached layer.
 
 `ubuntu-k3s-autoscaling` uses the same Kubernetes runtime as `ubuntu-k3s`.
 Pair it with `k3s-autoscaling` for the
 `destructive/kubernetes-autoscaling` suite. Its pinned offline inputs include
 the official KEDA and Prometheus charts and their images; the installer
-provisions the controllers, metric storage, and PostgreSQL before OpenShell.
+provisions the controllers and metric storage after the `postgres` feature is ready.
 
 ## When a layer isn't enough
 

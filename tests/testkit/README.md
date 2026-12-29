@@ -294,7 +294,7 @@ in one CI environment, keep it in the row and skip it there instead of using
 2. Add the test, issue URL and affected environments to the shared
    [`unsupported.yaml`](../suites/unsupported.yaml). Each environment is an
    `<environment>/<installer>` pair from the
-   [E2E matrix](../suites/ci-matrix.yaml), such as `ubuntu-k3s/k3s-ha`, or a
+   [E2E matrix](../suites/ci-matrix.yaml), such as `ubuntu-k3s-postgres/k3s-ha`, or a
    host lane (`docker`, `podman`, `kubernetes` or `vm`).
 3. Delete the entry in the PR that fixes the bug.
 

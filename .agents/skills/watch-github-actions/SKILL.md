@@ -159,7 +159,7 @@ App-listener E2E uses the testkit suites `drivers/kubernetes/app-listener` and
 `drivers/kubernetes/app-listener-disabled`. Their rows in
 `tests/suites/ci-matrix.yaml` cover dedicated poll/push and shared supervisors,
 including explicitly disabled listeners. Inspect the corresponding
-`e2e-results-drivers-kubernetes-app-listener[-disabled]-ubuntu-k3s-<installer>`
+`e2e-results-drivers-kubernetes-app-listener[-disabled]-ubuntu-k3s-app-listener-tls-<installer>`
 artifact for nextest results and guest diagnostics.
 
 The `features/service-router-envoy` rows use `k3s-service-router-envoy` and

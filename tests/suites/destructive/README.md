@@ -10,5 +10,5 @@ write a [continuity scenario](../continuity/README.md) instead.
 
 ```shell
 nix run .#openshell-test-runner -- run --matrix tests/suites/ci-matrix.yaml \
-  --suite destructive/kubernetes-ha --environment ubuntu-k3s --installer k3s-ha
+  --suite destructive/kubernetes-ha --environment ubuntu-k3s-postgres --installer k3s-ha
 ```

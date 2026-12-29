@@ -264,14 +264,14 @@ releases: `k3s-agent-sandbox-v1` on v1.0.3, the local development default, and
 
 The `ubuntu-k3s` lanes register the gateway's ClusterIP Service directly, so
 recreating the Service requires reprovisioning the fixture. The `k3s` lane runs
-one plaintext gateway. The `k3s-ha` lane runs the supported HA configuration:
+one plaintext gateway. The `k3s-ha` lane uses `ubuntu-k3s-postgres` for HA:
 three gateway replicas sharing PostgreSQL, serving TLS, with the CLI connecting
 over mTLS. Before conformance, every installer waits up to five minutes for a
 connected gateway; interactive shells skip the wait. Each lane uploads its
 JUnit report, nextest log and, after a failure, the guest's diagnostics as an
 `e2e-results-*` artifact.
 
-The `features/gateway-session-migration` row runs on `ubuntu-k3s` with the
+The `features/gateway-session-migration` row runs on `ubuntu-k3s-postgres` with the
 exclusive `k3s-session-migration` installer. It starts one TLS gateway and four
 shared supervisors with PostgreSQL, then the testkit suite scales and rolls
 the gateway while checking session redistribution and active relay draining.
@@ -841,6 +841,6 @@ After building the local artifacts with `nix run .#build-artifacts`, run the sui
 
 ```shell
 nix run .#openshell-test-runner -- run --matrix tests/suites/ci-matrix.yaml \
-  --suite features/service-router-envoy --environment ubuntu-k3s \
+  --suite features/service-router-envoy --environment ubuntu-k3s-app-listener-tls \
   --installer k3s-service-router-envoy
 ```

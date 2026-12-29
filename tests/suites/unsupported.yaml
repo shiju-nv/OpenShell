@@ -10,7 +10,7 @@
 #   - test: conformance::<module>::<name>
 #     issue: https://github.com/ai-openshell/openshell/issues/<n>
 #     environments:
-#       - ubuntu-k3s/k3s-ha   # a tmachine row: <environment>/<installer>
+#       - ubuntu-k3s-postgres/k3s-ha   # a tmachine row: <environment>/<installer>
 #       - kubernetes          # a host lane: kubernetes
 #
 # Add an entry when a migration finds a bug, and delete it in the PR that fixes
@@ -22,25 +22,25 @@
 - test: conformance::credential_gating::profile_endpoints_bind_static_credentials
   issue: https://github.com/ai-openshell/openshell/issues/5752
   environments:
-    - ubuntu-k3s/k3s-ha
-    - ubuntu-k3s-ipv6/k3s-ha
+    - ubuntu-k3s-postgres/k3s-ha
+    - ubuntu-k3s-ipv6-postgres/k3s-ha
 - test: conformance::network_egress::fail_closed_middleware_blocks_uninspectable_traffic
   issue: https://github.com/ai-openshell/openshell/issues/5752
   environments:
-    - ubuntu-k3s/k3s-ha
-    - ubuntu-k3s-ipv6/k3s-ha
+    - ubuntu-k3s-postgres/k3s-ha
+    - ubuntu-k3s-ipv6-postgres/k3s-ha
 - test: conformance::policy_dns_ipv6::supervisor_reports_ipv6_egress_decision
   issue: https://github.com/ai-openshell/openshell/issues/5752
   environments:
-    - ubuntu-k3s/k3s-ha
-    - ubuntu-k3s-ipv6/k3s-ha
+    - ubuntu-k3s-postgres/k3s-ha
+    - ubuntu-k3s-ipv6-postgres/k3s-ha
 
 # Moving the gateway between nodes needs a cluster with two nodes or more, and
 # the tmachine k3s environments run one.
 - test: kubernetes_spire_node_local::node_local_broker_follows_the_gateway_across_nodes
   issue: https://github.com/ai-openshell/openshell/issues/6249
   environments:
-    - ubuntu-k3s/k3s-spire-node-local
+    - ubuntu-k3s-postgres/k3s-spire-node-local
 
 # One supervisor per node needs two nodes or more to show that each sandbox
 # stays on its own node's supervisor.

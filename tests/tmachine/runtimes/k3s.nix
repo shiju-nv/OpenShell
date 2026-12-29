@@ -27,7 +27,6 @@ let
   ++ map airgapImage (
     [
       guestInputs.agentSandboxImage
-      guestInputs.postgresImage
       guestInputs.openbaoImage
     ]
     ++ guestInputs.spireImages
@@ -45,11 +44,7 @@ let
     extraBuild = ''
       mkdir -p extracted
       tar -xzf "${guestInputs.helmArchive}" -C extracted "${guestInputs.helmArchiveMember}"
-      # dockerTools.pullImage produces a docker-archive tagged by name:tag without
-      # the multi-arch manifest-list index digest; strip the index digest here so
-      # kubelet resolves the pre-imported image offline.
-      sed -E 's/@sha256:[0-9a-f]+//g' "${../../support/kube/fixtures/postgres.yaml}" > postgres.yaml
-      # The same for the SPIRE chart's chainguard/bash, which guest-inputs.nix
+      # Use the offline tag for the SPIRE chart's chainguard/bash, which guest-inputs.nix
       # (spireImages) saves as :latest.
       yq '."spire-agent".fsGroupFix.image.tag = "latest" | ."spire-agent".socketAlternate.image.tag = "latest"' \
         "${../../../deploy/helm/openshell/ci/values-spire-broker-stack.yaml}" > spire-values.yaml
@@ -94,10 +89,6 @@ let
       {
         path = "var/lib/openshell/k3s/openbao-values.yaml";
         src = "${../../support/kube/fixtures/openbao-values.yaml}";
-      }
-      {
-        path = "var/lib/openshell/k3s/postgres.yaml";
-        src = "postgres.yaml";
       }
       {
         path = "var/lib/openshell/k3s/envoy-gateway-install.yaml";

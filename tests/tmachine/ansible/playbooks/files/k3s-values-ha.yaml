@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 # Helm values for the k3s-ha installer: three gateway replicas sharing the
-# PostgreSQL database the postgres fixture stages (k3s-postgres.yaml).
+# database provided by the postgres feature.
 replicaCount: 3
 workload:
   kind: deployment
