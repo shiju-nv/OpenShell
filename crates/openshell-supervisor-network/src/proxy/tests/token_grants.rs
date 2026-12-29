@@ -78,6 +78,7 @@ pub(super) async fn prepare_https(ctx: &crate::l7::relay::L7EvalContext) -> Resu
     let (config, engine, _) =
         forward_websocket_policy_parts(POLICY, &ctx.host, ctx.port, path, &ctx.policy_name);
     let info = crate::l7::L7RequestInfo {
+        is_websocket: false,
         action: "POST".into(),
         target: path.into(),
         query_params: TestHashMap::new(),
@@ -105,6 +106,7 @@ async fn plaintext_forward_inspection_requires_tls_only_for_an_admitted_grant() 
     for method in ["GET", "POST"] {
         let (config, engine, mut ctx, fixture) = forward_inspection_fixture();
         let info = crate::l7::L7RequestInfo {
+            is_websocket: false,
             action: method.into(),
             target: "/v1/projects".into(),
             query_params: TestHashMap::new(),
@@ -167,6 +169,7 @@ async fn plaintext_forward_inspection_injects_an_admitted_grant_when_policy_allo
     let (config, engine, mut ctx, fixture) = forward_inspection_fixture();
     ctx.allow_plaintext_credentials = true;
     let info = crate::l7::L7RequestInfo {
+        is_websocket: false,
         action: "POST".into(),
         target: "/v1/projects".into(),
         query_params: TestHashMap::new(),
@@ -206,6 +209,7 @@ async fn forward_inspection_retains_installation_through_guarded_write() {
     ctx.allow_plaintext_credentials = true;
     let state = ctx.provider_credentials.as_ref().unwrap().clone();
     let info = crate::l7::L7RequestInfo {
+        is_websocket: false,
         action: "POST".into(),
         target: "/v1/projects".into(),
         query_params: TestHashMap::new(),

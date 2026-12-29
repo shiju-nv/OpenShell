@@ -492,7 +492,37 @@ instead of broadening the range when an address changes.
 REST endpoints refuse requests carrying an `Upgrade` header with `403 Forbidden`
 in both `enforce` and `audit` mode. To migrate a REST endpoint that previously
 relayed WebSocket traffic, configure a separate `protocol: websocket` endpoint
-on its own path or port with explicit upgrade and message rules.
+with explicit upgrade and message rules.
+
+A WebSocket endpoint participates in path selection only for WebSocket upgrades
+and messages. Ordinary HTTP requests use the most specific matching endpoint of
+another protocol, or receive `403` if none matches. When only a WebSocket endpoint
+matches, the response says that the endpoint requires a WebSocket upgrade. For HTTP
+fallback on the same URL, declare a broader REST endpoint and a more specific WebSocket endpoint:
+
+```yaml
+endpoints:
+  - host: chatgpt.com
+    port: 443
+    path: /backend-api/codex/**
+    protocol: rest
+    access: read-write
+    enforcement: enforce
+  - host: chatgpt.com
+    port: 443
+    path: /backend-api/codex/responses
+    protocol: websocket
+    enforcement: enforce
+    rules:
+      - allow: { method: GET, path: /backend-api/codex/responses }
+      - allow: { method: WEBSOCKET_TEXT, path: /backend-api/codex/responses }
+```
+
+Previously, a more specific WebSocket endpoint blocked ordinary HTTP on its path. Review broader endpoints before upgrading. In audit mode, the proxy can forward a request even when the policy denies it.
+
+To keep a path WebSocket-only, narrow the broader REST allows and use enforce mode. A REST deny for `GET` also blocks the WebSocket handshake. A wildcard deny can block the handshake and messages. To block only HTTP POST, deny `POST` on that path.
+
+Equally specific paths with different protocols remain invalid.
 
 Use `protocol: websocket` to control WebSocket connections and the messages
 that clients send over them. This template requires `/usr/bin/node` and a
@@ -586,7 +616,7 @@ are application-specific, so review them against the service's schema before
 you rely on them. For deny rules, persisted queries, and GraphQL over WebSocket,
 refer to [GraphQL Rules](/how-it-works/policies/schema#graphql-rules).
 
-GraphQL endpoints refuse requests that carry an `Upgrade` header with `403 Forbidden` in both `enforce` and `audit` mode. Serve GraphQL over WebSocket from a separate `protocol: websocket` endpoint on another path or port, with GraphQL operation rules. One path on a host and port can use only one of the two protocols.
+GraphQL endpoints refuse requests that carry an `Upgrade` header with `403 Forbidden` in both `enforce` and `audit` mode. Serve GraphQL over WebSocket from a separate `protocol: websocket` endpoint on another path or port, with GraphQL operation rules. Two endpoints with the same host, port, and path cannot use different protocols. A broader GraphQL path can serve ordinary HTTP requests on a narrower WebSocket path: those requests need only the GraphQL endpoint's allow rules, but deny rules on either endpoint still apply.
 
 With a GitHub provider attached, verify a REST read with `gh api zen` and a
 query with `gh api graphql -f query='{ viewer { login } }'`, then confirm that a

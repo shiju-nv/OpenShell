@@ -899,20 +899,131 @@ fn inspected_forward_error_receipts_preserve_json_bodies() {
 
 #[tokio::test]
 async fn inspected_forward_http_trace_ends_before_websocket_session() {
-    forward_websocket_trace_case(true).await;
+    forward_websocket_trace_case(true, false).await;
 }
 
 #[tokio::test]
 async fn inspected_forward_websocket_frame_denial_stays_outside_http_scope() {
-    forward_websocket_trace_case(false).await;
+    forward_websocket_trace_case(false, false).await;
 }
 
-async fn forward_websocket_trace_case(allow_frame: bool) {
+#[tokio::test]
+async fn overlapping_websocket_forward_proxy_inspects_frames() {
+    forward_websocket_trace_case(true, true).await;
+    forward_websocket_trace_case(false, true).await;
+}
+
+/// The forward proxy names a missing upgrade when only a WebSocket endpoint
+/// matches ordinary HTTP, and keeps the generic reason otherwise.
+#[tokio::test]
+async fn forward_http_without_a_route_says_whether_an_upgrade_was_missing() {
+    let ip = non_loopback_test_ipv4()
+        .expect("FORWARD trace qualification requires a non-loopback IPv4 address");
+    let listener = TcpListener::bind((ip, 0)).await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let engine = Arc::new(
+        native_identity_engine(
+            include_str!("../../../data/sandbox-policy.rego"),
+            &format!(
+                r#"
+network_policies:
+  feed:
+    name: feed
+    endpoints:
+      - host: "{ip}"
+        port: {port}
+        allowed_ips: ["{ip}/32"]
+        path: /ws
+        protocol: websocket
+        access: full
+        enforcement: enforce
+    binaries:
+      - path: /usr/bin/python3
+"#
+            ),
+        )
+        .unwrap(),
+    );
+    for (path, detail) in [
+        (
+            "/ws",
+            "websocket endpoint requires a valid WebSocket upgrade request".to_string(),
+        ),
+        (
+            "/other",
+            format!("GET {ip}:{port}/other did not match an L7 endpoint path"),
+        ),
+    ] {
+        let (mut app, proxy) = tokio::io::duplex(8192);
+        let target = format!("http://{ip}:{port}{path}");
+        let request = format!("GET {target} HTTP/1.1\r\nHost: {ip}:{port}\r\n\r\n");
+        let identity = Ok(ContractBinaryIdentity {
+            executable: ContractExecutableIdentity {
+                path: executable_path("/usr/bin/python3"),
+                digest: Some("00".repeat(32).parse().unwrap()),
+            },
+            ancestors: Vec::new(),
+            cmdline_paths: Vec::new(),
+            process: None,
+        });
+        let mut proxy: ProxyClient = tokio::io::BufReader::new(Box::new(proxy));
+        Box::pin(handle_forward_proxy(
+            "GET",
+            &target,
+            request.as_bytes(),
+            request.len(),
+            &mut proxy,
+            Some(&identity),
+            Some((
+                "192.0.2.20:42123".parse().unwrap(),
+                "192.0.2.10:3128".parse().unwrap(),
+            )),
+            Arc::clone(&engine).into(),
+            Arc::new(BinaryIdentityCache::new()),
+            Arc::new(AtomicU32::new(0)),
+            None,
+            AgentProposals::default(),
+            Arc::new(None),
+            Arc::new(None),
+            None,
+            None,
+            None,
+            None,
+            None,
+        ))
+        .await
+        .unwrap();
+        drop(proxy);
+        let mut response = String::new();
+        app.read_to_string(&mut response).await.unwrap();
+        let (head, body) = response.split_once("\r\n\r\n").unwrap();
+        assert!(head.starts_with("HTTP/1.1 403 "), "{path}: {head}");
+        let body: serde_json::Value = serde_json::from_str(body).unwrap();
+        assert_eq!(body["error"], "policy_denied", "{path}");
+        assert_eq!(body["detail"], detail, "{path}");
+    }
+}
+
+async fn forward_websocket_trace_case(allow_frame: bool, fallback: bool) {
     let _lock = openshell_otel_test_support::tracing_test_lock().await;
     let ip = non_loopback_test_ipv4()
         .expect("FORWARD trace qualification requires a non-loopback IPv4 address");
     let listener = TcpListener::bind((ip, 0)).await.unwrap();
     let port = listener.local_addr().unwrap().port();
+    let rest = if fallback {
+        format!(
+            r#"
+      - host: "{ip}"
+        port: {port}
+        allowed_ips: ["{ip}/32"]
+        protocol: rest
+        enforcement: enforce
+        rules:
+          - allow: {{ method: "*", path: /ws }}"#
+        )
+    } else {
+        String::new()
+    };
     let frame_rule = if allow_frame {
         "          - allow: { method: WEBSOCKET_TEXT, path: /ws }"
     } else {
@@ -930,11 +1041,12 @@ network_policies:
       - host: "{ip}"
         port: {port}
         allowed_ips: ["{ip}/32"]
+        path: /ws
         protocol: websocket
         enforcement: enforce
         rules:
           - allow: {{ method: GET, path: /ws }}
-{frame_rule}
+{frame_rule}{rest}
     binaries:
       - path: /usr/bin/python3
 "#

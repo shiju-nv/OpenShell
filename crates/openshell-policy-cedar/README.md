@@ -157,8 +157,9 @@ Its Lean specification and proofs are in `ai-openshell/cedar-spec`.
   since the relay could not order them. The supervisor emits one endpoint config per path,
   and evaluates each request with the inspection of the config the relay
   selects for it (most specific matching path), denying a request no path
-  matches as the relay does. `@path` selects inspection only: every policy
-  applies to every request on its endpoint, so policies spell out path
+  matches as the relay does. `@path` selects inspection only: policies
+  apply to every request on their endpoint, apart from the permits left out
+  for another transport or for GraphQL (below), so policies spell out path
   conditions. `resource.protocol` is the routed path's protocol. Provider
   endpoints and path-scoped endpoint settings take the inspection of the
   Cedar path declared as their own path, or else the one the relay would
@@ -296,6 +297,7 @@ Its Lean specification and proofs are in `ai-openshell/cedar-spec`.
   rejected, as YAML rejects a generic `WEBSOCKET_TEXT` rule on a WebSocket
   endpoint with GraphQL operation policy. Analysis evaluates the conditions
   in a four-valued logic over the method and the GraphQL fields.
+- Ordinary HTTP excludes permits on `websocket` and `websocket-graphql` paths unless they test `resource.protocol`. WebSocket requests retain the existing Cedar behavior. A matching permit on a broader REST path can allow an upgrade or a text message. The GraphQL rules below still apply. Forbids apply to both transports.
 - For a request the relay parsed as GraphQL (`HttpRequestInput::graphql_request`,
   the Rego `is_object(request.graphql)`) on a `graphql` or
   `websocket-graphql` path, permits attached to other paths of the endpoint

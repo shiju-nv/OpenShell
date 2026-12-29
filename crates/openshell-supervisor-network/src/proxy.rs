@@ -36,6 +36,7 @@ use http::StatusCode;
 use miette::{IntoDiagnostic, Result};
 use openshell_core::activity::{ActivitySender, try_record_activity};
 use openshell_core::denial::DenialEvent;
+use openshell_core::endpoint_path::RouteMiss;
 use openshell_core::endpoint_status::{
     EndpointObservationContext, EndpointObservationSender, EndpointResult,
 };
@@ -4520,14 +4521,18 @@ fn query_l7_route_snapshot(
     })
 }
 
-fn select_l7_config_for_path<'a>(
+fn select_l7_config_for_request<'a>(
     configs: &'a [L7ConfigSnapshot],
     path: &str,
-) -> Option<&'a L7ConfigSnapshot> {
-    configs
-        .iter()
-        .filter(|snapshot| snapshot.config.matches_path(path))
-        .max_by_key(|snapshot| snapshot.config.path_specificity())
+    is_websocket: bool,
+) -> Result<&'a L7ConfigSnapshot, RouteMiss> {
+    openshell_core::endpoint_path::select_http_route(
+        configs,
+        path,
+        is_websocket,
+        |s| &s.config.path,
+        |s| s.config.protocol == crate::l7::L7Protocol::Websocket,
+    )
 }
 
 /// Begin a pre-path observation only when an authority identifies one tool server endpoint.
@@ -6263,7 +6268,7 @@ async fn handle_forward_proxy_inner(
     let mut forward_upgrade_config: Option<crate::l7::L7EndpointConfig> = None;
     let mut forward_upgrade_target = String::new();
     let mut forward_upgrade_query_params = std::collections::HashMap::new();
-    let mut forward_websocket_request =
+    let forward_websocket_request =
         crate::l7::rest::request_is_websocket_upgrade(&forward_request_bytes);
     let mut propagation = crate::l7::UpstreamPropagation::default();
     let mut request_body_credential_rewrite = false;
@@ -6455,23 +6460,34 @@ async fn handle_forward_proxy_inner(
             .await?;
             return Ok(());
         };
-        let Some(l7_config) = select_l7_config_for_path(&route.configs, &redacted_path) else {
-            correlation.reject_inspection(403, HttpOutcome::Denied, None);
-            emit_activity_simple(activity_tx, true, "l7_policy");
-            respond(
-                client,
-                &build_json_error_response_with_request_id(
-                    403,
-                    "Forbidden",
-                    "policy_denied",
-                    &format!(
+        let l7_config = match select_l7_config_for_request(
+            &route.configs,
+            &redacted_path,
+            forward_websocket_request,
+        ) {
+            Ok(l7_config) => l7_config,
+            Err(miss) => {
+                let detail = match miss {
+                    RouteMiss::WebSocketUpgradeRequired => miss.reason().to_string(),
+                    RouteMiss::NoMatchingPath => format!(
                         "{method} {host_lc}:{port}{telemetry_path} did not match an L7 endpoint path"
                     ),
-                    receipt_id,
-                ),
-            )
-            .await?;
-            return Ok(());
+                };
+                correlation.reject_inspection(403, HttpOutcome::Denied, None);
+                emit_activity_simple(activity_tx, true, "l7_policy");
+                respond(
+                    client,
+                    &build_json_error_response_with_request_id(
+                        403,
+                        "Forbidden",
+                        "policy_denied",
+                        &detail,
+                        receipt_id,
+                    ),
+                )
+                .await?;
+                return Ok(());
+            }
         };
         endpoint_observer = crate::l7::EndpointObserver::begin_captured(
             l7_ctx.endpoint_observation_tx.as_ref(),
@@ -6571,8 +6587,6 @@ async fn handle_forward_proxy_inner(
             .await?;
             return Ok(());
         }
-        forward_websocket_request =
-            crate::l7::rest::request_is_websocket_upgrade(&forward_request_bytes);
         websocket_extensions = crate::l7::relay::websocket_extension_mode(&l7_config.config, false);
         propagation = l7_config.config.propagation;
         request_body_credential_rewrite = l7_config.config.protocol == crate::l7::L7Protocol::Rest
@@ -6704,6 +6718,7 @@ async fn handle_forward_proxy_inner(
             None
         };
         let request_info = crate::l7::L7RequestInfo {
+            is_websocket: forward_websocket_request,
             action: method.to_string(),
             target: redacted_path,
             query_params,
@@ -14390,6 +14405,7 @@ network_policies:
 
         for &(body, expected_reason) in cases {
             let request_info = crate::l7::L7RequestInfo {
+                is_websocket: false,
                 action: "POST".to_string(),
                 target: "/rpc".to_string(),
                 query_params: std::collections::HashMap::new(),
@@ -14413,6 +14429,7 @@ network_policies:
     #[test]
     fn l7_hard_deny_reason_includes_jsonrpc_response_frames() {
         let request_info = crate::l7::L7RequestInfo {
+            is_websocket: false,
             action: "POST".to_string(),
             target: "/rpc".to_string(),
             query_params: std::collections::HashMap::new(),
@@ -14481,6 +14498,7 @@ network_policies:
         let tunnel_engine = engine.clone_engine_for_tunnel(generation).unwrap();
         let body = br#"{"jsonrpc":"2.0","id":1,"method":"sk-ABCDEFGHIJKLMNOP"}"#;
         let request_info = crate::l7::L7RequestInfo {
+            is_websocket: false,
             action: "POST".into(),
             target: "/rpc".into(),
             query_params: std::collections::HashMap::new(),
@@ -15093,6 +15111,7 @@ network_policies:
             &ctx.policy_name,
         );
         let request_info = crate::l7::L7RequestInfo {
+            is_websocket: false,
             action: "POST".into(),
             target: path.into(),
             query_params: TestHashMap::new(),
@@ -15237,7 +15256,7 @@ network_policies:
             cmdline_paths: vec![],
         };
         let route = query_l7_route_snapshot(&decision, host, port).expect("L7 route should match");
-        let config = select_l7_config_for_path(&route.configs, path)
+        let config = select_l7_config_for_request(&route.configs, path, true)
             .expect("path-specific L7 config should match")
             .config
             .clone();
@@ -15681,7 +15700,7 @@ network_policies:
 
     #[test]
     fn l7_route_selection_prefers_path_specific_graphql_endpoint() {
-        let configs = vec![
+        let mut configs = vec![
             L7ConfigSnapshot {
                 config: crate::l7::L7EndpointConfig {
                     endpoint_id: String::new(),
@@ -15732,13 +15751,49 @@ network_policies:
             },
         ];
 
-        let selected =
-            select_l7_config_for_path(&configs, "/graphql").expect("expected path-specific route");
+        let selected = select_l7_config_for_request(&configs, "/graphql", false)
+            .expect("expected path-specific route");
         assert_eq!(selected.config.protocol, crate::l7::L7Protocol::Graphql);
 
-        let selected =
-            select_l7_config_for_path(&configs, "/repos/org/repo").expect("expected REST route");
+        let selected = select_l7_config_for_request(&configs, "/repos/org/repo", false)
+            .expect("expected REST route");
         assert_eq!(selected.config.protocol, crate::l7::L7Protocol::Rest);
+        configs[1].config.protocol = crate::l7::L7Protocol::Websocket;
+        let relay_configs: Vec<_> = configs
+            .iter()
+            .map(|snapshot| snapshot.config.clone())
+            .collect();
+        for (is_websocket, expected) in [
+            (true, crate::l7::L7Protocol::Websocket),
+            (false, crate::l7::L7Protocol::Rest),
+        ] {
+            assert_eq!(
+                select_l7_config_for_request(&configs, "/graphql", is_websocket)
+                    .unwrap()
+                    .config
+                    .protocol,
+                expected
+            );
+            assert_eq!(
+                crate::l7::relay::select_l7_config_for_request(
+                    &relay_configs,
+                    "/graphql",
+                    is_websocket
+                )
+                .unwrap()
+                .protocol,
+                expected
+            );
+        }
+        assert_eq!(
+            select_l7_config_for_request(&configs[1..], "/graphql", false).err(),
+            Some(RouteMiss::WebSocketUpgradeRequired)
+        );
+        assert_eq!(
+            crate::l7::relay::select_l7_config_for_request(&relay_configs[1..], "/graphql", false)
+                .err(),
+            Some(RouteMiss::WebSocketUpgradeRequired)
+        );
     }
 
     // -- is_internal_ip: IPv4 --
@@ -19106,6 +19161,69 @@ network_policies:
             .ok()
             .and_then(|request| request.expect("origin task"));
         (String::from_utf8(response).unwrap(), received)
+    }
+
+    #[tokio::test]
+    #[cfg(target_os = "linux")]
+    async fn forward_http_falls_back_past_a_websocket_endpoint() {
+        const GRAPHQL: &str = "protocol: graphql, rules: [{allow: {operation_type: query}}]";
+        const REST: &str = "protocol: rest, rules: [{allow: {method: POST, path: /**}}]";
+        const DENY_POST: &str = "deny_rules: [{method: POST, path: /shared}], ";
+        const QUERY: &str = r#"{"query":"query { viewer }"}"#;
+        let ip = non_loopback_test_ipv4().expect("forward test needs a non-loopback address");
+        for (fallback, deny, method, body, forwarded) in [
+            (GRAPHQL, "", "POST", QUERY, true),
+            (GRAPHQL, DENY_POST, "POST", QUERY, false),
+            (REST, "", "POST", "{}", true),
+            // The WebSocket endpoint's GET allow covers only the upgrade.
+            (REST, "", "GET", "", false),
+        ] {
+            let listener = TcpListener::bind((ip, 0)).await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let destination = format!(
+                "host: '{ip}', port: {port}, allowed_ips: ['{ip}/32'], enforcement: enforce"
+            );
+            let endpoints = format!(
+                "      - {{ {destination}, path: /**, {fallback} }}\n      - {{ {destination}, path: /shared, protocol: websocket, {deny}rules: [{{allow: {{method: GET, path: /shared}}}}] }}\n"
+            );
+            let request = format!(
+                "{method} http://{ip}:{port}/shared HTTP/1.1\r\nHost: {ip}:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let origin = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let received = read_http_headers(&mut stream).await;
+                stream
+                    .write_all(
+                        b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )
+                    .await
+                    .unwrap();
+                received
+            });
+            let (response, _) = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                Box::pin(drive_requests_through_handler(
+                    &endpoints,
+                    vec![request],
+                    None,
+                    None,
+                )),
+            )
+            .await
+            .expect("forward request must complete");
+            let response = String::from_utf8(response).unwrap();
+            let status = if forwarded { "204" } else { "403" };
+            assert!(
+                response.starts_with(&format!("HTTP/1.1 {status}")),
+                "{method}, {fallback}: {response}"
+            );
+            // The handler has returned, so a forwarded request is already on
+            // the socket.
+            let received =
+                tokio::time::timeout(std::time::Duration::from_millis(500), origin).await;
+            assert_eq!(received.is_ok(), forwarded, "{method}, {fallback}");
+        }
     }
 
     #[tokio::test]

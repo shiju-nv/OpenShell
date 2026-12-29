@@ -1434,6 +1434,7 @@ fn check_binary_message(
         let target = openshell_core::secrets::redact_target_for_policy(&inspector.target)
             .map_err(|error| terminate(WebSocketTerminationCause::PolicyDenial, miette!(error)))?;
         let upgrade = L7RequestInfo {
+            is_websocket: true,
             action: "GET".into(),
             target,
             query_params: inspector.query_params.clone(),
@@ -1498,6 +1499,7 @@ fn inspect_websocket_text_message(
     }
 
     let request_info = L7RequestInfo {
+        is_websocket: true,
         action: "WEBSOCKET_TEXT".to_string(),
         target: inspector.target.clone(),
         query_params: inspector.query_params.clone(),
@@ -1565,6 +1567,7 @@ fn inspect_graphql_websocket_message(
             graphql,
         } => {
             let request_info = L7RequestInfo {
+                is_websocket: true,
                 action: "WEBSOCKET_TEXT".to_string(),
                 target: inspector.target.clone(),
                 query_params: inspector.query_params.clone(),
@@ -5909,14 +5912,28 @@ network_policies:
 
     #[tokio::test]
     async fn read_only_websocket_closes_before_forwarding_a_single_binary_frame() {
-        let policy = "
+        // A broader read-write REST endpoint admits the same GET, but it does
+        // not serve WebSocket traffic, so it must not lift the limit.
+        for fallback in [
+            "",
+            "- {host: feed.test, port: 443, path: /**, protocol: rest, access: read-write, enforcement: enforce}",
+        ] {
+            read_only_websocket_refuses_binary(fallback).await;
+        }
+    }
+
+    async fn read_only_websocket_refuses_binary(fallback: &str) {
+        let policy = format!(
+            "
 network_policies:
   feed:
     endpoints:
-      - {host: feed.test, port: 443, protocol: websocket, access: read-only, enforcement: enforce}
-    binaries: [{path: /usr/bin/node}]
-";
-        let engine = OpaEngine::from_strings(TEST_POLICY, policy).expect("WebSocket policy");
+      - {{host: feed.test, port: 443, path: /feed, protocol: websocket, access: read-only, enforcement: enforce}}
+      {fallback}
+    binaries: [{{path: /usr/bin/node}}]
+"
+        );
+        let engine = OpaEngine::from_strings(TEST_POLICY, &policy).expect("WebSocket policy");
         let tunnel = engine
             .clone_engine_for_tunnel(engine.current_generation())
             .expect("tunnel engine");
@@ -5934,7 +5951,7 @@ network_policies:
                 engine: &tunnel,
                 ctx: &ctx,
                 enforcement: EnforcementMode::Enforce,
-                target: "/".into(),
+                target: "/feed".into(),
                 query_params: HashMap::new(),
                 graphql_policy: false,
             }),

@@ -1090,6 +1090,7 @@ network_policies:
             ..Default::default()
         };
         let request_info = crate::l7::L7RequestInfo {
+            is_websocket: false,
             action: req.action,
             target: req.target,
             query_params: req.query_params,

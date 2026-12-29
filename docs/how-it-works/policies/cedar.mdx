@@ -277,7 +277,7 @@ For JSON-RPC and MCP, each call is evaluated on its own, and `method` is empty f
 
 Add `@path("pattern")` to `HttpRequest` policies to inspect one path of an endpoint with its own protocol and enforcement, as YAML endpoints that share a host and port do. The pattern uses the YAML endpoint `path` syntax: it starts with `/` or is `**`, `/prefix/**` matches `/prefix` and everything below it, and other patterns are globs. Each request is inspected as the most specific matching path declares, and policies without `@path` declare the inspection of every other path. When the policies name only paths, OpenShell denies a request that matches none of them.
 
-`@path` chooses how a request is parsed and enforced, not which policies apply to it. Every policy for the endpoint is evaluated for every request, so write the path in the policy's conditions:
+`@path` chooses how a request is parsed and enforced. It does not limit a policy to that path: policies for the endpoint are evaluated for every request, except for the permits that [WebSocket](#websocket) and GraphQL inspection leave out. Write the path in the policy's conditions:
 
 ```cedar
 @path("/repos/**")
@@ -298,7 +298,7 @@ permit (
 when { context.path == "/graphql" && context.graphql_operation_type == "query" };
 ```
 
-A YAML GraphQL endpoint is authoritative for the requests it parses, so a broader REST rule never allows a GraphQL operation. Cedar applies the same rule: for a request parsed as GraphQL on a `graphql` or `websocket-graphql` path, permits attached to other paths of the endpoint that neither read a `graphql_*` field nor test `resource.protocol` are left out of the decision. In the example above, the `/repos/**` permit never allows an operation on `/graphql`, while a permit that reads `context.graphql_operation_type` or tests `resource.protocol` applies wherever it is written. Forbids always apply. Two equally specific paths that can match the same request must declare the same protocol and enforcement.
+A YAML GraphQL endpoint is authoritative for the requests it parses, so a broader REST rule never allows a GraphQL operation. Cedar applies the same rule: for a request parsed as GraphQL on a `graphql` or `websocket-graphql` path, permits attached to other paths of the endpoint that neither read a `graphql_*` field nor test `resource.protocol` are left out of the decision. In the example above, the `/repos/**` permit never allows an operation on `/graphql`, while a permit that reads `context.graphql_operation_type` or tests `resource.protocol` applies to the other GraphQL paths too. Ordinary HTTP also excludes [WebSocket](#websocket) permits unless they test `resource.protocol`. Forbids always apply. Two equally specific paths that can match the same request must declare the same protocol and enforcement.
 
 ### Query Parameters
 
@@ -380,7 +380,11 @@ Field globs, such as YAML `fields: ["create*"]`, cannot be written, because they
 
 ### WebSocket
 
-On a `@protocol("websocket")` endpoint, the upgrade is a `GET` request, and each client text message is evaluated with `method` `WEBSOCKET_TEXT` and the `path` of the upgrade. A request that is not a WebSocket upgrade is denied. A message that Cedar denies closes the connection, or is logged and forwarded on an audit endpoint.
+On a `@protocol("websocket")` endpoint, the upgrade is a `GET` request, and each client text message is evaluated with `method` `WEBSOCKET_TEXT` and the `path` of the upgrade. Ordinary HTTP skips WebSocket endpoints and uses the most specific matching endpoint of another protocol, or is denied if none matches. This also applies to `websocket-graphql`. Refer to [HTTP fallback on a WebSocket URL](/how-it-works/policies/network-rules#allow-websocket-messages) when migrating overlapping rules that relied on the previous HTTP denial. A message that Cedar denies closes the connection, or is logged and forwarded on an audit endpoint.
+
+An ordinary HTTP request cannot use a permit on a `websocket` or `websocket-graphql` path unless the permit tests `resource.protocol`. This keeps a handshake permit for `GET` from authorizing an ordinary `GET` on the same URL.
+
+WebSocket requests still use matching Cedar permits from other paths on the endpoint. For example, a broader REST permit for `GET` can allow the upgrade. To limit that permit to REST, add `resource.protocol == "rest"` to its conditions. The GraphQL rules still apply to operation messages. Matching forbids apply to both transports.
 
 `@protocol("websocket-graphql")` is a WebSocket endpoint whose client messages carry GraphQL operations, as a YAML WebSocket endpoint with GraphQL operation rules. Each operation message is evaluated with `method` `WEBSOCKET_TEXT`, the upgrade path, and the GraphQL fields. Control messages such as `connection_init` and `ping` pass without evaluation, and a message that is not a valid GraphQL-over-WebSocket client message is denied:
 

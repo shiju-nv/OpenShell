@@ -13,7 +13,7 @@ use openshell_ocsf::{
 };
 use openshell_policy_cedar::{CedarEngine, CedarEngineError, Decision, HttpRequestInput};
 
-use super::routes::{RequestRoute, UNMATCHED_PATH};
+use super::routes::RequestRoute;
 use super::{LoadedPolicy, PLACEHOLDER_IDENTITY};
 use crate::l7::L7Decision;
 use crate::policy_types::GraphqlPersistedQuery;
@@ -107,7 +107,7 @@ impl CedarL7TunnelEngine {
         if hash_only || lowercase_jsonrpc {
             return Ok(none());
         }
-        match grants.admitted_owners(&requests) {
+        match grants.admitted_owners(request.is_websocket, &requests) {
             Ok(owners) => Ok(owners.into_iter().collect()),
             // Too many query combinations to evaluate, or a request field
             // over the engine's length cap, admits no owner.
@@ -219,12 +219,14 @@ impl CedarL7TunnelEngine {
             ..HttpRequestInput::default()
         };
         // The relay selects the endpoint config, and with it the protocol and
-        // enforcement, by the most specific matching path, and denies a
+        // enforcement, by the most specific matching eligible path, and denies a
         // request no inspected path matches before evaluating it. A
         // WebSocket message carries its upgrade path, so it is routed as its
-        // upgrade was.
-        match policy.route_request(&ctx.host, ctx.port, &request.target) {
-            RequestRoute::Unmatched => return Ok(Prepared::Denied(UNMATCHED_PATH.to_string())),
+        // upgrade was. Ordinary HTTP skips WebSocket paths.
+        match policy.route_request(&ctx.host, ctx.port, &request.target, request.is_websocket) {
+            RequestRoute::Unmatched(miss) => {
+                return Ok(Prepared::Denied(miss.reason().to_string()));
+            }
             RequestRoute::Routed { endpoint_path } => base.endpoint_path = endpoint_path,
             RequestRoute::Uninspected => {}
         }
@@ -294,7 +296,14 @@ impl CedarL7TunnelEngine {
             .operations
             .iter()
             .any(needs_graphql_registry)
-            .then(|| PersistedQueryRegistry::for_request(policy, ctx, &request.target));
+            .then(|| {
+                PersistedQueryRegistry::for_request(
+                    policy,
+                    ctx,
+                    &request.target,
+                    request.is_websocket,
+                )
+            });
         let mut operations = Vec::with_capacity(graphql.operations.len());
         for operation in &graphql.operations {
             let effective = match &registry {
@@ -415,8 +424,13 @@ struct PersistedQueryRegistry {
 impl PersistedQueryRegistry {
     /// Reads the registry from the endpoint config the relay selects for
     /// `target`, which carries the matching `endpoint_settings`.
-    fn for_request(policy: &LoadedPolicy, ctx: &crate::L7PolicyContext, target: &str) -> Self {
-        let Some(config) = policy.request_config(&ctx.host, ctx.port, target) else {
+    fn for_request(
+        policy: &LoadedPolicy,
+        ctx: &crate::L7PolicyContext,
+        target: &str,
+        is_websocket: bool,
+    ) -> Self {
+        let Some(config) = policy.request_config(&ctx.host, ctx.port, target, is_websocket) else {
             return Self::default();
         };
         Self {

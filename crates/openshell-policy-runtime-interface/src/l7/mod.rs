@@ -183,6 +183,8 @@ fn sorted(mut policies: Vec<String>) -> Vec<String> {
 /// Parsed L7 request metadata used for policy evaluation and logging.
 #[derive(Debug, Clone)]
 pub struct L7RequestInfo {
+    /// True for a WebSocket upgrade or a message on an upgraded connection.
+    pub is_websocket: bool,
     /// Protocol action: HTTP method (GET, POST, ...) or SQL command (SELECT, INSERT, ...).
     pub action: String,
     /// Target: URL path for REST, or empty for SQL.
@@ -1767,6 +1769,7 @@ pub fn l7_request_policy_input(
         },
         "request": {
             "method": request.action,
+            "is_websocket": request.is_websocket,
             "path": request.target,
             "query_params": request.query_params.clone(),
             "graphql": request.graphql.clone(),

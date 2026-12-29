@@ -167,6 +167,8 @@ impl ReachabilityModel {
                         true // L4-only: all methods pass
                     } else {
                         allowed.iter().any(|m| write_set.contains(m.as_str()))
+                            || (ep.protocol.eq_ignore_ascii_case("websocket")
+                                && allowed.contains("WEBSOCKET_TEXT"))
                     };
 
                     let l7_write_var = Bool::new_const(format!("l7_allows_write_{ek}"));
@@ -315,6 +317,42 @@ mod tests {
         assert_eq!(model.check_sat(&!allowed), SatResult::Unsat);
         assert_eq!(model.check_sat(&write), SatResult::Sat);
         assert_eq!(model.check_sat(&!write), SatResult::Sat);
+    }
+
+    #[test]
+    fn overlapping_websocket_text_is_a_write_even_with_read_only_rest() {
+        let policy = crate::policy::parse_policy_str(r"
+version: 1
+network_policies:
+  api:
+    binaries: [{path: /usr/bin/curl}]
+    endpoints:
+      - {host: api.example.com, port: 443, path: /**, protocol: rest, enforcement: enforce, access: read-only}
+      - host: api.example.com
+        port: 443
+        path: /x
+        protocol: websocket
+        enforcement: enforce
+        rules:
+          - allow: {method: GET, path: /x}
+          - allow: {method: WEBSOCKET_TEXT, path: /x}
+").unwrap();
+        let model = build_model(
+            policy,
+            CredentialSet::default(),
+            crate::registry::load_embedded_binary_registry().unwrap(),
+        );
+        assert_eq!(model.endpoints.len(), 2);
+        for (endpoint, expected) in model
+            .endpoints
+            .iter()
+            .zip([SatResult::Unsat, SatResult::Sat])
+        {
+            assert_eq!(
+                model.check_sat(&model.can_exfil_via_endpoint("/usr/bin/curl", endpoint)),
+                expected
+            );
+        }
     }
 
     #[test]

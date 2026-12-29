@@ -249,6 +249,13 @@ impl L7Protocol {
         }
     }
 
+    /// Returns whether the protocol carries WebSocket traffic: an upgrade and
+    /// the client messages that follow it, rather than ordinary HTTP.
+    #[must_use]
+    pub fn is_websocket(self) -> bool {
+        matches!(self, Self::Websocket | Self::WebsocketGraphql)
+    }
+
     /// Returns whether the relay applies GraphQL message policy to client
     /// WebSocket messages.
     #[must_use]
@@ -610,8 +617,8 @@ pub struct PolicyAnalysis {
     pub(crate) binary_alias_paths: BTreeSet<String>,
     /// The binary glob patterns policies test in `context.binary_globs`.
     pub(crate) binary_glob_patterns: BTreeSet<String>,
-    /// Where each `HttpRequest` permit is attached and whether it is aware
-    /// of GraphQL, by id.
+    /// Where each `HttpRequest` permit is attached and which requests beyond
+    /// its own path's it is aware of, by id.
     pub(crate) http_permits: HashMap<PolicyId, HttpPermit>,
     /// Shapes that load but are likely not what the author meant.
     pub(crate) warnings: Vec<AnalysisWarning>,
@@ -668,6 +675,18 @@ pub struct HttpPermit {
     /// It reads a `graphql_*` context field or tests `resource.protocol`,
     /// so it means to apply to requests parsed as GraphQL.
     pub(crate) graphql_aware: bool,
+    /// Its `@protocol`, or else the one its path is inspected with.
+    pub(crate) protocol: L7Protocol,
+    /// It tests `resource.protocol`, so its conditions choose the transport.
+    pub(crate) tests_protocol: bool,
+}
+
+impl HttpPermit {
+    /// A WebSocket handshake and ordinary HTTP can both use GET. Keep the
+    /// handshake permit out of HTTP fallback unless it tests the protocol.
+    pub(crate) fn applies_to_transport(&self, websocket: bool) -> bool {
+        websocket || !self.protocol.is_websocket() || self.tests_protocol
+    }
 }
 
 /// What one `NetworkConnect` permit requires of a connection.
@@ -795,6 +814,8 @@ struct Collector {
     binary_alias_paths: BTreeSet<String>,
     binary_glob_patterns: BTreeSet<String>,
     http_permits: HashMap<PolicyId, HttpPermit>,
+    /// The `HttpRequest` permits without `@protocol`.
+    undeclared_permits: Vec<PolicyId>,
 }
 
 impl Collector {
@@ -1042,15 +1063,22 @@ impl Collector {
             {
                 declared.generic_permits.push(policy_id.to_string());
             }
+            let tests_protocol = mentions_resource_attr(conditions, endpoint_fields::PROTOCOL);
             self.http_permits.insert(
                 policy.id().clone(),
                 HttpPermit {
                     endpoint: key,
                     path,
-                    graphql_aware: reads_graphql
-                        || mentions_resource_attr(conditions, endpoint_fields::PROTOCOL),
+                    graphql_aware: reads_graphql || tests_protocol,
+                    // `finish` fills in the protocol another policy declares
+                    // for the path.
+                    protocol: protocol.unwrap_or_default(),
+                    tests_protocol,
                 },
             );
+            if protocol.is_none() {
+                self.undeclared_permits.push(policy.id().clone());
+            }
         }
         Ok(())
     }
@@ -1121,7 +1149,8 @@ impl Collector {
             staged_query_keys,
             binary_alias_paths,
             binary_glob_patterns,
-            http_permits,
+            mut http_permits,
+            undeclared_permits,
         } = self;
         let dns_endpoints: Vec<AuthorizedNetworkEndpoint> = dns_ports
             .into_iter()
@@ -1182,6 +1211,15 @@ impl Collector {
             l7_endpoints.insert((host, port), paths);
         }
         check_unambiguous_hosts(&l7_endpoints, &overlapping)?;
+        for id in &undeclared_permits {
+            if let Some(permit) = http_permits.get_mut(id)
+                && let Some(endpoint) = l7_endpoints
+                    .get(&permit.endpoint)
+                    .and_then(|paths: &BTreeMap<String, L7Endpoint>| paths.get(&permit.path))
+            {
+                permit.protocol = endpoint.protocol;
+            }
+        }
         mark_staged(
             &mut l7_endpoints,
             &staged_http,

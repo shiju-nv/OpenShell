@@ -719,9 +719,13 @@ impl CedarEngine {
     /// decision is computed for the deciding policies (every policy but the
     /// staged ones) and, when the endpoint has staged policies, with them.
     ///
+    /// Ordinary HTTP excludes permits on WebSocket paths unless they test
+    /// `resource.protocol`. WebSocket requests retain all matching permits
+    /// subject to the GraphQL rules below.
+    ///
     /// A request the proxy parsed as GraphQL (`graphql_request`) on a
-    /// `graphql` or `websocket-graphql` path is decided without the permits
-    /// attached to other paths of the endpoint that neither read a
+    /// `graphql` or `websocket-graphql` path is decided without the
+    /// permits attached to other paths of the endpoint that neither read a
     /// `graphql_*` field nor test `resource.protocol`, as a YAML GraphQL
     /// endpoint is authoritative for the requests it parses. Forbids always
     /// apply. A host with an empty DNS label is denied without evaluation,
@@ -762,6 +766,7 @@ impl CedarEngine {
     ) -> Result<L7Evaluation, CedarEngineError> {
         let endpoint = self.l7_endpoint_at(&request.host, request.port, &request.endpoint_path);
         let protocol = endpoint.map_or("", |endpoint| endpoint.protocol.as_str());
+        let websocket = endpoint.is_some_and(|endpoint| endpoint.protocol.is_websocket());
         let query = QueryCombinations::new(
             &request.query,
             &self.analysis.query_keys,
@@ -784,7 +789,12 @@ impl CedarEngine {
             })
             .flatten();
         let excluded = |id: &PolicyId| {
-            graphql.is_some_and(|exclusion| exclusion.excludes(&self.analysis.http_permits, id))
+            self.analysis
+                .http_permits
+                .get(id)
+                .is_some_and(|permit| !permit.applies_to_transport(websocket))
+                || graphql
+                    .is_some_and(|exclusion| exclusion.excludes(&self.analysis.http_permits, id))
         };
         let decision = self.decide_l7(
             &self.deciding_policies,
@@ -1326,6 +1336,18 @@ mod tests {
         all: PolicySet,
     }
 
+    /// Whether `policy` is a permit that does not apply to the transport.
+    fn crosses_transport(
+        analysis: &PolicyAnalysis,
+        policy: &cedar_policy::Policy,
+        websocket: bool,
+    ) -> bool {
+        analysis
+            .http_permits
+            .get(policy.id())
+            .is_some_and(|permit| !permit.applies_to_transport(websocket))
+    }
+
     /// Builds the per-path copies as the engine once did.
     fn copied_sets(engine: &CedarEngine) -> HashMap<(String, u16, String), CopiedSets> {
         let analysis = &engine.analysis;
@@ -1401,9 +1423,20 @@ mod tests {
                     })
             })
             .flatten();
+        let websocket = endpoint.is_some_and(|endpoint| endpoint.protocol.is_websocket());
+        let applicable_permits = |policies: &PolicySet| {
+            PolicySet::from_policies(
+                policies
+                    .policies()
+                    .filter(|policy| !crosses_transport(&engine.analysis, policy, websocket))
+                    .cloned(),
+            )
+            .unwrap()
+        };
         let (deciding, all) = sets.map_or((&engine.deciding_policies, &engine.policies), |sets| {
             (&sets.deciding, &sets.all)
         });
+        let (deciding, all) = (&applicable_permits(deciding), &applicable_permits(all));
         let decision = engine.decide_l7(deciding, request, protocol, &query, &|_| false)?;
         let staged = if endpoint.is_some_and(|endpoint| endpoint.staged) {
             QueryCombinations::new(

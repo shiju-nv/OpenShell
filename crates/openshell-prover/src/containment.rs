@@ -2610,6 +2610,26 @@ mod tests {
     }
 
     #[test]
+    fn overlapping_websocket_remains_unsupported_in_either_input() {
+        let rest = "version: 1
+network_policies:
+  api:
+    binaries: [{path: /usr/bin/curl}]
+    endpoints:
+      - {host: api.example.com, port: 443, path: /**, protocol: rest, enforcement: enforce, access: read-only}
+";
+        let both = parse(&format!(
+            "{rest}      - {{host: api.example.com, port: 443, path: /x, protocol: websocket, enforcement: enforce, rules: [{{allow: {{method: GET, path: /x}}}}]}}"
+        ));
+        let rest = parse(rest);
+        for (boundary, candidate) in [(&both, &rest), (&rest, &both), (&both, &both)] {
+            assert!(
+                matches!(check_within_boundary(boundary, candidate, options()), CheckResult::Unsupported(ref evidence) if evidence.reason_code() == ReasonCode::UnsupportedPolicyShape)
+            );
+        }
+    }
+
+    #[test]
     fn overlapping_l4_and_rest_authority_is_unsupported() {
         let boundary = parse(
             "version: 1\nnetwork_policies:\n  n:\n    endpoints:\n      - { host: api.example.com, port: 443 }\n      - { host: api.example.com, port: 443, protocol: rest, enforcement: enforce, access: read-only }\n    binaries: [{ path: /usr/bin/curl }]\n",

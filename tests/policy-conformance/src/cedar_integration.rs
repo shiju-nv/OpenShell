@@ -160,6 +160,7 @@ fn decoded_query_params_reach_the_cedar_backend() {
         ..Default::default()
     };
     let request = crate::l7::L7RequestInfo {
+        is_websocket: false,
         action: "GET".into(),
         target,
         query_params,

@@ -189,6 +189,12 @@ impl fmt::Display for UntranslatedRule {
     }
 }
 
+#[derive(Debug)]
+struct GrantOwner {
+    name: String,
+    is_websocket: bool,
+}
+
 /// Provider rules compiled to Cedar for token-grant owner selection.
 #[derive(Debug)]
 pub struct TokenGrantRules {
@@ -197,7 +203,7 @@ pub struct TokenGrantRules {
     /// The endpoint slot each owner-annotated `permit` admits.
     permit_slots: HashMap<PolicyId, usize>,
     /// The owner of each endpoint slot.
-    owners: Vec<String>,
+    owners: Vec<GrantOwner>,
     query_keys: QueryKeys,
     /// The binary glob patterns the generated policies test.
     binary_globs: BTreeSet<String>,
@@ -326,7 +332,7 @@ impl TokenGrantRules {
         self.fail_closed.as_deref()
     }
 
-    /// Returns the owners admitted for one request.
+    /// Returns the owners admitted for the validated transport of one request.
     ///
     /// `requests` are the request's evaluations, as the sandbox's own Cedar
     /// policy evaluated and allowed them: one per GraphQL operation, else
@@ -342,6 +348,7 @@ impl TokenGrantRules {
     /// [`CedarEngineError`] when Cedar fails to evaluate a request.
     pub fn admitted_owners(
         &self,
+        is_websocket: bool,
         requests: &[HttpRequestInput],
     ) -> Result<BTreeSet<String>, CedarEngineError> {
         if self.fail_closed.is_some()
@@ -355,12 +362,18 @@ impl TokenGrantRules {
         for request in requests {
             longest = longest.max(limits::check_http_request(request)?);
         }
-        limits::with_stack(self.shape.eval_stack(longest), || self.admit(requests))
+        limits::with_stack(self.shape.eval_stack(longest), || {
+            self.admit(requests, is_websocket)
+        })
     }
 
     /// Returns the owners admitted for `requests`, which are comparable and
     /// within the request field caps; see [`Self::admitted_owners`].
-    fn admit(&self, requests: &[HttpRequestInput]) -> Result<BTreeSet<String>, CedarEngineError> {
+    fn admit(
+        &self,
+        requests: &[HttpRequestInput],
+        is_websocket: bool,
+    ) -> Result<BTreeSet<String>, CedarEngineError> {
         let mut admitted: Option<BTreeSet<usize>> = None;
         for request in requests {
             let query = QueryCombinations::new(
@@ -413,7 +426,9 @@ impl TokenGrantRules {
         Ok(admitted
             .unwrap_or_default()
             .into_iter()
-            .map(|slot| self.owners[slot].clone())
+            // Filter permits after Cedar has applied all matching forbids.
+            .filter(|&slot| self.owners[slot].is_websocket == is_websocket)
+            .map(|slot| self.owners[slot].name.clone())
             .collect())
     }
 }
@@ -716,7 +731,7 @@ struct Compiler {
     /// `(policy id, text)` in generation order.
     sources: Vec<(String, String)>,
     permit_slots: Vec<(String, usize)>,
-    owners: Vec<String>,
+    owners: Vec<GrantOwner>,
     query_keys: BTreeSet<String>,
     binary_globs: BTreeSet<String>,
     untranslated: Vec<UntranslatedRule>,
@@ -815,7 +830,10 @@ impl Compiler {
 
         if !endpoint.token_grant_owner.is_empty() {
             let slot = self.owners.len();
-            self.owners.push(endpoint.token_grant_owner.clone());
+            self.owners.push(GrantOwner {
+                name: endpoint.token_grant_owner.clone(),
+                is_websocket: endpoint.protocol == "websocket",
+            });
             for (rule_index, rule) in endpoint.rules.iter().enumerate() {
                 let location = RuleLocation::Rule(rule_index);
                 if rule.method.is_some() {
@@ -1049,7 +1067,7 @@ impl Compiler {
             let _ = writeln!(
                 text,
                 "@{TOKEN_GRANT_OWNER_ANNOTATION}({})",
-                quote(&self.owners[slot])
+                quote(&self.owners[slot].name)
             );
             self.permit_slots.push((id.clone(), slot));
         }
@@ -1388,7 +1406,7 @@ mod tests {
 
     fn owners(rules: &TokenGrantRules, requests: &[HttpRequestInput]) -> Vec<String> {
         rules
-            .admitted_owners(requests)
+            .admitted_owners(false, requests)
             .expect("evaluates")
             .into_iter()
             .collect()
@@ -1448,7 +1466,7 @@ mod tests {
                         };
                         assert!(
                             matches!(
-                                rules.admitted_owners(&[request]),
+                                rules.admitted_owners(false,&[request]),
                                 Err(CedarEngineError::RequestFieldTooLong { field: actual, .. })
                                     if actual == field
                             ),

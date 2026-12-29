@@ -52,7 +52,7 @@ fn runtime_engine_with_identity(policy: &str, require_binary_identity: bool) -> 
     engine
         .add_extension(
             "openshell.selected_l7_protocol".into(),
-            2,
+            3,
             Box::new(|params: Vec<Value>| {
                 // These fixtures use validated endpoint modes. Share route
                 // matching, ranking, and tie behavior with the runtime without
@@ -74,10 +74,12 @@ fn runtime_engine_with_identity(policy: &str, require_binary_identity: bool) -> 
                         Some((protocol, path))
                     })
                     .collect::<Vec<_>>();
-                let selected = openshell_core::endpoint_path::select_most_specific(
+                let selected = openshell_core::endpoint_path::select_http_route(
                     &configs,
                     params[1].as_string()?,
+                    *params[2].as_bool()?,
                     |config| config.1,
+                    |config| config.0 == "websocket",
                 );
                 Ok(selected.map_or(Value::Undefined, |config| Value::from(config.0.as_str())))
             }),

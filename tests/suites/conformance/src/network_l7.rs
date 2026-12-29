@@ -68,6 +68,75 @@ async fn rest_upgrade_is_refused_in_enforce_and_audit_modes(cx: &mut Context) ->
     Ok(())
 }
 
+/// WebSocket upgrades and HTTP POST fallback share a URL through origin-form
+/// and absolute-form requests. A plain GET still needs a REST allow rule.
+#[testkit::test]
+async fn websocket_and_http_fallback_share_a_path(cx: &mut Context) -> testkit::Result {
+    let server = HttpRecorder::serve(|request| {
+        if request.method() == "POST" {
+            ok_json()
+        } else {
+            rest_upstream(request)
+        }
+    })
+    .await?;
+    let policy = policy::base_with(&format!(
+        r"network_policies:
+  responses:
+    endpoints:
+      - host: {TEST_HOST}
+        port: {port}
+        path: /api/**
+        protocol: rest
+        enforcement: enforce
+        rules:
+          - allow: {{ method: POST, path: /api/** }}
+      - host: {TEST_HOST}
+        port: {port}
+        path: /api/responses
+        protocol: websocket
+        enforcement: enforce
+        rules:
+          - allow: {{ method: GET, path: /api/responses }}
+          - allow: {{ method: WEBSOCKET_TEXT, path: /api/responses }}
+    binaries: {binaries}
+",
+        port = server.port,
+        binaries = policy::binaries_yaml(PYTHON_BINARIES),
+    ))?;
+    let sandbox = cx.python_sandbox("wsht", policy).create_ready().await?;
+    for target in [
+        "/api/responses".to_string(),
+        format!("http://{TEST_HOST}:{}/api/responses", server.port),
+    ] {
+        for (method, upgrade, expected) in [
+            ("GET", true, 101),
+            ("POST", false, 200),
+            ("GET", false, 403),
+        ] {
+            let headers = if upgrade {
+                "Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n"
+            } else {
+                "Connection: close\r\n"
+            };
+            let request = format!(
+                "{method} {target} HTTP/1.1\r\nHost: {TEST_HOST}:{}\r\n{headers}Content-Length: 0\r\n\r\n",
+                server.port
+            );
+            let reply = http_raw(&sandbox, TEST_HOST, server.port, request.as_bytes()).await?;
+            testkit::ensure!(
+                reply.status() == Some(expected),
+                "{method} {target}, upgrade={upgrade}: {reply:?}"
+            );
+        }
+    }
+    testkit::ensure!(
+        server.requests().len() == 4,
+        "only upgrades and POSTs reach upstream"
+    );
+    Ok(())
+}
+
 /// GraphQL rules allow listed query and mutation fields and registered
 /// persisted queries, and deny unlisted fields, deny-rule mutations,
 /// unregistered persisted queries, and a GET with a second, denied query.

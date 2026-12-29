@@ -7294,6 +7294,7 @@ network_policies:
             ..Default::default()
         };
         let mut request = openshell_supervisor_network::l7::L7RequestInfo {
+            is_websocket: false,
             action: "GET".into(),
             target: "/".into(),
             query_params: std::collections::HashMap::from([(

@@ -238,8 +238,11 @@ _policy_allowed_l7_endpoints(policy) := [ep |
 # HTTP authorization uses the same parser selection as the relay. A sibling
 # endpoint can contribute an allow only when it uses the selected protocol;
 # all matching endpoints of that protocol retain additive allow semantics.
-# The native selector shares config parsing and path ranking with Rust.
-_selected_l7_request_protocol := openshell.selected_l7_protocol(_matching_endpoint_configs, object.get(input.request, "path", ""))
+# The native selector shares config parsing and path ranking with Rust,
+# skipping WebSocket endpoints for ordinary HTTP requests.
+_selected_l7_request_protocol := openshell.selected_l7_protocol(_matching_endpoint_configs, object.get(input.request, "path", ""), _request_is_websocket)
+
+_request_is_websocket := object.get(input.request, "is_websocket", false)
 
 endpoint_uses_selected_request_protocol(endpoint) if {
 	object.get(input.request, "command", "") == ""
@@ -433,11 +436,22 @@ request_denied_for_endpoint(request, endpoint) if {
 # The same authority applies when a WebSocket endpoint opts into GraphQL
 # operation policy. Once the relay classifies a client text message as a
 # GraphQL-over-WebSocket operation, generic WEBSOCKET_TEXT rules must not bypass
-# operation_type / operation_name / fields policy.
+# operation_type / operation_name / fields policy. Ordinary HTTP skips the
+# endpoint, so its missing allows cannot deny an HTTP GraphQL request.
 request_denied_for_endpoint(request, endpoint) if {
 	endpoint.protocol == "websocket"
+	_request_is_websocket
 	is_object(request.graphql)
 	not graphql_request_allowed(request, endpoint)
+}
+
+# Authored operation denies still apply to ordinary HTTP. An endpoint that
+# cannot resolve a persisted query cannot rule out a match, so it denies.
+request_denied_for_endpoint(request, endpoint) if {
+	endpoint.protocol == "websocket"
+	some rule in endpoint.deny_rules
+	object.get(rule, "operation_type", "") != ""
+	graphql_request_has_unregistered_persisted_query(request, endpoint)
 }
 
 # Deny query matching: fail-closed semantics.
