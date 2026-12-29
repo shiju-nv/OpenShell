@@ -17,7 +17,7 @@ Without `tag`, Release detects the highest prerelease version reachable from the
 
 Use the support branch instead of `main` for a previous minor version. That branch must contain the updated release workflows. Release selects the highest-numbered `vX.Y.Z-pre.N` reachable from that branch with a successful Pre-release run triggered by that tag or dispatched on the same branch, and matching passing `release-tag-v1` qualification evidence. Missing or expired evidence blocks promotion. Inspect the selected candidate in the promotion job summary. The entire Pre-release run must succeed, including publication. If qualification passed but publication failed, rerun the failed jobs before promoting the candidate.
 
-Release creates `vX.Y.Z` at that exact commit, then rebuilds and publishes all stable artifacts without rerunning qualification. Embedded versions change, so stable artifacts are not byte-identical to the qualified prerelease. An existing stable tag may be retried only if it already points to the selected commit. A retry publishes only missing artifacts; published images, charts, release assets, and npm versions are kept. Stable images are saved as OCI archives during the build and pushed under the stable version tags during publication. Their SBOMs are verified before updating `latest`; the qualified prerelease's commit-SHA image tags remain unchanged.
+Release creates `vX.Y.Z` at that exact commit, then rebuilds and publishes all stable artifacts without rerunning qualification. Embedded versions change, so stable artifacts are not byte-identical to the qualified prerelease. An existing stable tag may be retried only if it already points to the selected commit. A retry publishes only missing artifacts; published images, charts, and release assets are kept. Stable images are saved as OCI archives during the build and pushed under the stable version tags during publication. Their SBOMs are verified before updating `latest`; the qualified prerelease's commit-SHA image tags remain unchanged.
 
 If no prerelease exists, agree on the version and source commit, then create and push `vX.Y.Z-pre.1`. Prerelease tag pushes start Pre-release. If the tag was created using `GITHUB_TOKEN`, dispatch Pre-release explicitly on the intended branch:
 
@@ -44,12 +44,12 @@ Replace `release/0.4` with the actual support branch. Use explicit tag inputs if
 
 Wait for the entire Pre-release run to pass before promoting it. Stable tag pushes do not start Release. Release Auto-Tag creates and dispatches prereleases on `main`.
 
-Stable releases serialize across branches. A release older than the highest stable Git tag publishes versioned artifacts without moving Quay `latest`, the GitHub latest release, or npm `latest`. Its npm package uses `release-X.Y`. Docs retain an immutable version and advance latest only for a newer version.
+Stable releases serialize across branches. A release older than the highest stable Git tag publishes versioned artifacts without moving Quay `latest` or the GitHub latest release. Docs retain an immutable version and advance latest only for a newer version.
 
 Watch the stable release run and report its result.
 
-After stable publication, follow the [desktop bump checklist](../release-captain/SKILL.md#tuesday-cut-the-release).
+After stable publication, follow the [desktop and SDK follow-up checklist](../release-captain/SKILL.md#tuesday-cut-the-release).
 
-## Python SDK
+## SDK releases
 
-Core no longer builds or publishes the Python SDK for releases. The stable, prerelease, and rolling `dev` GitHub Releases carry no wheel, and nothing in core publishes to PyPI. `openshell` `0.1.7` is the last core-built wheel. From `0.1.8` on, [ai-openshell/sdk-python](https://github.com/ai-openshell/sdk-python) publishes `openshell` on the same day as each stable core release, once its update PR for the core tag merges.
+The Go, Python, and TypeScript SDKs publish from [sdk-go](https://github.com/ai-openshell/sdk-go), [sdk-python](https://github.com/ai-openshell/sdk-python), and [sdk-typescript](https://github.com/ai-openshell/sdk-typescript). Their hourly `core-watch.yml` workflows propose core-tag update PRs; merging a stable pin to each SDK's `main` starts its release workflow. Pre-release pins do not publish SDK releases. Follow Tuesday step 6 of the release-captain checklist through PR review, merge, and registry verification; core publication alone does not complete SDK releases.
