@@ -12,6 +12,9 @@ let
   gnuToolchain = toolchains.${if isAarch64 then "aarch64-gnu" else "x86_64-gnu"};
   muslToolchain = toolchains.${if isAarch64 then "aarch64-musl" else "x86_64-musl"};
   dockerArch = if isAarch64 then "arm64" else "amd64";
+  workloads = import ../workload/images.nix { inherit (pkgs) lib; };
+  imagesByName = builtins.attrValues workloads;
+  forEachImage = command: pkgs.lib.concatMapStringsSep "\n" command imagesByName;
   toolchainEnv = pkgs.lib.foldl' (env: toolchain: env // toolchain.env) { } (
     builtins.attrValues toolchains
   );
@@ -108,9 +111,65 @@ rec {
     '';
   };
 
+  workloadImages = pkgs.writeShellApplication {
+    name = "workload-images";
+    runtimeInputs = [
+      pkgs.bash
+      pkgs.coreutils
+      pkgs.git
+      pkgs.jq
+    ];
+    text = ''
+      cd "$(git rev-parse --show-toplevel)"
+      case "$1" in
+        build|archive)
+          ${forEachImage (
+            image:
+            let
+              args = pkgs.lib.mapAttrsToList (k: v: "--build-arg=${k}=${v}") (image.buildArgs or { });
+            in
+            ''
+              docker build --platform linux/${dockerArch} --tag ${image.local} \
+                ${pkgs.lib.escapeShellArgs (args ++ [ image.context ])}
+            ''
+          )}
+          if [[ "$1" == archive ]]; then
+            mkdir -p artifacts/images
+            ${forEachImage (image: "docker save --output artifacts/${image.archive} ${image.local}")}
+          fi
+          ;;
+        push)
+          ${forEachImage (image: ''
+            docker tag ${image.local} "${image.remote}:$2-${dockerArch}"
+            docker push "${image.remote}:$2-${dockerArch}"
+          '')}
+          ;;
+        merge)
+          bash ${../workload/merge.sh} ${
+            pkgs.lib.concatMapStringsSep " " (image: ''"${image.remote}:$2"'') imagesByName
+          }
+          ;;
+        runner)
+          # Extract the Linux host runner and Node from the sandbox client image.
+          image=''${2:?usage: workload-images runner IMAGE DIRECTORY}
+          runner=''${3:?usage: workload-images runner IMAGE DIRECTORY}
+          mkdir "$runner"
+          container=$(docker create "$image")
+          trap 'docker rm "$container" >/dev/null' EXIT
+          mkdir "$runner/bin"
+          docker cp "$container:/usr/local/bin/node" "$runner/bin/node"
+          docker cp "$container:/opt/mcp-conformance" "$runner/conformance"
+          docker cp "$container:/opt/openshell" "$runner/openshell"
+          ;;
+        *) exit 2 ;;
+      esac
+    '';
+  };
+
   testImages = pkgs.writeShellApplication {
     name = "build-artifacts-test-images";
     runtimeInputs = [
+      workloadImages
       pkgs.coreutils
       pkgs.docker-client
       pkgs.git
@@ -121,41 +180,14 @@ rec {
       root=$(git rev-parse --show-toplevel)
       cd "$root"
 
-      docker build \
-        --platform linux/${dockerArch} \
-        --file tests/workload/Dockerfile \
-        --build-arg "PYTHON_VERSION=$(cat .python-version)" \
-        --tag openshell/e2e-python:dev \
-        tests/workload
+      workload-images archive
 
-      docker build \
-        --platform linux/${dockerArch} \
-        --tag openshell/e2e-mcp-conformance:dev \
-        tests/suites/features/mcp-conformance/image
-
-      mkdir -p artifacts/images
-      docker save \
-        --output artifacts/images/openshell-e2e-python-dev.tar \
-        openshell/e2e-python:dev
-      docker save \
-        --output artifacts/images/openshell-e2e-mcp-conformance-dev.tar \
-        openshell/e2e-mcp-conformance:dev
-
-      # The mcp-conformance suite runs the upstream runner on the test host,
-      # from the layout its README describes: the image's Node (Debian
-      # bookworm's glibc, which the Ubuntu test host's glibc runs), the built
-      # runner and the suite's files.
       runner=$(mktemp -d)
-      container=$(docker create openshell/e2e-mcp-conformance:dev)
-      trap 'docker rm "$container" >/dev/null; rm -rf "$runner"' EXIT
-      mkdir -p "$runner/bin"
-      docker cp "$container:/usr/local/bin/node" "$runner/bin/node"
-      docker cp "$container:/opt/mcp-conformance" "$runner/conformance"
-      docker cp "$container:/opt/openshell" "$runner/openshell"
-      # The test user runs it: mktemp's directory is private.
-      chmod -R u+rwX,go+rX "$runner"
+      trap 'rm -rf "$runner"' EXIT
+      workload-images runner ${workloads.e2e-mcp-conformance.local} "$runner/host"
+      chmod -R u+rwX,go+rX "$runner/host"
       mkdir -p artifacts/test-fixtures
-      tar -C "$runner" -czf artifacts/test-fixtures/mcp-conformance-runner.tar.gz .
+      tar -C "$runner/host" -czf artifacts/test-fixtures/mcp-conformance-runner.tar.gz .
     '';
   };
 

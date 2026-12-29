@@ -11,18 +11,20 @@
 #   client with the chart's client certificate.
 # - openshell_k3s_agent_sandbox: the staged Agent Sandbox release to install
 #   instead of the baseline, such as "v1alpha1".
-# - openshell_k3s_test_env_<NAME>: published to tests as <NAME>.
 - name: Install OpenShell on K3s
   hosts: all
   become: true
   gather_facts: false
   vars:
+    workloads: "{{ query('ansible.builtin.varnames', '^openshell_workload_') | sort }}"
+    image_inputs: >-
+      {{ ['openshell_gateway_image', 'openshell_sandbox_image', 'openshell_supervisor_image']
+         + workloads }}
     k3s_tls: "{{ openshell_k3s_tls | default(false) | bool }}"
     k3s_agent_sandbox_manifest: >-
       {{ 'agent-sandbox-' ~ openshell_k3s_agent_sandbox ~ '.yaml'
          if openshell_k3s_agent_sandbox is defined else 'agent-sandbox.yaml' }}
     k3s_values: "{{ query('ansible.builtin.varnames', '^openshell_k3s_values_[0-9]+$') | sort }}"
-    k3s_test_env_inputs: "{{ query('ansible.builtin.varnames', '^openshell_k3s_test_env_') | sort }}"
   tasks:
     - name: Wait for SSH
       ansible.builtin.wait_for_connection:
@@ -41,19 +43,10 @@
 
     - name: Copy OpenShell images
       ansible.builtin.copy:
-        src: "{{ item.src }}"
-        dest: "/var/lib/openshell/artifacts/{{ item.name }}.tar"
+        src: "{{ lookup('ansible.builtin.vars', item) }}"
+        dest: "/var/lib/openshell/artifacts/{{ item }}.tar"
         mode: "0600"
-      loop:
-        - name: gateway
-          src: "{{ openshell_gateway_image }}"
-        - name: sandbox
-          src: "{{ openshell_sandbox_image }}"
-        - name: supervisor
-          src: "{{ openshell_supervisor_image }}"
-        # The testkit's python_image() sandbox workload.
-        - name: e2e-python
-          src: "{{ openshell_e2e_python_image }}"
+      loop: "{{ image_inputs }}"
 
     - name: Import OpenShell images into K3s
       ansible.builtin.command:
@@ -65,11 +58,7 @@
           - images
           - import
           - "/var/lib/openshell/artifacts/{{ item }}.tar"
-      loop:
-        - gateway
-        - sandbox
-        - supervisor
-        - e2e-python
+      loop: "{{ image_inputs }}"
 
     # Keep the chart's default image names while sharing archives with the
     # native Docker and Podman installers.
@@ -293,16 +282,6 @@
         owner: tmachine
         group: tmachine
         mode: "0644"
-
-    - name: Publish the installer's test variables
-      ansible.builtin.include_tasks: test-env.yaml
-      vars:
-        test_env_name: installer
-        test_env_vars: >-
-          {{ dict(k3s_test_env_inputs
-                  | map('regex_replace', '^openshell_k3s_test_env_', '')
-                  | zip(query('ansible.builtin.vars', *k3s_test_env_inputs))) }}
-      when: k3s_test_env_inputs | length > 0
 
     - name: Give the test user the cluster's kubeconfig
       ansible.builtin.copy:

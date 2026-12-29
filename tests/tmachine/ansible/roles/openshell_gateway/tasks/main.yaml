@@ -14,6 +14,22 @@
     group: "{{ openshell_gateway_user }}"
     mode: "0700"
 
+- name: Select runtime and workload images
+  ansible.builtin.set_fact:
+    openshell_image_inputs: >-
+      {{ ['openshell_sandbox_image', 'openshell_supervisor_image']
+         + (query('ansible.builtin.varnames', '^openshell_workload_') | sort) }}
+
+- name: Copy OpenShell runtime and test workload images
+  become: true
+  ansible.builtin.copy:
+    src: "{{ lookup('ansible.builtin.vars', item) }}"
+    dest: "/var/lib/openshell/{{ item }}.tar"
+    owner: "{{ openshell_gateway_user }}"
+    group: "{{ openshell_gateway_user }}"
+    mode: "0600"
+  loop: "{{ openshell_image_inputs }}"
+
 - name: Prepare Docker gateway
   ansible.builtin.include_tasks: docker.yaml
   when: openshell_gateway_driver == "docker"

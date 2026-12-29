@@ -7,7 +7,7 @@
 {
   pkgs,
   qemu,
-  images,
+  distroImages,
   assemble,
   mkInputsDisk,
   applyFeature,
@@ -21,16 +21,29 @@ rec {
   # inventory and roles next to itself, in the store.
   ansible = ./ansible;
 
+  # Host-built images arrive through install inputs, after the boot disk is built.
+  workload =
+    name:
+    let
+      images = import ../workload/images.nix { inherit (pkgs) lib; };
+      image = images.${name} or (throw "tmachine: unknown workload ${name}");
+    in
+    {
+      install.inputs."openshell_workload_${image.key}" = image.archive;
+      install.vars."openshell_test_env_${image.override}" = image.local;
+    };
+
   # An environment: a base plus features.
   #
   # - base: one of `bases`, or the same shape: `machine` ("ubuntu" or
   #   "fedora"), `layers` (file layers), and optional `runtime` ("docker",
-  #   "podman", "k3s"), `rootless` and `images` (for the inputs disk).
+  #   "podman", "k3s"), `rootless` and `images` (as in feature.images).
   # - features: feature attrsets (`features`, or your own; see
   #   README.md, Adding a feature, for the fields); nested lists are flattened.
   #   A feature that can't run on the base fails here, naming both.
   # - install: an optional hook ({ playbooks; inputs; vars; }) run when
   #   OpenShell is installed, merged with the features' hooks.
+  # - images: additional images in the same format as feature.images.
   #
   # `disk` links the distro disk, kernel, initrd and optional image inputs
   # alongside the ordered files to extract on first boot.
@@ -39,16 +52,20 @@ rec {
       name,
       base,
       features ? [ ],
+      images ? [ ],
       install ? null,
     }:
     let
       lib = pkgs.lib;
-      image = images.${base.machine};
+      image = distroImages.${base.machine};
       target = {
         runtime = base.runtime or null;
         rootless = base.rootless or false;
       };
       applied = map (feature: applyFeature feature target) (lib.flatten features);
+      dependencies = base.images or [ ] ++ lib.concatMap (a: a.images) applied ++ images;
+      diskImages = lib.filter (entry: !(entry ? install)) dependencies;
+      installImages = lib.filter (entry: entry ? install) dependencies;
       checkFields =
         kind: fields: item:
         let
@@ -110,18 +127,17 @@ rec {
           acc
         else
           throw "environment ${name}: two features put different files at ${entry.path} on the inputs disk"
-      ) [ ] (base.images or [ ] ++ lib.concatMap (a: a.images or [ ]) applied);
+      ) [ ] diskImages;
       inputs = if imageList == [ ] then null else mkInputsDisk imageList;
       checkHook = checkFields "install" [
         "playbooks"
         "inputs"
         "vars"
       ];
-      hooks = map checkHook (
-        lib.filter (hook: hook != null) ([ install ] ++ map (a: a.install or null) applied)
-      );
+      hooks = map checkHook (lib.filter (hook: hook != null) ([ install ] ++ map (a: a.install) applied));
+      imageHooks = map (entry: (checkFields "images" [ "install" ] entry).install) installImages;
       mergeHookValues =
-        field:
+        group: field:
         lib.zipAttrsWith (
           key: values:
           let
@@ -135,26 +151,27 @@ rec {
             lib.foldl' (path: v: builtins.appendContext path (builtins.getContext "${v}")) "${first}" rest
           else
             first
-        ) (map (hook: hook.${field} or { }) hooks);
-      mergedInstall = {
-        playbooks = lib.concatMap (hook: hook.playbooks or [ ]) hooks;
-        inputs = mergeHookValues "inputs";
-        vars = mergeHookValues "vars";
+        ) (map (hook: hook.${field} or { }) group);
+      mergeHooks = group: {
+        playbooks = lib.concatMap (hook: hook.playbooks or [ ]) group;
+        inputs = mergeHookValues group "inputs";
+        vars = mergeHookValues group "vars";
       };
+      setup =
+        lib.optionalAttrs (hooks != [ ]) { install = mergeHooks hooks; }
+        // lib.optionalAttrs (imageHooks != [ ]) { images = mergeHooks imageHooks; };
     in
-    builtins.deepSeq [ helmOwners mergedInstall.inputs ] (
-      builtins.deepSeq mergedInstall.vars (
-        {
-          inherit name;
-          disk = assemble.mkBootFiles {
-            # .github/actions/setup-nix/action.yml excludes this prefix from Cachix.
-            name = "tmachine-env-${name}";
-            inherit image inputs;
-            layers = base.layers ++ lib.concatMap (a: a.layers) applied;
-          };
-        }
-        // lib.optionalAttrs (hooks != [ ]) { install = mergedInstall; }
-      )
+    builtins.deepSeq [ helmOwners setup ] (
+      {
+        inherit name;
+        disk = assemble.mkBootFiles {
+          # .github/actions/setup-nix/action.yml excludes this prefix from Cachix.
+          name = "tmachine-env-${name}";
+          inherit image inputs;
+          layers = base.layers ++ lib.concatMap (a: a.layers) applied;
+        };
+      }
+      // setup
     );
 
   # A repository's tmachine: its config and the `tmachine` and

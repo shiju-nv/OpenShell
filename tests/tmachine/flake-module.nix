@@ -45,6 +45,11 @@ in
                   type = types.listOf coreOrOwn;
                   default = [ ];
                 };
+                images = mkOption {
+                  description = "Additional images, as in feature.images.";
+                  type = types.listOf types.raw;
+                  default = [ ];
+                };
                 install = mkOption {
                   description = "An install hook, { playbooks; inputs; vars; }.";
                   type = types.nullOr types.raw;
@@ -97,7 +102,7 @@ in
                 inherit name;
                 base = named "base" t.bases env.base;
                 features = map (named "feature" t.features) env.features;
-                inherit (env) install;
+                inherit (env) install images;
               }
             ) cfg.environments;
             installers = map (named "installer" t.installers) cfg.installers;

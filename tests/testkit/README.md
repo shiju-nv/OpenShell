@@ -97,10 +97,10 @@ fails. A killed test process skips cleanup, so names are unique to the run.
 - `testkit::base_image()` for the image to create sandboxes from or build on:
   `OPENSHELL_TEST_BASE_IMAGE`, or OpenShell's default sandbox image.
 - `testkit::python_image()` for sandboxes that run `python3`, curl, git, or
-  openssl: `OPENSHELL_TEST_PYTHON_IMAGE`, or `openshell/e2e-python:dev`
-  (`tests/workload/Dockerfile`). The tmachine installers load it into
-  every environment; `tasks/scripts/e2e-build-workload.sh` builds it locally. An
-  override image must run `python3` from one of `testkit::PYTHON_BINARIES`.
+  openssl: `OPENSHELL_TEST_PYTHON_IMAGE`, or the latest published
+  [workload image](../workload/README.md). A Python override must run `python3`
+  from one of `testkit::PYTHON_BINARIES`. Define suite-specific images in the
+  [suite](../workload/README.md#add-a-suite-image).
 - `cx.cli([...])` to run the installed CLI against the same gateway, with
   the same `success()`, `failure()` and `expect_stdout()` as exec output,
   plus `json()`, and `report_text()` for matching a wrapped error report.
@@ -211,7 +211,7 @@ plaintext and mTLS gateways. `OPENSHELL_WORKSPACE` selects the workspace
 (default `openshell` on PATH). The CLI always targets the same gateway and
 workspace as the SDK. Each test logs the gateway it used.
 
-Before running conformance, [prepare the Python workload image and test host](../suites/conformance/README.md#running-it).
+Before running conformance, [prepare the gateway and test host](../suites/conformance/README.md#running-it).
 Then wait for the gateway and run the suite:
 
 ```shell

@@ -2,24 +2,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
 ---
-# Tests run sandboxes from the e2e-python workload image (the testkit's
-# python_image()), so load it next to the runtime images.
-- name: Copy OpenShell runtime and test workload images
-  become: true
-  ansible.builtin.copy:
-    src: "{{ item.src }}"
-    dest: "/var/lib/openshell/{{ item.name }}.tar"
-    owner: "{{ openshell_gateway_user }}"
-    group: "{{ openshell_gateway_user }}"
-    mode: "0600"
-  loop:
-    - name: sandbox
-      src: "{{ openshell_sandbox_image }}"
-    - name: supervisor
-      src: "{{ openshell_supervisor_image }}"
-    - name: e2e-python
-      src: "{{ openshell_e2e_python_image }}"
-
 - name: Load OpenShell runtime and test workload images
   become: true
   ansible.builtin.command:
@@ -28,7 +10,4 @@
       - load
       - --input
       - "/var/lib/openshell/{{ item }}.tar"
-  loop:
-    - sandbox
-    - supervisor
-    - e2e-python
+  loop: "{{ openshell_image_inputs }}"

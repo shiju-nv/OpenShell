@@ -48,17 +48,21 @@ cargo build --locked --manifest-path tests/suites/conformance/Cargo.toml --bin o
 export PATH="$CARGO_TARGET_DIR/debug:$PATH"
 ```
 
-#### Build the workload image
+#### Select the workload image
 
-From a matching OpenShell checkout, use a local container engine:
+Conformance uses `ghcr.io/ai-openshell/openshell/e2e-python` by default
+(`latest` on Docker and Kubernetes). To use a different image, set
+`OPENSHELL_TEST_PYTHON_IMAGE` on the test host to the full image reference.
+
+For offline use, build and select the local image:
 
 ```shell
+export OPENSHELL_TEST_PYTHON_IMAGE=openshell/e2e-python:dev
 tasks/scripts/e2e-build-workload.sh
 ```
 
 If the driver uses a separate image store, load `openshell/e2e-python:dev`
-there or push it to a registry the driver can pull from. For a registry,
-export `OPENSHELL_TEST_PYTHON_IMAGE` with the full image reference on the test host.
+there or push it to a registry the driver can pull from and update the override.
 
 ### Understand the results
 

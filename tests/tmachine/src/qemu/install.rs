@@ -22,7 +22,7 @@ pub async fn install(
     environment: &Environment,
     installer: &Installer,
 ) -> Result<PathBuf> {
-    let hooks = environment.install.iter().chain([&installer.hook]);
+    let hooks = installer.hooks(environment);
     let playbooks: Vec<_> = hooks
         .clone()
         .flat_map(|hook| &hook.playbooks)

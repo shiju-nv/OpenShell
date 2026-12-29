@@ -12,6 +12,7 @@ metadata:
 2. Check the [matrix](../../../tests/suites/ci-matrix.yaml) for a suitable
    environment and installer. Reuse [support crates](../../../tests/support/README.md)
    or extend [tmachine](../../../tests/tmachine/README.md) if setup is missing.
+   Register new sandbox [workload images](../../../tests/workload/README.md#add-a-suite-image) for publication and offline import.
 3. Follow [Writing a test](../../../tests/testkit/README.md#writing-a-test).
    Check resource ownership, cleanup and concurrent access.
 4. Follow [Validating a new test](../../../TESTING.md#validating-a-new-test).

@@ -13,11 +13,8 @@ const DEFAULT_BASE_IMAGE: &str = "nvcr.io/nvidia/base/ubuntu:24.04";
 /// of [`PYTHON_BINARIES`]; otherwise policies that allow those paths don't
 /// match it, and its connections are denied.
 const PYTHON_IMAGE_ENV: &str = "OPENSHELL_TEST_PYTHON_IMAGE";
-/// The workload image for tests that run `python3`, curl, git or openssl in a
-/// sandbox, built from `tests/workload/Dockerfile`. It isn't published:
-/// the tmachine installers load it into every environment, and
-/// `tasks/scripts/e2e-build-workload.sh` builds it locally.
-const DEFAULT_PYTHON_IMAGE: &str = "openshell/e2e-python:dev";
+/// The Python workload built from `tests/workload/Dockerfile`.
+const DEFAULT_PYTHON_IMAGE: &str = "ghcr.io/ai-openshell/openshell/e2e-python";
 
 /// The paths `python3` runs from in [`python_image`] images, as network
 /// policy binaries: the system Python, the pullable uv image's Python, and the
@@ -39,7 +36,8 @@ pub fn python_image() -> String {
     image_from_env(PYTHON_IMAGE_ENV, DEFAULT_PYTHON_IMAGE)
 }
 
-fn image_from_env(var: &str, default: &str) -> String {
+/// Use the image reference in `var`, or `default` if it is unset or blank.
+pub fn image_from_env(var: &str, default: &str) -> String {
     std::env::var(var)
         .ok()
         .filter(|image| !image.trim().is_empty())

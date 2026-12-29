@@ -1,0 +1,17 @@
+# SPDX-License-Identifier: Apache-2.0
+
+---
+- name: Publish workload references and installer settings
+  hosts: all
+  gather_facts: false
+  vars:
+    keys: "{{ query('ansible.builtin.varnames', '^openshell_test_env_') | sort }}"
+  tasks:
+    - name: Publish test variables
+      ansible.builtin.include_tasks: test-env.yaml
+      vars:
+        test_env_name: installer
+        test_env_vars: >-
+          {{ dict(keys | map('regex_replace', '^openshell_test_env_', '')
+                       | zip(query('ansible.builtin.vars', *keys))) }}
+      when: keys | length > 0

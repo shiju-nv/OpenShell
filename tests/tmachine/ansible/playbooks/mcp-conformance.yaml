@@ -1,29 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 
 ---
-# The mcp-conformance suite's inputs: the conformance image
-# (tests/suites/features/mcp-conformance/image) in k3s, for the client
-# sandbox, and the upstream runner with its Node on the host, which the
-# test runs.
+# The upstream runner and its Node run on the host.
 - name: Set up MCP conformance
   hosts: all
   gather_facts: false
   vars:
-    mcp_conformance_tag: openshell/e2e-mcp-conformance:dev
     mcp_conformance_runner_dir: /opt/openshell-mcp-conformance
   tasks:
-    - name: Copy the MCP conformance image
-      become: true
-      ansible.builtin.copy:
-        src: "{{ mcp_conformance_image }}"
-        dest: /var/lib/openshell/k3s/openshell-mcp-conformance.tar
-        mode: "0600"
-
-    - name: Import the MCP conformance image into K3s
-      become: true
-      ansible.builtin.command:
-        argv: [/usr/local/bin/k3s, ctr, --namespace, k8s.io, images, import, /var/lib/openshell/k3s/openshell-mcp-conformance.tar]
-
     - name: Create the MCP conformance runner directory
       become: true
       ansible.builtin.file:
@@ -45,5 +29,4 @@
       vars:
         test_env_name: mcp-conformance
         test_env_vars:
-          OPENSHELL_TEST_MCP_CONFORMANCE_IMAGE: "{{ mcp_conformance_tag }}"
           OPENSHELL_TEST_MCP_CONFORMANCE_RUNNER: "{{ mcp_conformance_runner_dir }}"

@@ -13,9 +13,8 @@
 //! runner then checks. The runner gets a clean environment, without gateway
 //! configuration or credentials.
 //!
-//! The environment publishes the conformance image, built from `image/`, as
-//! [`IMAGE_ENV`], and the runner directory as [`RUNNER_ENV`]; the README
-//! describes both.
+//! The environment supplies the runner directory as [`RUNNER_ENV`] and
+//! can override the workload image; the README describes both.
 
 use std::collections::HashMap;
 use std::convert::Infallible;
@@ -39,10 +38,10 @@ use tokio::net::TcpListener;
 use tokio::process::Command;
 use tokio::sync::Mutex;
 
-/// The conformance image built from `image/Dockerfile`, for the sandbox.
-const IMAGE_ENV: &str = "OPENSHELL_TEST_MCP_CONFORMANCE_IMAGE";
 /// The runner directory on the test host, laid out as the README describes.
 const RUNNER_ENV: &str = "OPENSHELL_TEST_MCP_CONFORMANCE_RUNNER";
+const IMAGE_ENV: &str = "OPENSHELL_TEST_MCP_CONFORMANCE_IMAGE";
+const DEFAULT_IMAGE: &str = "ghcr.io/ai-openshell/openshell/e2e-mcp-conformance";
 /// The MCP revision the scenarios run under.
 const SPEC_VERSION: &str = "2025-11-25";
 /// How long the reference client may run in the sandbox.
@@ -94,10 +93,7 @@ const EVERYTHING_CLIENT: &str = "everything-client.ts";
 /// (a file in `examples/clients/typescript`) for it. Fails unless the runner
 /// passes the scenario.
 async fn run_scenario(cx: &Context, scenario: &str, client: &'static str) -> Result {
-    let image = testkit::required_env(
-        IMAGE_ENV,
-        "the MCP conformance image built from tests/suites/features/mcp-conformance/image",
-    )?;
+    let image = testkit::image_from_env(IMAGE_ENV, DEFAULT_IMAGE);
     let runner = PathBuf::from(testkit::required_env(
         RUNNER_ENV,
         "the directory with the upstream MCP conformance runner and its Node",
