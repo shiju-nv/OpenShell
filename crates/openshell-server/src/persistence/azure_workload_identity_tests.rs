@@ -247,6 +247,7 @@ async fn azure_mode_rejects_sqlite_before_any_identity_lookup() {
         None,
         None,
         openshell_core::config::DatabaseAuthMode::AzureWorkloadIdentity,
+        None,
     )
     .await;
     assert!(

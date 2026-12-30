@@ -17,6 +17,7 @@ pub mod provisioning_events;
 mod refresh_lock_tests;
 mod sandbox_image;
 mod sqlite;
+mod tls_reload;
 
 pub use crate::storage_proto::{
     StoredDraftChunk as DraftChunkRecord, StoredPolicyRevision as PolicyRecord,
@@ -561,16 +562,48 @@ impl Store {
             max_connections,
             lock_max_connections,
             openshell_core::config::DatabaseAuthMode::Default,
+            None,
         )
         .await
     }
 
+    /// `tls_reload_interval` re-reads the `PostgreSQL` `sslrootcert` file at
+    /// that interval and applies a changed CA bundle to new connections; it
+    /// needs a `PostgreSQL` URL with an `sslrootcert` file and default
+    /// authentication.
     pub(crate) async fn try_connect_with_database_auth(
         url: &str,
         max_connections: Option<u32>,
         lock_max_connections: Option<u32>,
         auth: openshell_core::config::DatabaseAuthMode,
+        tls_reload_interval: Option<std::time::Duration>,
     ) -> CoreResult<PersistenceResult<Self>> {
+        let tls_reload = match tls_reload_interval {
+            None => None,
+            Some(interval) => {
+                if auth == openshell_core::config::DatabaseAuthMode::AzureWorkloadIdentity {
+                    return Err(CoreError::config(
+                        "database_tls_reload_interval_seconds is not supported with \
+                         azure-workload-identity database authentication",
+                    ));
+                }
+                let Some(path) = tls_reload::ssl_root_cert_path(url) else {
+                    return Err(CoreError::config(
+                        "database_tls_reload_interval_seconds needs a PostgreSQL database \
+                         URL whose sslrootcert is a file path",
+                    ));
+                };
+                // Read before connecting, so a change made while the first
+                // connection opens is still detected.
+                let loaded = std::fs::read(&path).map_err(|error| {
+                    CoreError::config(format!(
+                        "read the database CA bundle {}: {error}",
+                        path.display()
+                    ))
+                })?;
+                Some((path, loaded, interval))
+            }
+        };
         if auth == openshell_core::config::DatabaseAuthMode::AzureWorkloadIdentity
             && !(url.starts_with("postgres://") || url.starts_with("postgresql://"))
         {
@@ -609,6 +642,9 @@ impl Store {
                 )
                 .await?;
                 store.migrate().await?;
+                if let Some((path, loaded, interval)) = tls_reload {
+                    tls_reload::spawn(store.pools(), path, loaded, interval);
+                }
                 Ok(Self::Postgres(store))
             }
             .await)

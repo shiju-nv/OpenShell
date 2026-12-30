@@ -443,6 +443,13 @@ pub struct Config {
     /// ignores it.
     pub database_lock_max_connections: Option<u32>,
 
+    /// How often, in seconds, the gateway re-reads the `PostgreSQL`
+    /// `sslrootcert` file and applies a changed CA bundle to new connections.
+    ///
+    /// `None` keeps the CA bundle loaded by the first connection until the
+    /// gateway restarts.
+    pub database_tls_reload_interval_seconds: Option<u64>,
+
     /// Explicit compute driver configured for the gateway.
     /// `None` enables runtime auto-detection.
     pub compute_driver: Option<String>,
@@ -1415,6 +1422,7 @@ impl Config {
             database_auth: DatabaseAuthMode::default(),
             database_max_connections: None,
             database_lock_max_connections: None,
+            database_tls_reload_interval_seconds: None,
             compute_driver: None,
             compute_driver_endpoints: BTreeMap::new(),
             credential_drivers: Vec::new(),
@@ -1507,6 +1515,16 @@ impl Config {
         max_connections: Option<u32>,
     ) -> Self {
         self.database_lock_max_connections = max_connections;
+        self
+    }
+
+    /// Create a new configuration that re-reads the `PostgreSQL` CA bundle
+    /// every `seconds`.
+    ///
+    /// `None` disables the reload.
+    #[must_use]
+    pub const fn with_database_tls_reload_interval_seconds(mut self, seconds: Option<u64>) -> Self {
+        self.database_tls_reload_interval_seconds = seconds;
         self
     }
 

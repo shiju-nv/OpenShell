@@ -526,6 +526,11 @@ impl PostgresStore {
         })
     }
 
+    /// The data pool and the mutation lock pool.
+    pub(super) fn pools(&self) -> Vec<CredentialPool> {
+        vec![self.pool.clone(), self.lock_pool.clone()]
+    }
+
     pub fn max_connections(&self) -> u32 {
         self.pool.options().get_max_connections()
     }

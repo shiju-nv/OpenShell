@@ -144,6 +144,12 @@ pub struct GatewayFileSection {
     #[serde(default)]
     pub database_lock_max_connections: Option<u32>,
 
+    /// Re-read the Postgres `sslrootcert` file every this many seconds and
+    /// apply a changed CA bundle to new connections. Omit to keep the bundle
+    /// loaded by the first connection until the gateway restarts.
+    #[serde(default)]
+    pub database_tls_reload_interval_seconds: Option<u64>,
+
     // ── Drivers ──────────────────────────────────────────────────────────
     /// Explicit compute driver selection. `None` enables auto-detection.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1899,6 +1905,12 @@ fn validate_shape(file: &ConfigFile) -> Result<(), ConfigFileError> {
         return Err(ConfigFileError::InvalidValue {
             field: "openshell.gateway.database_lock_max_connections",
             message: "must be greater than zero; omit the key to use the built-in default",
+        });
+    }
+    if file.openshell.gateway.database_tls_reload_interval_seconds == Some(0) {
+        return Err(ConfigFileError::InvalidValue {
+            field: "openshell.gateway.database_tls_reload_interval_seconds",
+            message: "must be greater than zero; omit the key to disable the reload",
         });
     }
     if file
@@ -3941,6 +3953,37 @@ database_lock_max_connections = 0
             err,
             ConfigFileError::InvalidValue {
                 field: "openshell.gateway.database_lock_max_connections",
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn parses_database_tls_reload_interval_seconds() {
+        let toml = r"
+[openshell.gateway]
+database_tls_reload_interval_seconds = 60
+";
+        let tmp = write_tmp(toml);
+        let file = load(tmp.path()).expect("a positive reload interval parses");
+        assert_eq!(
+            file.openshell.gateway.database_tls_reload_interval_seconds,
+            Some(60)
+        );
+    }
+
+    #[test]
+    fn rejects_zero_database_tls_reload_interval_seconds() {
+        let toml = r"
+[openshell.gateway]
+database_tls_reload_interval_seconds = 0
+";
+        let tmp = write_tmp(toml);
+        let err = load(tmp.path()).expect_err("a zero reload interval must be rejected");
+        assert!(matches!(
+            err,
+            ConfigFileError::InvalidValue {
+                field: "openshell.gateway.database_tls_reload_interval_seconds",
                 ..
             }
         ));

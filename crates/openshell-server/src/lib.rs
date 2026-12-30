@@ -1899,6 +1899,9 @@ async fn connect_store(
             config.database_max_connections,
             config.database_lock_max_connections,
             config.database_auth,
+            config
+                .database_tls_reload_interval_seconds
+                .map(Duration::from_secs),
         );
         let result = if waiting {
             tokio::select! {

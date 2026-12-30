@@ -359,6 +359,10 @@ database_max_connections = 10
 # Connection ceiling for the Postgres mutation lock pool. Omit to use 4.
 database_lock_max_connections = 4
 
+# Re-read the Postgres sslrootcert file every 60 seconds and apply a changed
+# CA bundle to new connections. Omit to keep the bundle until a restart.
+# database_tls_reload_interval_seconds = 60
+
 # When omitted, the gateway auto-detects Kubernetes, then Podman, then Docker.
 # VM is never auto-detected and requires an explicit entry here.
 compute_driver        = "kubernetes"
@@ -977,6 +981,16 @@ On Postgres, the gateway holds its mutation advisory locks on a separate lock po
 On Postgres, each replica opens both pools, so plan for `(database_max_connections + database_lock_max_connections) × replicaCount` connections, 14 per replica with the defaults, and keep that total below the server's own `max_connections` (and below any connection-pooler limit in front of it). Rollouts run extra pods; refer to [Size PostgreSQL Connections](/kubernetes/high-availability#size-postgresql-connections). Raising either ceiling past what the server admits moves the failure from a slow acquire to a refused connection.
 
 On SQLite, writers are serialized regardless of pool size, so a larger ceiling buys read concurrency only. A gateway that needs more write throughput wants an external Postgres database (`server.externalDbSecret`), not a larger SQLite pool.
+
+## Database CA Bundle Reload
+
+The gateway reads the Postgres CA bundle named by `sslrootcert` in the database URL when it opens its first connection, then reuses it for every later connection. When the server's CA changes, for example during a managed Postgres CA rotation, a running gateway keeps trusting the old bundle until it restarts.
+
+`[openshell.gateway] database_tls_reload_interval_seconds` makes the gateway re-read the file at that interval. When the contents change, new connections verify the server against the new bundle. Open connections keep their TLS session until the pool replaces them. A read error keeps the current bundle and logs a warning. The equivalent flag and environment variable are `--db-tls-reload-interval-seconds` and `OPENSHELL_DB_TLS_RELOAD_INTERVAL_SECONDS`, and Helm deployments set the key under `gatewayConfig.openshell.gateway`.
+
+The reload is off by default. It requires an `sslrootcert` file path in the database URL, and it is not supported with `azure-workload-identity` authentication. The gateway rejects either case at startup, and rejects `0`.
+
+To rotate a CA without restarts, mount a bundle that holds the old and the new CA, wait for the next reload, switch the server to the new CA, then mount a bundle that holds only the new CA.
 
 ## Supervisor Session Transfers
 

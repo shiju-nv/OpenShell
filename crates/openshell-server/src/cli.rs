@@ -220,6 +220,21 @@ struct RunArgs {
     )]
     db_lock_max_connections: Option<u32>,
 
+    /// Re-read the Postgres `sslrootcert` file every this many seconds and
+    /// apply a changed CA bundle to new connections.
+    ///
+    /// sqlx builds its TLS connector, including the root certificates, once
+    /// and reuses it for every later connection, so without this a CA bundle
+    /// change takes effect only after a restart. Open connections keep their
+    /// TLS session. When unset, the reload is off. Requires an `sslrootcert`
+    /// file path in the database URL and default database authentication.
+    #[arg(
+        long,
+        env = "OPENSHELL_DB_TLS_RELOAD_INTERVAL_SECONDS",
+        value_parser = clap::value_parser!(u64).range(1..)
+    )]
+    db_tls_reload_interval_seconds: Option<u64>,
+
     /// Compute driver configured for this gateway.
     ///
     /// Accepts one registered driver name. When unset, the gateway runs
@@ -760,7 +775,8 @@ fn assemble_server_config(
         .with_database_url(db_url)
         .with_database_auth(args.db_auth.unwrap_or_default())
         .with_database_max_connections(args.db_max_connections)
-        .with_database_lock_max_connections(args.db_lock_max_connections);
+        .with_database_lock_max_connections(args.db_lock_max_connections)
+        .with_database_tls_reload_interval_seconds(args.db_tls_reload_interval_seconds);
     if let Some(driver) = &args.compute_driver {
         config = config.with_compute_driver(driver);
     }
@@ -2106,6 +2122,12 @@ fn merge_file_into_args(args: &mut RunArgs, file: &GatewayFileSection, matches: 
         && arg_defaulted(matches, "db_lock_max_connections")
     {
         args.db_lock_max_connections = Some(max_connections);
+    }
+    if let Some(seconds) = file.database_tls_reload_interval_seconds
+        && args.db_tls_reload_interval_seconds.is_none()
+        && arg_defaulted(matches, "db_tls_reload_interval_seconds")
+    {
+        args.db_tls_reload_interval_seconds = Some(seconds);
     }
 }
 
@@ -5588,6 +5610,29 @@ database_lock_max_connections = 8
                 merge_file_into_args(&mut args, &file.openshell.gateway, &matches);
 
                 assert_eq!(args.db_lock_max_connections, Some(16));
+            });
+    }
+
+    #[test]
+    fn file_db_tls_reload_interval_populates_args_when_cli_omits() {
+        Environment::new()
+            .remove("OPENSHELL_DB_TLS_RELOAD_INTERVAL_SECONDS")
+            .run(|| {
+                let (mut args, matches) =
+                    parse_with_args(&["openshell-gateway", "--db-url", "sqlite::memory:"]);
+                assert_eq!(
+                    args.db_tls_reload_interval_seconds, None,
+                    "the reload is off by default"
+                );
+                let file = config_file_from_toml(
+                    r"
+[openshell.gateway]
+database_tls_reload_interval_seconds = 60
+",
+                );
+                merge_file_into_args(&mut args, &file.openshell.gateway, &matches);
+
+                assert_eq!(args.db_tls_reload_interval_seconds, Some(60));
             });
     }
 
