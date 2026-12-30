@@ -7,8 +7,11 @@ use crate::policy_types::{AccessSetting, EndpointConfig, EnforcementSetting, Tls
 use openshell_core::mcp::McpProtocolVersion;
 pub use openshell_core::policy_l7::L7Protocol;
 use openshell_core::policy_l7::{
-    L7EndpointFields, validate_endpoint_modes, validate_explicit_tcp_additional_fields,
-    validate_l7_endpoint_semantics,
+    DENY_OPERATION_TYPE_MESSAGE, GRAPHQL_REGISTRY_EXACT_NAMES_MESSAGE,
+    GRAPHQL_REGISTRY_FIELDS_MESSAGE, GRAPHQL_REGISTRY_OPERATION_NAME_MESSAGE, L7DenyRuleFields,
+    L7EndpointFields, graphql_registry_entry_lacks_matcher, graphql_registry_entry_names_are_exact,
+    validate_endpoint_modes, validate_explicit_tcp_additional_fields,
+    validate_l7_deny_rule_matchers, validate_l7_endpoint_semantics,
 };
 pub mod graphql;
 pub mod jsonrpc;
@@ -498,6 +501,7 @@ pub fn validate_graphql_operation_type(
     loc: &str,
     value: Option<&str>,
     required: bool,
+    allow_wildcard: bool,
 ) {
     let Some(value) = value.filter(|v| !v.is_empty()) else {
         if required {
@@ -508,12 +512,24 @@ pub fn validate_graphql_operation_type(
         return;
     };
 
-    let valid = ["query", "mutation", "subscription", "*"];
-    if !valid.contains(&value.to_ascii_lowercase().as_str()) {
-        errors.push(format!(
-            "{loc}.operation_type: expected query, mutation, subscription, or *, got '{value}'"
-        ));
+    // `*` is the match-any wildcard. It is valid on an allow or deny operation
+    // matcher, where `access: full` also relies on it internally, but not on a
+    // persisted-query registry entry, which names one concrete operation.
+    if (allow_wildcard && value == "*")
+        || ["query", "mutation", "subscription"]
+            .iter()
+            .any(|known| value.eq_ignore_ascii_case(known))
+    {
+        return;
     }
+    let expected = if allow_wildcard {
+        "query, mutation, subscription, or *"
+    } else {
+        "query, mutation, or subscription"
+    };
+    errors.push(format!(
+        "{loc}.operation_type: expected {expected}, got '{value}'"
+    ));
 }
 
 pub fn validate_graphql_fields(
@@ -556,12 +572,14 @@ pub fn validate_graphql_rule(
     loc: &str,
     rule: &serde_json::Value,
     required: bool,
+    allow_wildcard: bool,
 ) {
     validate_graphql_operation_type(
         errors,
         loc,
         rule.get("operation_type").and_then(|v| v.as_str()),
         required,
+        allow_wildcard,
     );
     if let Some(name) = rule.get("operation_name").and_then(|v| v.as_str())
         && !name.is_empty()
@@ -908,7 +926,47 @@ pub fn json_rule_has_graphql_fields(rule: &serde_json::Value) -> bool {
             .get("operation_name")
             .and_then(|v| v.as_str())
             .is_some_and(|v| !v.is_empty())
-        || rule.get("fields").is_some()
+        || json_rule_selects_graphql_fields(rule)
+}
+
+/// Whether `fields` actually selects GraphQL root fields.
+///
+/// An empty list selects nothing, which is what omitting the key does, and
+/// protobuf cannot represent the empty key at all. Deciding on key presence
+/// therefore split the loaders: `fields: []` turned a complete WebSocket
+/// transport deny rule into a GraphQL rule, which requires `operation_type`,
+/// so the YAML loader rejected a rule that the protobuf loader and
+/// `openshell policy lint` both accepted. This matches
+/// `L7DenyRuleFields::has_fields`.
+///
+/// A `fields` value that is not a list is still a GraphQL selector, so that
+/// `validate_graphql_fields` keeps reporting the type error rather than
+/// passing over it in silence.
+fn json_rule_selects_graphql_fields(rule: &serde_json::Value) -> bool {
+    match rule.get("fields") {
+        None => false,
+        Some(value) if value.is_null() => false,
+        Some(value) => value.as_array().is_none_or(|items| !items.is_empty()),
+    }
+}
+
+/// A rule's string matcher, empty when absent or not a string.
+fn json_rule_str<'a>(rule: &'a serde_json::Value, key: &str) -> &'a str {
+    rule.get(key).and_then(|v| v.as_str()).unwrap_or_default()
+}
+
+/// Whether a rule carries a non-empty matcher map under `key`.
+fn json_rule_has_entries(rule: &serde_json::Value, key: &str) -> bool {
+    rule.get(key)
+        .and_then(|v| v.as_object())
+        .is_some_and(|v| !v.is_empty())
+}
+
+/// Whether a rule carries a non-empty list under `key`.
+fn json_rule_has_items(rule: &serde_json::Value, key: &str) -> bool {
+    rule.get(key)
+        .and_then(|v| v.as_array())
+        .is_some_and(|v| !v.is_empty())
 }
 
 pub fn json_rule_has_transport_fields(rule: &serde_json::Value) -> bool {
@@ -1281,9 +1339,62 @@ pub fn validate_l7_policies(data_json: &serde_json::Value) -> (Vec<String>, Vec<
                     ));
                     continue;
                 };
+                // Rules are matched against the registry entry of a hash-only
+                // request, so the entry declares every matcher a deny rule
+                // uses.
+                let deny_rules = ep
+                    .get("deny_rules")
+                    .and_then(|v| v.as_array())
+                    .map_or(&[][..], Vec::as_slice);
+                let deny_selects_fields = deny_rules
+                    .iter()
+                    .any(|rule| json_rule_has_items(rule, "fields"));
+                let deny_selects_name = deny_rules
+                    .iter()
+                    .any(|rule| !json_rule_str(rule, "operation_name").is_empty());
                 for (key, op) in registry {
                     let registry_loc = format!("{loc}.graphql_persisted_queries[{key}]");
-                    validate_graphql_rule(&mut errors, &mut warnings, &registry_loc, op, true);
+                    // A persisted-query entry names one concrete operation, so
+                    // `operation_type: "*"` is not a matcher wildcard here.
+                    validate_graphql_rule(
+                        &mut errors,
+                        &mut warnings,
+                        &registry_loc,
+                        op,
+                        true,
+                        false,
+                    );
+                    for (lacks_matcher, message) in [
+                        (
+                            !graphql_registry_entry_names_are_exact(
+                                json_rule_str(op, "operation_name"),
+                                op.get("fields")
+                                    .and_then(|v| v.as_array())
+                                    .into_iter()
+                                    .flatten()
+                                    .filter_map(|v| v.as_str()),
+                            ),
+                            GRAPHQL_REGISTRY_EXACT_NAMES_MESSAGE,
+                        ),
+                        (
+                            graphql_registry_entry_lacks_matcher(
+                                deny_selects_fields,
+                                json_rule_has_items(op, "fields"),
+                            ),
+                            GRAPHQL_REGISTRY_FIELDS_MESSAGE,
+                        ),
+                        (
+                            graphql_registry_entry_lacks_matcher(
+                                deny_selects_name,
+                                !json_rule_str(op, "operation_name").is_empty(),
+                            ),
+                            GRAPHQL_REGISTRY_OPERATION_NAME_MESSAGE,
+                        ),
+                    ] {
+                        if lacks_matcher {
+                            errors.push(format!("{registry_loc}: {message}"));
+                        }
+                    }
                 }
             }
 
@@ -1374,13 +1485,27 @@ pub fn validate_l7_policies(data_json: &serde_json::Value) -> (Vec<String>, Vec<
                         }
 
                         let deny_has_graphql = json_rule_has_graphql_fields(deny_rule);
-                        if protocol == "websocket"
-                            && deny_has_graphql
-                            && json_rule_has_transport_fields(deny_rule)
-                        {
-                            errors.push(format!(
-                                "{deny_loc}: WebSocket GraphQL deny rules must not combine method/path/query with operation_type/operation_name/fields"
-                            ));
+
+                        // `method` and `path` completeness, and the
+                        // transport/operation split, come from the one shared
+                        // definition in `openshell-core` so that profile lint,
+                        // the typed authored-policy validator and this
+                        // data-JSON validator cannot drift apart.
+                        for violation in validate_l7_deny_rule_matchers(&L7DenyRuleFields {
+                            protocol,
+                            method: json_rule_str(deny_rule, "method"),
+                            path: json_rule_str(deny_rule, "path"),
+                            has_query: json_rule_has_entries(deny_rule, "query"),
+                            operation_type: json_rule_str(deny_rule, "operation_type"),
+                            operation_name: json_rule_str(deny_rule, "operation_name"),
+                            has_fields: json_rule_has_items(deny_rule, "fields"),
+                        }) {
+                            let field = violation.field;
+                            let message = violation.message;
+                            // `validate_graphql_rule` below reports this one.
+                            if message != DENY_OPERATION_TYPE_MESSAGE {
+                                errors.push(format!("{deny_loc}{field}: {message}"));
+                            }
                         }
 
                         if protocol == "graphql" || (protocol == "websocket" && deny_has_graphql) {
@@ -1389,6 +1514,7 @@ pub fn validate_l7_policies(data_json: &serde_json::Value) -> (Vec<String>, Vec<
                                 &mut warnings,
                                 &deny_loc,
                                 deny_rule,
+                                true,
                                 true,
                             );
                         } else if deny_has_graphql {
@@ -1508,7 +1634,14 @@ pub fn validate_l7_policies(data_json: &serde_json::Value) -> (Vec<String>, Vec<
                         ));
                     }
                     if protocol == "graphql" || (protocol == "websocket" && allow_has_graphql) {
-                        validate_graphql_rule(&mut errors, &mut warnings, &rule_loc, allow, true);
+                        validate_graphql_rule(
+                            &mut errors,
+                            &mut warnings,
+                            &rule_loc,
+                            allow,
+                            true,
+                            true,
+                        );
                     } else if allow_has_graphql {
                         warnings.push(format!(
                             "{rule_loc}: GraphQL rule fields are ignored unless protocol is graphql or websocket"

@@ -609,6 +609,9 @@ pub fn parse_policy_with_limits(source: &str, limits: ParseLimits) -> Result<Pol
     if let Some(unknown_field) = find_unknown_field(&value) {
         miette::bail!("unknown field '{}' in authored policy", unknown_field.path);
     }
+    if let Some(path) = find_empty_graphql_operation_fields(&value) {
+        miette::bail!("{path}.{EMPTY_GRAPHQL_FIELDS_MESSAGE}");
+    }
     yaml::reject_null_objects(
         &value,
         &[
@@ -757,6 +760,89 @@ fn find_unknown_field(root: &serde_yml::Value) -> Option<UnknownField> {
     inspect_document(root).err()
 }
 
+/// The diagnostic for an explicitly empty `fields: []` on a GraphQL operation
+/// rule. Shared so every authored-policy surface rejects it with one message.
+pub const EMPTY_GRAPHQL_FIELDS_MESSAGE: &str =
+    "fields: list must not be empty; omit fields to match all root fields";
+
+/// Whether a rule mapping is a GraphQL operation rule (it carries
+/// `operation_type` or `operation_name`) that also sets `fields: []`.
+///
+/// Both protobuf and the authored structs collapse `[]` into an omitted key,
+/// which means every root field, so the raw authored value is the only place to
+/// tell the two apart.
+#[must_use]
+pub fn graphql_operation_rule_has_empty_fields(rule: &serde_yml::Value) -> bool {
+    let Some(map) = rule.untag_ref().as_mapping() else {
+        return false;
+    };
+    let has_operation_selector = ["operation_type", "operation_name"].iter().any(|key| {
+        map.get(key)
+            .and_then(|value| value.untag_ref().as_str())
+            .is_some_and(|value| !value.is_empty())
+    });
+    let fields_is_empty_list = map
+        .get("fields")
+        .and_then(|value| value.untag_ref().as_sequence())
+        .is_some_and(Vec::is_empty);
+    has_operation_selector && fields_is_empty_list
+}
+
+/// Relative path of the first rule under one authored endpoint whose `fields`
+/// is an explicitly empty list, or `None` when the endpoint is clean.
+///
+/// Provider profiles spell an endpoint's rules the same way a policy does, so
+/// profile parsing scans its own endpoints through this and only prefixes its
+/// own location.
+#[must_use]
+pub fn first_empty_graphql_fields(endpoint: &serde_yml::Value) -> Option<String> {
+    let rules = sequence(endpoint.get("rules")).iter().enumerate();
+    for (index, rule) in rules {
+        if rule
+            .get("allow")
+            .is_some_and(graphql_operation_rule_has_empty_fields)
+        {
+            return Some(format!("rules[{index}].allow"));
+        }
+    }
+    let deny_rules = sequence(endpoint.get("deny_rules")).iter().enumerate();
+    for (index, deny) in deny_rules {
+        if graphql_operation_rule_has_empty_fields(deny) {
+            return Some(format!("deny_rules[{index}]"));
+        }
+    }
+    mapping(endpoint.get("graphql_persisted_queries"))
+        .find(|(_, operation)| graphql_operation_rule_has_empty_fields(operation))
+        .map(|(name, _)| bound_path(format!("graphql_persisted_queries.{name}")))
+}
+
+/// Locate the first GraphQL operation rule with an explicitly empty `fields`
+/// list anywhere in a sandbox policy, returning its authored path.
+///
+/// Every endpoint is visited by reference and no path is built until a rule
+/// actually violates, so a clean policy allocates nothing here.
+fn find_empty_graphql_operation_fields(root: &serde_yml::Value) -> Option<String> {
+    let in_policies = mapping(root.get("network_policies")).flat_map(|(name, policy)| {
+        sequence(policy.get("endpoints"))
+            .iter()
+            .enumerate()
+            .map(move |(index, endpoint)| (Some(name), index, endpoint))
+    });
+    let in_settings = sequence(root.get("endpoint_settings"))
+        .iter()
+        .enumerate()
+        .map(|(index, endpoint)| (None, index, endpoint));
+    in_policies
+        .chain(in_settings)
+        .find_map(|(policy, index, endpoint)| {
+            let rule = first_empty_graphql_fields(endpoint)?;
+            Some(bound_path(policy.map_or_else(
+                || format!("endpoint_settings[{index}].{rule}"),
+                |name| format!("network_policies.{name}.endpoints[{index}].{rule}"),
+            )))
+        })
+}
+
 fn inspect_document(root: &serde_yml::Value) -> InspectionResult {
     let Some(root) = inspect_closed(
         root,
@@ -787,7 +873,7 @@ fn inspect_document(root: &serde_yml::Value) -> InspectionResult {
         &["run_as_user", "run_as_group"],
     )?;
 
-    for (name, rule) in open_map(root.get("network_policies")) {
+    for (name, rule) in mapping(root.get("network_policies")) {
         let path = join("network_policies", name);
         if let Some(rule) = inspect_closed(rule, &path, &["name", "endpoints", "binaries"])? {
             for (index, endpoint) in sequence(rule.get("endpoints")).iter().enumerate() {
@@ -803,7 +889,7 @@ fn inspect_document(root: &serde_yml::Value) -> InspectionResult {
         }
     }
 
-    for (name, middleware) in open_map(root.get("network_middlewares")) {
+    for (name, middleware) in mapping(root.get("network_middlewares")) {
         let path = join("network_middlewares", name);
         if let Some(middleware) = inspect_closed(
             middleware,
@@ -889,7 +975,7 @@ fn inspect_endpoint(value: &serde_yml::Value, path: &str) -> InspectionResult {
             "allow_all_known_mcp_methods",
         ],
     )?;
-    for (name, operation) in open_map(endpoint.get("graphql_persisted_queries")) {
+    for (name, operation) in mapping(endpoint.get("graphql_persisted_queries")) {
         inspect_closed(
             operation,
             &join(&join(path, "graphql_persisted_queries"), name),
@@ -924,13 +1010,13 @@ fn inspect_allow(value: Option<&serde_yml::Value>, path: &str) -> InspectionResu
     let Some(rule) = inspect_closed(value, path, &allowed)? else {
         return Ok(());
     };
-    for (name, matcher) in open_map(rule.get("query")) {
+    for (name, matcher) in mapping(rule.get("query")) {
         inspect_matcher(matcher, &join(&join(path, "query"), name))?;
     }
     if let Some(matcher) = rule.get("tool") {
         inspect_matcher(matcher, &join(path, "tool"))?;
     }
-    for (name, matcher) in open_map(rule.get("params")) {
+    for (name, matcher) in mapping(rule.get("params")) {
         inspect_parameter(matcher, &join(&join(path, "params"), name))?;
     }
     Ok(())
@@ -982,7 +1068,7 @@ fn inspect_closed<'a>(
     path: &str,
     allowed: &[&str],
 ) -> InspectionResult<Option<&'a serde_yml::Mapping>> {
-    let Some(mapping) = value.as_mapping() else {
+    let Some(mapping) = value.untag_ref().as_mapping() else {
         return Ok(None);
     };
     for (name, _value) in string_entries(mapping) {
@@ -999,16 +1085,18 @@ fn string_entries(mapping: &serde_yml::Mapping) -> impl Iterator<Item = (&str, &
     mapping.iter().map(|(key, value)| (key.as_str(), value))
 }
 
-fn open_map(value: Option<&serde_yml::Value>) -> Vec<(&str, &serde_yml::Value)> {
+// Typed decoding ignores a local YAML tag such as `!List`, so these helpers must
+// look through one too, or a tagged node would skip every check that uses them.
+fn mapping(value: Option<&serde_yml::Value>) -> impl Iterator<Item = (&str, &serde_yml::Value)> {
     value
-        .and_then(serde_yml::Value::as_mapping)
-        .map(|mapping| string_entries(mapping).collect())
-        .unwrap_or_default()
+        .and_then(|value| value.untag_ref().as_mapping())
+        .into_iter()
+        .flat_map(string_entries)
 }
 
 fn sequence(value: Option<&serde_yml::Value>) -> &[serde_yml::Value] {
     value
-        .and_then(serde_yml::Value::as_sequence)
+        .and_then(|value| value.untag_ref().as_sequence())
         .map_or(&[], Vec::as_slice)
 }
 
@@ -1018,6 +1106,21 @@ fn join(parent: &str, child: &str) -> String {
     } else {
         format!("{parent}.{child}")
     })
+}
+
+/// The byte budget [`bound_diagnostic_path`] caps an assembled path at.
+pub const MAX_DIAGNOSTIC_PATH_BYTES: usize = MAX_UNKNOWN_FIELD_PATH_BYTES;
+
+/// Cap an assembled diagnostic path at the budget this module's own paths use.
+///
+/// The paths returned here are bounded against the document they describe, so a
+/// caller that wraps one in a prefix of its own — a provider profile naming the
+/// `endpoints[{index}]` the endpoint-relative path sits under, say — pushes the
+/// result past the cap, because the bound was applied before that prefix
+/// existed. Assemble the whole path first and bound it with this.
+#[must_use]
+pub fn bound_diagnostic_path(path: String) -> String {
+    bound_path(path)
 }
 
 // Cap diagnostic paths so oversized authored keys cannot bloat errors.
@@ -1445,6 +1548,33 @@ mod tests {
         let chain = decode_error_chain(&source);
         assert!(chain[1].contains("...: type mismatch"));
         assert!(chain[1].len() <= MAX_UNKNOWN_FIELD_PATH_BYTES + 100);
+    }
+
+    /// The empty-`fields` diagnostic names an authored path, so it has to be
+    /// capped like every other authored path in a diagnostic. Both halves of
+    /// the path come from the document: the policy name and the registry key.
+    #[test]
+    fn bounds_empty_graphql_fields_paths_under_long_keys() {
+        for (policy_name, registry_key) in [
+            ("é".repeat(2_000), "abc123".to_string()),
+            ("p".to_string(), "é".repeat(2_000)),
+        ] {
+            let source = format!(
+                "version: 1\nnetwork_policies:\n  {policy_name}:\n    endpoints:\n      - host: example.com\n        port: 443\n        protocol: graphql\n        graphql_persisted_queries:\n          {registry_key}: {{ operation_type: query, fields: [] }}\n"
+            );
+            let error = parse_policy(&source).expect_err("an empty field list must fail closed");
+            let message = error.to_string();
+            assert!(
+                message.contains("..."),
+                "the oversized path must be truncated: {message}"
+            );
+            assert!(
+                message.len()
+                    <= MAX_UNKNOWN_FIELD_PATH_BYTES + EMPTY_GRAPHQL_FIELDS_MESSAGE.len() + 50,
+                "diagnostic length {} is unbounded",
+                message.len()
+            );
+        }
     }
 
     #[test]

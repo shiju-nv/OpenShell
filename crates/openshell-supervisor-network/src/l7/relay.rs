@@ -7738,6 +7738,244 @@ network_policies:
         fixture.assert_requested_keys(&[service_key, identity_key]);
     }
 
+    /// Deny rules through the relay.
+    ///
+    /// The engine tests in `opa.rs` assert the decision. These drive a request
+    /// through the relay and check what the client and the upstream each
+    /// received.
+    #[cfg(feature = "test-support")]
+    mod deny_rule_relay {
+        use super::*;
+
+        /// Broad access with one path prefix excluded.
+        const COMPLETE: &str = r#"
+network_policies:
+  rest_api:
+    name: rest_api
+    endpoints:
+      - host: api.example.test
+        port: 8080
+        protocol: rest
+        enforcement: enforce
+        access: full
+        deny_rules:
+          - method: "*"
+            path: "/admin/**"
+    binaries:
+      - { path: /usr/bin/curl }
+"#;
+
+        /// The same exclusion with `method` omitted. Validation rejects it, so
+        /// the engine case uses the unvalidated loader.
+        const INCOMPLETE: &str = r#"
+network_policies:
+  rest_api:
+    name: rest_api
+    endpoints:
+      - host: api.example.test
+        ports: [8080]
+        protocol: rest
+        enforcement: enforce
+        rules:
+          - allow: { method: "*", path: "**" }
+        deny_rules:
+          - path: "/admin/**"
+    binaries:
+      - { path: /usr/bin/curl }
+filesystem_policy: { include_workdir: true, read_only: [], read_write: [] }
+landlock: { compatibility: best_effort }
+process: { run_as_user: sandbox, run_as_group: sandbox }
+"#;
+
+        fn relay_context(
+            engine: &OpaEngine,
+        ) -> (L7EndpointConfig, TunnelPolicyEngine, L7EvalContext) {
+            let input = NetworkInput {
+                host: "api.example.test".into(),
+                port: 8080,
+                binary_path: PathBuf::from("/usr/bin/curl"),
+                binary_sha256: "unused".into(),
+                ancestors: vec![],
+                cmdline_paths: vec![],
+            };
+            let (endpoint_config, generation) = engine
+                .query_endpoint_config_with_generation(&input)
+                .expect("endpoint configuration");
+            let config =
+                crate::l7::parse_l7_config(&endpoint_config.expect("endpoint must be inspected"))
+                    .expect("parse endpoint configuration");
+            let tunnel_engine = engine
+                .clone_engine_for_tunnel(generation)
+                .expect("tunnel engine");
+            let ctx = L7EvalContext {
+                host: "api.example.test".into(),
+                port: 8080,
+                request_default_port: Some(8080),
+                policy_name: "rest_api".into(),
+                binary_path: "/usr/bin/curl".into(),
+                ancestors: vec![],
+                cmdline_paths: vec![],
+                ..Default::default()
+            };
+            (config, tunnel_engine, ctx)
+        }
+
+        /// A connected pair of real sockets, so each leg crosses the kernel.
+        async fn tcp_pair() -> (tokio::net::TcpStream, tokio::net::TcpStream) {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind loopback");
+            let addr = listener.local_addr().expect("local address");
+            let (near, far) = tokio::join!(tokio::net::TcpStream::connect(addr), listener.accept());
+            (near.expect("connect"), far.expect("accept").0)
+        }
+
+        /// Returns `(what the client received, what the upstream received)`.
+        async fn exchange(engine: &OpaEngine, request: &str) -> (String, String) {
+            let (config, tunnel_engine, ctx) = relay_context(engine);
+            let (mut app, mut relay_client) = tcp_pair().await;
+            let (mut relay_upstream, mut upstream) = tcp_pair().await;
+            let relay = tokio::spawn(async move {
+                relay_with_inspection(
+                    &config,
+                    tunnel_engine,
+                    &mut relay_client,
+                    &mut relay_upstream,
+                    &ctx,
+                )
+                .await
+            });
+            app.write_all(request.as_bytes()).await.unwrap();
+
+            // Serve the upstream only once a request actually arrives there. A
+            // denied request never reaches it, so the read times out and the
+            // service's view stays empty.
+            let mut buffer = [0u8; 4096];
+            let seen = match tokio::time::timeout(
+                std::time::Duration::from_millis(500),
+                upstream.read(&mut buffer),
+            )
+            .await
+            {
+                Ok(Ok(n)) if n > 0 => {
+                    let seen = String::from_utf8_lossy(&buffer[..n]).into_owned();
+                    upstream
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                        )
+                        .await
+                        .unwrap();
+                    seen
+                }
+                _ => String::new(),
+            };
+
+            let mut buffer = [0u8; 4096];
+            let n = tokio::time::timeout(std::time::Duration::from_secs(2), app.read(&mut buffer))
+                .await
+                .expect("client must receive a response")
+                .expect("client read");
+            let response = String::from_utf8_lossy(&buffer[..n]).into_owned();
+            drop(app);
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(2), relay).await;
+            (response, seen)
+        }
+
+        const PUBLIC_GET: &str = "GET /public/index.html HTTP/1.1\r\nHost: api.example.test\r\nConnection: close\r\n\r\n";
+        const ADMIN_GET: &str =
+            "GET /admin/report HTTP/1.1\r\nHost: api.example.test\r\nConnection: close\r\n\r\n";
+        const ADMIN_POST: &str = "POST /admin/report HTTP/1.1\r\nHost: api.example.test\r\nContent-Length: 2\r\nConnection: close\r\n\r\nhi";
+
+        async fn assert_exclusion_holds(engine: &OpaEngine, label: &str) {
+            let (response, seen) = exchange(engine, PUBLIC_GET).await;
+            assert!(
+                response.starts_with("HTTP/1.1 200 OK"),
+                "{label}: the public route must remain accessible: {response}"
+            );
+            assert!(
+                seen.starts_with("GET /public/index.html"),
+                "{label}: the public request must reach the service: {seen:?}"
+            );
+
+            for (request, what) in [(ADMIN_GET, "excluded read"), (ADMIN_POST, "excluded write")] {
+                let (response, seen) = exchange(engine, request).await;
+                assert!(
+                    response.contains("403 Forbidden"),
+                    "{label}: the {what} must be denied: {response}"
+                );
+                assert!(
+                    seen.is_empty(),
+                    "{label}: the {what} must not reach the service: {seen:?}"
+                );
+            }
+        }
+
+        /// A complete exclusion.
+        #[tokio::test]
+        async fn complete_exclusion_covers_reads_and_writes() {
+            let engine =
+                OpaEngine::from_strings(TEST_POLICY, COMPLETE).expect("complete policy must load");
+            assert_exclusion_holds(&engine, "complete exclusion").await;
+        }
+
+        /// Validation rejects the rule, and the engine reads the absent matcher
+        /// as any method.
+        #[tokio::test]
+        async fn incomplete_exclusion_is_rejected_and_covers_every_method() {
+            let error = match OpaEngine::from_strings(TEST_POLICY, INCOMPLETE) {
+                Ok(_) => panic!("an incomplete deny rule must not load"),
+                Err(error) => format!("{error:?}"),
+            };
+            assert!(
+                error.contains("L7 policy validation failed"),
+                "load must fail on validation: {error}"
+            );
+
+            let engine = OpaEngine::from_strings_unvalidated(TEST_POLICY, INCOMPLETE)
+                .expect("unvalidated fixture loads");
+            assert_exclusion_holds(&engine, "incomplete exclusion").await;
+        }
+
+        /// The separator check reads an omitted matcher the way the deny itself
+        /// does.
+        #[tokio::test]
+        async fn incomplete_query_deny_still_checks_separators() {
+            for matcher in [r#"path: "/admin/**""#, "method: GET"] {
+                let policy = INCOMPLETE.replace(
+                    r#"path: "/admin/**""#,
+                    &format!("{matcher}\n            query: {{ action: delete }}"),
+                );
+                let engine = OpaEngine::from_strings_unvalidated(TEST_POLICY, &policy)
+                    .expect("unvalidated fixture loads");
+                for (query, allowed) in [
+                    ("action=keep", true),
+                    ("x=1%3Baction=delete", true),
+                    ("x=1&action=delete", false),
+                    ("x=1;action=delete", false),
+                ] {
+                    let request = format!(
+                        "GET /admin/x?{query} HTTP/1.1\r\nHost: api.example.test\r\nConnection: close\r\n\r\n"
+                    );
+                    let (response, seen) = exchange(&engine, &request).await;
+                    let status = if allowed {
+                        "HTTP/1.1 200"
+                    } else {
+                        "HTTP/1.1 403"
+                    };
+                    assert!(
+                        response.starts_with(status),
+                        "{matcher} {query}: {response}"
+                    );
+                    assert_eq!(
+                        seen.is_empty(),
+                        !allowed,
+                        "{matcher} {query}: upstream saw {seen:?}"
+                    );
+                }
+            }
+        }
+    }
+
     #[tokio::test]
     async fn l7_rest_relay_injects_token_grant_authorization_header() {
         let (config, tunnel_engine, ctx, fixture) =

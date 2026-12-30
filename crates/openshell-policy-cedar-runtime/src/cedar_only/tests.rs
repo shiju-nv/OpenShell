@@ -4,7 +4,7 @@
 use openshell_core::policy_identity::deterministic_policy_hash;
 use openshell_ocsf::ActionId;
 
-use super::l7::{UNREGISTERED_PERSISTED_QUERY, staged_audit_event};
+use super::l7::{CONFLICTING_PERSISTED_NAME, UNREGISTERED_PERSISTED_QUERY, staged_audit_event};
 use super::routes::{AliasTarget, BinaryAliases, RequestRoute};
 use super::*;
 use crate::L7PolicyContext as L7EvalContext;
@@ -2067,6 +2067,16 @@ fn registry_setting(mode: &str) -> openshell_core::proto::NetworkEndpoint {
             fields: vec!["admin".to_string()],
         },
     );
+    // An entry that declares no name, so an explicit selection against it has
+    // nothing to be checked against.
+    registry.graphql_persisted_queries.insert(
+        "unnamed-doc".to_string(),
+        openshell_core::proto::GraphqlOperation {
+            operation_type: "query".to_string(),
+            operation_name: String::new(),
+            fields: vec!["viewer".to_string()],
+        },
+    );
     registry
 }
 
@@ -2085,6 +2095,16 @@ fn persisted(hash: Option<&str>, id: Option<&str>) -> L7RequestInfo {
         }),
         ..request("POST", "/graphql")
     }
+}
+
+/// The hash form carrying an explicit `operationName`, for the cases where the
+/// name the client sends is the variable under test.
+fn persisted_named(hash: Option<&str>, name: Option<&str>) -> L7RequestInfo {
+    let mut request = persisted(hash, None);
+    if let Some(graphql) = request.graphql.as_mut() {
+        graphql.operations[0].operation_name = name.map(str::to_string);
+    }
+    request
 }
 
 fn evaluate(engine: &CedarOnlyEngine, request: &L7RequestInfo) -> L7Decision {
@@ -2110,6 +2130,47 @@ fn hash_only_persisted_queries_resolve_through_the_registry() {
     } = evaluate(&engine, &persisted(Some("missing"), Some("abc123")));
     assert!(!allowed);
     assert_eq!(reason, UNREGISTERED_PERSISTED_QUERY);
+}
+
+/// A hash-only request must not carry an `operationName` its registry entry
+/// does not declare, on this engine as on the YAML one.
+///
+/// An entry declaring no name leaves nothing to match, so an explicit name is
+/// refused there too.
+///
+/// The entry's own name passes, and so does a request carrying no name, on a
+/// named entry and an unnamed one alike.
+#[test]
+fn hash_only_persisted_queries_refuse_an_undeclared_operation_name() {
+    let engine = CedarOnlyEngine::from_proto(&settings_policy(
+        GRAPHQL_POLICY,
+        vec![registry_setting("allow_registered")],
+    ))
+    .expect("policy loads");
+
+    assert!(
+        evaluate(&engine, &persisted_named(Some("abc123"), Some("Viewer"))).allowed,
+        "the name the entry declares must still pass"
+    );
+    assert!(
+        evaluate(&engine, &persisted(Some("abc123"), None)).allowed,
+        "a request carrying no name must still pass on a named entry"
+    );
+    assert!(
+        evaluate(&engine, &persisted(Some("unnamed-doc"), None)).allowed,
+        "a request carrying no name must still pass on an unnamed entry"
+    );
+
+    for (hash, name) in [("abc123", "Admin"), ("unnamed-doc", "Change")] {
+        let L7Decision {
+            allowed, reason, ..
+        } = evaluate(&engine, &persisted_named(Some(hash), Some(name)));
+        assert!(
+            !allowed,
+            "{hash} must not accept the undeclared name {name}"
+        );
+        assert_eq!(reason, CONFLICTING_PERSISTED_NAME);
+    }
 }
 
 #[test]

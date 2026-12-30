@@ -6486,10 +6486,10 @@ pub(super) mod tests {
         AttachSandboxProviderRequest, ConfigureProviderRefreshRequest, CreateProviderRequest,
         CreateWorkspaceRequest, DeleteProviderProfileRequest, DeleteProviderRefreshRequest,
         DeleteProviderRequest, GetProviderProfileRequest, GetProviderRefreshStatusRequest,
-        GetProviderRequest, ImportProviderProfilesRequest, L7Allow, L7Rule,
-        LintProviderProfilesRequest, ListProviderProfilesRequest, ListProvidersRequest,
-        NetworkBinary, NetworkEndpoint, NetworkPolicyRule, ProviderCredentialRefresh,
-        ProviderCredentialRefreshMaterial, ProviderCredentialTokenGrant,
+        GetProviderRequest, GraphqlOperation, ImportProviderProfilesRequest, L7Allow, L7DenyRule,
+        L7Rule, LintProviderProfilesRequest, ListProviderProfilesRequest, ListProvidersRequest,
+        NetworkBinary, NetworkEndpoint, NetworkEnforcementMode, NetworkPolicyRule,
+        ProviderCredentialRefresh, ProviderCredentialRefreshMaterial, ProviderCredentialTokenGrant,
         ProviderCredentialTokenGrantAudienceOverride, ProviderCredentialTokenGrantSubjectToken,
         ProviderCredentialTokenGrantType, ProviderProfile, ProviderProfileCategory,
         ProviderProfileCredential, ProviderProfileImportItem, RotateProviderCredentialRequest,
@@ -7777,6 +7777,299 @@ pub(super) mod tests {
         assert_eq!(
             after.profile.unwrap().endpoints[0].host,
             "api.updated.example"
+        );
+    }
+
+    /// A profile stored before deny rules required `method` and `path` must not
+    /// take the catalog down: every profile call, and every sandbox that can see
+    /// the profile, reads the whole catalog first.
+    #[tokio::test]
+    async fn legacy_incomplete_deny_rules_remain_visible_and_can_be_repaired() {
+        let id = "legacy-deny";
+        let profile = |path: &str| {
+            let mut profile = custom_profile(id);
+            profile.endpoints.push(NetworkEndpoint {
+                host: "api.example.com".into(),
+                port: 443,
+                protocol: "rest".into(),
+                enforcement: NetworkEnforcementMode::Enforce as i32,
+                access: openshell_core::proto::NetworkAccessPreset::Full as i32,
+                deny_rules: vec![L7DenyRule {
+                    method: "DELETE".into(),
+                    path: path.into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            });
+            profile
+        };
+        let scope = || Some(default_workspace_selector());
+
+        for workspace in ["default", ""] {
+            let state = test_server_state().await;
+            state
+                .store
+                .put_message(&stored_provider_profile_for_workspace(
+                    profile(""),
+                    workspace,
+                ))
+                .await
+                .unwrap();
+
+            let listed = handle_list_provider_profiles(
+                &state,
+                authed_request(ListProviderProfilesRequest {
+                    page_size: 100,
+                    workspace_scope: scope(),
+                    ..Default::default()
+                }),
+            )
+            .await
+            .expect("a legacy profile must not block the listing")
+            .into_inner()
+            .profiles;
+            assert!(listed.iter().any(|profile| profile.id == "github"));
+            let fetched = listed.into_iter().find(|profile| profile.id == id).unwrap();
+
+            let sandbox = sandbox_in_default_workspace("unrelated", Vec::new());
+            state.store.put_message(&sandbox).await.unwrap();
+            crate::grpc::policy::load_sandbox_config_inputs(&state, sandbox)
+                .await
+                .expect("a sandbox that does not use the profile must keep its configuration");
+
+            if workspace.is_empty() {
+                continue;
+            }
+            let update = |path: &str| {
+                authed_request(UpdateProviderProfilesRequest {
+                    id: id.into(),
+                    workspace_scope: scope(),
+                    expected_resource_version: fetched.resource_version,
+                    profile: Some(ProviderProfileImportItem {
+                        profile: Some(profile(path)),
+                        source: "repair.yaml".into(),
+                    }),
+                    ..Default::default()
+                })
+            };
+            let rejected = handle_update_provider_profiles(&state, update(""))
+                .await
+                .unwrap()
+                .into_inner();
+            assert!(!rejected.updated, "the incomplete rule must stay refused");
+            assert_eq!(rejected.diagnostics.len(), 1, "{:?}", rejected.diagnostics);
+
+            let repaired = handle_update_provider_profiles(&state, update("**"))
+                .await
+                .unwrap()
+                .into_inner();
+            assert!(repaired.updated, "{:?}", repaired.diagnostics);
+
+            // An unused legacy profile can also simply be deleted.
+            let state = test_server_state().await;
+            state
+                .store
+                .put_message(&stored_provider_profile(profile("")))
+                .await
+                .unwrap();
+            handle_delete_provider_profile(
+                &state,
+                authed_request(DeleteProviderProfileRequest {
+                    request_id: String::new(),
+                    allow_missing: false,
+                    id: id.into(),
+                    workspace_scope: scope(),
+                }),
+            )
+            .await
+            .expect("a legacy profile must stay deletable");
+        }
+    }
+
+    /// A profile with a registry entry the supervisor would refuse must not
+    /// reach the catalog through any of the three gateway handlers.
+    ///
+    /// The gateway receives a profile already decoded from proto, so its
+    /// handlers run the endpoint checks themselves. A refused update leaves the
+    /// profile that was already stored in place.
+    #[tokio::test]
+    async fn profile_handlers_reject_a_registry_the_supervisor_would_refuse() {
+        fn graphql_profile(id: &str, protocol: &str, entry: GraphqlOperation) -> ProviderProfile {
+            let mut profile = custom_profile(id);
+            profile.endpoints.push(NetworkEndpoint {
+                host: "api.example.com".to_string(),
+                port: 443,
+                protocol: protocol.to_string(),
+                enforcement: NetworkEnforcementMode::Enforce as i32,
+                persisted_queries: "allow_registered".to_string(),
+                graphql_persisted_queries: HashMap::from([("abc123".to_string(), entry)]),
+                deny_rules: vec![L7DenyRule {
+                    operation_type: "query".to_string(),
+                    fields: vec!["payroll".to_string()],
+                    ..Default::default()
+                }],
+                rules: vec![L7Rule {
+                    allow: Some(L7Allow {
+                        operation_type: "query".to_string(),
+                        ..Default::default()
+                    }),
+                }],
+                ..Default::default()
+            });
+            profile
+        }
+
+        let incomplete = GraphqlOperation {
+            operation_type: "query".to_string(),
+            operation_name: String::new(),
+            fields: Vec::new(),
+        };
+        let wildcard = GraphqlOperation {
+            operation_type: "*".to_string(),
+            operation_name: String::new(),
+            fields: vec!["payroll".to_string()],
+        };
+        let complete = GraphqlOperation {
+            operation_type: "query".to_string(),
+            operation_name: String::new(),
+            fields: vec!["payroll".to_string()],
+        };
+
+        // Both protocols, because a `websocket` endpoint carries GraphQL
+        // operation policy too.
+        for (protocol, entry, reason) in [
+            ("graphql", incomplete.clone(), "declares no fields"),
+            ("graphql", wildcard.clone(), "operation_type must be"),
+            ("websocket", incomplete.clone(), "declares no fields"),
+            ("websocket", wildcard.clone(), "operation_type must be"),
+        ] {
+            let state = test_server_state().await;
+            let item = ProviderProfileImportItem {
+                profile: Some(graphql_profile("custom-api", protocol, entry.clone())),
+                source: "custom-api.yaml".to_string(),
+            };
+
+            let linted = handle_lint_provider_profiles(
+                &state,
+                authed_request(LintProviderProfilesRequest {
+                    profiles: vec![item.clone()],
+                    workspace_scope: Some(openshell_core::proto::workspace_selector(
+                        "default".to_string(),
+                    )),
+                }),
+            )
+            .await
+            .unwrap()
+            .into_inner();
+            assert!(
+                !linted.valid,
+                "lint must refuse the {protocol} profile: {reason}"
+            );
+            assert!(
+                linted
+                    .diagnostics
+                    .iter()
+                    .any(|d| d.message.contains(reason)),
+                "lint must say why on {protocol} ({reason}): {:?}",
+                linted.diagnostics
+            );
+
+            let imported = handle_import_provider_profiles(
+                &state,
+                authed_request(ImportProviderProfilesRequest {
+                    request_id: String::new(),
+                    profiles: vec![item],
+                    workspace_scope: Some(openshell_core::proto::workspace_selector(
+                        "default".to_string(),
+                    )),
+                }),
+            )
+            .await
+            .unwrap()
+            .into_inner();
+            assert!(
+                !imported.imported,
+                "import must refuse the profile: {reason}"
+            );
+            assert!(
+                state
+                    .store
+                    .get_message_by_name::<StoredProviderProfile>("default", "custom-api")
+                    .await
+                    .unwrap()
+                    .is_none(),
+                "a refused import must leave no entry behind on {protocol}: {reason}"
+            );
+        }
+
+        // The control, and the update leg: a valid profile imports, and an
+        // update carrying the bad registry is refused without disturbing it.
+        let state = test_server_state().await;
+        let valid = graphql_profile("custom-api", "graphql", complete);
+        let imported = handle_import_provider_profiles(
+            &state,
+            authed_request(ImportProviderProfilesRequest {
+                request_id: String::new(),
+                profiles: vec![ProviderProfileImportItem {
+                    profile: Some(valid.clone()),
+                    source: "custom-api.yaml".to_string(),
+                }],
+                workspace_scope: Some(openshell_core::proto::workspace_selector(
+                    "default".to_string(),
+                )),
+            }),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+        assert!(
+            imported.imported,
+            "the completed registry must import, or the refusals above prove nothing: {:?}",
+            imported.diagnostics
+        );
+        let before: StoredProviderProfile = state
+            .store
+            .get_message_by_name("default", "custom-api")
+            .await
+            .unwrap()
+            .unwrap();
+
+        let mut bad_update = graphql_profile("custom-api", "graphql", incomplete);
+        bad_update.resource_version = before.metadata.as_ref().unwrap().resource_version;
+        let updated = handle_update_provider_profiles(
+            &state,
+            authed_request(UpdateProviderProfilesRequest {
+                request_id: String::new(),
+                profile: Some(ProviderProfileImportItem {
+                    profile: Some(bad_update),
+                    source: "custom-api.yaml".to_string(),
+                }),
+                expected_resource_version: 0,
+                id: "custom-api".to_string(),
+                workspace_scope: Some(openshell_core::proto::workspace_selector(
+                    "default".to_string(),
+                )),
+            }),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+        assert!(!updated.updated, "update must refuse the bad registry");
+        let after: StoredProviderProfile = state
+            .store
+            .get_message_by_name("default", "custom-api")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            after.profile.unwrap().endpoints[0].graphql_persisted_queries["abc123"].fields,
+            vec!["payroll".to_string()],
+            "a refused update must preserve the last valid profile"
+        );
+        assert_eq!(
+            after.metadata.unwrap().resource_version,
+            before.metadata.unwrap().resource_version,
+            "a refused update must not bump the resource version"
         );
     }
 

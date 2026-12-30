@@ -228,14 +228,27 @@ pub fn endpoint_policy_value(
             .graphql_persisted_queries
             .iter()
             .map(|(key, op)| {
-                (
-                    key.clone(),
-                    serde_json::json!({
-                        "operation_type": op.operation_type,
-                        "operation_name": op.operation_name,
-                        "fields": op.fields,
-                    }),
-                )
+                // An omitted selector is emitted as an absent key, the way
+                // allow and deny rules emit theirs. A registry entry whose
+                // `fields` were written as `[]` would otherwise reach the
+                // data-JSON validator as an empty list, which that validator
+                // rejects for selecting nothing — so a concrete entry with no
+                // fields loaded through the authored path and failed here.
+                let mut entry = serde_json::Map::new();
+                entry.insert(
+                    "operation_type".to_string(),
+                    op.operation_type.clone().into(),
+                );
+                if !op.operation_name.is_empty() {
+                    entry.insert(
+                        "operation_name".to_string(),
+                        op.operation_name.clone().into(),
+                    );
+                }
+                if !op.fields.is_empty() {
+                    entry.insert("fields".to_string(), op.fields.clone().into());
+                }
+                (key.clone(), entry.into())
             })
             .collect();
         ep["graphql_persisted_queries"] = persisted.into();

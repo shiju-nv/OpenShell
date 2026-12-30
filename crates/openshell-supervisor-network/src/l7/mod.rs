@@ -1734,6 +1734,165 @@ mod tests {
         );
     }
 
+    fn deny_rule_policy(protocol: &str, deny_rule: serde_json::Value) -> serde_json::Value {
+        serde_json::json!({ "network_policies": { "test": {
+            "endpoints": [{
+                "host": "api.example.com", "port": 443, "protocol": protocol,
+                "enforcement": "enforce", "access": "full",
+                "deny_rules": [deny_rule]
+            }],
+            "binaries": []
+        }}})
+    }
+
+    fn requires_matcher(errors: &[String], field: &str) -> bool {
+        errors
+            .iter()
+            .any(|e| e.contains(&format!("deny_rules[0].{field}")) && e.contains("required"))
+    }
+
+    /// `method` and `path` are documented Required: Yes for REST and WebSocket
+    /// rules.
+    #[test]
+    fn validate_rest_and_websocket_deny_rules_require_method_and_path() {
+        for (protocol, deny_rule, missing) in [
+            ("rest", serde_json::json!({ "path": "/admin/**" }), "method"),
+            ("rest", serde_json::json!({ "method": "DELETE" }), "path"),
+            (
+                "rest",
+                serde_json::json!({ "query": { "debug": "1" } }),
+                "method",
+            ),
+            (
+                "rest",
+                serde_json::json!({ "method": "", "path": "/a/**" }),
+                "method",
+            ),
+            (
+                "rest",
+                serde_json::json!({ "method": "DELETE", "path": "" }),
+                "path",
+            ),
+            (
+                "websocket",
+                serde_json::json!({ "path": "/admin/**" }),
+                "method",
+            ),
+            (
+                "websocket",
+                serde_json::json!({ "method": "WEBSOCKET_TEXT" }),
+                "path",
+            ),
+            // A rest endpoint reports GraphQL selectors as ignored, so this
+            // rule is a transport rule with no transport matcher. Accepting it
+            // and widening both axes in the engine would block the endpoint,
+            // contradicting the diagnostic.
+            (
+                "rest",
+                serde_json::json!({ "operation_type": "mutation" }),
+                "method",
+            ),
+            (
+                "rest",
+                serde_json::json!({ "operation_type": "mutation" }),
+                "path",
+            ),
+            // `fields: []` selects no field, and protobuf cannot represent the
+            // empty key, so it must not exempt the rule on either loader.
+            (
+                "rest",
+                serde_json::json!({ "path": "/admin/**", "fields": [] }),
+                "method",
+            ),
+            (
+                "websocket",
+                serde_json::json!({ "path": "/admin/**", "fields": [] }),
+                "method",
+            ),
+        ] {
+            let (errors, _) = validate_l7_policies(&deny_rule_policy(protocol, deny_rule.clone()));
+            assert!(
+                requires_matcher(&errors, missing),
+                "{protocol} deny rule {deny_rule} should be rejected for missing {missing}: {errors:?}"
+            );
+        }
+    }
+
+    /// Controls: complete rules and the any-value spellings the error message
+    /// recommends stay accepted, and a GraphQL-over-WebSocket deny rule selects
+    /// on operation fields, so the transport requirement must not reach it.
+    #[test]
+    fn validate_complete_and_graphql_deny_rules_are_accepted() {
+        for (protocol, deny_rule) in [
+            (
+                "rest",
+                serde_json::json!({ "method": "DELETE", "path": "/admin/**" }),
+            ),
+            (
+                "rest",
+                serde_json::json!({ "method": "*", "path": "/admin/**" }),
+            ),
+            ("rest", serde_json::json!({ "method": "*", "path": "**" })),
+            (
+                "websocket",
+                serde_json::json!({ "operation_type": "mutation" }),
+            ),
+            (
+                "graphql",
+                serde_json::json!({ "operation_type": "mutation" }),
+            ),
+            (
+                "graphql",
+                serde_json::json!({ "operation_type": "mutation", "fields": ["deleteRepository"] }),
+            ),
+        ] {
+            let (errors, _) = validate_l7_policies(&deny_rule_policy(protocol, deny_rule.clone()));
+            assert!(
+                !requires_matcher(&errors, "method") && !requires_matcher(&errors, "path"),
+                "{protocol} deny rule {deny_rule} should be accepted: {errors:?}"
+            );
+        }
+    }
+
+    /// A rule that carries both transport matchers and operation selectors
+    /// means one thing to the transport deny head, which ignores the selector
+    /// and blocks every operation on that method and path, and another to the
+    /// GraphQL operation head. Reject it on both GraphQL-speaking protocols
+    /// rather than let the engine pick.
+    #[test]
+    fn graphql_deny_rules_must_not_mix_transport_and_operation_matchers() {
+        for (protocol, deny_rule) in [
+            (
+                "graphql",
+                serde_json::json!({
+                    "method": "POST", "path": "/graphql", "operation_type": "mutation"
+                }),
+            ),
+            (
+                "graphql",
+                serde_json::json!({ "path": "/graphql", "operation_type": "mutation" }),
+            ),
+            (
+                "graphql",
+                serde_json::json!({
+                    "query": { "debug": "1" }, "operation_type": "mutation"
+                }),
+            ),
+            (
+                "websocket",
+                serde_json::json!({
+                    "method": "WEBSOCKET_TEXT", "path": "/graphql", "operation_type": "mutation"
+                }),
+            ),
+        ] {
+            let (errors, _) = validate_l7_policies(&deny_rule_policy(protocol, deny_rule.clone()));
+            assert!(
+                errors.iter().any(|e| e.contains("must not combine")),
+                "{protocol} mixed deny rule {deny_rule} should be rejected: {errors:?}"
+            );
+        }
+    }
+
     #[test]
     fn validate_jsonrpc_deny_rules_require_method() {
         let data = serde_json::json!({

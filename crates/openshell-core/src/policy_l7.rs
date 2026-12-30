@@ -121,6 +121,253 @@ impl L7Protocol {
     }
 }
 
+/// The deny-rule fields every authored-policy validator needs in order to
+/// decide whether a rule is complete.
+///
+/// Three validators see deny rules: profile lint (`openshell-providers`), the
+/// typed authored-policy validator (`openshell-policy`) and the data-JSON
+/// validator (`openshell-policy-runtime-interface`). They hold deny rules in
+/// three different representations, so each builds this view and calls
+/// [`validate_l7_deny_rule_matchers`], which keeps their requirements
+/// identical.
+#[derive(Debug, Clone, Copy)]
+pub struct L7DenyRuleFields<'a> {
+    /// The endpoint's authored protocol, lowercase.
+    pub protocol: &'a str,
+    /// `method` matcher, empty when absent.
+    pub method: &'a str,
+    /// `path` matcher, empty when absent.
+    pub path: &'a str,
+    /// Whether a non-empty `query` matcher map is present.
+    pub has_query: bool,
+    /// `operation_type` matcher, empty when absent.
+    pub operation_type: &'a str,
+    /// `operation_name` matcher, empty when absent.
+    pub operation_name: &'a str,
+    /// Whether a non-empty `fields` list is present.
+    ///
+    /// Non-empty, not present: `fields: []` selects no field, and protobuf
+    /// cannot represent the empty key at all. Deciding a rule's shape on key
+    /// presence makes the YAML and protobuf loaders disagree about the same
+    /// policy.
+    pub has_fields: bool,
+}
+
+impl L7DenyRuleFields<'_> {
+    /// Whether the rule selects GraphQL operations rather than transport.
+    #[must_use]
+    pub fn selects_graphql_operations(&self) -> bool {
+        !self.operation_type.is_empty() || !self.operation_name.is_empty() || self.has_fields
+    }
+
+    /// Whether the rule carries any transport matcher.
+    #[must_use]
+    pub fn has_transport_matchers(&self) -> bool {
+        !self.method.is_empty() || !self.path.is_empty() || self.has_query
+    }
+}
+
+/// One deny-rule violation, with the field suffix its caller appends to the
+/// rule's own location.
+#[derive(Debug, Clone)]
+pub struct L7DenyRuleViolation {
+    /// `.method`, `.path`, or empty when the violation is about the whole
+    /// rule.
+    pub field: &'static str,
+    /// The message, without any location prefix.
+    pub message: String,
+}
+
+/// The diagnostic for an operation deny rule whose `operation_type` is missing
+/// or unknown.
+pub const DENY_OPERATION_TYPE_MESSAGE: &str =
+    "operation_type must be query, mutation, subscription, or *";
+
+/// Why a deny rule's `method` can never equal a request method, if it cannot.
+///
+/// The engine compares methods for equality and gives only a bare `*` a
+/// meaning, so whitespace or a glob makes the rule match nothing.
+fn deny_method_problem(method: &str) -> Option<&'static str> {
+    let is_name = method
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'));
+    (method != "*" && !is_name).then_some(
+        "must be one method name or \"*\"; whitespace and other patterns match no request",
+    )
+}
+
+/// Why a deny rule's `path` can never match a canonical request path, if it
+/// cannot.
+///
+/// A canonical path starts with `/`, the glob separator, so whatever precedes a
+/// pattern's first `/` must match the empty string. Only asterisks do. A leading
+/// `{`, `[` or escape is left alone, because it can hold the `/` itself.
+/// Whitespace inside a path is legitimate, because paths are percent-decoded
+/// before they are matched.
+fn deny_path_problem(path: &str) -> Option<&'static str> {
+    if path.trim() != path {
+        return Some("must not start or end with whitespace, which matches no request");
+    }
+    let can_match_leading_slash = path == "**"
+        || path.split_once('/').is_some_and(|(before, _)| {
+            before.bytes().all(|b| b == b'*') || before.starts_with(['{', '[', '\\'])
+        });
+    (!can_match_leading_slash).then_some(
+        "must start with \"/\" or be \"**\"; request paths start with \"/\", so this matches no request",
+    )
+}
+
+/// Validate that a deny rule carries the matchers its protocol requires.
+///
+/// Each protocol has its own validator.
+#[must_use]
+pub fn validate_l7_deny_rule_matchers(rule: &L7DenyRuleFields<'_>) -> Vec<L7DenyRuleViolation> {
+    // Parse rather than compare: `REST` and `rest` are the same endpoint, and
+    // only one of the three callers sees the canonicalized spelling. A raw
+    // string comparison here would accept on the CLI what the supervisor then
+    // rejects at load.
+    match L7Protocol::parse(rule.protocol) {
+        Some(L7Protocol::Rest) => validate_rest_deny_rule(rule),
+        Some(L7Protocol::Websocket) => validate_websocket_deny_rule(rule),
+        Some(L7Protocol::Graphql) => validate_graphql_deny_rule(rule),
+        // These carry their own matcher requirements in their own validators.
+        Some(L7Protocol::Sql | L7Protocol::JsonRpc | L7Protocol::Mcp) | None => Vec::new(),
+    }
+}
+
+/// A `rest` deny rule is always a transport rule.
+///
+/// GraphQL selectors are diagnosed as ignored on `rest`, so a rule carrying only
+/// selectors still needs its `method` and `path`: the engine must not block the
+/// endpoint on a selector that the diagnostic calls ignored.
+fn validate_rest_deny_rule(rule: &L7DenyRuleFields<'_>) -> Vec<L7DenyRuleViolation> {
+    transport_matcher_violations("rest", rule)
+}
+
+/// A `websocket` deny rule is either a transport rule or a GraphQL operation
+/// rule, never both.
+///
+/// The transport head ignores operation selectors and blocks every operation on
+/// that method and path, while the author wrote the selector to narrow the
+/// block, so a mixed rule means two different things depending on which head
+/// reads it.
+fn validate_websocket_deny_rule(rule: &L7DenyRuleFields<'_>) -> Vec<L7DenyRuleViolation> {
+    if !rule.selects_graphql_operations() {
+        return transport_matcher_violations("websocket", rule);
+    }
+
+    let mut violations = Vec::from_iter(operation_type_violation(rule));
+    if rule.has_transport_matchers() {
+        violations.push(L7DenyRuleViolation {
+            field: "",
+            message: "WebSocket GraphQL deny rules must not combine method/path/query with operation_type/operation_name/fields. Write the transport block and the operation block as separate deny rules.".to_string(),
+        });
+    }
+    violations
+}
+
+/// A `graphql` deny rule is always an operation rule.
+///
+/// Unlike on `websocket`, a mixed rule cannot be split in two: the transport
+/// half would itself be rejected for its missing `operation_type`. The remedy in
+/// the diagnostic differs for that reason.
+fn validate_graphql_deny_rule(rule: &L7DenyRuleFields<'_>) -> Vec<L7DenyRuleViolation> {
+    let mut violations = Vec::from_iter(operation_type_violation(rule));
+    if rule.selects_graphql_operations() && rule.has_transport_matchers() {
+        violations.push(L7DenyRuleViolation {
+            field: "",
+            message: "GraphQL endpoint deny rules must not combine method/path/query with operation_type/operation_name/fields. Every deny rule on a graphql endpoint selects operations, and a transport-only rule does not load there, so remove the transport matchers instead of splitting the rule. One deny rule per operation_type (query, mutation, subscription) denies the whole endpoint; keeping only the operation_type written here leaves the other operation types reachable.".to_string(),
+        });
+    }
+    violations
+}
+
+/// Require a `method` and a `path` that can each match a request.
+///
+/// The policy reference documents both fields as required on transport rules.
+fn transport_matcher_violations(
+    protocol: &str,
+    rule: &L7DenyRuleFields<'_>,
+) -> Vec<L7DenyRuleViolation> {
+    let mut violations = Vec::new();
+    for (field, value, problem) in [
+        (".method", rule.method, deny_method_problem(rule.method)),
+        (".path", rule.path, deny_path_problem(rule.path)),
+    ] {
+        let message = if value.is_empty() {
+            format!(
+                "required for {protocol} deny rules (an omitted matcher would have no effect). Use \"*\" to deny any method or \"**\" to deny any path."
+            )
+        } else if let Some(problem) = problem {
+            problem.to_string()
+        } else {
+            continue;
+        };
+        violations.push(L7DenyRuleViolation { field, message });
+    }
+    violations
+}
+
+/// Require a known `operation_type`.
+///
+/// The supervisor refuses an operation rule without one, so lint and profile
+/// validation must refuse it too.
+fn operation_type_violation(rule: &L7DenyRuleFields<'_>) -> Option<L7DenyRuleViolation> {
+    let known = ["query", "mutation", "subscription", "*"]
+        .iter()
+        .any(|known| rule.operation_type.eq_ignore_ascii_case(known));
+    (!known).then(|| L7DenyRuleViolation {
+        field: "",
+        message: DENY_OPERATION_TYPE_MESSAGE.to_string(),
+    })
+}
+
+/// The diagnostic for a persisted-query entry that omits `fields` while a deny
+/// rule on the same endpoint selects on them.
+pub const GRAPHQL_REGISTRY_FIELDS_MESSAGE: &str = "declares no fields while a deny rule on this endpoint selects fields; a hash-only request is \
+     matched against its registry entry, so the deny would not apply to it. List the operation's \
+     root fields here.";
+
+/// The diagnostic for a persisted-query entry that omits `operation_name`
+/// while a deny rule on the same endpoint selects on it.
+pub const GRAPHQL_REGISTRY_OPERATION_NAME_MESSAGE: &str = "declares no operation_name while a deny rule on this endpoint selects one; a hash-only \
+     request is matched against its registry entry, so the deny would not apply to it. Name the \
+     operation here.";
+
+/// The diagnostic for a persisted-query entry that declares a pattern.
+pub const GRAPHQL_REGISTRY_EXACT_NAMES_MESSAGE: &str = "operation_name and fields must be exact GraphQL names, not patterns; a deny rule is matched \
+     against these names, so a pattern here matches none of them.";
+
+/// Whether a persisted-query registry entry declares only exact GraphQL names.
+///
+/// An entry describes one registered document, so its names are the operation's
+/// own names rather than patterns. An empty `operation_name` is an omitted one.
+#[must_use]
+pub fn graphql_registry_entry_names_are_exact<'a>(
+    operation_name: &str,
+    fields: impl IntoIterator<Item = &'a str>,
+) -> bool {
+    let is_name = |name: &str| {
+        !name.is_empty()
+            && !name.starts_with(|c: char| c.is_ascii_digit())
+            && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    };
+    (operation_name.is_empty() || is_name(operation_name)) && fields.into_iter().all(is_name)
+}
+
+/// Whether a persisted-query registry entry omits a matcher that a deny rule on
+/// the same endpoint selects on.
+///
+/// Rules are matched against the registry entry of a hash-only request, so the
+/// entry must declare every matcher those rules use.
+#[must_use]
+pub fn graphql_registry_entry_lacks_matcher(
+    endpoint_deny_selects_matcher: bool,
+    entry_declares_matcher: bool,
+) -> bool {
+    endpoint_deny_selects_matcher && !entry_declares_matcher
+}
+
 /// Returns whether the authored protocol explicitly selects L4 TCP handling.
 ///
 /// `tcp` is intentionally not an [`L7Protocol`]. It is the explicit spelling
@@ -338,6 +585,242 @@ pub fn validate_l7_endpoint_semantics(ep: &L7EndpointFields<'_>) -> Vec<String> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn deny_rule(protocol: &'static str) -> L7DenyRuleFields<'static> {
+        L7DenyRuleFields {
+            protocol,
+            method: "",
+            path: "",
+            has_query: false,
+            operation_type: "",
+            operation_name: "",
+            has_fields: false,
+        }
+    }
+
+    fn messages(rule: &L7DenyRuleFields<'_>) -> Vec<String> {
+        validate_l7_deny_rule_matchers(rule)
+            .into_iter()
+            .map(|violation| format!("{}: {}", violation.field, violation.message))
+            .collect()
+    }
+
+    /// An operation deny rule without a known `operation_type` does not load, so
+    /// every authored surface must refuse it, on both GraphQL-speaking protocols.
+    #[test]
+    fn operation_deny_rules_require_a_known_operation_type() {
+        for protocol in ["graphql", "websocket"] {
+            for (operation_type, accepted) in [
+                ("", false),
+                ("bogus", false),
+                (" query", false),
+                ("query", true),
+                ("Mutation", true),
+                ("*", true),
+            ] {
+                let mut rule = deny_rule(protocol);
+                rule.operation_type = operation_type;
+                rule.has_fields = true;
+                assert_eq!(
+                    !messages(&rule)
+                        .iter()
+                        .any(|m| m.contains(DENY_OPERATION_TYPE_MESSAGE)),
+                    accepted,
+                    "{protocol} operation_type {operation_type:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn registry_entries_declare_exact_graphql_names() {
+        for (name, fields, exact) in [
+            ("", &[][..], true),
+            ("Review", &["payroll", "__typename", "field2"][..], true),
+            ("", &["*"][..], false),
+            ("", &["viewer", "pay*"][..], false),
+            ("", &["pay[a-z]"][..], false),
+            ("", &[" payroll"][..], false),
+            ("", &[""][..], false),
+            ("", &["2fields"][..], false),
+            ("*", &["payroll"][..], false),
+            ("Rev*", &["payroll"][..], false),
+        ] {
+            assert_eq!(
+                graphql_registry_entry_names_are_exact(name, fields.iter().copied()),
+                exact,
+                "operation_name {name:?}, fields {fields:?}"
+            );
+        }
+    }
+
+    /// Transport deny rules carry both matchers.
+    #[test]
+    fn transport_deny_rules_require_method_and_path() {
+        for protocol in ["rest", "websocket"] {
+            let mut rule = deny_rule(protocol);
+            rule.path = "/admin/**";
+            assert!(
+                messages(&rule).iter().any(|m| m.starts_with(".method:")),
+                "{protocol} path-only deny rule must require method"
+            );
+
+            let mut rule = deny_rule(protocol);
+            rule.method = "DELETE";
+            assert!(
+                messages(&rule).iter().any(|m| m.starts_with(".path:")),
+                "{protocol} method-only deny rule must require path"
+            );
+
+            let mut rule = deny_rule(protocol);
+            rule.method = "DELETE";
+            rule.path = "/admin/**";
+            assert!(
+                messages(&rule).is_empty(),
+                "{protocol} complete deny rule must be accepted"
+            );
+        }
+    }
+
+    /// A rest endpoint diagnoses GraphQL selectors as ignored, so a rest deny
+    /// rule carrying only selectors is a transport rule with no transport
+    /// matcher. It must be rejected rather than reach the engine, where
+    /// widening both axes would turn it into a block on the whole endpoint.
+    #[test]
+    fn rest_deny_rule_with_only_graphql_selectors_is_rejected() {
+        let mut rule = deny_rule("rest");
+        rule.operation_type = "mutation";
+        let errors = messages(&rule);
+        assert!(
+            errors.iter().any(|m| m.starts_with(".method:"))
+                && errors.iter().any(|m| m.starts_with(".path:")),
+            "rest operation-only deny rule must require both matchers: {errors:?}"
+        );
+    }
+
+    /// A websocket deny rule may be a GraphQL operation rule instead, and then
+    /// carries no transport matcher by design.
+    #[test]
+    fn websocket_graphql_operation_deny_rule_is_exempt() {
+        let mut rule = deny_rule("websocket");
+        rule.operation_type = "mutation";
+        let errors = messages(&rule);
+        assert!(errors.is_empty(), "operation_type rule: {errors:?}");
+
+        let mut rule = deny_rule("websocket");
+        rule.has_fields = true;
+        let errors = messages(&rule);
+        assert!(
+            !errors.iter().any(|e| e.starts_with('.')),
+            "a fields rule needs no method or path: {errors:?}"
+        );
+    }
+
+    /// `fields: []` selects no field. Protobuf cannot represent the empty key
+    /// at all, so a shape decision made on key presence makes the YAML and
+    /// protobuf loaders disagree about the same policy.
+    #[test]
+    fn empty_fields_list_does_not_exempt_a_transport_rule() {
+        for protocol in ["rest", "websocket"] {
+            let mut rule = deny_rule(protocol);
+            rule.path = "/admin/**";
+            rule.has_fields = false;
+            assert!(
+                messages(&rule).iter().any(|m| m.starts_with(".method:")),
+                "{protocol}: an empty fields list must not exempt the rule"
+            );
+        }
+    }
+
+    /// The transport head ignores an operation selector and blocks every
+    /// operation on that method and path, while the author wrote the selector
+    /// to narrow the block. One rule, two meanings: reject it.
+    #[test]
+    fn graphql_speaking_protocols_reject_mixed_rules() {
+        for protocol in ["graphql", "websocket"] {
+            let mut rule = deny_rule(protocol);
+            rule.method = "POST";
+            rule.path = "/graphql";
+            rule.operation_type = "mutation";
+            assert!(
+                messages(&rule)
+                    .iter()
+                    .any(|m| m.contains("must not combine")),
+                "{protocol} mixed deny rule must be rejected"
+            );
+        }
+
+        let mut rule = deny_rule("graphql");
+        rule.operation_type = "mutation";
+        assert!(
+            messages(&rule).is_empty(),
+            "a pure graphql operation deny rule must be accepted"
+        );
+    }
+
+    /// The remedy is protocol-specific, so the diagnostic must be too.
+    ///
+    /// Splitting a mixed rule works on `websocket`, which carries transport
+    /// rules and operation rules side by side. On `graphql` it does not: the
+    /// transport-only half carries no `operation_type`, which every deny rule
+    /// on a graphql endpoint requires, so the split half is itself rejected.
+    /// Telling an operator to split there sends them to a policy that will not
+    /// load, and copying the original selector into the operation half denies
+    /// only that one operation type while the others become reachable.
+    #[test]
+    fn the_mixed_rule_remedy_is_protocol_specific() {
+        let mixed = |protocol| {
+            let mut rule = deny_rule(protocol);
+            rule.method = "POST";
+            rule.path = "/graphql";
+            rule.operation_type = "mutation";
+            messages(&rule).join(" ")
+        };
+
+        let websocket = mixed("websocket");
+        assert!(
+            websocket.contains("separate deny rules"),
+            "websocket: {websocket}"
+        );
+
+        let graphql = mixed("graphql");
+        assert!(
+            !graphql.contains("separate deny rules"),
+            "graphql cannot load a transport-only deny rule, so it must not be told to split: {graphql}"
+        );
+        assert!(
+            graphql.contains("remove the transport matchers") && graphql.contains("operation_type"),
+            "graphql must name the operation-only replacement: {graphql}"
+        );
+    }
+
+    /// Only one of the three validators sees the canonicalized spelling, so a
+    /// raw string comparison would accept on the CLI what the supervisor then
+    /// rejects at load.
+    #[test]
+    fn protocol_spelling_does_not_change_the_verdict() {
+        for protocol in ["rest", "REST", "Rest"] {
+            let mut rule = deny_rule(protocol);
+            rule.path = "/admin/**";
+            assert!(
+                messages(&rule).iter().any(|m| m.starts_with(".method:")),
+                "{protocol} must be read as rest"
+            );
+        }
+    }
+
+    /// Protocols with their own matcher requirements, and the L4 protocols,
+    /// are not this check's business.
+    #[test]
+    fn other_protocols_are_untouched() {
+        for protocol in ["sql", "json-rpc", "mcp", "tcp", ""] {
+            let rule = deny_rule(protocol);
+            assert!(
+                messages(&rule).is_empty(),
+                "{protocol} deny rules must not be checked here"
+            );
+        }
+    }
 
     fn valid_rest_endpoint() -> L7EndpointFields<'static> {
         L7EndpointFields {

@@ -50,11 +50,15 @@ pub use compose::{
     is_provider_rule_name, provider_rule_name, strip_provider_rule_names,
 };
 pub use l7_validate::{
-    L7EndpointFields, L7Protocol, agent_authored_transport_rejection,
-    network_access_preset_from_str, network_access_preset_to_str,
-    network_enforcement_mode_from_str, network_enforcement_mode_to_str, network_tls_mode_from_str,
-    network_tls_mode_to_str, validate_endpoint_mode_values, validate_endpoint_modes,
-    validate_explicit_tcp_additional_fields, validate_l7_endpoint_semantics,
+    GRAPHQL_REGISTRY_EXACT_NAMES_MESSAGE, GRAPHQL_REGISTRY_FIELDS_MESSAGE,
+    GRAPHQL_REGISTRY_OPERATION_NAME_MESSAGE, L7DenyRuleFields, L7EndpointFields, L7Protocol,
+    agent_authored_transport_rejection, graphql_registry_entry_lacks_matcher,
+    graphql_registry_entry_names_are_exact, network_access_preset_from_str,
+    network_access_preset_to_str, network_enforcement_mode_from_str,
+    network_enforcement_mode_to_str, network_tls_mode_from_str, network_tls_mode_to_str,
+    validate_endpoint_mode_values, validate_endpoint_modes,
+    validate_explicit_tcp_additional_fields, validate_l7_deny_rule_matchers,
+    validate_l7_endpoint_semantics,
 };
 pub use merge::{
     L7BinaryScope, L7RuleTarget, PolicyMergeError, PolicyMergeOp, PolicyMergeResult,
@@ -2061,6 +2065,25 @@ fn validate_sandbox_policy_with_mcp_presence(
                     "SQL enforcement requires full SQL parsing; use enforcement: audit".to_string(),
                 );
             }
+            // Deny-rule matcher completeness. This is the validator the
+            // CLI's offline `openshell policy lint`, the gateway gRPC path and
+            // the supervisor all run, so a policy that lints clean here is a
+            // policy the supervisor will load.
+            for (rule_index, rule) in ep.deny_rules.iter().enumerate() {
+                for violation in validate_l7_deny_rule_matchers(&L7DenyRuleFields {
+                    protocol: &ep.protocol,
+                    method: &rule.method,
+                    path: &rule.path,
+                    has_query: !rule.query.is_empty(),
+                    operation_type: &rule.operation_type,
+                    operation_name: &rule.operation_name,
+                    has_fields: !rule.fields.is_empty(),
+                }) {
+                    let field = violation.field;
+                    let message = violation.message;
+                    l7_errors.push(format!("deny_rules[{rule_index}]{field}: {message}"));
+                }
+            }
             if ep.protocol.eq_ignore_ascii_case("graphql") {
                 for (rule_index, rule) in ep.rules.iter().enumerate() {
                     let operation_type = rule
@@ -2068,30 +2091,57 @@ fn validate_sandbox_policy_with_mcp_presence(
                         .as_ref()
                         .map(|allow| allow.operation_type.as_str())
                         .unwrap_or_default();
-                    if !matches!(operation_type, "query" | "mutation" | "subscription") {
+                    if !matches!(operation_type, "query" | "mutation" | "subscription" | "*") {
                         l7_errors.push(format!(
-                            "rules[{rule_index}].allow.operation_type must be query, mutation, or subscription"
+                            "rules[{rule_index}].allow.operation_type must be query, mutation, subscription, or *"
                         ));
                     }
                 }
-                for (rule_index, rule) in ep.deny_rules.iter().enumerate() {
-                    if !matches!(
-                        rule.operation_type.as_str(),
-                        "query" | "mutation" | "subscription"
-                    ) {
-                        l7_errors.push(format!(
-                            "deny_rules[{rule_index}].operation_type must be query, mutation, or subscription"
-                        ));
-                    }
+            }
+            // The registry is validated wherever it is authored, not only on
+            // `graphql`: a `websocket` endpoint carries GraphQL operation
+            // policy too, and the supervisor checks it for any protocol.
+            let deny_selects_fields = ep.deny_rules.iter().any(|rule| !rule.fields.is_empty());
+            let deny_selects_name = ep
+                .deny_rules
+                .iter()
+                .any(|rule| !rule.operation_name.is_empty());
+            let mut registry: Vec<_> = ep.graphql_persisted_queries.iter().collect();
+            registry.sort_by_key(|(key, _)| *key);
+            for (key, operation) in registry {
+                if !matches!(
+                    operation.operation_type.as_str(),
+                    "query" | "mutation" | "subscription"
+                ) {
+                    l7_errors.push(format!(
+                        "graphql_persisted_queries[{key}].operation_type must be query, mutation, or subscription"
+                    ));
                 }
-                for (key, operation) in &ep.graphql_persisted_queries {
-                    if !matches!(
-                        operation.operation_type.as_str(),
-                        "query" | "mutation" | "subscription"
-                    ) {
-                        l7_errors.push(format!(
-                            "graphql_persisted_queries[{key}].operation_type must be query, mutation, or subscription"
-                        ));
+                for (lacks_matcher, message) in [
+                    (
+                        !graphql_registry_entry_names_are_exact(
+                            &operation.operation_name,
+                            operation.fields.iter().map(String::as_str),
+                        ),
+                        GRAPHQL_REGISTRY_EXACT_NAMES_MESSAGE,
+                    ),
+                    (
+                        graphql_registry_entry_lacks_matcher(
+                            deny_selects_fields,
+                            !operation.fields.is_empty(),
+                        ),
+                        GRAPHQL_REGISTRY_FIELDS_MESSAGE,
+                    ),
+                    (
+                        graphql_registry_entry_lacks_matcher(
+                            deny_selects_name,
+                            !operation.operation_name.is_empty(),
+                        ),
+                        GRAPHQL_REGISTRY_OPERATION_NAME_MESSAGE,
+                    ),
+                ] {
+                    if lacks_matcher {
+                        l7_errors.push(format!("graphql_persisted_queries[{key}]: {message}"));
                     }
                 }
             }
@@ -2837,7 +2887,10 @@ fn truncate_for_display(s: &str) -> String {
 ///
 /// Re-exported from `openshell-core` so existing call sites
 /// (`openshell_policy::normalize_path`) keep resolving.
-pub use openshell_policy_schema::normalize_path;
+pub use openshell_policy_schema::{
+    EMPTY_GRAPHQL_FIELDS_MESSAGE, MAX_DIAGNOSTIC_PATH_BYTES, bound_diagnostic_path,
+    first_empty_graphql_fields, graphql_operation_rule_has_empty_fields, normalize_path,
+};
 
 // ---------------------------------------------------------------------------
 // Tests
@@ -6213,6 +6266,109 @@ network_policies:
         );
     }
 
+    fn deny_rule_policy_yaml(protocol: &str, deny_rule: &str) -> String {
+        format!(
+            r"
+version: 1
+network_policies:
+  test:
+    name: test
+    endpoints:
+      - host: api.example.com
+        port: 443
+        protocol: {protocol}
+        access: full
+        enforcement: enforce
+        deny_rules:
+          - {deny_rule}
+    binaries:
+      - path: /usr/bin/curl
+"
+        )
+    }
+
+    fn lint_errors(protocol: &str, deny_rule: &str) -> Vec<String> {
+        let yaml = deny_rule_policy_yaml(protocol, deny_rule);
+        let policy = parse_sandbox_policy(&yaml).expect("fixture parses");
+        validate_and_canonicalize_authored_policy(policy)
+            .err()
+            .unwrap_or_default()
+    }
+
+    /// This is the validator behind the CLI's offline `openshell policy lint`,
+    /// the gateway gRPC path and the supervisor, so a policy that passes here
+    /// is a policy the supervisor will load.
+    #[test]
+    fn offline_lint_rejects_incomplete_rest_and_websocket_deny_rules() {
+        for (protocol, deny_rule, missing) in [
+            ("rest", r#"path: "/admin/**""#, "method"),
+            ("rest", "method: DELETE", "path"),
+            ("websocket", r#"path: "/admin/**""#, "method"),
+            ("websocket", "method: WEBSOCKET_TEXT", "path"),
+            // An ignored GraphQL selector leaves a rest rule with no transport
+            // matcher at all.
+            ("rest", "operation_type: mutation", "method"),
+            // `fields: []` selects no field. Protobuf cannot represent the
+            // empty key, so the YAML and protobuf loaders must agree that this
+            // rule is still a transport rule.
+            ("rest", "{ path: \"/admin/**\", fields: [] }", "method"),
+        ] {
+            let errors = lint_errors(protocol, deny_rule);
+            assert!(
+                errors
+                    .iter()
+                    .any(|e| e.contains(&format!("deny_rules[0].{missing}"))
+                        && e.contains("required")),
+                "{protocol} deny rule `{deny_rule}` must be rejected for missing {missing}: {errors:?}"
+            );
+        }
+    }
+
+    /// Controls: a complete rule, the any-value spellings the error message
+    /// recommends, and a GraphQL operation rule all stay accepted.
+    #[test]
+    fn offline_lint_accepts_complete_deny_rules() {
+        for (protocol, deny_rule) in [
+            ("rest", r#"{ method: DELETE, path: "/admin/**" }"#),
+            ("rest", r#"{ method: "*", path: "**" }"#),
+            (
+                "websocket",
+                r#"{ method: WEBSOCKET_TEXT, path: "/admin/**" }"#,
+            ),
+            ("graphql", "operation_type: mutation"),
+            ("websocket", "operation_type: mutation"),
+        ] {
+            let errors = lint_errors(protocol, deny_rule);
+            assert!(
+                !errors.iter().any(|e| e.contains("deny_rules[0]")),
+                "{protocol} deny rule `{deny_rule}` must be accepted: {errors:?}"
+            );
+        }
+    }
+
+    /// A rule that carries both transport matchers and operation selectors
+    /// means one thing to the transport deny head and another to the GraphQL
+    /// operation head, so the author must write the two blocks as two rules.
+    #[test]
+    fn offline_lint_rejects_mixed_graphql_deny_rules() {
+        for (protocol, deny_rule) in [
+            (
+                "graphql",
+                r#"{ method: POST, path: "/graphql", operation_type: mutation }"#,
+            ),
+            (
+                "websocket",
+                r#"{ method: WEBSOCKET_TEXT, path: "/graphql", operation_type: mutation }"#,
+            ),
+        ] {
+            let errors = lint_errors(protocol, deny_rule);
+            assert!(
+                errors.iter().any(|e| e.contains("must not combine")),
+                "{protocol} mixed deny rule `{deny_rule}` must be rejected: {errors:?}"
+            );
+        }
+    }
+
     #[test]
     fn parse_deny_rules_from_yaml() {
         let yaml = r#"
@@ -6583,7 +6739,7 @@ network_policies:
                 .expect_err("GraphQL rules need a known operation type");
             assert!(
                 format!("{errors:?}").contains(
-                    "rules[0].allow.operation_type must be query, mutation, or subscription"
+                    "rules[0].allow.operation_type must be query, mutation, subscription, or *"
                 ),
                 "protocol {protocol}: {errors:?}"
             );

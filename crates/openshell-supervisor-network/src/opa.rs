@@ -3124,6 +3124,365 @@ mod tests {
         );
     }
 
+    /// The two loaders must agree about which policies are valid.
+    ///
+    /// `fields: []` selects no GraphQL field, and protobuf cannot represent
+    /// the empty key at all, so a rule-shape decision made on key presence
+    /// makes the YAML loader accept what the protobuf loader rejects. Both
+    /// must reject an incomplete transport deny rule, and both must accept a
+    /// complete one.
+    ///
+    /// The `websocket` rows are the ones an empty list used to split: an empty
+    /// `fields` key routed a complete transport rule into GraphQL rule
+    /// validation, which requires `operation_type`, so the YAML loader
+    /// rejected a rule the protobuf loader and `openshell policy lint`
+    /// accepted.
+    #[test]
+    fn yaml_and_proto_loaders_agree_on_incomplete_deny_rules() {
+        fn fixture(protocol: &str, deny_rule: &str) -> String {
+            format!(
+                r#"
+version: 1
+network_policies:
+  shape:
+    name: shape
+    endpoints:
+      - host: api.example.com
+        port: 443
+        protocol: {protocol}
+        access: full
+        enforcement: enforce
+        deny_rules:
+          - {deny_rule}
+    binaries:
+      - path: /usr/bin/curl
+"#
+            )
+        }
+
+        for (protocol, deny_rule, expected) in [
+            (
+                "rest",
+                r#"{ path: "/admin/**", fields: [] }"#,
+                "required for rest",
+            ),
+            ("rest", r#"{ path: "/admin/**" }"#, "required for rest"),
+            ("rest", "{ method: DELETE }", "required for rest"),
+            ("rest", "operation_type: mutation", "required for rest"),
+            (
+                "websocket",
+                r#"{ path: "/events/**" }"#,
+                "required for websocket",
+            ),
+            (
+                "websocket",
+                r#"{ path: "/events/**", fields: [] }"#,
+                "required for websocket",
+            ),
+            ("websocket", "{ method: GET }", "required for websocket"),
+            // A matcher that can match no request is an omitted one.
+            (
+                "rest",
+                r#"{ method: DELETE, path: " " }"#,
+                "must not start or end with whitespace",
+            ),
+            (
+                "rest",
+                r#"{ method: DELETE, path: "admin/**" }"#,
+                r#"must start with \"/\""#,
+            ),
+            (
+                "websocket",
+                r#"{ method: " ", path: "/events/**" }"#,
+                "must be one method name",
+            ),
+            // The half a split would produce on a graphql endpoint. Every deny
+            // rule there requires `operation_type`, so the transport-only half
+            // does not load and the migration has to be the operation-only
+            // form instead.
+            (
+                "graphql",
+                r#"{ method: POST, path: "/graphql" }"#,
+                "operation_type must be query, mutation, subscription, or *",
+            ),
+        ] {
+            let data = fixture(protocol, deny_rule);
+            assert!(
+                OpaEngine::from_strings(TEST_POLICY, &data).is_err(),
+                "YAML loader must reject `{deny_rule}` on {protocol}"
+            );
+            let proto = openshell_policy::parse_sandbox_policy(&data).expect("fixture parses");
+            // The engine renders a count and a summary, so the reason is
+            // asserted on the typed loader, which carries the message itself.
+            let Err(error) = openshell_policy::validate_and_canonicalize_sandbox_policy(proto)
+            else {
+                panic!("protobuf loader must reject `{deny_rule}` on {protocol}")
+            };
+            let error = format!("{error:?}");
+            assert!(
+                error.contains(expected),
+                "`{deny_rule}` on {protocol} must be rejected for the stated reason, got: {error}"
+            );
+        }
+
+        for (protocol, deny_rule) in [
+            (
+                "rest",
+                r#"{ method: DELETE, path: "/admin/**", fields: [] }"#,
+            ),
+            ("rest", r#"{ method: "*", path: "**" }"#),
+            ("websocket", r#"{ method: GET, path: "/events/**" }"#),
+            (
+                "websocket",
+                r#"{ method: GET, path: "/events/**", fields: [] }"#,
+            ),
+            // The operation-only form the migration guidance sends an operator
+            // to. It has to load on both paths, or the guidance is a policy
+            // that lints clean and then fails to load.
+            ("graphql", "{ operation_type: mutation }"),
+        ] {
+            let data = fixture(protocol, deny_rule);
+            assert!(
+                OpaEngine::from_strings(TEST_POLICY, &data).is_ok(),
+                "YAML loader must accept `{deny_rule}` on {protocol}"
+            );
+            let proto = openshell_policy::parse_sandbox_policy(&data).expect("fixture parses");
+            let proto = openshell_policy::validate_and_canonicalize_sandbox_policy(proto)
+                .expect("protobuf loader must accept a complete rule");
+            assert!(
+                OpaEngine::from_proto(&proto).is_ok(),
+                "protobuf engine must load `{deny_rule}` on {protocol}"
+            );
+        }
+    }
+
+    /// `operation_type` and `fields` must mean the same thing on every
+    /// authored-policy surface.
+    ///
+    /// `operation_type: "*"` is the match-any wildcard the engine has always
+    /// implemented on both the allow and the deny head, and `access: full`
+    /// relies on it internally, so every validator must accept it on an
+    /// operation matcher. An explicitly empty `fields: []` must be rejected on
+    /// an operation rule, because protobuf and the authored structs both
+    /// collapse it into an omitted key. Beside transport matchers the same
+    /// empty list stays a transport rule and must keep loading.
+    ///
+    /// The typed arm is `openshell policy lint` itself: parse, then
+    /// `validate_and_canonicalize_authored_policy`. The empty-list rows are
+    /// rejected by the parse and the wildcard rows by the validator, so the
+    /// arm reports whichever stage refused.
+    #[test]
+    fn every_validator_agrees_on_graphql_wildcards_and_empty_fields() {
+        fn fixture(protocol: &str, body: &str) -> String {
+            format!(
+                r#"
+version: 1
+network_policies:
+  shape:
+    name: shape
+    endpoints:
+      - host: api.example.com
+        port: 443
+        protocol: {protocol}
+        enforcement: enforce
+{body}
+    binaries:
+      - path: /usr/bin/curl
+"#
+            )
+        }
+
+        // The offline lint path, reporting whichever stage refused.
+        fn typed_rejection(data: &str) -> String {
+            let raw = match openshell_policy::parse_sandbox_policy(data) {
+                Err(error) => format!("{error:?}"),
+                Ok(proto) => {
+                    match openshell_policy::validate_and_canonicalize_authored_policy(proto) {
+                        Err(violations) => violations.join("; "),
+                        Ok(_) => return String::new(),
+                    }
+                }
+            };
+            // miette wraps its report and draws a gutter, so a reason that fits
+            // on one authored line arrives split across two. Collapse both so
+            // the expected reason can be matched as written.
+            raw.replace('│', " ")
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+        }
+
+        for (protocol, body, expected) in [
+            // The wildcard, on both sides of the policy.
+            (
+                "graphql",
+                "        access: full\n        deny_rules:\n          - { operation_type: \"*\", fields: [payroll] }",
+                None,
+            ),
+            (
+                "graphql",
+                "        rules:\n          - allow: { operation_type: \"*\", fields: [payroll] }",
+                None,
+            ),
+            (
+                "graphql",
+                "        rules:\n          - allow: { operation_type: \"*\" }",
+                None,
+            ),
+            // Controls: a named operation type with a real field list.
+            (
+                "graphql",
+                "        access: full\n        deny_rules:\n          - { operation_type: mutation, fields: [deleteUser] }",
+                None,
+            ),
+            (
+                "graphql",
+                "        rules:\n          - allow: { operation_type: mutation, fields: [deleteUser] }",
+                None,
+            ),
+            // A complete transport rule keeps its meaning beside `fields: []`.
+            (
+                "websocket",
+                "        access: full\n        deny_rules:\n          - { method: GET, path: \"/events/**\", fields: [] }",
+                None,
+            ),
+            // An explicitly empty list on an operation rule, both sides.
+            (
+                "graphql",
+                "        access: full\n        deny_rules:\n          - { operation_type: mutation, fields: [] }",
+                Some("list must not be empty"),
+            ),
+            (
+                "graphql",
+                "        rules:\n          - allow: { operation_type: mutation, fields: [] }",
+                Some("list must not be empty"),
+            ),
+            // A double-quoted key spells `fields` without those literal bytes,
+            // so neither validator may short-circuit on a text scan.
+            (
+                "graphql",
+                "        access: full\n        deny_rules:\n          - { operation_type: mutation, \"fiel\\x64s\": [] }",
+                Some("list must not be empty"),
+            ),
+            // A local YAML tag does not change the verdict of either loader.
+            (
+                "graphql",
+                "        rules:\n          - allow: { operation_type: query, fields: !List [] }",
+                Some("list must not be empty"),
+            ),
+            (
+                "graphql",
+                "        access: full\n        deny_rules: !Rules\n          - !Rule { operation_type: mutation, fields: [] }",
+                Some("list must not be empty"),
+            ),
+            // An operation rule needs `operation_type` on websocket too.
+            (
+                "websocket",
+                "        access: full\n        deny_rules:\n          - { fields: [payroll] }",
+                Some("operation_type must be query, mutation, subscription, or *"),
+            ),
+            (
+                "websocket",
+                "        access: full\n        deny_rules:\n          - { operation_name: Review }",
+                Some("operation_type must be query, mutation, subscription, or *"),
+            ),
+            // A registry entry declares exact names, not patterns.
+            (
+                "graphql",
+                "        access: full\n        persisted_queries: allow_registered\n        graphql_persisted_queries:\n          abc123: { operation_type: query, fields: [\"*\"] }\n        deny_rules:\n          - { operation_type: query, fields: [payroll] }",
+                Some("must be exact GraphQL names"),
+            ),
+            (
+                "websocket",
+                "        access: full\n        persisted_queries: allow_registered\n        graphql_persisted_queries:\n          abc123: { operation_type: query, operation_name: \"Rev*\", fields: [payroll] }\n        deny_rules:\n          - { operation_type: query, operation_name: Review }",
+                Some("must be exact GraphQL names"),
+            ),
+            // The wildcard is a matcher, so it is not a registry entry's type.
+            (
+                "graphql",
+                "        rules:\n          - allow: { operation_type: query }\n        graphql_persisted_queries:\n          abc123: { operation_type: \"*\" }",
+                Some("query, mutation, or subscription"),
+            ),
+            // The registry is validated wherever it is authored.
+            (
+                "websocket",
+                "        access: full\n        persisted_queries: allow_registered\n        graphql_persisted_queries:\n          abc123: { operation_type: \"*\" }",
+                Some("query, mutation, or subscription"),
+            ),
+            // An entry lists its fields when a deny rule selects fields.
+            (
+                "graphql",
+                "        access: full\n        persisted_queries: allow_registered\n        graphql_persisted_queries:\n          abc123: { operation_type: query }\n        deny_rules:\n          - { operation_type: query, fields: [payroll] }",
+                Some("declares no fields while a deny rule"),
+            ),
+            // The same registry, completed, loads on both.
+            (
+                "graphql",
+                "        access: full\n        persisted_queries: allow_registered\n        graphql_persisted_queries:\n          abc123: { operation_type: query, fields: [payroll] }\n        deny_rules:\n          - { operation_type: query, fields: [payroll] }",
+                None,
+            ),
+            // A concrete entry may omit `fields` when no deny selects them,
+            // and must load through every path when it does.
+            (
+                "graphql",
+                "        access: full\n        persisted_queries: allow_registered\n        graphql_persisted_queries:\n          abc123: { operation_type: query }\n        deny_rules:\n          - { operation_type: mutation }",
+                None,
+            ),
+            // The same requirement on the name axis.
+            (
+                "graphql",
+                "        access: full\n        persisted_queries: allow_registered\n        graphql_persisted_queries:\n          abc123: { operation_type: query, fields: [payroll] }\n        deny_rules:\n          - { operation_type: query, operation_name: Review }",
+                Some("declares no operation_name while a deny rule"),
+            ),
+            (
+                "graphql",
+                "        access: full\n        persisted_queries: allow_registered\n        graphql_persisted_queries:\n          abc123: { operation_type: query, operation_name: Public, fields: [payroll] }\n        deny_rules:\n          - { operation_type: query, operation_name: Review }",
+                None,
+            ),
+            // An unknown operation type is still an error, and the diagnostic
+            // now names the wildcard among the accepted values.
+            (
+                "graphql",
+                "        rules:\n          - allow: { operation_type: bogus }",
+                Some("query, mutation, subscription, or *"),
+            ),
+        ] {
+            let data = fixture(protocol, body);
+            let yaml_loaded = OpaEngine::from_strings(TEST_POLICY, &data).is_ok();
+            let typed = typed_rejection(&data);
+            match expected {
+                None => {
+                    assert!(
+                        yaml_loaded,
+                        "YAML loader must accept `{body}` on {protocol}"
+                    );
+                    assert!(
+                        typed.is_empty(),
+                        "`openshell policy lint` must accept `{body}` on {protocol}, got: {typed}"
+                    );
+                    let proto =
+                        openshell_policy::parse_sandbox_policy(&data).expect("fixture parses");
+                    let proto = openshell_policy::validate_and_canonicalize_sandbox_policy(proto)
+                        .expect("protobuf loader must accept the rule");
+                    assert!(
+                        OpaEngine::from_proto(&proto).is_ok(),
+                        "protobuf engine must load `{body}` on {protocol}"
+                    );
+                }
+                Some(reason) => {
+                    assert!(
+                        !yaml_loaded,
+                        "YAML loader must reject `{body}` on {protocol}"
+                    );
+                    assert!(
+                        typed.contains(reason),
+                        "`{body}` on {protocol} must be rejected for the stated reason, got: {typed}"
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn yaml_and_proto_loads_have_protocol_config_and_authorization_parity() {
         let data = r#"
@@ -5802,6 +6161,61 @@ network_policies:
             !eval_l7(&operation_deny, &http(&persisted)),
             "the endpoint cannot tell whether its deny matches"
         );
+    }
+
+    /// Each endpoint resolves a hash through its own registry, so the name must
+    /// match the entry of a skipped WebSocket endpoint that has operation denies.
+    #[test]
+    fn skipped_websocket_endpoint_checks_the_persisted_operation_name() {
+        let engine = |websocket_entry: &str| {
+            let data = format!(
+                r"
+network_policies:
+  api:
+    name: api
+    endpoints:
+      - host: api.example.com
+        port: 443
+        path: /**
+        protocol: graphql
+        enforcement: enforce
+        persisted_queries: allow_registered
+        graphql_persisted_queries:
+          known: {{operation_type: query, operation_name: Read, fields: [viewer]}}
+        rules:
+          - allow: {{operation_type: '*'}}
+      - host: api.example.com
+        port: 443
+        path: /graphql
+        protocol: websocket
+        enforcement: enforce
+        persisted_queries: allow_registered
+        graphql_persisted_queries:
+          known: {websocket_entry}
+        rules:
+          - allow: {{method: GET, path: /graphql}}
+          - allow: {{operation_type: query}}
+        deny_rules:
+          - {{operation_type: mutation}}
+    binaries: [{{path: /usr/bin/curl}}]
+"
+            );
+            OpaEngine::from_strings(TEST_POLICY, &data).unwrap()
+        };
+        let input = l7_graphql_input(
+            "api.example.com",
+            serde_json::json!([{
+                "operation_type": "", "operation_name": "Read", "fields": [],
+                "persisted_query": true, "persisted_query_hash": "known"
+            }]),
+        );
+        for (entry, allowed) in [
+            ("{operation_type: query, operation_name: Read}", true),
+            ("{operation_type: query, operation_name: Other}", false),
+            ("{operation_type: query}", false),
+        ] {
+            assert_eq!(eval_l7(&engine(entry), &input), allowed, "{entry}");
+        }
     }
 
     #[test]
@@ -9174,6 +9588,699 @@ process:
             regorus::Value::from(true),
             "deny without matching query key should allow"
         );
+    }
+
+    // ========================================================================
+    // Deny rules with an omitted matcher
+    // ========================================================================
+
+    /// The engine reads an omitted `method` or `path` in a deny rule as any
+    /// value.
+    ///
+    /// These load through [`OpaEngine::from_strings_unvalidated`] on purpose —
+    /// validation rejects them, and these cases cover the Rego deny head. That
+    /// loader
+    /// also skips normalization, so the fixture is pre-normalized (`ports`, and
+    /// the allow rule `access` expands to); `canary` fails if that slips, since
+    /// an endpoint matching nothing would deny everything and make every
+    /// "blocked" assertion meaningless.
+    #[cfg(feature = "test-support")]
+    mod deny_rule_matchers {
+        use super::{TEST_POLICY, l7_input, set_regorus_input};
+        use crate::opa::OpaEngine;
+
+        const DATA: &str = r#"
+network_policies:
+  incomplete:
+    name: incomplete
+    endpoints:
+      - { host: no.deny, ports: [443], protocol: rest, enforcement: enforce,
+          rules: [{ allow: { method: "*", path: "**" } }] }
+      - { host: path.only, ports: [443], protocol: rest, enforcement: enforce,
+          rules: [{ allow: { method: "*", path: "**" } }],
+          deny_rules: [{ path: "/admin/**" }] }
+      - { host: method.only, ports: [443], protocol: rest, enforcement: enforce,
+          rules: [{ allow: { method: "*", path: "**" } }],
+          deny_rules: [{ method: DELETE }] }
+      - { host: ws.method.only, ports: [443], protocol: websocket, enforcement: enforce,
+          rules: [{ allow: { method: "*", path: "**" } }],
+          deny_rules: [{ method: WEBSOCKET_TEXT }] }
+      - { host: empty.graphql, ports: [443], protocol: rest, enforcement: enforce,
+          rules: [{ allow: { method: "*", path: "**" } }],
+          deny_rules: [{ method: DELETE, path: "/v1/**", operation_type: "",
+                         operation_name: "", fields: [] }] }
+      - { host: rest.operation.only, ports: [443], protocol: rest, enforcement: enforce,
+          rules: [{ allow: { method: "*", path: "**" } }],
+          deny_rules: [{ operation_type: mutation }] }
+      - { host: graphql.mixed, ports: [443], protocol: graphql, enforcement: enforce,
+          rules: [{ allow: { operation_type: query } }],
+          deny_rules: [{ method: POST, path: "/graphql", operation_type: mutation }] }
+      - { host: graphql.deny.all, ports: [443], protocol: graphql, enforcement: enforce,
+          rules: [{ allow: { operation_type: query } }, { allow: { operation_type: mutation } },
+                  { allow: { operation_type: subscription } }],
+          deny_rules: [{ operation_type: query }, { operation_type: mutation },
+                       { operation_type: subscription }] }
+      - { host: graphql.deny.mutation, ports: [443], protocol: graphql, enforcement: enforce,
+          rules: [{ allow: { operation_type: query } }, { allow: { operation_type: mutation } },
+                  { allow: { operation_type: subscription } }],
+          deny_rules: [{ operation_type: mutation }] }
+      - { host: graphql.deny.wildcard, ports: [443], protocol: graphql, enforcement: enforce,
+          rules: [{ allow: { operation_type: query } }, { allow: { operation_type: mutation } },
+                  { allow: { operation_type: subscription } }],
+          deny_rules: [{ operation_type: "*", fields: [payroll] }] }
+      - { host: graphql.registry, ports: [443], protocol: graphql, enforcement: enforce,
+          persisted_queries: allow_registered,
+          graphql_persisted_queries: {
+            hash-review: { operation_type: query, fields: [payroll] },
+            hash-public: { operation_type: query, fields: [viewer] } },
+          rules: [{ allow: { operation_type: query } }],
+          deny_rules: [{ operation_type: query, fields: [payroll] }] }
+      - { host: graphql.registry.incomplete, ports: [443], protocol: graphql, enforcement: enforce,
+          persisted_queries: allow_registered,
+          graphql_persisted_queries: { hash-review: { operation_type: query } },
+          rules: [{ allow: { operation_type: query } }],
+          deny_rules: [{ operation_type: query, fields: [payroll] }] }
+      - { host: graphql.registry.named, ports: [443], protocol: graphql, enforcement: enforce,
+          persisted_queries: allow_registered,
+          graphql_persisted_queries: {
+            hash-doc: { operation_type: query, operation_name: Public, fields: [viewer, payroll] } },
+          rules: [{ allow: { operation_type: query } }],
+          deny_rules: [{ operation_type: query, operation_name: Review }] }
+      - { host: ws.registry.named, ports: [443], protocol: websocket, enforcement: enforce,
+          persisted_queries: allow_registered,
+          graphql_persisted_queries: {
+            hash-doc: { operation_type: query, operation_name: Public, fields: [viewer, payroll] } },
+          rules: [{ allow: { operation_type: query } }],
+          deny_rules: [{ operation_type: query, operation_name: Review }] }
+      - { host: graphql.registry.unnamed, ports: [443], protocol: graphql, enforcement: enforce,
+          persisted_queries: allow_registered,
+          graphql_persisted_queries: { hash-doc: { operation_type: query, fields: [viewer] } },
+          rules: [{ allow: { operation_type: query } }],
+          deny_rules: [{ operation_type: query, operation_name: Review }] }
+      # An unnamed entry under a deny on a whole operation type.
+      - { host: graphql.registry.unnamed.mutation, ports: [443], protocol: graphql, enforcement: enforce,
+          persisted_queries: allow_registered,
+          graphql_persisted_queries: { hash-doc: { operation_type: query, fields: [viewer] } },
+          rules: [{ allow: { operation_type: query } }, { allow: { operation_type: mutation } }],
+          deny_rules: [{ operation_type: mutation }] }
+      - { host: ws.registry.unnamed.mutation, ports: [443], protocol: websocket, enforcement: enforce,
+          persisted_queries: allow_registered,
+          graphql_persisted_queries: { hash-doc: { operation_type: query, fields: [viewer] } },
+          rules: [{ allow: { operation_type: query } }, { allow: { operation_type: mutation } }],
+          deny_rules: [{ operation_type: mutation }] }
+      - { host: graphql.deny.anyop, ports: [443], protocol: graphql, enforcement: enforce,
+          rules: [{ allow: { operation_type: query } }, { allow: { operation_type: mutation } },
+                  { allow: { operation_type: subscription } }],
+          deny_rules: [{ operation_type: "*" }] }
+    binaries:
+      - { path: /usr/bin/curl }
+filesystem_policy: { include_workdir: true, read_only: [], read_write: [] }
+landlock: { compatibility: best_effort }
+process: { run_as_user: sandbox, run_as_group: sandbox }
+"#;
+
+        fn allowed(host: &str, method: &str, path: &str) -> bool {
+            let engine = OpaEngine::from_strings_unvalidated(TEST_POLICY, DATA)
+                .expect("unvalidated fixture loads");
+            let mut eng = engine.engine.lock().unwrap();
+            set_regorus_input(&mut eng, l7_input(host, 443, method, path)).unwrap();
+            eng.eval_rule("data.openshell.sandbox.allow_request".into())
+                .unwrap()
+                == regorus::Value::from(true)
+        }
+
+        #[test]
+        fn canary_fixture_allows_an_undenied_request() {
+            assert!(
+                allowed("no.deny", "GET", "/public/index.html"),
+                "fixture cannot allow anything; every deny result from it is meaningless"
+            );
+        }
+
+        /// Validation agrees with the engine about which `method` and `path`
+        /// values can match a request.
+        #[test]
+        fn validation_agrees_with_the_engine_on_dead_deny_matchers() {
+            use openshell_core::policy_l7::{L7DenyRuleFields, validate_l7_deny_rule_matchers};
+
+            let denies = |deny_method: &str, deny_path: &str| {
+                let data = serde_json::json!({
+                    "network_policies": { "probe": {
+                        "name": "probe",
+                        "endpoints": [{
+                            "host": "probe.test", "ports": [443], "protocol": "rest",
+                            "enforcement": "enforce",
+                            "rules": [{ "allow": { "method": "*", "path": "**" } }],
+                            "deny_rules": [{ "method": deny_method, "path": deny_path }]
+                        }],
+                        "binaries": [{ "path": "/usr/bin/curl" }]
+                    }}
+                })
+                .to_string();
+                let engine = OpaEngine::from_strings_unvalidated(TEST_POLICY, &data)
+                    .expect("unvalidated fixture loads");
+                let mut eng = engine.engine.lock().unwrap();
+                ["GET", "DELETE", "M-SEARCH"].iter().any(|method| {
+                    ["/", "/admin", "/admin/x", "/admin/x/y", "/my docs/x"]
+                        .iter()
+                        .any(|path| {
+                            set_regorus_input(&mut eng, l7_input("probe.test", 443, method, path))
+                                .unwrap();
+                            eng.eval_rule("data.openshell.sandbox.allow_request".into())
+                                .unwrap()
+                                != regorus::Value::from(true)
+                        })
+                })
+            };
+            let accepted = |method: &str, path: &str| {
+                validate_l7_deny_rule_matchers(&L7DenyRuleFields {
+                    protocol: "rest",
+                    method,
+                    path,
+                    has_query: false,
+                    operation_type: "",
+                    operation_name: "",
+                    has_fields: false,
+                })
+                .is_empty()
+            };
+
+            for (method, path, live) in [
+                ("*", "**", true),
+                ("DELETE", "/admin/**", true),
+                ("delete", "/**", true),
+                ("M-SEARCH", "/", true),
+                ("GET", "**/x", true),
+                ("GET", "*/admin", true),
+                ("GET", "/adm?n", true),
+                ("GET", "/[a-z]*", true),
+                ("GET", "{/admin,/ops}", true),
+                ("GET", "/my docs/*", true),
+                ("GET", " ", false),
+                ("GET", "\t", false),
+                ("GET", " /admin", false),
+                ("GET", "/admin ", false),
+                ("GET", "admin/**", false),
+                ("GET", "?admin", false),
+                ("GET", "*", false),
+                ("GET", "*admin", false),
+                ("GET", "*admin/x", false),
+                ("GET", "**admin/x", false),
+                (" ", "/admin", false),
+                ("DELETE ", "/admin", false),
+                ("DEL*", "/admin", false),
+                ("**", "/admin", false),
+                ("{GET,DELETE}", "/admin", false),
+            ] {
+                assert_eq!(denies(method, path), live, "engine: {method:?} {path:?}");
+                assert_eq!(
+                    accepted(method, path),
+                    live,
+                    "validator: {method:?} {path:?}"
+                );
+            }
+        }
+
+        /// An absent matcher widens to every value of that field; a present one
+        /// still bounds the rule, so widening cannot become a deny-all.
+        #[test]
+        fn absent_matcher_widens_present_matcher_still_bounds() {
+            for (host, method, path, allow, why) in [
+                // Absent `method` widens across methods, bounded by `path`.
+                (
+                    "path.only",
+                    "GET",
+                    "/admin/secret",
+                    false,
+                    "path-only deny, GET",
+                ),
+                (
+                    "path.only",
+                    "POST",
+                    "/admin/secret",
+                    false,
+                    "path-only deny, POST",
+                ),
+                (
+                    "path.only",
+                    "DELETE",
+                    "/admin/secret",
+                    false,
+                    "path-only deny, DELETE",
+                ),
+                (
+                    "path.only",
+                    "GET",
+                    "/public/i.html",
+                    true,
+                    "outside the denied path",
+                ),
+                // Absent `path` widens across paths, bounded by `method`.
+                (
+                    "method.only",
+                    "DELETE",
+                    "/",
+                    false,
+                    "method-only deny, root",
+                ),
+                (
+                    "method.only",
+                    "DELETE",
+                    "/v1/projects/42",
+                    false,
+                    "method-only deny, deep",
+                ),
+                (
+                    "method.only",
+                    "GET",
+                    "/v1/projects/42",
+                    true,
+                    "a different method",
+                ),
+                // The shared head also serves websocket.
+                (
+                    "ws.method.only",
+                    "WEBSOCKET_TEXT",
+                    "/v1/realtime",
+                    false,
+                    "bare text-frame deny",
+                ),
+                // Empty GraphQL scalars must not void a REST transport rule.
+                (
+                    "empty.graphql",
+                    "DELETE",
+                    "/v1/projects/42",
+                    false,
+                    "empty graphql scalars",
+                ),
+                (
+                    "empty.graphql",
+                    "GET",
+                    "/v1/projects/42",
+                    true,
+                    "still bounded by method",
+                ),
+            ] {
+                assert_eq!(
+                    allowed(host, method, path),
+                    allow,
+                    "{host} {method} {path}: expected allow={allow} ({why})"
+                );
+            }
+        }
+
+        /// A rule carrying no transport matcher is not a transport rule.
+        ///
+        /// On a rest endpoint a GraphQL selector is reported as ignored, so
+        /// widening both axes for such a rule would block the whole endpoint
+        /// and contradict that diagnostic.
+        #[test]
+        fn operation_only_rule_on_a_rest_endpoint_does_not_deny_the_endpoint() {
+            for (method, path) in [
+                ("GET", "/public/index.html"),
+                ("POST", "/public/submit"),
+                ("DELETE", "/v1/projects/42"),
+            ] {
+                assert!(
+                    allowed("rest.operation.only", method, path),
+                    "{method} {path}: an ignored GraphQL selector must not block the endpoint"
+                );
+            }
+        }
+
+        fn graphql_input_with_field(
+            host: &str,
+            path: &str,
+            operation_type: &str,
+            field: &str,
+        ) -> serde_json::Value {
+            serde_json::json!({
+                "network": { "host": host, "port": 443 },
+                "exec": { "path": "/usr/bin/curl", "ancestors": [], "cmdline_paths": [] },
+                "request": {
+                    "method": "POST",
+                    "path": path,
+                    "query_params": {},
+                    "graphql": { "operations": [{
+                        "operation_type": operation_type,
+                        "operation_name": "Op",
+                        "fields": [field],
+                        "persisted_query": false
+                    }] }
+                }
+            })
+        }
+
+        fn graphql_input(host: &str, path: &str, operation_type: &str) -> serde_json::Value {
+            graphql_input_with_field(host, path, operation_type, "viewer")
+        }
+
+        /// A hash-only request: no operation_type and no fields of its own, so
+        /// the engine resolves it through the registry.
+        /// The hash form carrying no `operationName`, for the cases where the
+        /// registry entry is the variable under test rather than the name the
+        /// client sends. It sends no name on purpose: an entry declaring none
+        /// now refuses an explicit selection outright, so a name here would
+        /// exercise that refusal instead of the matcher under test. Use
+        /// [`hash_named`] where the name itself is the variable.
+        fn graphql_hash_allowed(host: &str, hash: &str) -> bool {
+            let input = serde_json::json!({
+                "network": { "host": host, "port": 443 },
+                "exec": { "path": "/usr/bin/curl", "ancestors": [], "cmdline_paths": [] },
+                "request": {
+                    "method": "POST",
+                    "path": "/graphql",
+                    "query_params": {},
+                    "graphql": { "operations": [{
+                        "operation_type": "",
+                        "operation_name": "",
+                        "fields": [],
+                        "persisted_query": true,
+                        "persisted_query_hash": hash
+                    }] }
+                }
+            });
+            let engine = OpaEngine::from_strings_unvalidated(TEST_POLICY, DATA)
+                .expect("unvalidated fixture loads");
+            let mut eng = engine.engine.lock().unwrap();
+            set_regorus_input(&mut eng, input).unwrap();
+            eng.eval_rule("data.openshell.sandbox.allow_request".into())
+                .unwrap()
+                == regorus::Value::from(true)
+        }
+
+        /// Evaluate one caller-built operation, for the cases where the name a
+        /// request carries is the variable under test.
+        fn graphql_operation_allowed(host: &str, operation: serde_json::Value) -> bool {
+            let input = serde_json::json!({
+                "network": { "host": host, "port": 443 },
+                "exec": { "path": "/usr/bin/curl", "ancestors": [], "cmdline_paths": [] },
+                "request": {
+                    "method": "POST",
+                    "path": "/graphql",
+                    "query_params": {},
+                    "is_websocket": host.starts_with("ws."),
+                    "graphql": { "operations": [operation] }
+                }
+            });
+            let engine = OpaEngine::from_strings_unvalidated(TEST_POLICY, DATA)
+                .expect("unvalidated fixture loads");
+            let mut eng = engine.engine.lock().unwrap();
+            set_regorus_input(&mut eng, input).unwrap();
+            eng.eval_rule("data.openshell.sandbox.allow_request".into())
+                .unwrap()
+                == regorus::Value::from(true)
+        }
+
+        /// The hash form: the client's `operationName` with no operation of its
+        /// own, so the engine resolves everything else through the registry.
+        fn hash_named(hash: &str, name: &str) -> serde_json::Value {
+            serde_json::json!({
+                "operation_type": "",
+                "operation_name": name,
+                "fields": [],
+                "persisted_query": true,
+                "persisted_query_hash": hash
+            })
+        }
+
+        /// The same operation sent in full.
+        fn document_named(name: &str, field: &str) -> serde_json::Value {
+            document_of("query", name, field)
+        }
+
+        /// A full document of a given operation type, for the cases where the
+        /// type the upstream would execute is the variable under test. An empty
+        /// `name` is a genuinely anonymous operation.
+        fn document_of(operation_type: &str, name: &str, field: &str) -> serde_json::Value {
+            serde_json::json!({
+                "operation_type": operation_type,
+                "operation_name": name,
+                "fields": [field],
+                "persisted_query": false
+            })
+        }
+
+        fn graphql_field_allowed(
+            host: &str,
+            path: &str,
+            operation_type: &str,
+            field: &str,
+        ) -> bool {
+            let engine = OpaEngine::from_strings_unvalidated(TEST_POLICY, DATA)
+                .expect("unvalidated fixture loads");
+            let mut eng = engine.engine.lock().unwrap();
+            set_regorus_input(
+                &mut eng,
+                graphql_input_with_field(host, path, operation_type, field),
+            )
+            .unwrap();
+            eng.eval_rule("data.openshell.sandbox.allow_request".into())
+                .unwrap()
+                == regorus::Value::from(true)
+        }
+
+        fn graphql_allowed(host: &str, path: &str, operation_type: &str) -> bool {
+            let engine = OpaEngine::from_strings_unvalidated(TEST_POLICY, DATA)
+                .expect("unvalidated fixture loads");
+            let mut eng = engine.engine.lock().unwrap();
+            set_regorus_input(&mut eng, graphql_input(host, path, operation_type)).unwrap();
+            eng.eval_rule("data.openshell.sandbox.allow_request".into())
+                .unwrap()
+                == regorus::Value::from(true)
+        }
+
+        /// A deny rule that carries transport matchers keeps its transport
+        /// meaning even when it also names an operation type.
+        ///
+        /// The transport deny head ignores `operation_type` and blocks every
+        /// operation on that method and path.
+        #[test]
+        fn mixed_graphql_deny_rule_still_blocks_every_operation_on_its_path() {
+            assert!(
+                graphql_allowed("graphql.mixed", "/other", "query"),
+                "fixture cannot allow any operation; every deny result from it is meaningless"
+            );
+            assert!(
+                !graphql_allowed("graphql.mixed", "/graphql", "query"),
+                "a query on the denied method and path must stay blocked"
+            );
+            assert!(
+                !graphql_allowed("graphql.mixed", "/graphql", "mutation"),
+                "a mutation on the denied method and path must stay blocked"
+            );
+        }
+
+        /// The `graphql` replacement for a mixed rule.
+        ///
+        /// Every GraphQL deny rule requires `operation_type`, so the operation-
+        /// only form is the replacement. One rule per documented operation type
+        /// blocks the endpoint, while `mutation` alone leaves a query and a
+        /// subscription allowed.
+        #[test]
+        fn operation_only_deny_is_the_graphql_replacement_for_a_mixed_rule() {
+            for operation_type in ["query", "mutation", "subscription"] {
+                assert!(
+                    !graphql_allowed("graphql.deny.all", "/graphql", operation_type),
+                    "one deny rule per operation type must block a {operation_type}"
+                );
+            }
+
+            assert!(
+                !graphql_allowed("graphql.deny.mutation", "/graphql", "mutation"),
+                "the named operation type must be blocked"
+            );
+            for operation_type in ["query", "subscription"] {
+                assert!(
+                    graphql_allowed("graphql.deny.mutation", "/graphql", operation_type),
+                    "operation_type: mutation must leave a {operation_type} allowed; the migration guidance depends on it"
+                );
+            }
+        }
+
+        /// `operation_type: "*"` denies a root field across every operation
+        /// type, which is the shape the wildcard exists for: one deny rule in
+        /// place of one per documented operation type.
+        ///
+        /// The control runs the other way. An unlisted field stays allowed, so
+        /// the wildcard narrows by field rather than blocking the endpoint —
+        /// without it, a rule that blocked everything would pass the denial
+        /// assertions for free.
+        #[test]
+        fn wildcard_operation_type_denies_its_fields_across_every_operation_type() {
+            for operation_type in ["query", "mutation", "subscription"] {
+                assert!(
+                    !graphql_field_allowed(
+                        "graphql.deny.wildcard",
+                        "/graphql",
+                        operation_type,
+                        "payroll"
+                    ),
+                    "operation_type: \"*\" must deny the payroll field on a {operation_type}"
+                );
+                assert!(
+                    graphql_field_allowed(
+                        "graphql.deny.wildcard",
+                        "/graphql",
+                        operation_type,
+                        "viewer"
+                    ),
+                    "operation_type: \"*\" with fields must leave an unlisted field allowed on a {operation_type}"
+                );
+            }
+        }
+
+        /// A field-based deny must reach the hash form of an operation, not
+        /// only the document form.
+        ///
+        /// A hash-only request carries no fields of its own, so the engine
+        /// matches every rule against the registry entry.
+        #[test]
+        fn field_deny_reaches_both_the_document_and_its_registered_hash() {
+            assert!(
+                !graphql_field_allowed("graphql.registry", "/graphql", "query", "payroll"),
+                "the protected document must be denied"
+            );
+            assert!(
+                !graphql_hash_allowed("graphql.registry", "hash-review"),
+                "the protected operation's registered hash must be denied too"
+            );
+            assert!(
+                graphql_field_allowed("graphql.registry", "/graphql", "query", "viewer"),
+                "the public document must still pass"
+            );
+            assert!(
+                graphql_hash_allowed("graphql.registry", "hash-public"),
+                "the public operation's registered hash must still pass"
+            );
+        }
+
+        /// Rules are matched against what the registry entry declares.
+        /// Validation requires `fields` in this entry, so the fixture uses the
+        /// unvalidated loader.
+        #[test]
+        fn registry_entry_is_matched_on_its_declared_fields() {
+            assert!(
+                !graphql_field_allowed(
+                    "graphql.registry.incomplete",
+                    "/graphql",
+                    "query",
+                    "payroll"
+                ),
+                "the document form is denied, so the deny rule itself is live"
+            );
+            assert!(
+                graphql_hash_allowed("graphql.registry.incomplete", "hash-review"),
+                "an entry that declares no fields matches no field selector"
+            );
+        }
+
+        /// A hash must not carry an operation name its registry entry does not
+        /// name.
+        ///
+        /// Policy is evaluated against the registry entry, so an explicit
+        /// `operationName` must match the name it declares. The entry's own
+        /// name still passes on the same hash.
+        #[test]
+        fn a_hash_paired_with_another_operation_name_is_refused() {
+            assert!(
+                graphql_operation_allowed(
+                    "graphql.registry.named",
+                    hash_named("hash-doc", "Public")
+                ),
+                "the hash must pass under the name its entry declares; without this the refusal below proves nothing"
+            );
+            assert!(
+                !graphql_operation_allowed(
+                    "graphql.registry.named",
+                    document_named("Review", "payroll")
+                ),
+                "the denied operation must be blocked in document form, or the deny rule is not live"
+            );
+            assert!(
+                !graphql_operation_allowed(
+                    "graphql.registry.named",
+                    hash_named("hash-doc", "Review")
+                ),
+                "the same hash under a conflicting name must be refused"
+            );
+
+            // A `websocket` endpoint with GraphQL operation policy uses a
+            // different relay path, so assert it too.
+            assert!(
+                graphql_operation_allowed("ws.registry.named", hash_named("hash-doc", "Public")),
+                "the websocket entry's own name must still pass"
+            );
+            assert!(
+                !graphql_operation_allowed("ws.registry.named", hash_named("hash-doc", "Review")),
+                "a conflicting name must be refused on websocket too"
+            );
+        }
+
+        /// A named hash-only request needs a registry entry that declares a
+        /// name. Validation requires one here, so the fixture uses the
+        /// unvalidated loader.
+        #[test]
+        fn registry_entry_without_a_name_refuses_a_named_hash() {
+            assert!(
+                !graphql_operation_allowed(
+                    "graphql.registry.unnamed",
+                    document_named("Review", "viewer")
+                ),
+                "the document form is denied, so the deny rule itself is live"
+            );
+            assert!(
+                !graphql_operation_allowed(
+                    "graphql.registry.unnamed",
+                    hash_named("hash-doc", "Review")
+                ),
+                "a named hash needs an entry that declares a name"
+            );
+            assert!(
+                graphql_operation_allowed("graphql.registry.unnamed", hash_named("hash-doc", "")),
+                "an unnamed request on the same entry still passes, so the refusal is the name"
+            );
+        }
+
+        /// A hash-only request must not name an operation when its registry
+        /// entry declares none, including where no deny rule selects a name. An
+        /// anonymous request still passes in full and by hash.
+        #[test]
+        fn a_hash_must_not_name_an_operation_when_its_entry_declares_none() {
+            for host in [
+                "graphql.registry.unnamed.mutation",
+                "ws.registry.unnamed.mutation",
+            ] {
+                assert!(
+                    !graphql_operation_allowed(host, document_of("mutation", "Change", "viewer")),
+                    "{host}: the mutation must be blocked in document form, or the deny is not live"
+                );
+                assert!(
+                    !graphql_operation_allowed(host, hash_named("hash-doc", "Change")),
+                    "{host}: a hash naming an operation its entry does not declare must be refused"
+                );
+                assert!(
+                    graphql_operation_allowed(host, document_named("", "viewer")),
+                    "{host}: a genuinely anonymous request must still pass in full"
+                );
+                assert!(
+                    graphql_operation_allowed(host, hash_named("hash-doc", "")),
+                    "{host}: a genuinely anonymous request must still pass by hash"
+                );
+            }
+        }
+
+        /// The one-rule form the schema offers in place of one deny rule per
+        /// operation type. It has to block all three.
+        #[test]
+        fn bare_wildcard_deny_blocks_the_whole_graphql_endpoint() {
+            for operation_type in ["query", "mutation", "subscription"] {
+                assert!(
+                    !graphql_allowed("graphql.deny.anyop", "/graphql", operation_type),
+                    "a bare operation_type: \"*\" deny must block a {operation_type}"
+                );
+            }
+        }
     }
 
     // ========================================================================

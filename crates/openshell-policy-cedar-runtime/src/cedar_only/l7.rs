@@ -311,6 +311,12 @@ impl CedarL7TunnelEngine {
                     let Some(registered) = registry.lookup(operation) else {
                         return Ok(Prepared::Denied(UNREGISTERED_PERSISTED_QUERY.to_string()));
                     };
+                    // Same as the YAML path: an explicit `operationName` must
+                    // match the name the registry entry declares.
+                    let requested = operation.operation_name.as_deref().unwrap_or_default();
+                    if !requested.is_empty() && requested != registered.operation_name {
+                        return Ok(Prepared::Denied(CONFLICTING_PERSISTED_NAME.to_string()));
+                    }
                     registered
                 }
                 _ => EffectiveGraphqlOperation::parsed(operation),
@@ -385,6 +391,11 @@ enum Prepared {
 /// The deny reason for a hash-only persisted query with no registry entry,
 /// the same reason YAML reports.
 pub(super) const UNREGISTERED_PERSISTED_QUERY: &str = "GraphQL persisted query is not registered";
+
+/// The deny reason for a hash-only persisted query carrying an `operationName`
+/// its registry entry does not declare, the same reason YAML reports.
+pub(super) const CONFLICTING_PERSISTED_NAME: &str =
+    "GraphQL persisted query names an operation its registry entry does not declare";
 
 /// Returns whether a parsed operation is a hash-only persisted query.
 ///

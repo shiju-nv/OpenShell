@@ -233,7 +233,7 @@ network_policies:
 | Field | Type | Default | Description |
 |---|---|---|---|
 | `persisted_queries` | string | `deny` | GraphQL hash-only queries: `deny` or `allow_registered`. |
-| `graphql_persisted_queries` | map | None | Trusted persisted-query registry, keyed by hash or saved-query ID. With `allow_registered`, OpenShell denies hash-only queries that are not in the registry. |
+| `graphql_persisted_queries` | map | None | Trusted persisted-query registry, keyed by hash or saved-query ID. With `allow_registered`, OpenShell denies hash-only queries that are not in the registry. Each entry takes `operation_type` (`query`, `mutation` or `subscription` — not `*`), `operation_name` and `fields`. |
 | `graphql_max_body_bytes` | integer | `65536` | Maximum GraphQL request body size for inspection. |
 | `mcp.versions` | list of strings | `["2025-11-25"]` | Allowed MCP revisions. Refer to [MCP Version Selection](#mcp-version-selection). |
 | `mcp.max_body_bytes` | integer | `65536` | Maximum MCP request body size for inspection. |
@@ -250,6 +250,23 @@ OpenShell rejects an endpoint that breaks these rules:
   unless an MCP endpoint sets `mcp.allow_all_known_mcp_methods: true`.
 - `deny_rules` require `protocol`, and require `rules` or `access` on endpoints
   other than MCP.
+- A `rest` or `websocket` deny rule requires both `method` and `path`. Use `*`
+  to deny any method and `**` to deny any path. A `websocket` deny rule that
+  selects GraphQL operations is a GraphQL rule instead and takes neither.
+- A deny rule on a `graphql` or `websocket` endpoint cannot carry both
+  transport matchers (`method`, `path`, `query`) and operation matchers
+  (`operation_type`, `operation_name`, `fields`). On `websocket`, write the
+  transport block and the operation block as separate deny rules. On `graphql`,
+  remove the transport matchers: see [GraphQL Rules](#graphql-rules).
+- Beside transport matchers, an empty list is the same as an omitted field.
+  `fields: []` selects no GraphQL root field, so it leaves a transport deny
+  rule a transport deny rule. On an operation rule, one carrying
+  `operation_type` or `operation_name`, `fields: []` is rejected instead: every
+  stored form of a policy turns it back into an omitted key, where it would
+  widen the rule to every root field.
+- `openshell policy lint`, the gateway and the supervisor apply these
+  constraints to an authored policy, and provider profile validation applies
+  them to a profile's endpoints, so a policy that lints clean loads.
 - `protocol: tcp` requires a hostname and a port. It accepts no request fields,
   such as `path`, `enforcement`, `access`, `rules`, credential rewriting or
   signing, or protocol options.
@@ -293,6 +310,11 @@ deny_rules:
 ```
 
 The matcher fields depend on the endpoint's `protocol`.
+
+On REST and WebSocket endpoints, a deny rule is rejected when its `method` or
+`path` cannot match any request. `method` must be one method name or `*`. `path`
+must start with `/` or be `**`, and must not start or end with whitespace. A
+leading glob that can match `/`, such as `**/admin`, is also accepted.
 
 ### REST Rules
 
@@ -347,13 +369,37 @@ deny_rules:
 
 | Field | Type | Required | Description |
 |---|---|---|---|
-| `operation_type` | string | Yes | `query`, `mutation`, or `subscription`. To allow every operation type, use `access: full`. |
+| `operation_type` | string | Yes | `query`, `mutation`, `subscription`, or `*` for any operation type. |
 | `operation_name` | string | No | Operation name glob. |
-| `fields` | list of strings | No | Top-level field globs. |
+| `fields` | list of strings | No | Top-level field globs. Must not be an empty list; omit it to match every root field. |
 
 In an allow rule, every top-level field must match. In a deny rule, one matching
 field is enough, and omitting `fields` denies every matching operation. One
 denied operation denies an entire batched request.
+
+`operation_type: "*"` matches any operation type, on allow rules and deny rules
+alike, so one rule carrying it covers what would otherwise take one rule per
+operation type. It is a matcher, so it is not accepted in the
+`graphql_persisted_queries` registry, where each entry names one concrete
+operation.
+
+OpenShell matches a hash-only request against its registry entry. When a deny
+rule on the endpoint selects `fields`, each registry entry must list its own
+root fields, and when a deny rule selects `operation_name`, each entry must name
+its operation. Names in an entry are exact, so a pattern such as `*` or `pay*`
+is rejected. The registry is checked wherever it is authored, including on a
+`websocket` endpoint.
+
+When a hash-only request carries an `operationName`, it must match the name its
+entry declares; OpenShell denies it otherwise, including when the entry declares
+no `operation_name`. A request that sends no `operationName` is unaffected.
+Register each operation under its own hash, with its `operation_name`.
+
+```yaml showLineNumbers={false}
+deny_rules:
+  - operation_type: "*"
+    fields: [payroll]
+```
 
 ```yaml showLineNumbers={false}
 rules:
@@ -366,6 +412,36 @@ deny_rules:
   - operation_type: mutation
     fields: [deleteRepository]
 ```
+
+A deny rule cannot carry both transport matchers and operation matchers. The
+transport matchers would block every operation on that method and path, which
+is not what an operation matcher in the same rule asks for.
+
+How to rewrite such a rule depends on the endpoint's protocol:
+
+- On a `graphql` endpoint, remove the transport matchers. Every deny rule there
+  requires `operation_type`, so a transport-only rule does not load and there
+  is nothing to split the rule into. `operation_type` is then the whole of the
+  block, so denying one operation type leaves the others reachable. To block
+  the endpoint, write one deny rule per operation type:
+
+  ```yaml showLineNumbers={false}
+  deny_rules:
+    - operation_type: query
+    - operation_type: mutation
+    - operation_type: subscription
+  ```
+
+  One deny rule carrying `operation_type: "*"` blocks the same three:
+
+  ```yaml showLineNumbers={false}
+  deny_rules:
+    - operation_type: "*"
+  ```
+
+- On a `websocket` endpoint, split the rule in two: a transport deny rule with
+  `method` and `path` for the upgrade, and a separate GraphQL deny rule with
+  the operation matchers.
 
 For GraphQL over WebSocket, use `protocol: websocket` with a `GET` rule for the
 upgrade and GraphQL rules for operations. Do not mix WebSocket and GraphQL
