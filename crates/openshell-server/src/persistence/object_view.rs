@@ -88,6 +88,32 @@ impl ObjectView {
         self.versions.values().map(ObjectVersion::cache_bytes).sum()
     }
 
+    /// Live-record estimate plus retained hash-table backing capacity.
+    pub fn retained_bytes(&self) -> usize {
+        self.cache_bytes()
+            .saturating_add(
+                self.versions
+                    .capacity()
+                    .saturating_mul(size_of::<(String, ObjectVersion)>()),
+            )
+            .saturating_add(
+                self.records
+                    .capacity()
+                    .saturating_mul(size_of::<(String, ObjectRecord)>()),
+            )
+            .saturating_add(
+                self.names
+                    .capacity()
+                    .saturating_mul(size_of::<((String, String, String), String)>()),
+            )
+    }
+
+    fn compact_tables(&mut self) {
+        compact_map(&mut self.versions);
+        compact_map(&mut self.records);
+        compact_map(&mut self.names);
+    }
+
     /// One consistent version inventory detects writes and deletions made by
     /// any replica. Reading headers also detects a late-committing write; this
     /// does not depend on wall-clock or sequence allocation commit ordering.
@@ -208,7 +234,16 @@ impl ObjectView {
             self.records.insert(id, record);
         }
         self.versions = versions;
+        self.compact_tables();
         Ok(events)
+    }
+}
+
+fn compact_map<K: Eq + std::hash::Hash, V>(map: &mut HashMap<K, V>) {
+    if map.is_empty() {
+        *map = HashMap::new();
+    } else if map.capacity() > 16 && map.len().saturating_mul(4) < map.capacity() {
+        map.shrink_to_fit();
     }
 }
 

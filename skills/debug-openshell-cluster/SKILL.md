@@ -2218,8 +2218,12 @@ migrated. Verify unchanged workload identity and successful reconnection.
 
 Installation versions remain stable across control-session reconnects and
 unrelated configuration edits. Snapshot revisions can change as consumer freshness
-hints advance. There are at most 16 indexed workspaces and four concurrent
-refreshes; idle workers stop after five seconds and restart on demand. Reader
+hints advance. Retained workspace indexes target `16 * auth.discovery.max_workspace_cache_bytes`
+(including 4 KiB per-slot overhead plus workspace key length), preferring stopped
+unreferenced slots over active/sleeping workers and retrying eviction on refresh,
+reader release, and idle worker exit (temporary overshoot is allowed only while
+all candidates are actively referenced). There are four concurrent refreshes; idle
+workers stop after five seconds and restart on demand. Reader
 cancellation does not cancel initial hydration. `UNAVAILABLE` includes storage,
 synchronization and index readiness failure; ready Pods do not establish healthy
 public ingress. Frames refresh on committed changes and authenticated peer
@@ -2315,8 +2319,10 @@ Check `openshell.gateway.auth.discovery.max_watches` (128) and
 counts on each gateway. Discovery is Experimental: upgrade gateways, supervisors,
 and consumers together when moving from leases to installation reports; mixed
 versions and rollback to the lease format are unsupported. Owner heartbeat renewal alone does not trigger a discovery scan. For `RESOURCE_EXHAUSTED`
-cache errors, check `max_workspace_cache_bytes` (64 MiB per workspace, at most 16
-cached workspaces) and gateway memory before raising it. All-workspaces has no 64-row ceiling, and platform
+cache errors, check `max_workspace_cache_bytes` (64 MiB per workspace; combined
+target budget is `16 * max_workspace_cache_bytes` including per-slot overhead,
+with temporary overshoot only while all slots are actively referenced) and
+gateway memory before raising it. All-workspaces has no 64-row ceiling, and platform
 consumers do not take per-tenant permits.
 Workspace users retain membership checks and cannot request platform scope.
 

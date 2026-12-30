@@ -613,7 +613,7 @@ This path does not rebuild policy, provider or settings configuration. Authority
 records omit duplicate workload configuration. Storage/synchronization errors
 remain errors rather than empty replacements.
 
-The index retains at most 16 workspaces and allows four concurrent refreshes.
+The index bounds retained workspaces by a target budget of `16 * auth.discovery.max_workspace_cache_bytes` (including 4 KiB per-slot overhead plus workspace key length), evicting stopped unreferenced slots first, allowing temporary overshoot while all candidates are actively referenced (retrying eviction on refresh, reader release, and idle worker exit), and allowing four concurrent refreshes.
 Committed declarations, installation reports, and session changes invalidate
 the affected workspace's local index and send coalesced, authenticated workspace
 notifications to peer gateways, independently of configuration-push mode.
