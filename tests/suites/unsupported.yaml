@@ -46,21 +46,6 @@
     - ubuntu-k3s/k3s-warm-pool
     - ubuntu-k3s/k3s-warm-pool-shared-supervisor
 
-# provider-token-exchange fetches JWT-SVIDs from a fake SPIFFE Workload API
-# that only the Podman environments ran; k3s-spire runs real SPIRE instead.
-- test: provider_token_exchange::independent_grants_across_sandboxes
-  issue: https://github.com/ai-openshell/openshell/issues/6651
-  environments:
-    - ubuntu-k3s-spire-additional-ca/k3s-spire
-- test: provider_token_exchange::routes_recover_and_select_a_b_a_on_one_connection
-  issue: https://github.com/ai-openshell/openshell/issues/6651
-  environments:
-    - ubuntu-k3s-spire-additional-ca/k3s-spire
-- test: provider_token_exchange::exchange_uses_renewed_subject_in_running_sandbox
-  issue: https://github.com/ai-openshell/openshell/issues/6651
-  environments:
-    - ubuntu-k3s-spire-additional-ca/k3s-spire
-
 # The sandbox seccomp filter denies setresuid even when the IDs don't change,
 # so make can't start the compiler (#4102).
 - test: make::make_builds_a_c_program
