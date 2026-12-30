@@ -120,20 +120,6 @@ let
     };
   };
 
-  openbaoChart = pkgs.fetchurl {
-    url = "https://github.com/openbao/openbao-helm/releases/download/openbao-0.28.3/openbao-0.28.3.tgz";
-    sha256 = "8612ab52ca1383b61dbf54c0a40691aaeba2bb9f4e542134c9ad06fce15a907c";
-  };
-
-  spireChart = pkgs.fetchurl {
-    url = "https://github.com/spiffe/helm-charts-hardened/releases/download/spire-0.30.3/spire-0.30.3.tgz";
-    sha256 = "9e52f523dfb755b0d64b245be04d4085b0cff893aa939270a89b78e56ac62f6f";
-  };
-  spireCrdsChart = pkgs.fetchurl {
-    url = "https://github.com/spiffe/helm-charts-hardened/releases/download/spire-crds-0.6.1/spire-crds-0.6.1.tgz";
-    sha256 = "ce982e63fc375e392b014fc99e621a55442ab886052413e9bb052f72d66580a8";
-  };
-
   # Container images, saved with the reference the guest units and playbooks
   # run them by. `from` pulls the same digest from a mirror instead, such as
   # mirror.gcr.io for Docker Hub images, whose anonymous pulls are throttled.
@@ -167,40 +153,11 @@ in
     helmArchive
     k3sAirgapImages
     k3sBinary
-    openbaoChart
-    spireChart
-    spireCrdsChart
     # For pins kept next to their users (packages.nix, features/*.nix).
     pick
     image
     ;
   helmArchiveMember = "linux-${dockerArch}/helm";
-  envoyGatewayManifest = pkgs.fetchurl {
-    url = "https://github.com/envoyproxy/gateway/releases/download/v1.7.2/install.yaml";
-    sha256 = "6627713e21afc966d8d1101c190b43864697e21964c20a0258f7b7c614e5b9c1";
-  };
-  envoyGatewayImages = map image [
-    {
-      name = "docker.io/envoyproxy/gateway";
-      from = "mirror.gcr.io/envoyproxy/gateway";
-      tag = "v1.7.2";
-      digest = "sha256:62b7313374dde9e3db69896a37b424593a1b70210cfcd04e3535761684308a19";
-      hash = {
-        aarch64 = "sha256-xwtljqj9MJY3VYI/S0hMH7ezvOQP+ba2fxwnXacO1k4=";
-        x86_64 = "sha256-Ocimjmfl5rmuSBc4uEPfWuP4BxTCRi/YbRJU9SiHArU=";
-      };
-    }
-    {
-      name = "docker.io/envoyproxy/envoy";
-      from = "mirror.gcr.io/envoyproxy/envoy";
-      tag = "distroless-v1.37.2";
-      digest = "sha256:83e4482fc0519fb53e0b2b98a3d0fa2defbb7e204b7f8824516b9025a589fc4a";
-      hash = {
-        aarch64 = "sha256-AfKkUabvVF35jieC5Kcf1fUzEiGClzjmfK0GVXsC+h0=";
-        x86_64 = "sha256-D69P6L2d2J1tnM5StHBT8Rjh90GkQ9BwDodMlJcQea8=";
-      };
-    }
-  ];
   agentSandboxImage = image {
     name = "registry.k8s.io/agent-sandbox/agent-sandbox-controller";
     tag = "v${agentSandboxVersion}";
@@ -210,93 +167,4 @@ in
       x86_64 = "sha256-YLdH8IbXWnxqCwpzUmIbRpMioB3Zu9nOKvZUOZjBroM=";
     };
   };
-  openbaoImage = image {
-    name = "quay.io/openbao/openbao";
-    tag = "2.5.4";
-    digest = "sha256:436eaf9778cad75507ff70ea26ace30dcbe15606e619ac3823495663d7f7c115";
-    hash = {
-      aarch64 = "sha256-lkwzrvC/lcsDp0KmUThcSS2oLZX0gWjW12fllDr+rHk=";
-      x86_64 = "sha256-ukhQFnnfwtscjpVfxJy3VEVQFPhSLCOaPqZDHOJogas=";
-    };
-  };
-  # The images `helm install` of spireChart runs on the k3s cluster, with the
-  # k3s-spire values. The chart refers to chainguard/bash by
-  # digest, which a pre-imported image can't satisfy; layers.baseK3s stages
-  # values that refer to it by the tag saved here.
-  spireImages = map image [
-    {
-      name = "ghcr.io/spiffe/spire-server";
-      tag = "1.15.3";
-      digest = "sha256:4082f30d3e0ddc4000a171392c4ea174345ee44d161ee917c70b97b2ecfba141";
-      hash = {
-        aarch64 = "sha256-yieuIgXDcCKxXmZHbve9mmB5JgCu1tKgAmUpnUhukCU=";
-        x86_64 = "sha256-GPKhAfLAemPnvrA/v2VZMFpeZ7Y0farjFhgNWKR7lVk=";
-      };
-    }
-    {
-      name = "ghcr.io/spiffe/spire-agent";
-      tag = "1.15.3";
-      digest = "sha256:41b0dcd8b258a69db9e2768292a060766fb76fd866e4bc925849981ea1b825ff";
-      hash = {
-        aarch64 = "sha256-YXnzCngrutQhi5x652MOyn5mon3u2qA9Ppl7hI/2Q/o=";
-        x86_64 = "sha256-nf6YLQjFtZAvOCvXl00m9u2uWthhuGKcYF1epxXTV64=";
-      };
-    }
-    {
-      name = "ghcr.io/spiffe/spire-controller-manager";
-      tag = "0.8.0";
-      digest = "sha256:19e418e9d7f23fe82cbabccdc3e71861590f69a1fa8451bfdb267d7371b2b73e";
-      hash = {
-        aarch64 = "sha256-2EtobokPmfILd+biN9KGaaPIQke6u1V4gelbZEMB3Ng=";
-        x86_64 = "sha256-fEprF41OElu8TvMaos15ltEywFzgzQ7OwgYugfbyDd8=";
-      };
-    }
-    {
-      name = "ghcr.io/spiffe/spiffe-csi-driver";
-      tag = "0.2.7";
-      digest = "sha256:9dfe4f0caff096164fd921aa7f15319804df2fc0325f1d90bc793ef3256ab1cd";
-      hash = {
-        aarch64 = "sha256-2H4AjisxKAM8BC25uDGi5T4+PAx7bcNNH2qOnSDNtKs=";
-        x86_64 = "sha256-xWVWCA8+4knh1Me1PjGa6qU9dcIADTDG0GpQWJQvStU=";
-      };
-    }
-    {
-      name = "registry.k8s.io/sig-storage/csi-node-driver-registrar";
-      tag = "v2.15.0";
-      digest = "sha256:11f199f6bec47403b03cb49c79a41f445884b213b382582a60710b8c6fdc316a";
-      hash = {
-        aarch64 = "sha256-C6ncHbAxpHnrZ98Jwz6cV4//nSLCxfvhbq+J2OvpuMM=";
-        x86_64 = "sha256-6zCaqVyPAmS1V9E9KoiuKp+9v6oDMj41wve0KzbY1dI=";
-      };
-    }
-    # The post-install hook runs kubectl at the cluster's version (k3s).
-    {
-      name = "registry.k8s.io/kubectl";
-      tag = "v1.33.13";
-      digest = "sha256:a179e6c6f0b87263426fe2a793412c422999d55ffb06d7bc069635468aba3324";
-      hash = {
-        aarch64 = "sha256-PuvyO165Dzm5UNDlNjlqSCvhfiaMAJEUvE8mBsRL9bg=";
-        x86_64 = "sha256-fVjOyxum6fyxJkju2XKXdTWYyTxA4S5x71Ify0tuwYM=";
-      };
-    }
-    {
-      name = "docker.io/library/busybox";
-      from = "mirror.gcr.io/library/busybox";
-      tag = "1.37.0-uclibc";
-      digest = "sha256:7aa3d3c53cc1ed823c6a5967ebaac87700a5b0766af45ff599dbca3506c8b072";
-      hash = {
-        aarch64 = "sha256-L2QKZpM0fqjrG4WSV3i8zG7+RRtH9Bkvhqr6ByoBRJU=";
-        x86_64 = "sha256-VpQE5Ho3YRLzQqfqGd7Dx2YaorVTBJ+cNlPwG1BBhUw=";
-      };
-    }
-    {
-      name = "cgr.dev/chainguard/bash";
-      tag = "latest";
-      digest = "sha256:90041f375e30f41aa7e0390075d8a69dc61900771d52fa98d63ee5d03d866a58";
-      hash = {
-        aarch64 = "sha256-FhUEP/lubu3iXfeYtHUpnWa8NGvN0Tso2Gujjl63+No=";
-        x86_64 = "sha256-onW+/sIzVDt4iMNdwkAlIBVadiIQOLskLP21kWJ+5CI=";
-      };
-    }
-  ];
 }

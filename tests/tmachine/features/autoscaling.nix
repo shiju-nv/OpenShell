@@ -1,14 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 
-# Pinned charts and container images for the offline autoscaling fixture.
-# The environment shares its Kubernetes runtime with ubuntu-k3s.
-{
-  pkgs,
-  guestInputs,
-  layers,
-}:
+{ pkgs, tmachineLib, ... }:
 let
-  inherit (guestInputs) image;
+  inherit (tmachineLib) image;
   kedaChart = pkgs.fetchurl {
     url = "https://kedacore.github.io/charts/keda-2.21.1.tgz";
     sha256 = "76b45621e48e18c9872cdc0c46295e4cbac1236fd379d06bca38ef91d8fb883e";
@@ -17,7 +11,7 @@ let
     url = "https://github.com/prometheus-community/helm-charts/releases/download/prometheus-31.2.0/prometheus-31.2.0.tgz";
     sha256 = "63b0eb0c87046faace1e32b00da71317d7e2f4849a5eb0cde0c73c2f2e6b2db7";
   };
-  controllerImages = map image [
+  kedaImages = map image [
     {
       name = "ghcr.io/kedacore/keda";
       tag = "2.21.1";
@@ -45,6 +39,8 @@ let
         x86_64 = "sha256-7CZGyEFd6n4TDiu302RlIqjC38RGuckD7mik0erf7+o=";
       };
     }
+  ];
+  prometheusImages = map image [
     {
       name = "quay.io/prometheus/prometheus";
       tag = "v3.17.0";
@@ -65,38 +61,60 @@ let
     }
   ];
 in
-{
-  # Only preload controllers this fixture uses, keeping its inputs disk small.
-  images = [
-    {
-      path = "k3s-airgap-images/k3s-airgap-images.tar.zst";
-      src = guestInputs.k3sAirgapImages;
-    }
-  ]
-  ++ map (image: {
-    path = "k3s-airgap-images/${image.name}.zst";
-    src = image;
-    zstd = true;
-  }) ([ guestInputs.agentSandboxImage ] ++ controllerImages);
-  fixtures = layers.mkLayer {
-    name = "k3s-autoscaling";
-    files = [
-      {
-        path = "var/lib/openshell/k3s/keda.tgz";
-        src = "${kedaChart}";
-      }
-      {
-        path = "var/lib/openshell/k3s/prometheus.tgz";
-        src = "${prometheusChart}";
-      }
-      {
-        path = "var/lib/openshell/k3s/prometheus-values.yaml";
-        src = "${../../../deploy/helm/dev/prometheus-values.yaml}";
-      }
-      {
-        path = "var/lib/openshell/k3s/autoscaling-metrics.yaml";
-        src = "${../../../deploy/kube/manifests/openshell-autoscaling-metrics.yaml}";
-      }
-    ];
-  };
-}
+[
+  {
+    name = "keda";
+    k3s = {
+      airgapImages = kedaImages;
+      namespace = "keda";
+      helmChart = {
+        src = kedaChart;
+        releaseName = "openshell-keda";
+        values.image.pullPolicy = "IfNotPresent";
+      };
+      ready = [
+        "deployment/keda-operator"
+        "deployment/keda-operator-metrics-apiserver"
+        "deployment/keda-admission-webhooks"
+      ];
+      # API discovery can lag the deployments on either boot.
+      files = [
+        {
+          path = "etc/systemd/system/tmachine-k3s-keda.service.d/metrics.conf";
+          content = ''
+            [Service]
+            ExecStartPost=/usr/local/bin/kubectl wait --for=condition=Available apiservice/v1beta1.external.metrics.k8s.io --timeout=120s
+          '';
+        }
+      ];
+    };
+  }
+  {
+    name = "prometheus";
+    k3s = {
+      namespace = "observability";
+      airgapImages = prometheusImages;
+      helmChart = {
+        src = prometheusChart;
+        releaseName = "openshell-prometheus";
+        valuesFile = ../../../deploy/helm/dev/prometheus-values.yaml;
+        values.server = {
+          persistentVolume.enabled = false;
+          global = {
+            scrape_interval = "5s";
+            scrape_timeout = "4s";
+            evaluation_interval = "5s";
+          };
+        };
+      };
+      ready = [ "deployment/openshell-prometheus-server" ];
+    };
+  }
+  {
+    name = "autoscaling-metrics";
+    k3s = {
+      namespace = "openshell";
+      manifests = [ ../../../deploy/kube/manifests/openshell-autoscaling-metrics.yaml ];
+    };
+  }
+]

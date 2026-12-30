@@ -2368,7 +2368,7 @@ readiness and the Envoy admin listener serve different purposes; keep both
 private and check an advertised application after rollout.
 For source builds and Linux component tests, follow the router crate README;
 the router uses a separate Cargo workspace.
-The `features/service-router-envoy` E2E suite uses the `k3s-service-router-envoy`
+The `features/service-router-envoy` E2E suite uses `ubuntu-k3s-envoy` and the `k3s-service-router-envoy`
 installer to test the chart's proxy against real discovery and shared supervisors.
 Use `workspaces: [name]` for a single workspace or `all_workspaces: true`; the
 module accepts only HTTPS with a discovery client certificate. It rejects

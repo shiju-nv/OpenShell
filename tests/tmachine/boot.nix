@@ -11,21 +11,14 @@ let
   inputsMountScript = ''
     #!/bin/sh
     set -eu
-    if [ "$(cat /sys/block/vdb/serial)" = tmachine-layers ]; then exit 0; fi
-    mkdir -p /mnt/tmachine-inputs
-    if ! mountpoint -q /mnt/tmachine-inputs; then
-      if [ -d /sys/fs/selinux ]; then
-        mount -t ext4 -o ro,context=system_u:object_r:usr_t:s0 /dev/vdb /mnt/tmachine-inputs
-      else
-        mount -t ext4 -o ro /dev/vdb /mnt/tmachine-inputs
-      fi
-    fi
-    if [ -d /mnt/tmachine-inputs/k3s-airgap-images ]; then
-      mkdir -p /var/lib/rancher/k3s/agent/images
-      if ! mountpoint -q /var/lib/rancher/k3s/agent/images; then
-        mount --bind /mnt/tmachine-inputs/k3s-airgap-images /var/lib/rancher/k3s/agent/images
-      fi
-    fi
+    mountpoint -q /mnt/tmachine-inputs && exit 0
+    # Bare environments have no inputs. The layers disk can occupy any slot.
+    for disk in /sys/block/vd*; do
+      [ -r "$disk/serial" ] && [ "$(cat "$disk/serial")" = tmachine-inputs ] || continue
+      opts=ro
+      if [ -d /sys/fs/selinux ]; then opts=ro,context=system_u:object_r:usr_t:s0; fi
+      exec mount -t ext4 -o "$opts" "/dev/''${disk##*/}" /mnt/tmachine-inputs
+    done
   '';
 
   common = {
@@ -84,7 +77,6 @@ let
         text = ''
           [Unit]
           Description=Mount OpenShell tmachine read-only inputs disk
-          ConditionPathExists=/dev/vdb
           After=local-fs.target
           Before=tmachine-ready.target
 

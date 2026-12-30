@@ -122,7 +122,7 @@ rows:
   - { suite: features/otlp-relay-inactive,       environment: ubuntu-k3s,                                  installer: k3s }
   - { suite: features/resource-limits,           environment: ubuntu-k3s,                                  installer: k3s }
   - { suite: features/routable-host-ip,          environment: ubuntu-k3s,                                  installer: k3s }
-  - { suite: features/corporate-proxy,           environment: ubuntu-k3s,                                  installer: k3s-corporate-proxy }
+  - { suite: features/corporate-proxy,           environment: ubuntu-k3s-corporate-proxy,                  installer: k3s-corporate-proxy }
   # Agent Sandbox v0.5.0 is the baseline; these rows cover the newest v1
   # release and the driver's v1alpha1 fallback (v0.4.6).
   - { suite: conformance,                        environment: ubuntu-k3s,                                  installer: k3s-agent-sandbox-v1 }
@@ -136,10 +136,10 @@ rows:
   - { suite: drivers/kubernetes/app-listener,    environment: ubuntu-k3s-app-listener-tls,                 installer: k3s-app-listener-push }
   - { suite: drivers/kubernetes/app-listener,    environment: ubuntu-k3s-app-listener-tls,                 installer: k3s-app-listener-shared }
   - { suite: features/child-sandboxes,           environment: ubuntu-k3s-gateway-ocsf,                     installer: k3s-child-sandboxes }
-  - { suite: features/service-router-envoy,      environment: ubuntu-k3s-app-listener-tls,                 installer: k3s-service-router-envoy }
-  - { suite: features/service-router-envoy,      environment: ubuntu-k3s-app-listener-tls,                 installer: k3s-service-router-envoy-dedicated }
+  - { suite: features/service-router-envoy,      environment: ubuntu-k3s-envoy,                            installer: k3s-service-router-envoy }
+  - { suite: features/service-router-envoy,      environment: ubuntu-k3s-envoy,                            installer: k3s-service-router-envoy-dedicated }
   - { suite: drivers/kubernetes/credential-drivers, environment: ubuntu-k3s,                               installer: k3s-credentials-secrets }
-  - { suite: drivers/kubernetes/credential-drivers, environment: ubuntu-k3s,                               installer: k3s-credentials-vault }
+  - { suite: drivers/kubernetes/credential-drivers, environment: ubuntu-k3s-openbao,                       installer: k3s-credentials-vault }
   - { suite: conformance,                        environment: ubuntu-k3s,                                  installer: k3s-external-driver }
   - { suite: conformance,                        environment: ubuntu-k3s-postgres,                         installer: k3s-ha }
   - { suite: continuity/gateway-restart,         environment: ubuntu-k3s-postgres,                         installer: k3s-ha }
@@ -161,11 +161,11 @@ rows:
   # issue only means dropping its skips.
   - { suite: destructive/kubernetes-shared-supervisor-node, environment: ubuntu-k3s,                       installer: k3s-shared-supervisor-node }
   - { suite: destructive/kubernetes-shared-supervisor-scaling, environment: ubuntu-k3s,                    installer: k3s-shared-supervisor-scaling }
-  - { suite: destructive/kubernetes-spire,       environment: ubuntu-k3s,                                  installer: k3s-spire }
-  - { suite: drivers/kubernetes/spire,           environment: ubuntu-k3s,                                  installer: k3s-spire }
-  - { suite: features/provider-token-exchange,   environment: ubuntu-k3s,                                  installer: k3s-spire }
-  - { suite: drivers/kubernetes/spire,           environment: ubuntu-k3s,                                  installer: k3s-spire-dedicated }
-  - { suite: destructive/kubernetes-spire-node-local, environment: ubuntu-k3s-postgres,                    installer: k3s-spire-node-local }
+  - { suite: destructive/kubernetes-spire,       environment: ubuntu-k3s-spire,                            installer: k3s-spire }
+  - { suite: drivers/kubernetes/spire,           environment: ubuntu-k3s-spire,                            installer: k3s-spire }
+  - { suite: features/provider-token-exchange,   environment: ubuntu-k3s-spire-additional-ca,              installer: k3s-spire }
+  - { suite: drivers/kubernetes/spire,           environment: ubuntu-k3s-spire,                            installer: k3s-spire-dedicated }
+  - { suite: destructive/kubernetes-spire-node-local, environment: ubuntu-k3s-spire-node-local,            installer: k3s-spire-node-local }
   - { suite: destructive/kubernetes-warm-pool,   environment: ubuntu-k3s,                                  installer: k3s-warm-pool }
   - { suite: destructive/kubernetes-warm-pool,   environment: ubuntu-k3s,                                  installer: k3s-warm-pool-shared-supervisor }
   - { suite: features/gateway-session-migration, environment: ubuntu-k3s-postgres,                         installer: k3s-session-migration }

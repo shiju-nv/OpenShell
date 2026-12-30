@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Gateway-owned SPIFFE identities against real SPIRE: the SPIRE fixture the
-//! `k3s-spire` installers stage (`tests/tmachine/ansible/playbooks/k3s-spire.yaml`),
+//! k3s environments stage (`tests/tmachine/features/spire`),
 //! an RFC 8693 token service and protected target on the test host, a
 //! provider whose bearer credential comes from that exchange, and the
 //! registration entries that give a sandbox its identity.

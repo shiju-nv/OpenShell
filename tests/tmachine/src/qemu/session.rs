@@ -57,9 +57,9 @@ const SSH_READY_TIMEOUT: Duration = Duration::from_secs(300);
 const SSH_READY_INTERVAL: Duration = Duration::from_secs(2);
 /// How long one probe for SSH readiness may take.
 const SSH_PROBE_TIMEOUT: Duration = Duration::from_secs(30);
-/// How long `sudo systemctl start tmachine-ready.target` may block (slightly
-/// above `JobTimeoutSec=300` on the target so systemd's timeout fires first).
-const GUEST_READY_TIMEOUT: Duration = Duration::from_secs(330);
+/// Leave SSH 30 seconds to report systemd's longest readiness deadline
+/// (`JobTimeoutSec=30min` in runtimes/k3s.nix). Other guests use five minutes.
+const GUEST_READY_TIMEOUT: Duration = Duration::from_secs(30 * 60 + 30);
 
 /// The longest [`Session::exec`] and the file copies wait for a command.
 /// Use [`Session::exec_timeout`] for commands that run longer, such as a

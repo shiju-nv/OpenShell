@@ -56,13 +56,13 @@ eligible agent, even when the sandbox and supervisor remain on other nodes.
 ```shell
 nix run .#openshell-test-runner -- run --matrix tests/suites/ci-matrix.yaml \
   --suite drivers/kubernetes/spire \
-  --environment ubuntu-k3s --installer k3s-spire
+  --environment ubuntu-k3s-spire --installer k3s-spire
 nix run .#openshell-test-runner -- run --matrix tests/suites/ci-matrix.yaml \
   --suite destructive/kubernetes-spire \
-  --environment ubuntu-k3s --installer k3s-spire
+  --environment ubuntu-k3s-spire --installer k3s-spire
 ```
 
-The installers stage pinned SPIRE charts. The suites exercise the full provider
+The SPIRE tmachine environments stage pinned charts. The suites exercise the full provider
 exchange, force acquisition through each agent and a replacement
 agent without re-registering sandboxes, check supervisor
 takeover and stale-session fencing, and force acquisition

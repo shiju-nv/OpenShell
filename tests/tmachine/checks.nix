@@ -115,7 +115,20 @@ in
       };
       local = layers.applyFeature split targets.docker;
       cluster = layers.applyFeature split targets.k3s;
-      postgres = layers.applyFeature features.postgres targets.k3s;
+      featureImages =
+        feature: lib.concatMap (f: (layers.applyFeature f targets.k3s).images) (lib.flatten [ feature ]);
+      composed =
+        name: selected:
+        let
+          expected = library.mkEnvironment {
+            inherit name;
+            base = bases.ubuntu-k3s;
+            features = selected;
+          };
+        in
+        lib.assertMsg (
+          environments.${name}.drvPath == expected.disk.drvPath
+        ) "tmachine-layers: wrong fixtures in ${name}";
       # The library alone, as another repository uses it.
       consumer = library.mkEnvironment {
         name = "consumer";
@@ -353,10 +366,50 @@ in
         "k3s-airgap-images/${(builtins.head features.otlp.k3s.airgapImages).name}.zst"
       ]
     ) "tmachine-layers: otlp's image isn't staged for k3s";
-    assert lib.assertMsg (builtins.all (base: !(builtins.elem (lib.head postgres.images) base.images)) [
-      bases.ubuntu-k3s
-      bases.ubuntu-k3s-autoscaling
-    ]) "tmachine-layers: only the postgres feature should stage its image";
+    assert lib.all
+      (
+        feature:
+        let
+          images = featureImages feature;
+        in
+        lib.assertMsg (
+          images != [ ] && lib.intersectLists images bases.ubuntu-k3s.images == [ ]
+        ) "tmachine-layers: fixture images must be separate from the k3s base"
+      )
+      [
+        features.postgres
+        features.envoy
+        features.spire
+        features.openbao
+        features.autoscaling
+      ];
+    assert composed "ubuntu-k3s-envoy" [
+      features.envoy
+      features.app-listener-tls
+    ];
+    assert composed "ubuntu-k3s-spire-additional-ca" [
+      features.spire
+      features.additional-ca
+    ];
+    assert composed "ubuntu-k3s-spire-node-local" [
+      features.spire-node-local
+      features.postgres
+    ];
+    assert composed "ubuntu-k3s-autoscaling" [
+      features.autoscaling
+      features.postgres
+    ];
+    assert
+      environments.ubuntu-k3s-spire-node-local.drvPath != (library.mkEnvironment {
+        name = "ubuntu-k3s-spire-node-local";
+        base = bases.ubuntu-k3s;
+        features = [
+          features.spire
+          features.postgres
+        ];
+      }).disk.drvPath;
+    assert expect features.corporate-proxy "docker" true;
+    assert expect features.corporate-proxy "podman" true;
     # Two features setting the same chart value fail instead of one silently
     # winning: keycloak and additional-ca each set the gateway's trust.
     assert lib.assertMsg (

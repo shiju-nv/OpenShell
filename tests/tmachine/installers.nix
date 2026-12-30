@@ -23,9 +23,8 @@ let
   # (helm-values.d), `tls` serves the gateway over mTLS, and `testEnv`
   # is published to tests. `agentSandbox` names a staged Agent Sandbox
   # release other than the baseline (`v1alpha1` or `v1`, after
-  # guest-inputs.nix's agentSandboxReleases). `inputs` adds files and `vars`
-  # literal values for the fixture playbooks. Each installer is one disk
-  # layer, so installers share playbooks, not work.
+  # guest-inputs.nix's agentSandboxReleases). `inputs` adds files for
+  # build-dependent or install-ordered steps.
   k3sInstaller =
     {
       name,
@@ -35,7 +34,6 @@ let
       agentSandbox ? null,
       testEnv ? { },
       inputs ? { },
-      vars ? { },
     }:
     assert agentSandbox == null || guestInputs.agentSandboxReleases ? ${agentSandbox};
     {
@@ -54,8 +52,7 @@ let
           }) values
         );
       vars =
-        vars
-        // pkgs.lib.optionalAttrs tls { openshell_k3s_tls = "true"; }
+        pkgs.lib.optionalAttrs tls { openshell_k3s_tls = "true"; }
         // pkgs.lib.optionalAttrs (agentSandbox != null) {
           openshell_k3s_agent_sandbox = agentSandbox;
         }
@@ -68,7 +65,6 @@ let
       inherit name;
       fixtures = [
         "service-router-pki"
-        "envoy-gateway"
       ];
       values = [
         "${ansible}/playbooks/files/k3s-values-app-listener.yaml"
@@ -149,7 +145,6 @@ in
   })
   (k3sInstaller {
     name = "k3s-autoscaling";
-    fixtures = [ "autoscaling" ];
     values = [
       (chartValues "values-keda.yaml")
       (chartValues "values-keda-e2e.yaml")
@@ -189,7 +184,6 @@ in
   # proxy on the node, for the corporate-proxy feature suite.
   (k3sInstaller {
     name = "k3s-corporate-proxy";
-    fixtures = [ "corporate-proxy" ];
     values = [ (chartValues "values-corporate-proxy.yaml") ];
   })
   # The default install served over mTLS, with no unauthenticated users:
@@ -239,26 +233,22 @@ in
   # node-local, through the agent on the gateway's node.
   (k3sInstaller {
     name = "k3s-spire";
-    fixtures = [ "spire" ];
     values = [ (chartValues "values-supervisor-spiffe.yaml") ];
     tls = true;
   })
   (k3sInstaller {
     name = "k3s-spire-dedicated";
-    fixtures = [ "spire" ];
     values = [ (chartValues "values-dedicated-spiffe.yaml") ];
     tls = true;
     testEnv.OPENSHELL_TEST_SPIRE_DEDICATED = "true";
   })
   (k3sInstaller {
     name = "k3s-spire-node-local";
-    fixtures = [ "spire" ];
     values = [
       (chartValues "values-supervisor-spiffe-node-local.yaml")
       "${ansible}/playbooks/files/k3s-values-spire-node-local.yaml"
     ];
     tls = true;
-    vars.spire_node_local = "true";
   })
   (k3sInstaller {
     name = "k3s-session-migration";
@@ -315,7 +305,6 @@ in
   })
   (k3sInstaller {
     name = "k3s-credentials-vault";
-    fixtures = [ "openbao" ];
     values = [ (chartValues "values-credential-driver-vault.yaml") ];
     testEnv.OPENSHELL_TEST_CREDENTIAL_DRIVER = "vault";
   })

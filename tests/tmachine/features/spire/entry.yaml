@@ -1,0 +1,13 @@
+# SPDX-License-Identifier: Apache-2.0
+apiVersion: spire.spiffe.io/v1alpha1
+kind: ClusterStaticEntry
+metadata:
+  name: openshell-broker-agents
+spec:
+  className: spire-spire
+  spiffeID: spiffe://openshell.local/openshell/broker-agents
+  parentID: spiffe://openshell.local/spire/server
+  selectors:
+    - k8s_psat:cluster:openshell-e2e
+    - k8s_psat:agent_ns:spire
+    - k8s_psat:agent_sa:spire-agent

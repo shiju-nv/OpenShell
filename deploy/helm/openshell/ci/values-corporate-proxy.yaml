@@ -1,10 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 
-# Send sandbox egress through the tmachine k3s-corporate-proxy.yaml fixture's
+# Send sandbox egress through the tmachine corporate-proxy feature's
 # proxy on the node, with the credentials and CA it stages. Basic credentials
 # go over the proxy's TLS listener, so the gateway needs no authAllowInsecure.
-# The ports are the corporate_proxy role's corporate_proxy_port and
-# corporate_proxy_bypass_port (tests/tmachine/ansible/roles/corporate_proxy).
+# Match the ports in tests/tmachine/features/corporate-proxy.
 upstreamProxy:
   url: https://host.openshell.internal:3128
   noProxy: host.openshell.internal:39443

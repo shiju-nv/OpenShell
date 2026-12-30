@@ -255,7 +255,7 @@ fn command(
                 inputs.display()
             ))
             .arg("-device")
-            .arg("virtio-blk-pci,drive=inputs");
+            .arg("virtio-blk-pci,drive=inputs,serial=tmachine-inputs");
     }
 
     if first_boot {

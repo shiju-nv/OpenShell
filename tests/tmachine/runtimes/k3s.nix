@@ -27,10 +27,7 @@ let
   ++ map airgapImage (
     [
       guestInputs.agentSandboxImage
-      guestInputs.openbaoImage
     ]
-    ++ guestInputs.spireImages
-    ++ guestInputs.envoyGatewayImages
     ++ map (release: release.image) (builtins.attrValues guestInputs.agentSandboxReleases)
   );
 
@@ -39,21 +36,23 @@ let
     nativeBuildInputs = [
       pkgs.gnutar
       pkgs.gzip
-      pkgs.yq-go
     ];
     extraBuild = ''
       mkdir -p extracted
       tar -xzf "${guestInputs.helmArchive}" -C extracted "${guestInputs.helmArchiveMember}"
-      # Use the offline tag for the SPIRE chart's chainguard/bash, which guest-inputs.nix
-      # (spireImages) saves as :latest.
-      yq '."spire-agent".fsGroupFix.image.tag = "latest" | ."spire-agent".socketAlternate.image.tag = "latest"' \
-        "${../../../deploy/helm/openshell/ci/values-spire-broker-stack.yaml}" > spire-values.yaml
     '';
     dirs = map (path: { inherit path; }) [
       "etc/rancher/k3s"
       "var/lib/rancher/k3s/agent/images"
     ];
     files = [
+      {
+        # Allow 5m for k3s startup, 3m for node readiness, 11m for
+        # concurrent rollouts and 10m for setup, plus 1m of slack.
+        # Keep the host's GUEST_READY_TIMEOUT above this limit.
+        path = "etc/systemd/system/tmachine-ready.target.d/k3s.conf";
+        content = "[Unit]\nJobTimeoutSec=30min\n";
+      }
       # The gateway runs in a pod, so it reaches test servers on the node by
       # the name sandboxes use (provider-refresh). Pods reach the node at the
       # cni0 bridge address too, k3s's default IPv4 pod network
@@ -80,37 +79,7 @@ let
     ++ lib.mapAttrsToList (name: release: {
       path = "var/lib/openshell/k3s/agent-sandbox-${name}.yaml";
       src = "${release.manifest}";
-    }) guestInputs.agentSandboxReleases
-    ++ [
-      {
-        path = "var/lib/openshell/k3s/openbao.tgz";
-        src = "${guestInputs.openbaoChart}";
-      }
-      {
-        path = "var/lib/openshell/k3s/openbao-values.yaml";
-        src = "${../../support/kube/fixtures/openbao-values.yaml}";
-      }
-      {
-        path = "var/lib/openshell/k3s/envoy-gateway-install.yaml";
-        src = "${guestInputs.envoyGatewayManifest}";
-      }
-      {
-        path = "var/lib/openshell/k3s/envoy-gateway.yaml";
-        src = "${../../support/kube/fixtures/envoy-gateway.yaml}";
-      }
-      {
-        path = "var/lib/openshell/k3s/spire.tgz";
-        src = "${guestInputs.spireChart}";
-      }
-      {
-        path = "var/lib/openshell/k3s/spire-crds.tgz";
-        src = "${guestInputs.spireCrdsChart}";
-      }
-      {
-        path = "var/lib/openshell/k3s/spire-values.yaml";
-        src = "spire-values.yaml";
-      }
-    ];
+    }) guestInputs.agentSandboxReleases;
     symlinks = [
       {
         path = "usr/local/bin/kubectl";
@@ -127,6 +96,23 @@ let
     ];
     units = [
       (unit {
+        name = "var-lib-rancher-k3s-agent-images.mount";
+        text = ''
+          [Unit]
+          Description=Bind the offline k3s images
+          DefaultDependencies=no
+          Requires=tmachine-inputs.service
+          After=tmachine-inputs.service
+          Before=umount.target
+          Conflicts=umount.target
+
+          [Mount]
+          What=/mnt/tmachine-inputs/k3s-airgap-images
+          Where=/var/lib/rancher/k3s/agent/images
+          Options=bind,ro
+        '';
+      })
+      (unit {
         name = "k3s.service";
         wantedBy = [ "multi-user.target" ];
         text = ''
@@ -134,8 +120,8 @@ let
           Description=Lightweight Kubernetes
           Documentation=https://k3s.io
           Wants=network-online.target
-          Requires=tmachine-inputs.service
-          After=network-online.target tmachine-inputs.service
+          RequiresMountsFor=/var/lib/rancher/k3s/agent/images
+          After=network-online.target
           AssertPathIsMountPoint=/var/lib/rancher/k3s/agent/images
           AssertFileNotEmpty=/var/lib/rancher/k3s/agent/images/k3s-airgap-images.tar.zst
 

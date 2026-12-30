@@ -162,7 +162,7 @@ including explicitly disabled listeners. Inspect the corresponding
 `e2e-results-drivers-kubernetes-app-listener[-disabled]-ubuntu-k3s-app-listener-tls-<installer>`
 artifact for nextest results and guest diagnostics.
 
-The `features/service-router-envoy` rows use `k3s-service-router-envoy` and
+The `features/service-router-envoy` rows on `ubuntu-k3s-envoy` use `k3s-service-router-envoy` and
 `k3s-service-router-envoy-dedicated`. Both run direct-router and chart-created
 Gateway/TLSRoute checks with pinned Envoy Gateway and a ClusterIP data plane.
 For ingress-only failures, inspect the Gateway's current `Programmed` condition

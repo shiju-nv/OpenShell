@@ -37,12 +37,12 @@ let
         cat ${manifest}
       } > "$out"
     '';
-  helmChart = pkgs.writeText "openshell-test-${name}-chart.yaml" (
+  chartSpec = pkgs.writeText "openshell-test-${name}-chart.yaml" (
     builtins.toJSON {
       apiVersion = "helm.cattle.io/v1";
       kind = "HelmChart";
       metadata = {
-        name = "openshell-test-${name}";
+        name = chart.releaseName or "openshell-test-${name}";
         namespace = "kube-system";
       };
       spec = {
@@ -53,6 +53,13 @@ let
       };
     }
   );
+  helmChart =
+    if chart ? valuesFile then
+      pkgs.runCommand "${name}-chart.yaml" { nativeBuildInputs = [ pkgs.yq-go ]; } ''
+        yq '.spec.valuesContent |= ((load("${chart.valuesFile}") * from_json) | to_yaml)' ${chartSpec} > "$out"
+      ''
+    else
+      chartSpec;
   workloadFiles =
     if chart != null then
       [
@@ -83,7 +90,8 @@ let
   };
 
   readyUnit = "tmachine-k3s-${name}.service";
-  # Each workload gets its rollout timeout, plus time to appear.
+  # k3s starts the workloads together. Share one rollout budget so the
+  # fixture still has time for setup before tmachine-ready.target expires.
   rolloutTimeout = 600;
   appearSlack = 60;
   # A workload may not exist yet: k3s applies manifests after it starts.
@@ -104,7 +112,7 @@ let
       [Service]
       Type=oneshot
       RemainAfterExit=yes
-      TimeoutStartSec=${toString ((rolloutTimeout + appearSlack) * builtins.length ready + appearSlack)}
+      TimeoutStartSec=${toString (rolloutTimeout + appearSlack)}
       Environment=KUBECONFIG=/etc/rancher/k3s/k3s.yaml
       ${lib.concatMapStrings waitFor ready}
     '';

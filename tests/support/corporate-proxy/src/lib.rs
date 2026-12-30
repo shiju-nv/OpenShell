@@ -17,7 +17,7 @@
 //! | `OPENSHELL_TEST_CORPORATE_PROXY_BYPASS_PORT` | The port a test listens on for a destination that the gateway's `no_proxy` sends direct |
 //! | `OPENSHELL_TEST_CORPORATE_PROXY_LOG` | The path of the proxy's log, readable by the tests |
 //!
-//! The `k3s-corporate-proxy` installer publishes these variables.
+//! The `ubuntu-k3s-corporate-proxy` environment publishes these variables.
 //! A missing variable fails the test; it never skips it.
 //!
 //! The log has one JSON line per CONNECT and lasts as long as the

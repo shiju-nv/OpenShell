@@ -30,9 +30,6 @@ let
   layers = import ./layers.nix {
     inherit pkgs guestInputs;
   };
-  autoscaling = import ./runtimes/k3s-autoscaling.nix {
-    inherit pkgs guestInputs layers;
-  };
   packages = import ./packages.nix {
     inherit
       pkgs
@@ -119,16 +116,6 @@ let
       runtime = "k3s";
       images = layers.k3sImages ++ [ python ];
     };
-    ubuntu-k3s-autoscaling = {
-      machine = "ubuntu";
-      runtime = "k3s";
-      layers = [
-        layers.boot.ubuntu
-        layers.baseK3s
-        autoscaling.fixtures
-      ];
-      images = autoscaling.images ++ [ python ];
-    };
     fedora-podman-rootful = {
       machine = "fedora";
       runtime = "podman";
@@ -170,32 +157,42 @@ let
   # Core boot-tests the bases and runs each feature on k3s. Desktop
   # composes its own environments from the container bases.
   environments =
-    pkgs.lib.mapAttrsToList (name: base: mkEnvironment { inherit name base; }) (
-      removeAttrs bases [ "ubuntu-k3s-autoscaling" ]
-    )
-    ++ [
-      (mkEnvironment {
-        name = "ubuntu-k3s-autoscaling";
-        base = bases.ubuntu-k3s-autoscaling;
-        features = [ features.postgres ];
-      })
-      (mkEnvironment {
-        name = "ubuntu-k3s-ipv6-postgres";
-        base = bases.ubuntu-k3s;
-        features = [
-          features.ipv6
-          features.postgres
-        ];
-      })
-    ]
-    ++ pkgs.lib.mapAttrsToList (
-      name: feature:
-      mkEnvironment {
-        name = "ubuntu-k3s-${name}";
-        base = bases.ubuntu-k3s;
-        features = [ feature ];
-      }
-    ) features;
+    pkgs.lib.mapAttrsToList (name: base: mkEnvironment { inherit name base; }) bases
+    ++
+      pkgs.lib.mapAttrsToList
+        (
+          name: feature:
+          mkEnvironment {
+            name = "ubuntu-k3s-${name}";
+            base = bases.ubuntu-k3s;
+            features = [ feature ];
+          }
+        )
+        (
+          features
+          // {
+            ipv6-postgres = [
+              features.ipv6
+              features.postgres
+            ];
+            autoscaling = [
+              features.autoscaling
+              features.postgres
+            ];
+            envoy = [
+              features.envoy
+              features.app-listener-tls
+            ];
+            spire-additional-ca = [
+              features.spire
+              features.additional-ca
+            ];
+            spire-node-local = [
+              features.spire-node-local
+              features.postgres
+            ];
+          }
+        );
 
   testsuites = [
     {

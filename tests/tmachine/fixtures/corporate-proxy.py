@@ -26,6 +26,8 @@ import argparse
 import asyncio
 import base64
 import json
+import os
+import socket
 import ssl
 import time
 from pathlib import Path
@@ -154,6 +156,18 @@ def ignore_disconnects(loop, context):
     loop.default_exception_handler(context)
 
 
+def notify_ready():
+    """Tell systemd the fixture is listening, for a Type=notify unit."""
+    path = os.environ.get("NOTIFY_SOCKET")
+    if not path:
+        return
+    if path.startswith("@"):
+        path = "\0" + path[1:]
+    with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as sock:
+        sock.connect(path)
+        sock.sendall(b"READY=1")
+
+
 async def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--listen", default="0.0.0.0")
@@ -177,6 +191,7 @@ async def main():
         limit=MAX_HEAD,
     )
     print(f"corporate proxy listening on {args.listen}:{args.port}", flush=True)
+    notify_ready()
     async with server:
         await server.serve_forever()
 

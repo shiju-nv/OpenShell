@@ -22,7 +22,7 @@
 - test: kubernetes_spire_node_local::node_local_broker_follows_the_gateway_across_nodes
   issue: https://github.com/ai-openshell/openshell/issues/6249
   environments:
-    - ubuntu-k3s-postgres/k3s-spire-node-local
+    - ubuntu-k3s-spire-node-local/k3s-spire-node-local
 
 # One supervisor per node needs two nodes or more to show that each sandbox
 # stays on its own node's supervisor.
@@ -48,12 +48,12 @@
 - test: provider_token_exchange::independent_grants_across_sandboxes
   issue: https://github.com/ai-openshell/openshell/issues/6651
   environments:
-    - ubuntu-k3s/k3s-spire
+    - ubuntu-k3s-spire-additional-ca/k3s-spire
 - test: provider_token_exchange::routes_recover_and_select_a_b_a_on_one_connection
   issue: https://github.com/ai-openshell/openshell/issues/6651
   environments:
-    - ubuntu-k3s/k3s-spire
+    - ubuntu-k3s-spire-additional-ca/k3s-spire
 - test: provider_token_exchange::exchange_uses_renewed_subject_in_running_sandbox
   issue: https://github.com/ai-openshell/openshell/issues/6651
   environments:
-    - ubuntu-k3s/k3s-spire
+    - ubuntu-k3s-spire-additional-ca/k3s-spire

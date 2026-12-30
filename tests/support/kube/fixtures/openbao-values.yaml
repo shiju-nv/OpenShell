@@ -4,7 +4,7 @@
 # Tests boot a disk cached after setup, which restarts OpenBao. A development
 # server would lose its data and regenerate its CA, so this one keeps its data
 # on the node, unseals itself with a static key and serves a certificate the
-# installer generated. The installer creates the openbao-tls and openbao-seal
+# environment generated. The feature creates the openbao-tls and openbao-seal
 # Secrets and the data directory.
 
 global:
