@@ -832,7 +832,7 @@ fn endpoint_attributes_cover(loaded: &NetworkEndpoint, proposed: &NetworkEndpoin
     // `policy.local /wait` long poll spinning until its deadline. A set value
     // still has to match, because the merge would have kept the loaded value
     // and the proposal genuinely is not in effect.
-    if !proposed.protocol.is_empty() && !protocols_match(&loaded.protocol, &proposed.protocol) {
+    if !proposed.protocol.is_empty() && !loaded.protocol.eq_ignore_ascii_case(&proposed.protocol) {
         return false;
     }
     if proposed.tls != NetworkTlsMode::Unspecified as i32 && loaded.tls != proposed.tls {
@@ -940,14 +940,6 @@ fn contains_all<T: PartialEq>(loaded: &[T], proposed: &[T]) -> bool {
 /// missing from the loaded endpoint.
 fn flag_covers(loaded: bool, proposed: bool) -> bool {
     loaded || !proposed
-}
-
-fn protocols_match(left: &str, right: &str) -> bool {
-    if left.eq_ignore_ascii_case("mcp") || right.eq_ignore_ascii_case("mcp") {
-        left.eq_ignore_ascii_case("mcp") && right.eq_ignore_ascii_case("mcp")
-    } else {
-        left == right
-    }
 }
 
 fn effective_enforcement(value: i32) -> i32 {
@@ -1600,18 +1592,20 @@ fn merge_endpoint(
     }
 
     merge_endpoint_ports(existing, incoming);
-    let existing_protocol = existing.protocol.clone();
-    merge_string_field(
-        &mut existing.protocol,
-        &incoming.protocol,
-        PolicyMergeWarning::ExistingProtocolRetained {
-            host: host.clone(),
-            port,
-            existing: existing_protocol,
-            incoming: incoming.protocol.clone(),
-        },
-        warnings,
-    );
+    if !existing.protocol.eq_ignore_ascii_case(&incoming.protocol) {
+        let existing_protocol = existing.protocol.clone();
+        merge_string_field(
+            &mut existing.protocol,
+            &incoming.protocol,
+            PolicyMergeWarning::ExistingProtocolRetained {
+                host: host.clone(),
+                port,
+                existing: existing_protocol,
+                incoming: incoming.protocol.clone(),
+            },
+            warnings,
+        );
+    }
     if promotes_l4_to_mcp {
         existing.mcp.clone_from(&incoming.mcp);
         existing.json_rpc_max_body_bytes = incoming.json_rpc_max_body_bytes;
@@ -2226,7 +2220,8 @@ fn ensure_method_path_endpoint(
             port,
         });
     }
-    if !matches!(endpoint.protocol.as_str(), "rest" | "websocket") {
+    let protocol = endpoint.protocol.as_str();
+    if !(protocol.eq_ignore_ascii_case("rest") || protocol.eq_ignore_ascii_case("websocket")) {
         return Err(PolicyMergeError::UnsupportedEndpointProtocol {
             host: host.to_string(),
             port,
@@ -3872,6 +3867,45 @@ mod tests {
     }
 
     #[test]
+    fn merge_does_not_warn_when_protocols_differ_only_in_case() {
+        let existing_endpoint = NetworkEndpoint {
+            protocol: "REST".to_string(),
+            rules: vec![rest_rule("GET", "/health")],
+            ..endpoint("api.example.com", 443)
+        };
+        let proposed = rule_with_authorizations(
+            "api",
+            vec![NetworkEndpoint {
+                protocol: "rest".to_string(),
+                rules: vec![rest_rule("GET", "/users")],
+                ..endpoint("api.example.com", 443)
+            }],
+            &["/usr/bin/client"],
+        );
+
+        let merged = merge_policy(
+            policy_with_rule(
+                "api",
+                rule_with_authorizations("api", vec![existing_endpoint], &["/usr/bin/client"]),
+            ),
+            &[PolicyMergeOp::AddRule {
+                rule_name: "api".to_string(),
+                rule: proposed,
+            }],
+        )
+        .expect("merge should succeed");
+
+        assert!(
+            !merged.warnings.iter().any(|warning| matches!(
+                warning,
+                PolicyMergeWarning::ExistingProtocolRetained { .. }
+            )),
+            "{:?}",
+            merged.warnings
+        );
+    }
+
+    #[test]
     fn policy_coverage_requires_proposed_denies_but_allows_loaded_only_denies() {
         let deny = |path: &str| L7DenyRule {
             method: "GET".to_string(),
@@ -4375,6 +4409,39 @@ mod tests {
     }
 
     #[test]
+    fn add_allow_ignores_endpoint_protocol_case() {
+        let mut policy = restrictive_default_policy();
+        policy.network_policies.insert(
+            "realtime".to_string(),
+            NetworkPolicyRule {
+                name: "realtime".to_string(),
+                endpoints: vec![NetworkEndpoint {
+                    host: "realtime.example.com".to_string(),
+                    port: 443,
+                    ports: vec![443],
+                    protocol: "WebSocket".to_string(),
+                    access: NetworkAccessPreset::ReadWrite as i32,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        );
+
+        let result = merge_policy(
+            policy,
+            &[PolicyMergeOp::AddAllowRules {
+                target: l7_target("realtime", "realtime.example.com", &[443], &[]),
+                rules: vec![rest_rule("WEBSOCKET_TEXT", "/rooms/private/**")],
+            }],
+        )
+        .expect("merge should succeed");
+
+        let endpoint = &result.policy.network_policies["realtime"].endpoints[0];
+        assert!(endpoint.rules.contains(&rest_rule("WEBSOCKET_TEXT", "**")));
+        assert!(!endpoint.rules.contains(&rest_rule("POST", "**")));
+    }
+
+    #[test]
     fn add_deny_accepts_websocket_protocol() {
         let mut policy = restrictive_default_policy();
         policy.network_policies.insert(
@@ -4726,6 +4793,31 @@ mod tests {
         );
 
         assert!(policy_covers_rule(&policy, &proposed));
+    }
+
+    #[test]
+    fn policy_covers_rule_ignores_protocol_case() {
+        let rule = |protocol: &str| NetworkPolicyRule {
+            name: "existing".to_string(),
+            endpoints: vec![NetworkEndpoint {
+                host: "api.github.com".to_string(),
+                port: 443,
+                ports: vec![443],
+                protocol: protocol.to_string(),
+                rules: vec![rest_rule("PUT", "/repos/foo/bar/contents/x.md")],
+                ..Default::default()
+            }],
+            binaries: vec![NetworkBinary {
+                path: "/usr/bin/curl".to_string(),
+            }],
+        };
+
+        let mut policy = restrictive_default_policy();
+        policy
+            .network_policies
+            .insert("existing".to_string(), rule("REST"));
+
+        assert!(policy_covers_rule(&policy, &rule("rest")));
     }
 
     #[test]

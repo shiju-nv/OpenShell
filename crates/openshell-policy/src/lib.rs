@@ -2056,12 +2056,12 @@ fn validate_sandbox_policy_with_mcp_presence(
                     ep.persisted_queries
                 ));
             }
-            if ep.protocol == "sql" && enforcement == "enforce" {
+            if ep.protocol.eq_ignore_ascii_case("sql") && enforcement == "enforce" {
                 l7_errors.push(
                     "SQL enforcement requires full SQL parsing; use enforcement: audit".to_string(),
                 );
             }
-            if ep.protocol == "graphql" {
+            if ep.protocol.eq_ignore_ascii_case("graphql") {
                 for (rule_index, rule) in ep.rules.iter().enumerate() {
                     let operation_type = rule
                         .allow
@@ -6553,6 +6553,40 @@ network_policies:
             let errors = validate_sandbox_policy(&policy)
                 .expect_err("REST cannot rewrite WebSocket messages");
             assert!(format!("{errors:?}").contains("use protocol: websocket"));
+        }
+    }
+
+    #[test]
+    fn validate_sql_enforcement_ignores_protocol_case() {
+        for protocol in ["sql", "SQL", "Sql"] {
+            let yaml = format!(
+                "version: 1\nnetwork_policies:\n  db:\n    endpoints:\n      - {{ host: db.example.com, port: 5432, protocol: {protocol}, enforcement: enforce, access: full }}\n"
+            );
+            let policy = parse_sandbox_policy(&yaml).unwrap();
+            let errors = validate_sandbox_policy(&policy)
+                .expect_err("SQL endpoints cannot use enforce mode");
+            assert!(
+                format!("{errors:?}").contains("SQL enforcement requires full SQL parsing"),
+                "protocol {protocol}: {errors:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_graphql_operation_type_ignores_protocol_case() {
+        for protocol in ["graphql", "GRAPHQL", "GraphQL"] {
+            let yaml = format!(
+                "version: 1\nnetwork_policies:\n  api:\n    endpoints:\n      - host: api.example.com\n        port: 443\n        protocol: {protocol}\n        rules:\n          - allow: {{ operation_type: bogus }}\n"
+            );
+            let policy = parse_sandbox_policy(&yaml).unwrap();
+            let errors = validate_sandbox_policy(&policy)
+                .expect_err("GraphQL rules need a known operation type");
+            assert!(
+                format!("{errors:?}").contains(
+                    "rules[0].allow.operation_type must be query, mutation, or subscription"
+                ),
+                "protocol {protocol}: {errors:?}"
+            );
         }
     }
 
