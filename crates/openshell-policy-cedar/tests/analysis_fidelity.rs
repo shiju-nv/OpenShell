@@ -403,6 +403,33 @@ fn a_staged_glob_is_compared_on_an_exact_entry_that_declares_the_routed_path() {
     }
 }
 
+#[test]
+fn staged_glob_does_not_inherit_websocket_protocol_from_exact_host() {
+    let exact = http_policy(
+        r#"@path("/ws") @protocol("websocket")"#,
+        "permit",
+        "api.github.com",
+        r#"context.method == "WEBSOCKET_TEXT""#,
+    );
+    let upgrade = request("api.github.com", "GET", "/ws", "/ws");
+    for (protocol, expect_allow) in [("", false), (r#"@protocol("websocket")"#, true)] {
+        let staged = glob_policy(
+            &format!(r#"@enforcement("staged") @path("/ws") {protocol}"#),
+            "permit",
+            "*.github.com",
+            r#"context.method == "GET""#,
+        );
+        let engine = assert_staged_changes_nothing(&exact, &staged, std::slice::from_ref(&upgrade));
+        let result = engine.evaluate_l7(&upgrade).unwrap();
+        assert!(!result.is_allow());
+        assert_eq!(
+            result.staged.is_some_and(|decision| decision.is_allow()),
+            expect_allow,
+            "{protocol}"
+        );
+    }
+}
+
 // ── Audit warnings over every entry that can route a request (F5) ─────────
 
 #[test]

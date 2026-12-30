@@ -719,9 +719,9 @@ impl CedarEngine {
     /// decision is computed for the deciding policies (every policy but the
     /// staged ones) and, when the endpoint has staged policies, with them.
     ///
-    /// Ordinary HTTP excludes permits on WebSocket paths unless they test
-    /// `resource.protocol`. WebSocket requests retain all matching permits
-    /// subject to the GraphQL rules below.
+    /// Only permits whose resolved protocol uses the request transport can
+    /// contribute a decision or an evaluation error. WebSocket upgrades and
+    /// messages share one transport. All other HTTP requests share the other.
     ///
     /// A request the proxy parsed as GraphQL (`graphql_request`) on a
     /// `graphql` or `websocket-graphql` path is decided without the
@@ -740,8 +740,8 @@ impl CedarEngine {
     /// policy set, [`MAX_QUERY_POLICY_EVALUATIONS`] allow, and another
     /// [`CedarEngineError`] if the request cannot be represented in the
     /// loaded schema, or if Cedar reports an error while evaluating any
-    /// deciding policy. Errors in the staged comparison are logged without
-    /// changing the enforced decision.
+    /// deciding policy that is not excluded. Errors in the staged comparison
+    /// are logged without changing the enforced decision.
     pub fn evaluate_l7(
         &self,
         request: &HttpRequestInput,

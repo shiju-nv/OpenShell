@@ -258,7 +258,7 @@ REST endpoints refuse HTTP upgrades in both enforce and audit modes. For WebSock
 
 For HTTP fallback on the same URL, use a broader REST endpoint path and a more specific WebSocket endpoint path. Ordinary HTTP skips WebSocket endpoints. Use enforce mode to require an HTTP allow. To keep a path WebSocket-only, narrow the broader REST allows. A REST GET or wildcard deny also blocks the handshake. Do not rely on a WebSocket endpoint to block HTTP allowed by a broader REST endpoint. Equally specific paths with different protocols remain invalid.
 
-In Cedar, ordinary HTTP excludes permits on WebSocket paths unless they test `resource.protocol`. Broader REST permits can still allow WebSocket upgrades and messages. To restrict a permit to REST, include `resource.protocol == "rest"` in its conditions. Forbids apply to both.
+In Cedar, use separate permits for ordinary HTTP and WebSocket traffic. A permit inherits the protocol for its host selector, port and path, defaulting to REST. Only WebSocket permits can authorize the upgrade (`GET`) and client messages (`WEBSOCKET_TEXT`). On a plain WebSocket route, a path-only permit can allow both. Keep path restrictions in `context.path`. Matching forbids apply to both transports.
 For example, `/api/v1/**` covers descendants but not `/api/v1` itself; add an
 explicit rule for that path when needed. `?` matches one character except `/`,
 and bracket classes such as `[0-9]` are supported.

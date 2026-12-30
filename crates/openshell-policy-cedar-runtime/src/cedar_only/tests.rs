@@ -2218,7 +2218,7 @@ when { (context.method == "GET" || context.method == "WEBSOCKET_TEXT")
 }
 
 #[test]
-fn a_rest_get_can_allow_an_upgrade_but_a_websocket_get_cannot_allow_http_fallback() {
+fn rest_and_websocket_permits_only_allow_their_own_transport() {
     let policy = |rest: &str, websocket: &str| {
         format!(
             r#"
@@ -2227,22 +2227,30 @@ permit (principal, action == Sandbox::Action::"NetworkConnect",
 @path("/api/**")
 permit (principal, action == Sandbox::Action::"HttpRequest",
         resource == Sandbox::NetworkEndpoint::"api.example.com:443")
-when {{ context.method == "{rest}" }};
+when {{ context.method == "{rest}" && context.path == "/api/responses" }};
 @path("/api/responses") @protocol("websocket")
 permit (principal, action == Sandbox::Action::"HttpRequest",
         resource == Sandbox::NetworkEndpoint::"api.example.com:443")
-when {{ context.method == "{websocket}" }};
+when {{ context.method == "{websocket}" && context.path == "/api/responses" }};
 "#
         )
     };
-    for (rest, websocket, plain_get) in [("POST", "GET", false), ("GET", "WEBSOCKET_TEXT", true)] {
+    for (rest, websocket) in [
+        ("POST", "GET"),
+        ("GET", "WEBSOCKET_TEXT"),
+        ("POST", "WEBSOCKET_TEXT"),
+    ] {
         let engine =
             CedarOnlyEngine::from_policy_str(&policy(rest, websocket)).expect("policy loads");
         let handle = engine.l7_handle(engine.current_generation());
-        for (is_websocket, allowed) in [(false, plain_get), (true, true)] {
+        for (method, is_websocket, allowed) in [
+            ("GET", false, rest == "GET"),
+            ("GET", true, websocket == "GET"),
+            ("WEBSOCKET_TEXT", true, websocket == "WEBSOCKET_TEXT"),
+        ] {
             let request = L7RequestInfo {
                 is_websocket,
-                ..request("GET", "/api/responses")
+                ..request(method, "/api/responses")
             };
             assert_eq!(
                 handle
@@ -2250,7 +2258,7 @@ when {{ context.method == "{websocket}" }};
                     .unwrap()
                     .allowed,
                 allowed,
-                "REST {rest}, WebSocket {websocket}, is_websocket={is_websocket}"
+                "REST {rest}, WebSocket {websocket}, {method}, is_websocket={is_websocket}"
             );
         }
     }

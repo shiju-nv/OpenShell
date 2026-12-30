@@ -39,17 +39,12 @@
 //!   annotation attaches a policy to one request path pattern of its
 //!   endpoint, so one `host:port` can be inspected with a different protocol
 //!   and enforcement per path, as YAML endpoints sharing a `host:port` are.
-//!   `@path` selects inspection only: every policy still applies to every
-//!   request on its endpoint, so conditions on `context.path` decide which
-//!   requests a policy allows. An `@enforcement("audit")` annotation marks an
-//!   `HttpRequest` policy as audit: an inspected path whose policies are all
-//!   audit logs denials instead of enforcing them, like a YAML
-//!   `enforcement: audit` endpoint. Audit policies still decide requests
-//!   routed to every path of their `host:port`, as YAML applies the rules of
-//!   every matching endpoint while the selected endpoint's enforcement
-//!   decides whether a denial blocks; so, as in YAML, the routed path's mode
-//!   decides whether a denial blocks, even a denial by an enforced policy
-//!   attached to another path of the same `host:port`. Such an audit path
+//!   `@path` selects inspection. Use `context.path` to restrict access by path.
+//!   Audit and enforced permits can apply across paths within their transport,
+//!   subject to GraphQL exclusions. Matching forbids apply across transports.
+//!   A path runs in audit mode when all its deciding policies specify
+//!   `@enforcement("audit")`. The selected path's mode determines whether the
+//!   relay logs and forwards a denied request or blocks it. An audit path
 //!   beside enforced policies of any entry that can select one of its hosts
 //!   is reported as an [`AnalysisWarning`]. An `@enforcement("staged")`
 //!   annotation marks a policy as staged: it never changes a path's mode and
@@ -677,15 +672,11 @@ pub struct HttpPermit {
     pub(crate) graphql_aware: bool,
     /// Its `@protocol`, or else the one its path is inspected with.
     pub(crate) protocol: L7Protocol,
-    /// It tests `resource.protocol`, so its conditions choose the transport.
-    pub(crate) tests_protocol: bool,
 }
 
 impl HttpPermit {
-    /// A WebSocket handshake and ordinary HTTP can both use GET. Keep the
-    /// handshake permit out of HTTP fallback unless it tests the protocol.
     pub(crate) fn applies_to_transport(&self, websocket: bool) -> bool {
-        websocket || !self.protocol.is_websocket() || self.tests_protocol
+        self.protocol.is_websocket() == websocket
     }
 }
 
@@ -1073,7 +1064,6 @@ impl Collector {
                     // `finish` fills in the protocol another policy declares
                     // for the path.
                     protocol: protocol.unwrap_or_default(),
-                    tests_protocol,
                 },
             );
             if protocol.is_none() {
