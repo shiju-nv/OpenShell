@@ -17,24 +17,6 @@
 # the bug. A test can appear more than once with different issues, but not twice
 # for one environment. See tests/testkit/README.md#unsupported-tests.
 
-# A gateway replica holds only the logs of the sandboxes connected to it, so a
-# log read on k3s-ha can miss them (#5462).
-- test: conformance::credential_gating::profile_endpoints_bind_static_credentials
-  issue: https://github.com/ai-openshell/openshell/issues/5752
-  environments:
-    - ubuntu-k3s-postgres/k3s-ha
-    - ubuntu-k3s-ipv6-postgres/k3s-ha
-- test: conformance::network_egress::fail_closed_middleware_blocks_uninspectable_traffic
-  issue: https://github.com/ai-openshell/openshell/issues/5752
-  environments:
-    - ubuntu-k3s-postgres/k3s-ha
-    - ubuntu-k3s-ipv6-postgres/k3s-ha
-- test: conformance::policy_dns_ipv6::supervisor_reports_ipv6_egress_decision
-  issue: https://github.com/ai-openshell/openshell/issues/5752
-  environments:
-    - ubuntu-k3s-postgres/k3s-ha
-    - ubuntu-k3s-ipv6-postgres/k3s-ha
-
 # Moving the gateway between nodes needs a cluster with two nodes or more, and
 # the tmachine k3s environments run one.
 - test: kubernetes_spire_node_local::node_local_broker_follows_the_gateway_across_nodes
