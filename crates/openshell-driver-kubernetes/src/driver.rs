@@ -6322,9 +6322,11 @@ impl KubernetesComputeDriver {
             return;
         }
         // A create launched after scheduling reports why it failed before its
-        // deletion, which waits out the hold so the gateway can show it.
+        // deletion, which waits out the hold so the gateway can show it. A
+        // released create did launch and is suspended, not deleted: nothing
+        // would clear its failure, which blocks the launch of a later start.
         if !failed
-            && sandbox_runtime_bootstrap_operation(object) == Some("create")
+            && sandbox_runtime_bootstrap_is_unreleased_create(object)
             && self.config.supervisor_topology == Some(SupervisorTopology::Node)
             && let Some(name) = object.metadata.name.as_deref()
         {
@@ -6364,16 +6366,18 @@ impl KubernetesComputeDriver {
             .await;
     }
 
-    /// Delete a failed create, or suspend a failed restart.
+    /// Delete a failed create that never released its workload. Suspend a
+    /// released create or a failed restart.
     async fn roll_back_sandbox_runtime_bootstrap(
         &self,
         lookup_api: &AgentSandboxApi,
         object: &DynamicObject,
     ) {
-        if sandbox_runtime_bootstrap_operation(object) != Some("create") {
+        if !sandbox_runtime_bootstrap_is_unreleased_create(object) {
             warn!(
                 sandbox = object.metadata.name.as_deref().unwrap_or("<unknown>"),
-                "suspending stale sandbox-runtime restart bootstrap"
+                operation = sandbox_runtime_bootstrap_operation(object).unwrap_or("<unknown>"),
+                "suspending stale sandbox-runtime bootstrap"
             );
             self.suspend_sandbox_runtime_after_dependency_failure(lookup_api, object)
                 .await;
@@ -7019,6 +7023,14 @@ fn sandbox_runtime_bootstrap_operation(object: &DynamicObject) -> Option<&str> {
         .as_ref()
         .and_then(|annotations| annotations.get(ANNOTATION_SANDBOX_RUNTIME_BOOTSTRAP_OPERATION))
         .map(String::as_str)
+}
+
+/// A stale create is deleted only while its workload is still gated. Once
+/// released, the workload may have run and written to its workspace, so the
+/// Sandbox is suspended instead.
+fn sandbox_runtime_bootstrap_is_unreleased_create(object: &DynamicObject) -> bool {
+    sandbox_runtime_bootstrap_operation(object) == Some("create")
+        && sandbox_runtime_bootstrap_phase(object) != Some(SandboxRuntimeBootstrapPhase::Released)
 }
 
 /// Why this create's launch failed, while its rollback is pending.
@@ -12625,6 +12637,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn reaper_suspends_a_stale_released_create_without_recording_a_failure() {
+        for topology in [None, Some(SupervisorTopology::Node)] {
+            let mut config = managed_config(&[]);
+            config.supervisor_topology = topology;
+            let (driver, steps, bodies) = scripted_driver(
+                config,
+                vec![(
+                    http::Method::PATCH,
+                    SCHEDULED_SANDBOX_PATH,
+                    scheduled_sandbox_json(SandboxRuntimeBootstrapPhase::Released, 0),
+                )],
+            );
+            driver
+                .reap_stale_sandbox_runtime_bootstrap(
+                    &scheduled_sandbox_api(&driver),
+                    &scheduled_sandbox(SandboxRuntimeBootstrapPhase::Released, 0),
+                )
+                .await;
+            assert!(steps.lock().unwrap().is_empty(), "{topology:?}");
+            let bodies = bodies.lock().unwrap();
+            assert_eq!(bodies.len(), 1, "{topology:?}");
+            assert_eq!(
+                bodies[0]["spec"]["operatingMode"], "Suspended",
+                "{topology:?}"
+            );
+            assert!(
+                bodies[0]["metadata"]["annotations"][ANNOTATION_SANDBOX_RUNTIME_LAUNCH_FAILURE]
+                    .is_null(),
+                "{topology:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn scheduled_launch_leaves_a_stale_sandbox_to_the_reaper() {
         let (driver, steps, bodies) = scripted_driver(
             managed_config(&[]),
@@ -13705,6 +13751,45 @@ mod tests {
             .unwrap()
             .remove(ANNOTATION_SANDBOX_RUNTIME_BOOTSTRAPPING);
         assert!(!sandbox_runtime_bootstrap_in_progress(&object));
+    }
+
+    #[test]
+    fn sandbox_runtime_bootstrap_deletes_only_an_unreleased_create() {
+        let claim = |operation: &str, phase: Option<SandboxRuntimeBootstrapPhase>| {
+            let mut annotations = serde_json::json!({
+                ANNOTATION_SANDBOX_RUNTIME_BOOTSTRAPPING: "true",
+                ANNOTATION_SANDBOX_RUNTIME_BOOTSTRAP_OPERATION: operation,
+            });
+            if let Some(phase) = phase {
+                annotations[ANNOTATION_SANDBOX_RUNTIME_BOOTSTRAP_PHASE] = phase.as_str().into();
+            }
+            serde_json::from_value::<DynamicObject>(serde_json::json!({
+                "apiVersion": "agents.x-k8s.io/v1beta1",
+                "kind": "Sandbox",
+                "metadata": {"name": "sandbox-a", "annotations": annotations}
+            }))
+            .unwrap()
+        };
+        for phase in [None, Some(SandboxRuntimeBootstrapPhase::Preparing)] {
+            assert!(
+                sandbox_runtime_bootstrap_is_unreleased_create(&claim("create", phase)),
+                "{phase:?}"
+            );
+        }
+        // A released workload may already hold workspace data.
+        assert!(!sandbox_runtime_bootstrap_is_unreleased_create(&claim(
+            "create",
+            Some(SandboxRuntimeBootstrapPhase::Released)
+        )));
+        for phase in [
+            SandboxRuntimeBootstrapPhase::Preparing,
+            SandboxRuntimeBootstrapPhase::Released,
+        ] {
+            assert!(
+                !sandbox_runtime_bootstrap_is_unreleased_create(&claim("restart", Some(phase))),
+                "{phase:?}"
+            );
+        }
     }
 
     #[test]
