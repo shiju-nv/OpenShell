@@ -13,7 +13,8 @@ Select a finite `workspaces` array (including a single entry), or
 The finite array opens one watch per workspace and combines the views. Each
 snapshot replaces only its workspace's routes; all-workspaces mode uses one watch.
 These are consumer filters, independent of the certificate's installation-wide
-discovery authority. Enable `openshell.gateway.mtls_auth.discovery_enabled` and
+discovery authority. Enable `openshell.gateway.mtls_auth.discovery_enabled` (the Helm chart sets this
+automatically when `proxy.enabled=true` and rejects an explicit `false`) and
 provision a trusted `OU=discovery` client certificate using the same external
 issuance and renewal process as operator certificates.
 Use HTTPS with `gateway_ca`, `discovery_client_cert`, and
@@ -26,7 +27,9 @@ The gateway bounds watches to one minute; after Kubernetes projects a renewed
 Secret, the next reconnect presents its new certificate and key without an Envoy
 restart. Existing TLS connections retain the identity used at their handshake.
 The image runs as UID/GID 65532. Make bind-mounted credential files readable by
-that identity; for Kubernetes Secret volumes, use an appropriate `fsGroup`.
+that identity. Kubernetes Secret volumes default to mode `0644` and are readable
+without extra configuration; set an appropriate `fsGroup` if you tighten Secret
+permissions (the Helm chart leaves `fsGroup` unset by default).
 See the [gateway configuration guide](https://docs.nvidia.com/openshell/latest/how-it-works/gateways/configuration#supervisor-application-listener)
 for listener setup and discovery authentication.
 See the [service router guide](https://docs.nvidia.com/openshell/latest/how-it-works/gateways/service-router)
@@ -72,6 +75,8 @@ is rejected; use a distinct address when both configurations must coexist.
 
 Size the gateway's `openshell.gateway.auth.discovery.max_watches` and
 `max_watches_per_principal` budgets for all proxy replicas and workspace watches.
+For finite `workspaces` selections, each gateway process also caps watches at 16
+per workspace regardless of those higher global or per-principal budgets.
 
 Size Envoy's global downstream resource monitor, network connection limit, and
 upstream circuit breaker along with the module's per-host limit. Operators can

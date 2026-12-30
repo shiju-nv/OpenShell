@@ -426,7 +426,14 @@ Use a nonempty `workspaces` list for one or several workspaces. To consume all
 current and future workspaces, use `all_workspaces: true` and omit `workspaces`
 in the standalone JSON. In Helm, set `proxy.discovery.allWorkspaces=true` and
 `proxy.discovery.workspaces=[]`. A finite selection opens one discovery watch per
-workspace per replica. Each replica keeps its own route view.
+workspace per replica. Each replica keeps its own route view. Each gateway
+process admits at most 16 concurrent watches per explicitly named workspace
+(even when `max_watches` and `max_watches_per_principal` are higher), so keep
+`proxy.replicas` and `proxy.autoscaling.maxReplicas` within that limit.
+`all_workspaces` / `proxy.discovery.allWorkspaces=true` avoids this cap, but the
+router then serves routes from every workspace, not only the ones you listed.
+See the [Service Discovery](/how-it-works/gateways/service-discovery) guide for
+RPC semantics, authorization boundaries, and limits.
 
 The standalone JSON accepts these operational settings:
 
