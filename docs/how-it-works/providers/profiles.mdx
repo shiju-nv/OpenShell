@@ -1116,6 +1116,10 @@ bodies. The recovery actions are:
 - `fix_configuration`: the OAuth client, scopes, grant type, or administrator policy must be corrected.
 - `investigate`: an unrecognized issuer response or an interrupted mint requires investigation. The worker retries unrecognized issuer responses, but it does not retry an interrupted mint with an uncertain outcome.
 
+`aws_sts_assume_role` failures use the same recovery actions. For example,
+`fix_configuration` means the role, its trust policy, or the source credentials
+must be corrected.
+
 The gateway parks `reauthorize` and `fix_configuration` failures instead of
 retrying them every worker tick. A manual `provider refresh rotate` still
 attempts the exchange. The current access token remains available only until

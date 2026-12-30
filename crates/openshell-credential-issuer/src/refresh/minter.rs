@@ -7,6 +7,8 @@
 
 use crate::endpoint::is_loopback_host;
 use async_trait::async_trait;
+use aws_sdk_sts::error::{ProvideErrorMetadata, SdkError};
+use aws_sdk_sts::operation::assume_role::AssumeRoleError;
 use openshell_core::proto::{
     JwtBearerScopePlacement, ProviderCredentialRefreshRecoveryAction,
     ProviderCredentialRefreshStrategy,
@@ -570,6 +572,7 @@ async fn mint_aws_sts_assume_role(state: &MintRequest) -> Result<MintedCredentia
     // An optional session token supports temporary source credentials (SSO or a
     // prior AssumeRole); it requires the access/secret pair.
     let session_token = material_value(&state.material, &["aws_session_token"]);
+    let has_session_token = session_token.is_some();
     match (
         material_value(&state.material, &["aws_access_key_id"]),
         material_value(&state.material, &["aws_secret_access_key"]),
@@ -584,7 +587,7 @@ async fn mint_aws_sts_assume_role(state: &MintRequest) -> Result<MintedCredentia
             );
             config_loader = config_loader.credentials_provider(creds);
         }
-        (None, None) if session_token.is_some() => {
+        (None, None) if has_session_token => {
             return Err(Status::invalid_argument(
                 "aws_session_token requires aws_access_key_id and aws_secret_access_key",
             )
@@ -630,7 +633,7 @@ async fn mint_aws_sts_assume_role(state: &MintRequest) -> Result<MintedCredentia
     let resp = req
         .send()
         .await
-        .map_err(|e| Status::internal(format!("STS AssumeRole failed: {e}")))?;
+        .map_err(|error| classify_sts_error(&error, has_session_token))?;
 
     let creds = resp
         .credentials()
@@ -936,6 +939,73 @@ fn classify_oauth_token_error(
             "oauth_unrecognized_error",
         ),
     }
+}
+
+fn classify_sts_error(
+    error: &SdkError<AssumeRoleError>,
+    has_session_token: bool,
+) -> RefreshFailure {
+    let (Some(response), Some(service_error)) = (error.raw_response(), error.as_service_error())
+    else {
+        return RefreshFailure::retryable(
+            Status::unavailable(
+                "AWS STS returned no usable response; check that the gateway has AWS credentials and can reach STS",
+            ),
+            "aws_sts_request_failed",
+        );
+    };
+
+    let status = response.status();
+    let (message, failure_code) = match service_error.code() {
+        Some("Throttling" | "ThrottlingException") => {
+            return RefreshFailure::retryable(
+                Status::unavailable("AWS STS throttled the AssumeRole request"),
+                "aws_sts_retryable",
+            );
+        }
+        _ if status.is_server_error() => {
+            return RefreshFailure::retryable(
+                Status::unavailable(format!("AWS STS returned HTTP {status}")),
+                "aws_sts_retryable",
+            );
+        }
+        Some("AccessDenied") => (
+            "AWS STS denied AssumeRole; check the role ARN, the role's trust policy, the external ID, and the source identity's permissions",
+            "aws_sts_access_denied",
+        ),
+        Some("InvalidClientTokenId" | "SignatureDoesNotMatch") => (
+            "AWS STS rejected the source credentials; check the access key, the secret key, and the gateway clock",
+            "aws_sts_invalid_source_credentials",
+        ),
+        Some("ExpiredToken" | "ExpiredTokenException") if has_session_token => (
+            "The configured AWS session token has expired; configure new source credentials",
+            "aws_sts_source_credentials_expired",
+        ),
+        // The gateway's own credentials are loaded again on the next attempt.
+        Some("ExpiredToken" | "ExpiredTokenException") => {
+            return RefreshFailure::retryable(
+                Status::unavailable("The gateway's AWS credentials have expired"),
+                "aws_sts_source_credentials_expired",
+            );
+        }
+        Some("ValidationError") => (
+            "AWS STS rejected the AssumeRole parameters; check the role ARN, session name, external ID, and maximum lifetime",
+            "aws_sts_invalid_request",
+        ),
+        Some("RegionDisabledException") => (
+            "AWS STS is not activated in the configured region",
+            "aws_sts_region_disabled",
+        ),
+        _ => {
+            return RefreshFailure::investigate(
+                Status::failed_precondition(format!(
+                    "AWS STS returned HTTP {status} with an unrecognized error"
+                )),
+                "aws_sts_unrecognized_error",
+            );
+        }
+    };
+    RefreshFailure::fix_configuration(Status::failed_precondition(message), failure_code)
 }
 
 /// Validates the OAuth client authentication and `resource` material.
@@ -1621,6 +1691,99 @@ mod tests {
         );
         assert!(minted.expires_at_ms > current_time_ms());
         assert!(minted.expires_at_ms <= current_time_ms().saturating_add(3_600_000));
+    }
+
+    async fn aws_sts_failure(
+        http_status: u16,
+        aws_code: &str,
+        session_token: Option<&str>,
+    ) -> RefreshFailure {
+        let mock_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(http_status).set_body_string(format!(
+                "<ErrorResponse><Error><Code>{aws_code}</Code><Message>upstream detail</Message></Error></ErrorResponse>"
+            )))
+            .mount(&mock_server)
+            .await;
+        let mut material = HashMap::from(
+            [
+                ("role_arn", "arn:aws:iam::123456789012:role/TestRole"),
+                ("aws_access_key_id", "AKIATESTKEY"),
+                ("aws_secret_access_key", "TestSecretKey"),
+                ("sts_endpoint_url", &mock_server.uri()),
+            ]
+            .map(|(key, value)| (key.to_string(), value.to_string())),
+        );
+        if let Some(token) = session_token {
+            material.insert("aws_session_token".to_string(), token.to_string());
+        }
+        let request = MintRequest {
+            strategy: ProviderCredentialRefreshStrategy::AwsStsAssumeRole as i32,
+            material,
+            ..Default::default()
+        };
+        mint_credential(&request).await.err().unwrap()
+    }
+
+    #[tokio::test]
+    async fn aws_sts_errors_map_to_recovery_actions() {
+        use ProviderCredentialRefreshRecoveryAction::{FixConfiguration, Investigate, Retry};
+
+        for (http_status, aws_code, recovery_action, failure_code) in [
+            (
+                403,
+                "AccessDenied",
+                FixConfiguration,
+                "aws_sts_access_denied",
+            ),
+            (
+                403,
+                "InvalidClientTokenId",
+                FixConfiguration,
+                "aws_sts_invalid_source_credentials",
+            ),
+            (
+                400,
+                "ValidationError",
+                FixConfiguration,
+                "aws_sts_invalid_request",
+            ),
+            (
+                403,
+                "RegionDisabledException",
+                FixConfiguration,
+                "aws_sts_region_disabled",
+            ),
+            (400, "Throttling", Retry, "aws_sts_retryable"),
+            (503, "ServiceUnavailable", Retry, "aws_sts_retryable"),
+            (
+                400,
+                "SomethingNew",
+                Investigate,
+                "aws_sts_unrecognized_error",
+            ),
+        ] {
+            let failure = aws_sts_failure(http_status, aws_code, None).await;
+
+            assert_eq!(failure.recovery_action, recovery_action, "{aws_code}");
+            assert_eq!(failure.failure_code, failure_code, "{aws_code}");
+            assert!(!failure.status.message().contains("upstream detail"));
+        }
+    }
+
+    #[tokio::test]
+    async fn expired_aws_credentials_need_a_fix_only_when_configured() {
+        let configured = aws_sts_failure(403, "ExpiredToken", Some("SourceSessionToken")).await;
+        assert_eq!(
+            configured.recovery_action,
+            ProviderCredentialRefreshRecoveryAction::FixConfiguration
+        );
+
+        let ambient = aws_sts_failure(403, "ExpiredToken", None).await;
+        assert_eq!(
+            ambient.recovery_action,
+            ProviderCredentialRefreshRecoveryAction::Retry
+        );
     }
 
     #[tokio::test]
