@@ -5833,7 +5833,7 @@ mod linux {
                 },
                 resource_claims: std::collections::BTreeMap::new(),
                 resource_claim_files: std::collections::BTreeMap::new(),
-                workload_identity: test_workload_identity(),
+                workload_identity: configuration_test_workload_identity(),
                 provisioning_evidence: test_provisioning_evidence(),
                 protected_ports: Vec::new(),
                 child_env: std::collections::HashMap::new(),
@@ -5976,7 +5976,7 @@ mod linux {
                     "true".to_string(),
                 )]),
                 resource_claim_files: std::collections::BTreeMap::new(),
-                workload_identity: test_workload_identity(),
+                workload_identity: configuration_test_workload_identity(),
                 provisioning_evidence: test_provisioning_evidence(),
                 protected_ports: Vec::new(),
                 child_env: std::collections::HashMap::new(),
@@ -6119,6 +6119,10 @@ mod linux {
 
         #[tokio::test(flavor = "multi_thread")]
         async fn idle_uds_and_tcp_handshakes_do_not_consume_authenticated_slots() {
+            if !has_non_root_test_identity() {
+                return;
+            }
+
             let directory = tempfile::tempdir().unwrap();
             let (tls, _) = stage_test_tls(directory.path(), "pending");
             let server_config = Arc::new(load_tls_server_config(&tls).unwrap());
@@ -6166,6 +6170,10 @@ mod linux {
 
         #[tokio::test(flavor = "multi_thread")]
         async fn disconnected_session_reconfirms_before_becoming_active() {
+            if !has_non_root_test_identity() {
+                return;
+            }
+
             let (runtime, token) = availability_test_runtime();
             let supervisor_instance_id = test_supervisor_instance_id();
             let first_id = SandboxConnectionId::new();
@@ -6235,6 +6243,10 @@ mod linux {
 
         #[tokio::test(flavor = "multi_thread")]
         async fn expired_recovery_makes_the_session_terminal() {
+            if !has_non_root_test_identity() {
+                return;
+            }
+
             let (runtime, token) = availability_test_runtime();
             let supervisor_instance_id = test_supervisor_instance_id();
             let connection_id = SandboxConnectionId::new();
@@ -6270,6 +6282,10 @@ mod linux {
 
         #[tokio::test(flavor = "multi_thread")]
         async fn termination_flushes_the_filesystem_before_the_terminal_acknowledgement() {
+            if !has_non_root_test_identity() {
+                return;
+            }
+
             let runtime_cell: Arc<std::sync::OnceLock<std::sync::Weak<BoundaryRuntime>>> =
                 Arc::default();
             let flushes = Arc::new(AtomicUsize::new(0));
@@ -6351,6 +6367,10 @@ mod linux {
 
         #[tokio::test(flavor = "multi_thread")]
         async fn container_listener_termination_runs_no_flush() {
+            if !has_non_root_test_identity() {
+                return;
+            }
+
             let (runtime, _token) = availability_test_runtime_with(None);
             assert!(
                 runtime.filesystem_flush.is_none(),
@@ -6383,6 +6403,10 @@ mod linux {
 
         #[tokio::test(flavor = "multi_thread")]
         async fn termination_is_acknowledged_when_the_filesystem_flush_fails() {
+            if !has_non_root_test_identity() {
+                return;
+            }
+
             let (runtime, _token) = availability_test_runtime_with_flush(FilesystemFlush {
                 run: Arc::new(|| Err(io::Error::other("flush failed"))),
                 timeout: FILESYSTEM_FLUSH_TIMEOUT,
@@ -6400,6 +6424,10 @@ mod linux {
 
         #[tokio::test(flavor = "multi_thread")]
         async fn termination_is_acknowledged_when_the_filesystem_flush_hangs() {
+            if !has_non_root_test_identity() {
+                return;
+            }
+
             let (release, blocked) = std::sync::mpsc::channel::<()>();
             let blocked = Mutex::new(blocked);
             let (runtime, _token) = availability_test_runtime_with_flush(FilesystemFlush {
@@ -6432,6 +6460,9 @@ mod linux {
             use openshell_sandbox_backend::isolation_protocol::{
                 validate_open, validate_open_for_backend,
             };
+            if !has_non_root_test_identity() {
+                return;
+            }
 
             let (runtime, token) = availability_test_runtime();
             let principal = runtime
@@ -6532,6 +6563,10 @@ mod linux {
 
         #[tokio::test(flavor = "multi_thread")]
         async fn explicit_shutdown_acknowledges_terminal_session_state() {
+            if !has_non_root_test_identity() {
+                return;
+            }
+
             let (runtime, token) = availability_test_runtime();
             let supervisor_instance_id = test_supervisor_instance_id();
             let connection_id = SandboxConnectionId::new();
@@ -6591,6 +6626,10 @@ mod linux {
         fn sigterm_exits_while_the_supervisor_holds_an_exchange_open() {
             const CHILD_MARKER: &str = "OPENSHELL_TEST_BOUNDARY_SIGTERM_CHILD";
             const EXIT_BUDGET: Duration = Duration::from_secs(10);
+            if !has_non_root_test_identity() {
+                return;
+            }
+
             if std::env::var_os(CHILD_MARKER).is_none() {
                 run_isolated(
                     "boundary_server::linux::tests::sigterm_exits_while_the_supervisor_holds_an_exchange_open",
@@ -6796,6 +6835,10 @@ mod linux {
 
         #[tokio::test(flavor = "multi_thread")]
         async fn grpc_blackhole_expires_connection_and_releases_mediation_lease() {
+            if !has_non_root_test_identity() {
+                return;
+            }
+
             let (runtime, token) = availability_test_runtime();
             let supervisor_instance_id = test_supervisor_instance_id();
             let connection_id = SandboxConnectionId::new();
@@ -6932,6 +6975,10 @@ mod linux {
 
         #[tokio::test(flavor = "multi_thread")]
         async fn mediation_replacement_waits_for_lease_and_rejects_bad_authentication() {
+            if !has_non_root_test_identity() {
+                return;
+            }
+
             let (runtime, token) = availability_test_runtime();
             let connection_id = SandboxConnectionId::new();
             let principal = runtime
@@ -6988,6 +7035,30 @@ mod linux {
             drop(replacement);
             replacement_task.await.unwrap().unwrap();
             assert!(runtime.mediation_active.try_lock().is_ok());
+        }
+
+        // These fixtures measure the test process's actual identity. They
+        // cannot substitute a synthetic UID without invalidating enforcement
+        // assertions, and must not change this multithreaded process's UID.
+        fn has_non_root_test_identity() -> bool {
+            let available = !nix::unistd::geteuid().is_root()
+                && nix::unistd::getegid().as_raw() != 0
+                && nix::unistd::getgroups()
+                    .expect("read test supplementary groups")
+                    .iter()
+                    .all(|group| group.as_raw() != 0);
+            if !available {
+                eprintln!(
+                    "skipping boundary runtime fixture: requires a non-root UID, GID, and supplementary groups"
+                );
+            }
+            available
+        }
+
+        // Configuration-only tests do not measure or launch the host process.
+        fn configuration_test_workload_identity() -> ResolvedWorkloadIdentity {
+            ResolvedWorkloadIdentity::new(1000, 1000, vec![], "test".to_string(), "a".repeat(64))
+                .unwrap()
         }
 
         fn test_workload_identity() -> ResolvedWorkloadIdentity {
@@ -7144,6 +7215,10 @@ mod linux {
 
         #[test]
         fn exact_workload_identity_is_required() {
+            if !has_non_root_test_identity() {
+                return;
+            }
+
             let config = BoundaryConfig {
                 boundary_id: "sandbox-1".to_string(),
                 generation: "generation-1".to_string(),
@@ -7217,6 +7292,10 @@ mod linux {
 
         #[test]
         fn vm_policy_identity_checks_independent_selectors() {
+            if !has_non_root_test_identity() {
+                return;
+            }
+
             let (_runtime, mut boundary) = vm_identity_test_runtime();
             let uid = boundary.config.workload_identity.uid.to_string();
             let gid = boundary.config.workload_identity.gid.to_string();
@@ -7286,6 +7365,10 @@ mod linux {
 
         #[test]
         fn vm_attach_rejects_conflicting_identity_without_binding() {
+            if !has_non_root_test_identity() {
+                return;
+            }
+
             let (_runtime, boundary) = vm_identity_test_runtime();
             let identity = &boundary.config.workload_identity;
             let uid = identity.uid.to_string();
@@ -7323,6 +7406,10 @@ mod linux {
 
         #[test]
         fn tcp_control_listener_rejects_loopback_addresses() {
+            if !has_non_root_test_identity() {
+                return;
+            }
+
             let directory = tempfile::tempdir().expect("temporary directory");
             let (server_tls, _client_tls) = stage_test_tls(directory.path(), "validate");
             let config = |address: &str| BoundaryConfig {
@@ -7571,6 +7658,10 @@ mod linux {
         /// runs discovery rounds through them.
         #[test]
         fn only_a_runtime_that_saw_a_pool_probes_for_its_route() {
+            if !has_non_root_test_identity() {
+                return;
+            }
+
             let process_runtime = tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
                 .build()
@@ -7686,6 +7777,10 @@ mod linux {
         #[test]
         #[allow(clippy::too_many_lines)]
         fn prepared_runtime_activates_on_its_original_tls_connection() {
+            if !has_non_root_test_identity() {
+                return;
+            }
+
             let process_runtime = tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
                 .build()
@@ -7836,6 +7931,10 @@ mod linux {
             const SANDBOX: &str = "sandbox-stale-owner";
             const GENERATION: &str = "generation-stale-owner";
             const BUDGET: Duration = Duration::from_secs(10);
+            if !has_non_root_test_identity() {
+                return;
+            }
+
             let gateway = TestGateway::new();
             let process_runtime = tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
@@ -8141,6 +8240,10 @@ mod linux {
 
         #[test]
         fn runtime_resource_claim_file_must_match_admitted_claim() {
+            if !has_non_root_test_identity() {
+                return;
+            }
+
             let directory = tempfile::tempdir().expect("temporary directory");
             let pod_uid_path = directory.path().join("pod-uid");
             std::fs::write(&pod_uid_path, "pod-uid-a\n").expect("write runtime claim");
@@ -8183,6 +8286,10 @@ mod linux {
 
         #[tokio::test(flavor = "multi_thread")]
         async fn delegated_control_and_streams_reject_unbound_or_mismatched_launches() {
+            if !has_non_root_test_identity() {
+                return;
+            }
+
             let (runtime, token) = availability_test_runtime();
             let opening = test_open_request(&runtime.config);
             let server_runtime = runtime.clone();
@@ -8441,6 +8548,10 @@ mod linux {
 
         #[tokio::test(flavor = "multi_thread")]
         async fn grpc_server_dispatches_authenticated_logical_streams() {
+            if !has_non_root_test_identity() {
+                return;
+            }
+
             let (workload_launcher, listener) =
                 crate::linux::workload_launcher::start().expect("start multiplexed test listener");
             let network_broker =
@@ -8734,6 +8845,10 @@ mod linux {
         #[test]
         fn control_restart_replays_running_lifecycle_exactly_once() {
             const CHILD_MARKER: &str = "OPENSHELL_TEST_BOUNDARY_RECONNECT_CHILD";
+            if !has_non_root_test_identity() {
+                return;
+            }
+
             if std::env::var_os(CHILD_MARKER).is_none() {
                 let status = std::process::Command::new(
                     std::env::current_exe().expect("current test executable"),
@@ -9147,6 +9262,10 @@ mod linux {
             const CHILD_MARKER: &str = "OPENSHELL_TEST_BOUNDARY_TAKEOVER_CHILD";
             const SANDBOX: &str = "sandbox-takeover";
             const GENERATION: &str = "generation-takeover";
+            if !has_non_root_test_identity() {
+                return;
+            }
+
             if std::env::var_os(CHILD_MARKER).is_none() {
                 let status = std::process::Command::new(
                     std::env::current_exe().expect("current test executable"),
@@ -9454,6 +9573,10 @@ mod linux {
         fn rejected_attach_candidates_never_bind_the_boundary() {
             const SANDBOX: &str = "sandbox-admission";
             const GENERATION: &str = "generation-admission";
+            if !has_non_root_test_identity() {
+                return;
+            }
+
             let gateway = TestGateway::new();
             let process_runtime = tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
@@ -9556,6 +9679,10 @@ mod linux {
         fn the_lost_connections_offer_governs_the_recovery_deadline() {
             const SANDBOX: &str = "sandbox-recovery-offer";
             const GENERATION: &str = "generation-recovery-offer";
+            if !has_non_root_test_identity() {
+                return;
+            }
+
             let gateway = TestGateway::new();
             let process_runtime = tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
@@ -9611,6 +9738,10 @@ mod linux {
         fn out_of_range_recovery_offers_are_refused_before_the_boundary_binds() {
             const SANDBOX: &str = "sandbox-recovery-bounds";
             const GENERATION: &str = "generation-recovery-bounds";
+            if !has_non_root_test_identity() {
+                return;
+            }
+
             let gateway = TestGateway::new();
             let process_runtime = tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
@@ -9665,6 +9796,10 @@ mod linux {
             const CHILD_MARKER: &str = "OPENSHELL_TEST_BOUNDARY_PROMOTION_CHILD";
             const SANDBOX: &str = "sandbox-promotion";
             const GENERATION: &str = "generation-promotion";
+            if !has_non_root_test_identity() {
+                return;
+            }
+
             if std::env::var_os(CHILD_MARKER).is_none() {
                 let status = std::process::Command::new(
                     std::env::current_exe().expect("current test executable"),
@@ -9913,6 +10048,10 @@ mod linux {
             const SANDBOX: &str = "sandbox-input-fence";
             const GENERATION: &str = "generation-input-fence";
             const QUEUED: usize = 64;
+            if !has_non_root_test_identity() {
+                return;
+            }
+
             for blocked_eof in [false, true] {
                 let gateway = TestGateway::new();
                 let process_runtime = tokio::runtime::Builder::new_multi_thread()
@@ -10112,6 +10251,10 @@ mod linux {
             const CHILD_MARKER: &str = "OPENSHELL_TEST_BOUNDARY_BARRIER_CHILD";
             const SANDBOX: &str = "sandbox-barrier";
             const GENERATION: &str = "generation-barrier";
+            if !has_non_root_test_identity() {
+                return;
+            }
+
             if std::env::var_os(CHILD_MARKER).is_none() {
                 run_isolated(
                     "boundary_server::linux::tests::a_pending_promotion_never_stalls_a_single_worker_runtime",
@@ -10333,6 +10476,10 @@ mod linux {
             const CHILD_MARKER: &str = "OPENSHELL_TEST_BOUNDARY_IDLE_EXEC_CHILD";
             const SANDBOX: &str = "sandbox-idle-exec";
             const GENERATION: &str = "generation-idle-exec";
+            if !has_non_root_test_identity() {
+                return;
+            }
+
             if std::env::var_os(CHILD_MARKER).is_none() {
                 run_isolated(
                     "boundary_server::linux::tests::many_idle_execs_leave_the_control_plane_responsive",
@@ -10485,6 +10632,10 @@ mod linux {
             const CHILD_MARKER: &str = "OPENSHELL_TEST_BOUNDARY_DEFERRED_SWEEP_CHILD";
             const SANDBOX: &str = "sandbox-deferred-sweep";
             const GENERATION: &str = "generation-deferred-sweep";
+            if !has_non_root_test_identity() {
+                return;
+            }
+
             if std::env::var_os(CHILD_MARKER).is_none() {
                 run_isolated(
                     "boundary_server::linux::tests::deferred_descendant_sweeps_deliver_across_disconnect_and_recovery",
@@ -10653,6 +10804,10 @@ mod linux {
             const CHILD_MARKER: &str = "OPENSHELL_TEST_BOUNDARY_PROMOTION_LOSS_CHILD";
             const SANDBOX: &str = "sandbox-promotion-loss";
             const GENERATION: &str = "generation-promotion-loss";
+            if !has_non_root_test_identity() {
+                return;
+            }
+
             if std::env::var_os(CHILD_MARKER).is_none() {
                 run_isolated(
                     "boundary_server::linux::tests::a_replacement_lost_during_promotion_leaves_the_workload_frozen_under_a_deadline",
@@ -10799,6 +10954,10 @@ mod linux {
         #[test]
         fn canonical_exit_preserves_pending_network_accept_and_exec() {
             const CHILD_MARKER: &str = "OPENSHELL_TEST_RETAINED_BOUNDARY_CHILD";
+            if !has_non_root_test_identity() {
+                return;
+            }
+
             if std::env::var_os(CHILD_MARKER).is_none() {
                 let status = std::process::Command::new(
                     std::env::current_exe().expect("current test executable"),
@@ -11260,6 +11419,10 @@ mod linux {
                 let mut buffer = [std::mem::MaybeUninit::new(0_u8); 8];
                 while socket.recv(&mut buffer).expect("control connection answer") > 0 {}
             }
+            if !has_non_root_test_identity() {
+                return;
+            }
+
             if std::env::var_os(HELPER_ENV).is_none() {
                 let output = std::process::Command::new(std::env::current_exe().unwrap())
                     .args([

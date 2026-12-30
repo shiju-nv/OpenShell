@@ -120,6 +120,13 @@ mise run test:rust     # cargo test --workspace
 
 Rust validation checks tracked Cargo lockfiles; run `mise run rust:lockfiles:check` to check them directly. If one is stale, refresh it with Cargo using its adjacent manifest, review the diff, and commit the update.
 
+Boundary-server tests whose fixtures use the test process's workload identity
+print a skip reason when the UID, GID, or supplementary groups include zero.
+Run them as an unprivileged user to exercise those fixtures. The dedicated warm
+connection and listener lifetime tests always cover IPv4; their IPv6 cases print
+a skip reason when IPv6 loopback is unavailable. Other bind failures still fail.
+Use `cargo test -- --show-output` to see skip messages from passing tests.
+
 ### TCP ports in tests
 
 Let test servers bind port `0` and keep the resulting listener alive. Binding a

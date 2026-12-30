@@ -277,9 +277,62 @@ mod tests {
     use openshell_sandbox_backend::runtime_routed::{RouteReply, negotiate_route};
     use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject as _};
 
+    fn ipv6_unavailable(error: &std::io::Error) -> bool {
+        if matches!(
+            error.kind(),
+            std::io::ErrorKind::AddrNotAvailable | std::io::ErrorKind::Unsupported
+        ) {
+            return true;
+        }
+        #[cfg(unix)]
+        {
+            matches!(error.raw_os_error(), Some(code) if code == nix::libc::EAFNOSUPPORT || code == nix::libc::EPROTONOSUPPORT)
+        }
+        #[cfg(windows)]
+        {
+            // Winsock WSAEAFNOSUPPORT and WSAEPROTONOSUPPORT, respectively.
+            matches!(error.raw_os_error(), Some(10047 | 10043))
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            false
+        }
+    }
+
+    #[test]
+    fn ipv6_probe_skips_only_unavailable_address_families() {
+        use std::io::{Error, ErrorKind};
+        for kind in [ErrorKind::AddrNotAvailable, ErrorKind::Unsupported] {
+            assert!(ipv6_unavailable(&Error::from(kind)));
+        }
+        for kind in [ErrorKind::AddrInUse, ErrorKind::PermissionDenied] {
+            assert!(!ipv6_unavailable(&Error::from(kind)));
+        }
+        #[cfg(unix)]
+        for code in [nix::libc::EAFNOSUPPORT, nix::libc::EPROTONOSUPPORT] {
+            assert!(ipv6_unavailable(&Error::from_raw_os_error(code)));
+        }
+        #[cfg(windows)]
+        for code in [10047, 10043] {
+            assert!(ipv6_unavailable(&Error::from_raw_os_error(code)));
+        }
+    }
+
     #[tokio::test]
     async fn dedicated_wait_keeps_the_authenticated_connection_until_claim() {
         dedicated_wait(false, "127.0.0.1:0").await;
+    }
+
+    #[tokio::test]
+    async fn dedicated_wait_keeps_the_authenticated_connection_over_ipv6() {
+        match std::net::TcpListener::bind("[::1]:0") {
+            Ok(_) => {}
+            Err(error) if ipv6_unavailable(&error) => {
+                eprintln!("skipping IPv6 dedicated wait: IPv6 loopback is unavailable: {error}");
+                return;
+            }
+            Err(error) => panic!("probe IPv6 loopback: {error}"),
+        }
         dedicated_wait(false, "[::1]:0").await;
     }
 

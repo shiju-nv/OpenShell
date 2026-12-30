@@ -2150,6 +2150,23 @@ mod tests {
         }
         for address in ["127.0.0.1:0", "[::1]:0"] {
             let address: SocketAddr = address.parse().unwrap();
+            if address.is_ipv6() {
+                match TcpListener::bind(address) {
+                    Ok(_) => {}
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            io::ErrorKind::AddrNotAvailable | io::ErrorKind::Unsupported
+                        ) || matches!(error.raw_os_error(), Some(code) if code == libc::EAFNOSUPPORT || code == libc::EPROTONOSUPPORT) =>
+                    {
+                        eprintln!(
+                            "skipping IPv6 listener lifetime case: IPv6 loopback is unavailable: {error}"
+                        );
+                        continue;
+                    }
+                    Err(error) => panic!("probe IPv6 loopback: {error}"),
+                }
+            }
             let (launcher, listener) = crate::linux::workload_launcher::start().unwrap();
             let broker = NetworkBroker::start_for_test(listener).unwrap();
             let (socket, alias, address, inode) = launcher
