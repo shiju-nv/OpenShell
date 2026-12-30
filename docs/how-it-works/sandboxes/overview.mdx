@@ -1015,7 +1015,25 @@ Download files from the sandbox to your host:
 openshell sandbox download my-sandbox output ./local
 ```
 
-When the sandbox-side source is a single file, the destination follows `cp`-style placement: if the destination already exists as a directory or ends with `/`, the file lands inside it as `<dest>/<basename>`; otherwise the file is written at the exact destination path.
+When the sandbox-side source is a single file, the destination follows `cp`-style placement: if the destination already exists as a directory or ends with `/`, the file lands inside it as `<dest>/<basename>`; otherwise the file is written at the exact destination path. A directory follows the same rule. Its contents land in `<dest>/<basename>`, or in the destination itself when that path does not exist yet. The download then has to make that directory itself. It stops with an error when the path leads to an existing directory after all, such as `dir/missing/..`, or when something else makes the directory in the meantime, such as another download. To download several things into one new directory at the same time, end the path with `/`, or create the directory first. `<basename>` is the last component of the path you pass, also when that path is a symlink to an entry with another name. A source without a name, such as `.`, extracts into the destination. The names written there come from the sandbox, so give such a download a new directory.
+
+A directory download first receives everything in a hidden directory, `.openshell-download-` with a random ending. It is inside the destination, or next to it when the destination is new, and that file system needs room for the whole download. The destination changes only after everything has arrived, so a download that is canceled before that, or loses its connection, leaves it as it was. When `tar` in the sandbox reports an error, for example for a file it cannot read, the download still ends with an error, but the files that arrived are put in place, unless the archive was cut short. If the process is killed or its terminal is closed, the hidden directory stays behind and you can delete it.
+
+A directory download keeps a symlink when its target is relative, has `..` only at the start, and stays inside the downloaded directory. Any other symlink is skipped with a warning: an absolute target, a target that leaves the directory, and a target with `..` after a name, such as `a/../b`, even when it stays inside. A hard link to anything other than a regular file from the same download is skipped as well, also when it names a file that was in the destination before.
+
+A download into a directory that already holds symlinks has three costs. A new directory has none of them.
+
+- While the destination holds a symlink that breaks this rule there, a download creates none of its symlinks, and the warning names the symlinks in the way. An older client can leave such a symlink. So can a download of the directory above. After `openshell sandbox download my-sandbox project ./project`, the symlink `pkg/common -> ../shared` stays inside `project` but leaves `pkg`, so `openshell sandbox download my-sandbox project/pkg ./project` creates no symlinks.
+- When you download a directory again, a symlink that is already there with the same target is kept. A new symlink with `..` is skipped when its `..` go above a directory that an older symlink stays in, even an older symlink without `..`. Next to `bin/self -> tool`, a new `bin/tool2 -> ../lib/tool` is skipped.
+- A download writes through real directories only. An entry whose path goes through a symlink in the destination is skipped with a warning, also when the symlink leads to a directory inside the destination. With `current -> v2` there, an entry `current/app.js` is skipped, and `v2/app.js` is written.
+
+A download also creates none of its symlinks when it cannot read part of the destination, such as a directory without read permission.
+
+Your downloads take turns while they create symlinks, so that two downloads at the same time into one directory, or into directories inside one another, do not miss each other's links. A download that finds another one creating links says so and waits up to a minute for its turn. If the wait times out, the download ends with an error. The files remain on disk without the symlinks.
+
+Once the other download finishes, retry with a destination path that does not exist yet and has no trailing slash. If the first attempt created `./local` for `output`, repeating the same command writes to `./local/output` and leaves the original download incomplete.
+
+Taking turns needs a state directory the CLI can write. That is `$XDG_STATE_HOME/openshell`. When `XDG_STATE_HOME` is not set, it is `~/.local/state/openshell`, or `%LOCALAPPDATA%\openshell` on Windows. Without one, downloads do not take turns. Then do not run two downloads at the same time into one directory, or into directories inside one another.
 
 The CLI discovers the sandbox's canonical working directory and only allows
 sandbox-side sources that resolve inside it. Paths that escape lexically, such

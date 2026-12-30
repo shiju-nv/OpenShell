@@ -181,12 +181,14 @@ async fn sandbox_file_sync_survives_gateway_pod_rolls(cx: &mut Context) -> Resul
     )
     .await?;
 
-    let actual_hash = sha256_file(&download_dir.join("payload.bin"))?;
+    // The download lands below the requested name in an existing directory.
+    let downloaded = download_dir.join("ha-sync-upload");
+    let actual_hash = sha256_file(&downloaded.join("payload.bin"))?;
     testkit::ensure!(
         expected_hash == actual_hash,
         "downloaded payload SHA-256 mismatch after gateway pod rolls: expected {expected_hash}, got {actual_hash}"
     );
-    let marker = std::fs::read_to_string(download_dir.join("marker.txt"))
+    let marker = std::fs::read_to_string(downloaded.join("marker.txt"))
         .context("read the downloaded marker")?;
     testkit::ensure!(
         marker == "ha-sync-marker",

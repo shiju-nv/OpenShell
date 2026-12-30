@@ -31,7 +31,10 @@ Download sandbox output to your local machine:
 openshell sandbox download my-sandbox /sandbox/output ./output
 ```
 
-Pull results to the current directory:
+If `./output` already exists, the directory lands in `./output/output`, as
+with `cp -r`. Pass `./` as the destination to get `./output` every time.
+
+Pull results into `./results`:
 
 ```bash
 openshell sandbox download my-sandbox /sandbox/results
@@ -60,8 +63,8 @@ openshell sandbox upload dev ./src /sandbox/src
 openshell sandbox connect dev
 # (inside sandbox) pytest
 
-# Pull test artifacts back
-openshell sandbox download dev /sandbox/coverage ./coverage
+# Pull test artifacts back into ./coverage
+openshell sandbox download dev /sandbox/coverage ./
 ```
 
 ## How it works

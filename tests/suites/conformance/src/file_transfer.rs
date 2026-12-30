@@ -21,7 +21,8 @@ const LARGE_FILE_SIZE: usize = 512 * 1024;
 
 /// Files and directories round-trip through upload and download unchanged,
 /// uploads into existing directories land inside them, and downloads of
-/// single files and directories reproduce them locally.
+/// single files and directories reproduce them locally, below the requested
+/// name when the destination directory already exists.
 #[testkit::test]
 async fn upload_download_round_trip(cx: &mut Context) -> testkit::Result {
     let ft = Transfer::new(cx, "fr").await?;
@@ -47,11 +48,13 @@ async fn upload_respects_gitignore(cx: &mut Context) -> testkit::Result {
 
 /// Downloads refuse sandbox paths that resolve outside the workspace, and
 /// file names that look like command-line options download as plain files.
+/// A symlink in the sandbox does not choose the host name of a download.
 #[testkit::test]
 async fn download_stays_inside_workspace(cx: &mut Context) -> testkit::Result {
     let ft = Transfer::new(cx, "fs").await?;
     ft.reject_workspace_escape().await?;
     ft.download_dash_leading_name().await?;
+    ft.download_symlink_keeps_requested_name().await?;
     ft.sandbox.delete().await
 }
 
@@ -309,7 +312,6 @@ impl<'a> Transfer<'a> {
         );
 
         let destination = self.local("roundtrip-download");
-        create_dir_all(&destination)?;
         self.download(&format!("{remote}/roundtrip-upload"), &destination)
             .await?
             .success()?;
@@ -360,8 +362,14 @@ impl<'a> Transfer<'a> {
         let destination = self.local("download-directory");
         create_dir_all(&destination)?;
         self.download(&remote, &destination).await?.success()?;
-        require_text(&destination.join("root.txt"), "top-level")?;
-        require_text(&destination.join("sub/child.txt"), "nested")
+        require_text(&destination.join("tree/root.txt"), "top-level")?;
+        require_text(&destination.join("tree/sub/child.txt"), "nested")?;
+        require_absent(&destination.join("root.txt"))?;
+
+        let fresh = self.local("download-directory-new");
+        self.download(&remote, &fresh).await?.success()?;
+        require_text(&fresh.join("root.txt"), "top-level")?;
+        require_text(&fresh.join("sub/child.txt"), "nested")
     }
 
     async fn gitignore_filtering(&self) -> testkit::Result {
@@ -377,7 +385,6 @@ impl<'a> Transfer<'a> {
         let remote = format!("{}/filtered", self.remote_root);
         self.upload(&repository, &remote, false).await?.success()?;
         let destination = self.local("filter-download");
-        create_dir_all(&destination)?;
         self.download(&remote, &destination).await?.success()?;
         let uploaded = destination.join("filter-repo");
         require_text(&uploaded.join("tracked.txt"), "i-am-tracked")?;
@@ -411,10 +418,11 @@ impl<'a> Transfer<'a> {
         let destination = self.local("single-repo-download");
         create_dir_all(&destination)?;
         self.download(&remote, &destination).await?.success()?;
-        require_text(&destination.join(destination_name), "single-file-from-repo")?;
-        require_absent(&destination.join("config.txt"))?;
-        require_absent(&destination.join("tracked.txt"))?;
-        require_absent(&destination.join("ignored.log"))
+        let downloaded = destination.join("single-from-repo");
+        require_text(&downloaded.join(destination_name), "single-file-from-repo")?;
+        require_absent(&downloaded.join("config.txt"))?;
+        require_absent(&downloaded.join("tracked.txt"))?;
+        require_absent(&downloaded.join("ignored.log"))
     }
 
     async fn ignored_directory_requires_override(&self) -> testkit::Result {
@@ -444,7 +452,6 @@ impl<'a> Transfer<'a> {
 
         self.upload(&runs, &remote, true).await?.success()?;
         let destination = self.local("override-download");
-        create_dir_all(&destination)?;
         self.download(&remote, &destination).await?.success()?;
         require_text(&destination.join("runs/test.json"), "downloaded-payload")
     }
@@ -484,6 +491,24 @@ impl<'a> Transfer<'a> {
             &destination.join("--checkpoint-action=evil"),
             "dash-payload",
         )
+    }
+
+    /// `plain.txt` is a symlink to a file with another name. The download
+    /// is written as `plain.txt`, the name that was requested, and not under
+    /// the name the symlink resolves to.
+    async fn download_symlink_keeps_requested_name(&self) -> testkit::Result {
+        let remote = format!("{}/link-name", self.remote_root);
+        self.sh(&format!(
+            "mkdir -p '{remote}/cache' && printf link-payload > '{remote}/cache/.profile' && ln -s cache/.profile '{remote}/plain.txt'"
+        ))
+        .await?;
+        let destination = self.local("link-name");
+        create_dir_all(&destination)?;
+        self.download(&format!("{remote}/plain.txt"), &destination)
+            .await?
+            .success()?;
+        require_text(&destination.join("plain.txt"), "link-payload")?;
+        require_absent(&destination.join(".profile"))
     }
 }
 

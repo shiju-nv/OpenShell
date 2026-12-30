@@ -541,6 +541,13 @@ the same name, overwriting matching entries without deleting unrelated entries.
 Downloads accept paths relative to that working directory or absolute paths
 within it.
 
+A download is named after the path you request. A directory downloaded to a
+destination that exists, or that ends with `/`, lands in `<dest>/<name>`. A
+destination that does not exist yet becomes the directory. A directory download
+skips, with a warning, symlinks that leave the downloaded directory and entries
+whose path goes through a symlink already in the destination. Download into a
+new directory to get every entry.
+
 ### Execute a non-interactive command
 
 ```bash

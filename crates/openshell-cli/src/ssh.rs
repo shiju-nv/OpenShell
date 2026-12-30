@@ -34,9 +34,10 @@ use openshell_core::{ObjectId, driver_mounts};
 use std::fs;
 use std::future::Future;
 use std::io::{IsTerminal, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::io::AsyncWriteExt;
 use tokio::process::{Child, Command as TokioCommand};
@@ -1377,6 +1378,21 @@ fn validate_sandbox_source_path(workspace_root: &str, path: &str) -> Result<Stri
     Ok(cleaned)
 }
 
+/// Name a downloaded file takes on the host when the destination is a
+/// directory: the last component of the path the user typed, after lexical
+/// cleaning.
+///
+/// The name must come from the request and never from the sandbox. The
+/// resolved path reported by the sandbox is only good for the workspace
+/// boundary check and for telling the sandbox what to archive; using its
+/// basename on the host would let the sandbox pick which host file is written.
+/// Returns `None` when the request names no file, such as `.` or `dir/..`.
+fn requested_source_basename(sandbox_path: &str) -> Option<String> {
+    let cleaned = lexical_clean_absolute_path(&format!("/{sandbox_path}"))?;
+    let (_, basename) = split_sandbox_path(&cleaned);
+    (!basename.is_empty()).then(|| basename.to_string())
+}
+
 /// Build the remote probe that prints the workspace root, then the resolved
 /// path if it exists. Uses only POSIX `[` and bare `realpath`, because busybox
 /// `realpath` has no `-e` and treats `--` as a file name.
@@ -1398,8 +1414,10 @@ fn resolve_probe_command(sandbox_path: &str) -> String {
 /// would still leak `/etc/passwd` once `tar -C` follows the link. Resolving
 /// symlinks on the remote side and re-validating closes that gap. The returned
 /// fully-resolved path is what the caller should hand to probe and tar
-/// invocations. Combining discovery and resolution also keeps downloads within
-/// the gateway's three-connection limit: this probe, the type probe, and tar.
+/// invocations. It comes from the sandbox, so it must not name anything on the
+/// host; see `requested_source_basename`. Combining discovery and resolution
+/// also keeps downloads within the gateway's three-connection limit: this
+/// probe, the type probe, and tar.
 async fn resolve_sandbox_source_path(
     session: &SshSessionConfig,
     sandbox_path: &str,
@@ -1454,6 +1472,141 @@ fn resolve_file_download_target(
     } else {
         dest_path.to_path_buf()
     }
+}
+
+/// Pick the host path for a downloaded file from the destination and the
+/// basename of the path the user requested.
+///
+/// A destination directory needs a name from the request. When the request
+/// has none, the download is refused instead of falling back to a name
+/// reported by the sandbox.
+fn file_download_final_path(
+    dest: &str,
+    requested_basename: Option<&str>,
+    dest_exists_as_dir: bool,
+) -> Result<PathBuf> {
+    let dest_is_directory = dest.ends_with('/') || dest_exists_as_dir;
+    if !dest_is_directory {
+        return Ok(PathBuf::from(dest));
+    }
+    let Some(basename) = requested_basename else {
+        return Err(miette::miette!(
+            "the requested sandbox path is a file but does not name one; pass the destination file path instead of the directory '{dest}'"
+        ));
+    };
+    if !is_single_host_path_component(basename, cfg!(windows)) {
+        return Err(miette::miette!(
+            "the requested name '{}' is not a plain file name on this host; rename the file in the sandbox and download it again",
+            basename.escape_debug()
+        ));
+    }
+    Ok(resolve_file_download_target(
+        dest,
+        basename,
+        dest_exists_as_dir,
+    ))
+}
+
+/// Whether `name` is exactly one plain path component on the host, so that
+/// joining it to a directory cannot leave that directory.
+///
+/// Sandbox paths are split on `/` only. On Windows a name can still hold `\`,
+/// a drive prefix, or `..` segments behind a backslash, and `Path::join` then
+/// replaces or climbs out of the base. Windows also gives some plain-looking
+/// names another meaning: `:` starts a drive-relative path or an alternate
+/// data stream, a trailing dot or space is dropped so the name aliases another
+/// one, and device names such as `NUL` or `COM1.txt` open a device. All of
+/// these are refused there. `windows` is a parameter so both rule sets are
+/// covered by tests on every host.
+fn is_single_host_path_component(name: &str, windows: bool) -> bool {
+    if name.is_empty() || name.contains(['/', '\0']) {
+        return false;
+    }
+    if windows && !is_plain_windows_file_name(name) {
+        return false;
+    }
+    let mut components = Path::new(name).components();
+    matches!(
+        (components.next(), components.next()),
+        (Some(Component::Normal(only)), None) if only == std::ffi::OsStr::new(name)
+    )
+}
+
+/// The Windows-only part of `is_single_host_path_component`.
+fn is_plain_windows_file_name(name: &str) -> bool {
+    const DEVICES: [&str; 6] = ["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"];
+    const PORT_DIGITS: [&str; 12] = [
+        "1", "2", "3", "4", "5", "6", "7", "8", "9", "\u{b9}", "\u{b2}", "\u{b3}",
+    ];
+    if name.contains(['\\', ':', '<', '>', '"', '|', '?', '*'])
+        || name.chars().any(char::is_control)
+        || name.ends_with(['.', ' '])
+    {
+        return false;
+    }
+    // The device meaning survives an extension and trailing spaces: `NUL.txt`.
+    let stem = name.split('.').next().unwrap_or(name).trim_end_matches(' ');
+    let stem = stem.to_ascii_uppercase();
+    let numbered_port = ["COM", "LPT"].iter().any(|port| {
+        stem.strip_prefix(port)
+            .is_some_and(|digit| PORT_DIGITS.contains(&digit))
+    });
+    !(numbered_port || DEVICES.contains(&stem.as_str()))
+}
+
+/// Whether `dest` is an existing directory on the host right now.
+///
+/// A download asks this once, before its first attempt. Something else can
+/// create `dest` between two attempts, and a retry that looked again would
+/// place the same source one level deeper than the first attempt would have.
+fn dest_is_existing_directory(dest: &str) -> bool {
+    fs::symlink_metadata(Path::new(dest)).is_ok_and(|m| m.is_dir())
+}
+
+/// Pick the host directory a downloaded *directory* is extracted into.
+///
+/// - If `dest` ends with `/` or already exists as a directory, the contents
+///   land in `<dest>/<requested_basename>`, like `cp -r`.
+/// - Otherwise `dest` becomes the directory.
+///
+/// Whether a path is a file or a directory is the sandbox's answer, and so
+/// are the entry names in the archive. Extracting into an existing directory
+/// would let the sandbox write files there that the user never named, so the
+/// entries stay below the name from the request. A request without a name,
+/// such as `.`, asks for the workspace contents and extracts into `dest`.
+fn directory_download_target(
+    dest: &str,
+    requested_basename: Option<&str>,
+    dest_exists_as_dir: bool,
+) -> Result<PathBuf> {
+    let Some(basename) = requested_basename else {
+        return Ok(PathBuf::from(dest));
+    };
+    if !(dest.ends_with('/') || dest_exists_as_dir) {
+        return Ok(PathBuf::from(dest));
+    }
+    if !is_single_host_path_component(basename, cfg!(windows)) {
+        return Err(miette::miette!(
+            "the requested name '{}' is not a plain directory name on this host; pass a destination path that does not exist yet instead of the directory '{dest}'",
+            basename.escape_debug()
+        ));
+    }
+    Ok(resolve_file_download_target(
+        dest,
+        basename,
+        dest_exists_as_dir,
+    ))
+}
+
+/// Whether `target`, the choice of [`directory_download_target`], must not be
+/// there when the entries are written.
+///
+/// That is so when `dest` was no directory at the start and becomes one. The
+/// sandbox names everything in it, so it must not turn out to be a directory
+/// with files of the user: `dir/missing/..` does not exist and is `dir` a
+/// moment later, and another program can make `dest` during the download.
+fn target_must_be_new(target: &Path, dest: &str, dest_exists_as_dir: bool) -> bool {
+    !dest_exists_as_dir && target == Path::new(dest)
 }
 
 /// Push a list of files from a local directory into a sandbox using tar-over-SSH.
@@ -1727,9 +1880,14 @@ async fn probe_sandbox_source_kind(
 ///   - When `dest` ends with `/` or already exists as a directory on the host,
 ///     the file lands at `<dest>/<source-basename>`.
 ///   - Otherwise `dest` is taken to be the exact file path to write.
-/// - If the source is a directory, its contents are extracted into `dest`
-///   (creating `dest` if it does not yet exist). This preserves prior
-///   behaviour for the directory-source case.
+/// - If the source is a directory:
+///   - When `dest` ends with `/` or already exists as a directory on the host,
+///     the contents land in `<dest>/<source-basename>`.
+///   - Otherwise `dest` is created and receives the contents.
+///   - A source without a name, such as `.`, extracts into `dest`.
+///
+/// `<source-basename>` is always taken from the path the caller passed, never
+/// from what the sandbox reports.
 ///
 /// The sandbox source path is also subjected to a workspace-boundary check
 /// before any file probe or archive command is issued; paths that resolve
@@ -1744,13 +1902,26 @@ pub async fn sandbox_sync_down(
 ) -> Result<()> {
     let selected = tokio::sync::OnceCell::new();
     let mut cancellation = ConnectCancellation::new()?;
+    let selected_ref = &selected;
+    let attempts = &AtomicUsize::new(0);
     let result = cancellation
-        .wait(retry_sandbox_sync("download", || async {
-            let session = selected
-                .get_or_try_init(|| ssh_session_config(server, name, tls, workspace))
-                .await?;
-            Box::pin(sandbox_sync_down_once(session, sandbox_path, dest)).await
-        }))
+        .wait(retry_sandbox_download(
+            dest,
+            |dest_exists_as_dir| async move {
+                let attempt = attempts.fetch_add(1, Ordering::Relaxed) + 1;
+                let session = selected_ref
+                    .get_or_try_init(|| ssh_session_config(server, name, tls, workspace))
+                    .await?;
+                Box::pin(sandbox_sync_down_once(
+                    session,
+                    sandbox_path,
+                    dest,
+                    dest_exists_as_dir,
+                    attempt == SYNC_RETRY_ATTEMPTS,
+                ))
+                .await
+            },
+        ))
         .await
         .unwrap_or_else(|_| Err(miette::miette!("download interrupted")));
     if let Some(session) = selected.get() {
@@ -1759,18 +1930,52 @@ pub async fn sandbox_sync_down(
     result
 }
 
+/// Run a download attempt until it succeeds or fails for good.
+///
+/// Whether `dest` is an existing directory is looked up once, before the first
+/// attempt, and handed to every attempt. Something else may have created `dest`
+/// since; looking again would move the retry one level below it.
+async fn retry_sandbox_download<F, Fut>(dest: &str, mut run: F) -> Result<()>
+where
+    F: FnMut(bool) -> Fut,
+    Fut: Future<Output = Result<()>>,
+{
+    let dest_exists_as_dir = dest_is_existing_directory(dest);
+    retry_sandbox_sync("download", || run(dest_exists_as_dir)).await
+}
+
 async fn sandbox_sync_down_once(
     session: &SshSessionConfig,
     sandbox_path: &str,
     dest: &str,
+    dest_exists_as_dir: bool,
+    last_attempt: bool,
 ) -> Result<()> {
+    let requested_basename = requested_source_basename(sandbox_path);
     let sandbox_path = resolve_sandbox_source_path(session, sandbox_path).await?;
     let kind = probe_sandbox_source_kind(session, &sandbox_path).await?;
 
     match kind {
-        SandboxSourceKind::File => sandbox_sync_down_file(session, &sandbox_path, dest).await,
+        SandboxSourceKind::File => {
+            sandbox_sync_down_file(
+                session,
+                &sandbox_path,
+                requested_basename.as_deref(),
+                dest,
+                dest_exists_as_dir,
+            )
+            .await
+        }
         SandboxSourceKind::Directory => {
-            sandbox_sync_down_directory(session, &sandbox_path, dest).await
+            sandbox_sync_down_directory(
+                session,
+                &sandbox_path,
+                requested_basename.as_deref(),
+                dest,
+                dest_exists_as_dir,
+                last_attempt,
+            )
+            .await
         }
     }
 }
@@ -1826,6 +2031,15 @@ fn sync_error_is_retryable(error: &Report) -> bool {
     if let Some(error) = error.downcast_ref::<upload::UploadError>() {
         return error.is_retryable();
     }
+    // These are about the host. Sending the archive again does not help, and
+    // the paths in them may hold a word listed below.
+    let about_the_host = [LINK_PHASE_BUSY, PLACE_FAILED, DESTINATION_APPEARED];
+    if error.chain().any(|cause| {
+        let cause = cause.to_string();
+        about_the_host.iter().any(|text| cause.contains(text))
+    }) {
+        return false;
+    }
     let message = format!("{error:?}").to_ascii_lowercase();
     // A host key refusal names the sandbox, which may hold a word listed below.
     if message.contains("ssh refused:") {
@@ -1852,13 +2066,32 @@ fn sync_error_is_retryable(error: &Report) -> bool {
     .any(|needle| message.contains(needle))
 }
 
-/// Stream a tar archive from the sandbox and extract it into a fresh
-/// destination directory. The source is always wrapped on the sandbox side so
-/// the host can pick a basename when needed.
+/// What a download expects from the archive the sandbox streams.
+#[derive(Debug, Clone)]
+enum DownloadExtraction {
+    /// A directory tree.
+    Directory {
+        /// The directory that the entries land in.
+        target: PathBuf,
+        /// Whether a directory that is there by now is refused; see
+        /// [`target_must_be_new`].
+        must_be_new: bool,
+        /// Whether a failure is final. What arrived is then kept when `tar`
+        /// in the sandbox reports an error: one file that it cannot read,
+        /// or that changes while it reads, is enough for that. It is not
+        /// kept when the connection was lost.
+        last_attempt: bool,
+    },
+    /// One regular file called `name`, written into `staging`.
+    SingleFile { staging: PathBuf, name: String },
+}
+
+/// Stream a tar archive from the sandbox and extract it on the host. The
+/// sandbox writes the archive, so `extraction` says what the host accepts.
 async fn stream_sandbox_tar(
     session: &SshSessionConfig,
     tar_cmd: String,
-    extract_into: &Path,
+    extraction: DownloadExtraction,
 ) -> Result<()> {
     let proxy = session.prepare().await?;
     let ssh = ssh_base_command(proxy.command());
@@ -1866,7 +2099,7 @@ async fn stream_sandbox_tar(
         .run(extract_ssh_tar(
             ssh,
             tar_cmd,
-            extract_into,
+            extraction,
             &session.target.cleanup,
         ))
         .await
@@ -1875,7 +2108,7 @@ async fn stream_sandbox_tar(
 async fn extract_ssh_tar(
     mut ssh: Command,
     tar_cmd: String,
-    extract_into: &Path,
+    extraction: DownloadExtraction,
     cleanup: &SshCleanup,
 ) -> Result<()> {
     let (reader, writer) = std::io::pipe().into_diagnostic()?;
@@ -1891,12 +2124,50 @@ async fn extract_ssh_tar(
         .kill_on_drop(true)
         .spawn()
         .into_diagnostic()?;
-    let extract_into = extract_into.to_path_buf();
-    let mut unpack = tokio::task::spawn_blocking(move || {
-        tar::Archive::new(reader)
-            .unpack(extract_into)
-            .into_diagnostic()
-            .wrap_err("failed to extract tar archive from sandbox")
+    let given_up = Arc::new(AtomicBool::new(false));
+    let unpack_given_up = Arc::clone(&given_up);
+    let last_attempt = matches!(
+        extraction,
+        DownloadExtraction::Directory {
+            last_attempt: true,
+            ..
+        }
+    );
+    // A directory download says when the archive has arrived. It writes to
+    // its destination once the command in the sandbox has ended as well, so
+    // an attempt that is made again leaves nothing there.
+    let (arrived, mut has_arrived) = tokio::sync::oneshot::channel::<()>();
+    let (go_on, may_go_on) = tokio::sync::oneshot::channel::<()>();
+    let mut unpack = tokio::task::spawn_blocking(move || match extraction {
+        DownloadExtraction::Directory {
+            target,
+            must_be_new,
+            ..
+        } => {
+            let lock_file = link_phase_lock_file();
+            let mut rest = reader.try_clone().into_diagnostic()?;
+            let sandbox_is_done = move || {
+                // `tar` fills up its last record after the end of the
+                // archive. The command in the sandbox does not end before
+                // somebody has read that.
+                let _ = std::io::copy(&mut rest, &mut std::io::sink());
+                let _ = arrived.send(());
+                may_go_on.blocking_recv().is_ok()
+            };
+            let skipped = unpack_directory_download(
+                reader,
+                &target,
+                must_be_new,
+                sandbox_is_done,
+                lock_file.as_deref(),
+                &unpack_given_up,
+            )?;
+            warn_about_skipped_links(&skipped);
+            Ok(())
+        }
+        DownloadExtraction::SingleFile { staging, name } => {
+            unpack_single_file_download(reader, &staging, &name)
+        }
     });
 
     // The blocking tar reader can only stop when the SSH writer closes.
@@ -1906,8 +2177,22 @@ async fn extract_ssh_tar(
         let result = tokio::select! {
             _ = cancelled => Err(miette::miette!("download interrupted")),
             result = async {
-                (&mut unpack).await.into_diagnostic()??;
+                let ended = tokio::select! {
+                    ended = &mut unpack => Some(ended),
+                    Ok(()) = &mut has_arrived => None,
+                };
+                let waits = ended.is_none();
+                if let Some(ended) = ended {
+                    ended.into_diagnostic()??;
+                }
                 let status = child.wait().await.into_diagnostic()?;
+                // ssh ends with 255 when it fails itself, and with the status
+                // of `tar` otherwise. The archive may then be cut short.
+                let tar_ended = status.code().is_some_and(|code| code != 255);
+                if waits && (status.success() || last_attempt && tar_ended) {
+                    let _ = go_on.send(());
+                    (&mut unpack).await.into_diagnostic()?.wrap_err(PLACE_FAILED)?;
+                }
                 if !status.success() {
                     return Err(miette::miette!("ssh tar create exited with status {status}"));
                 }
@@ -1915,6 +2200,10 @@ async fn extract_ssh_tar(
             } => result,
         };
         if result.is_err() {
+            // The archive may be read to the end, with the unpacking waiting
+            // for its turn to create links. Closing the SSH writer does not
+            // end that wait.
+            given_up.store(true, Ordering::Relaxed);
             let _ = child.kill().await;
             if !unpack.is_finished() {
                 let _ = unpack.await;
@@ -1925,6 +2214,1335 @@ async fn extract_ssh_tar(
     let result = worker.await.into_diagnostic()?;
     drop(cancel);
     result
+}
+
+/// Wraps failures while reading the archive and writing its entries.
+/// `sync_error_is_retryable` looks for this text, so the refusals of the
+/// single-file rule must not use it.
+const TAR_EXTRACT_FAILED: &str = "failed to extract tar archive from sandbox";
+
+/// Wraps the failures of a directory download after its archive has arrived.
+/// `sync_error_is_retryable` looks for it.
+const PLACE_FAILED: &str = "the download arrived, but not all of it could be put in place";
+
+/// The error of a download that finds a directory where it has to make one.
+/// `sync_error_is_retryable` looks for it.
+const DESTINATION_APPEARED: &str = "did not exist when the download started, but it does now";
+
+/// Skipped links listed one by one before the rest is summarized.
+const MAX_SKIPPED_LINK_WARNINGS: usize = 20;
+
+/// How long a download waits for another one that is creating its links,
+/// before it fails.
+const LINK_PHASE_LOCK_WAIT: Duration = Duration::from_mins(1);
+
+/// Starts the error of a download that did not get its turn to create
+/// links. `sync_error_is_retryable` looks for it.
+const LINK_PHASE_BUSY: &str = "another download was still creating links";
+
+/// The file that a download locks while it creates links; see
+/// [`lock_link_phase`]. It is in the state directory of the CLI, so each
+/// user has one. `None` when that directory is not known, or is not an
+/// absolute path: an empty `XDG_STATE_HOME` would put the file below the
+/// current directory.
+fn link_phase_lock_file() -> Option<PathBuf> {
+    openshell_core::paths::openshell_state_dir()
+        .ok()
+        .filter(|state| state.is_absolute())
+        .map(|state| state.join("locks").join("download-links.lock"))
+}
+
+/// Why a link is not accepted in a directory download.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LinkProblem {
+    /// The path of the link entry is not a name below the root: it holds
+    /// `..` or names nothing.
+    EntryPath,
+    AbsoluteTarget,
+    /// `..` after a name, as in `a/../b`.
+    ParentAfterName,
+    /// More leading `..` than directories between the link and the root.
+    LeavesDirectory,
+    /// A name in the target is not a plain file name on this host.
+    HostName,
+    /// The leading `..` go above a directory that an older link stays in.
+    LeavesOlderLinks,
+    /// A hard link to anything but a regular file of the same download.
+    HardLinkSource,
+}
+
+impl LinkProblem {
+    fn describe(self) -> &'static str {
+        match self {
+            Self::EntryPath => "its own path is not a name inside the downloaded directory",
+            Self::AbsoluteTarget => "the target is an absolute path",
+            Self::ParentAfterName => {
+                "the target has '..' after a name; '..' is accepted only at the start, even when the target stays inside the downloaded directory"
+            }
+            Self::LeavesDirectory => "the target leaves the downloaded directory",
+            Self::HostName => "the target has a name that is not a plain file name on this host",
+            Self::LeavesOlderLinks => {
+                "its '..' go above a directory that held symbolic links before this download; download into a new directory to get this link"
+            }
+            Self::HardLinkSource => "the target is not a regular file from this download",
+        }
+    }
+}
+
+/// A link that was not created on the host, or one found there that keeps
+/// other links from being created.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SkippedLink {
+    path: String,
+    target: String,
+    problem: LinkProblem,
+}
+
+/// Why none of the symbolic links of a download were created.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum HeldBackCause {
+    /// The destination already holds symbolic links outside the rule of
+    /// [`symlink_target_stays_inside`]: the first
+    /// [`MAX_SKIPPED_LINK_WARNINGS`] by path, and the number of the others.
+    OlderLinks {
+        links: Vec<SkippedLink>,
+        more: usize,
+    },
+    /// The destination could not be searched for older links.
+    Unchecked(String),
+}
+
+/// An entry that was not written because a directory on its path is a
+/// symbolic link in the destination; see [`real_dirs_below_root`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct BehindLink {
+    /// The path of the entry below the root.
+    path: String,
+    /// The symbolic link on that path, below the root.
+    link: String,
+}
+
+/// What a directory download left out.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct SkippedLinks {
+    /// Links refused one by one.
+    links: Vec<SkippedLink>,
+    /// The number of symbolic links held back together, and why.
+    held_back: Option<(usize, HeldBackCause)>,
+    /// Entries of any kind behind a symbolic link: the first
+    /// [`MAX_SKIPPED_LINK_WARNINGS`] of them.
+    behind_links: Vec<BehindLink>,
+    /// The number of the others.
+    more_behind_links: usize,
+    /// Entries for the private directory of a download; see
+    /// [`names_a_private_directory`].
+    for_private_directories: usize,
+}
+
+impl SkippedLinks {
+    fn leave_out_behind_link(&mut self, path: &Path, link: &Path) {
+        if self.behind_links.len() < MAX_SKIPPED_LINK_WARNINGS {
+            self.behind_links.push(BehindLink {
+                path: path.to_string_lossy().into_owned(),
+                link: link.to_string_lossy().into_owned(),
+            });
+        } else {
+            self.more_behind_links += 1;
+        }
+    }
+}
+
+fn warn_about_skipped_links(report: &SkippedLinks) {
+    for line in skipped_link_warnings(report) {
+        eprintln!("{} {line}", "warning:".yellow());
+    }
+}
+
+/// The warnings for the links that were left out, one line each: which link,
+/// why, and for links held back together what to do about it.
+fn skipped_link_warnings(report: &SkippedLinks) -> Vec<String> {
+    fn counted(count: usize) -> String {
+        if count == 1 {
+            "1 symbolic link".to_string()
+        } else {
+            format!("{count} symbolic links")
+        }
+    }
+    let mut lines = Vec::new();
+    for link in report.links.iter().take(MAX_SKIPPED_LINK_WARNINGS) {
+        let kind = if link.problem == LinkProblem::HardLinkSource {
+            "hard link"
+        } else {
+            "symbolic link"
+        };
+        lines.push(format!(
+            "skipped {kind} '{}' -> '{}': {}",
+            link.path.escape_debug(),
+            link.target.escape_debug(),
+            link.problem.describe()
+        ));
+    }
+    if report.links.len() > MAX_SKIPPED_LINK_WARNINGS {
+        lines.push(format!(
+            "skipped {} more links for the same reasons",
+            report.links.len() - MAX_SKIPPED_LINK_WARNINGS
+        ));
+    }
+    for entry in &report.behind_links {
+        lines.push(format!(
+            "skipped '{}': '{}' is a symbolic link in the destination, and a download writes through real directories only; download into a new directory to get this entry",
+            entry.path.escape_debug(),
+            entry.link.escape_debug()
+        ));
+    }
+    if report.more_behind_links > 0 {
+        lines.push(format!(
+            "skipped {} more entries behind symbolic links",
+            report.more_behind_links
+        ));
+    }
+    if report.for_private_directories > 0 {
+        let entries = match report.for_private_directories {
+            1 => "1 entry".to_string(),
+            count => format!("{count} entries"),
+        };
+        lines.push(format!(
+            "skipped {entries} with a name that starts with '{PRIVATE_DIRECTORY_PREFIX}': such a name belongs to a download that has not ended"
+        ));
+    }
+    let Some((count, cause)) = &report.held_back else {
+        return lines;
+    };
+    let not_created = links_not_created(*count);
+    match cause {
+        // Removing the links named here is not the advice: a link that leaves
+        // this directory is skipped again when the download sends it, so the
+        // tree would lose it. A new directory gets every link the rule
+        // accepts.
+        HeldBackCause::OlderLinks { links, more } => {
+            lines.push(format!(
+                "{not_created}: the destination already holds {} outside the rule for downloaded links, listed below. Download into a new directory instead",
+                counted(links.len() + more)
+            ));
+            for older in links {
+                lines.push(format!(
+                    "already in the destination: '{}' -> '{}' ({})",
+                    older.path.escape_debug(),
+                    older.target.escape_debug(),
+                    older.problem.describe()
+                ));
+            }
+            if *more > 0 {
+                lines.push(format!("and {more} more like these"));
+            }
+        }
+        HeldBackCause::Unchecked(error) => lines.push(format!(
+            "{not_created}: could not check the destination for older links ({})",
+            error.escape_debug()
+        )),
+    }
+    lines
+}
+
+/// "2 symbolic links in the download were not created".
+fn links_not_created(count: usize) -> String {
+    if count == 1 {
+        "1 symbolic link in the download was not created".to_string()
+    } else {
+        format!("{count} symbolic links in the download were not created")
+    }
+}
+
+/// The error of a download that waited for its turn to create links and
+/// did not get it. Its files are on disk by then.
+fn link_phase_busy_error(lock_file: &Path, symlinks: usize) -> Report {
+    miette::miette!(
+        "{LINK_PHASE_BUSY} after {} seconds (lock file '{}'). The files are written, but {}. Once the other download finishes, retry with a destination path that does not exist yet and has no trailing slash",
+        LINK_PHASE_LOCK_WAIT.as_secs(),
+        lock_file.to_string_lossy().escape_debug(),
+        links_not_created(symlinks)
+    )
+}
+
+/// The line a download prints when it starts to wait for its turn.
+fn link_phase_wait_notice(lock_file: &Path) -> String {
+    format!(
+        "Waiting up to {} seconds for another download that is creating links (lock file '{}').",
+        LINK_PHASE_LOCK_WAIT.as_secs(),
+        lock_file.to_string_lossy().escape_debug()
+    )
+}
+
+/// Unpack the archive of a single-file download into `staging`.
+///
+/// The archive must hold exactly one entry: the data of a regular file called `name`. Any
+/// other entry is refused before it is written, so `staging` never holds more
+/// than that one file. An archive without entries writes nothing; the caller
+/// reports the missing file.
+fn unpack_single_file_download<R: std::io::Read>(
+    reader: R,
+    staging: &Path,
+    name: &str,
+) -> Result<()> {
+    if !is_single_host_path_component(name, cfg!(windows)) {
+        return Err(miette::miette!(
+            "the sandbox reported the file name '{}', which is not a plain file name on this host; rename the file in the sandbox and download it again",
+            name.escape_debug()
+        ));
+    }
+    let mut archive = tar::Archive::new(reader);
+    let entries = archive
+        .entries()
+        .into_diagnostic()
+        .wrap_err(TAR_EXTRACT_FAILED)?;
+    let mut written = false;
+    for entry in entries {
+        let mut entry = entry.into_diagnostic().wrap_err(TAR_EXTRACT_FAILED)?;
+        let kind = entry.header().entry_type();
+        if kind == tar::EntryType::XGlobalHeader {
+            continue;
+        }
+        if written {
+            return Err(miette::miette!(
+                "the sandbox sent more than the requested file; refusing the archive"
+            ));
+        }
+        // `tar` also writes these two as file data; GNU tar sends them for
+        // contiguous and sparse files.
+        let is_file_data = matches!(
+            kind,
+            tar::EntryType::Regular | tar::EntryType::Continuous | tar::EntryType::GNUSparse
+        );
+        if !is_file_data || entry.path_bytes().as_ref() != name.as_bytes() {
+            return Err(miette::miette!(
+                "the sandbox sent an archive entry that is not the requested file; refusing the archive"
+            ));
+        }
+        entry
+            .unpack(staging.join(name))
+            .into_diagnostic()
+            .wrap_err(TAR_EXTRACT_FAILED)?;
+        written = true;
+    }
+    Ok(())
+}
+
+/// Unpack the archive of a directory download below `target`.
+///
+/// The sandbox decides when the archive goes on and when it ends. So the
+/// download first receives all of it, with the files in a private directory;
+/// see [`ReceivedFiles`]. Nothing is made or changed at `target` before
+/// `sandbox_is_done` returns: a sandbox that keeps the download waiting gains
+/// nothing from what appears there in the meantime. When it returns `false`,
+/// the download fails and leaves nothing. With `must_be_new` it also fails
+/// when `target` is there by then.
+///
+/// Every entry is written through real directories only: an entry whose
+/// path meets a symbolic link in the destination is left out; see
+/// [`real_dirs_below_root`]. A hard link is made only to a file of the same
+/// download. Symbolic links are held back until every file is in its place,
+/// and are created under the lock of `lock_file`, so that no other download
+/// of this user creates some at the same time; see [`lock_link_phase`]. A
+/// symbolic link is created only when it follows the rule of
+/// [`symlink_target_stays_inside`], and only when the links already in
+/// `target` allow it; see [`older_links_below`]. What was left out is
+/// returned so the caller can tell the user.
+///
+/// The caller sets `given_up` when it no longer wants the download. The
+/// download then fails while it waits for the lock, or before its next file
+/// or link.
+fn unpack_directory_download<R: std::io::Read>(
+    reader: R,
+    target: &Path,
+    must_be_new: bool,
+    sandbox_is_done: impl FnOnce() -> bool,
+    lock_file: Option<&Path>,
+    given_up: &AtomicBool,
+) -> Result<SkippedLinks> {
+    let turn = LinkPhaseTurn {
+        lock_file,
+        wait: LINK_PHASE_LOCK_WAIT,
+        given_up,
+        waiting: &|lock_file| eprintln!("{}", link_phase_wait_notice(lock_file)),
+    };
+    unpack_directory_entries(reader, target, must_be_new, sandbox_is_done, turn)
+}
+
+fn unpack_directory_entries<R: std::io::Read>(
+    reader: R,
+    target: &Path,
+    must_be_new: bool,
+    sandbox_is_done: impl FnOnce() -> bool,
+    turn: LinkPhaseTurn<'_>,
+) -> Result<SkippedLinks> {
+    let root = real_path_of_target(target)?;
+    let mut received = if root_is_there(&root, target, must_be_new)? {
+        ReceivedFiles::below(&root)?
+    } else {
+        ReceivedFiles::beside(&root)?
+    };
+    let mut archive = tar::Archive::new(reader);
+    // Directories go last, as in `tar::Archive::unpack`, so that a read-only
+    // directory does not block the entries below it.
+    let mut directories = Vec::new();
+    let mut hard_links = Vec::new();
+    let mut symlinks = Vec::new();
+    let mut report = SkippedLinks::default();
+    let entries = archive
+        .entries()
+        .into_diagnostic()
+        .wrap_err(TAR_EXTRACT_FAILED)?;
+    for entry in entries {
+        let mut entry = entry.into_diagnostic().wrap_err(TAR_EXTRACT_FAILED)?;
+        match entry.header().entry_type() {
+            tar::EntryType::Symlink => symlinks.push(entry),
+            tar::EntryType::Link => hard_links.push(link_entry_names(&entry)?),
+            // `tar` writes nothing for these.
+            tar::EntryType::XGlobalHeader
+            | tar::EntryType::XHeader
+            | tar::EntryType::GNULongName
+            | tar::EntryType::GNULongLink => {}
+            _ if unpacks_as_directory(&entry) => directories.push(entry),
+            _ => received.unpack(&mut entry)?,
+        }
+    }
+    received.make_hard_links(hard_links, &mut report)?;
+
+    // Everything below happens after the last word of the sandbox. It does
+    // not need the sandbox any more, and an archive can hold many entries:
+    // a download that is given up stops between two.
+    if !sandbox_is_done() {
+        return Err(download_interrupted());
+    }
+    let still_wanted = || {
+        if turn.given_up.load(Ordering::Relaxed) {
+            return Err(download_interrupted());
+        }
+        Ok(())
+    };
+
+    make_root(&root, target, must_be_new)?;
+    for (file, relative) in received.files() {
+        still_wanted()?;
+        if let Some(place) = place_below_root(&root, relative, false, &mut report)? {
+            put_in_place(&file, &place)
+                .into_diagnostic()
+                .wrap_err_with(|| {
+                    format!(
+                        "failed to write '{}'",
+                        place.to_string_lossy().escape_debug()
+                    )
+                })?;
+        }
+    }
+    drop(received);
+
+    // Links are created while no other download of this user creates links:
+    // the lock is held from here until the last link.
+    let link_phase_lock = if symlinks.is_empty() {
+        None
+    } else {
+        match lock_link_phase(turn) {
+            Ok(lock) => lock,
+            Err(NoLinkPhaseLock::GivenUp) => return Err(download_interrupted()),
+            Err(NoLinkPhaseLock::Busy(lock_file)) => {
+                // The download fails, with all but its links in place.
+                let busy = link_phase_busy_error(&lock_file, symlinks.len());
+                unpack_directories(directories, &root, &mut report)?;
+                // The caller gets the error and not the report, so the
+                // entries left out so far are named here.
+                warn_about_skipped_links(&report);
+                return Err(busy);
+            }
+        }
+    };
+
+    // Nothing above creates a symbolic link, so a link found now was in the
+    // destination before this download took the lock.
+    let mut older_tops = OlderTops::default();
+    if !symlinks.is_empty() {
+        let cause = match older_links_below(&root, cfg!(windows)) {
+            Ok(OlderLinks::Tops(tops)) => {
+                older_tops = tops;
+                None
+            }
+            Ok(OlderLinks::OutsideTheRule { links, more }) => {
+                Some(HeldBackCause::OlderLinks { links, more })
+            }
+            Err(error) => Some(HeldBackCause::Unchecked(error.to_string())),
+        };
+        if let Some(cause) = cause {
+            report.held_back = Some((symlinks.len(), cause));
+            symlinks.clear();
+        }
+    }
+
+    for mut entry in symlinks {
+        still_wanted()?;
+        let (path, target) = link_entry_names(&entry)?;
+        let relative = entry_path_below_root(&path);
+        let skip = |problem| SkippedLink {
+            path: relative
+                .as_deref()
+                .unwrap_or(&path)
+                .to_string_lossy()
+                .into_owned(),
+            target: target.to_string_lossy().into_owned(),
+            problem,
+        };
+        let Some(relative) = relative.as_deref() else {
+            report.links.push(skip(LinkProblem::EntryPath));
+            continue;
+        };
+        // The link is created below directories that are directories
+        // themselves, so it is as deep as its path says.
+        let depth = relative.components().count().saturating_sub(1);
+        let ups = match symlink_target_stays_inside(depth, &target, cfg!(windows)) {
+            Ok(ups) => ups,
+            Err(problem) => {
+                report.links.push(skip(problem));
+                continue;
+            }
+        };
+        let Some(place) = place_below_root(&root, relative, false, &mut report)? else {
+            continue;
+        };
+        // Sending a link that is already there changes nothing.
+        let already_there = fs::read_link(&place).is_ok_and(|existing| existing == target);
+        let link_dir = place.parent().unwrap_or(&root);
+        if !already_there && climbs_out_of_an_older_links_directory(link_dir, ups, &older_tops) {
+            report.links.push(skip(LinkProblem::LeavesOlderLinks));
+            continue;
+        }
+        entry
+            .unpack(&place)
+            .into_diagnostic()
+            .wrap_err(TAR_EXTRACT_FAILED)?;
+    }
+    drop(link_phase_lock);
+
+    unpack_directories(directories, &root, &mut report)?;
+    Ok(report)
+}
+
+/// The real path of the directory `target`. The directories above it are
+/// made when they are missing, `target` itself is not.
+fn real_path_of_target(target: &Path) -> Result<PathBuf> {
+    let is_directory = fs::symlink_metadata(target).is_ok_and(|found| found.is_dir());
+    match (target.parent(), target.file_name()) {
+        (Some(parent), Some(name)) if !is_directory => {
+            let parent = if parent.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                parent
+            };
+            fs::create_dir_all(parent)
+                .and_then(|()| parent.canonicalize())
+                .into_diagnostic()
+                .wrap_err_with(|| failed_to_open_destination(parent))
+                .map(|parent| parent.join(name))
+        }
+        // It is there, or its path ends in `..` and has no name to make.
+        _ => target
+            .canonicalize()
+            .into_diagnostic()
+            .wrap_err_with(|| failed_to_open_destination(target)),
+    }
+}
+
+/// Whether the directory `root` is there, the real path of `target`. Fails
+/// when something else is, a symbolic link too, and with `must_be_new` also
+/// when the directory is.
+fn root_is_there(root: &Path, target: &Path, must_be_new: bool) -> Result<bool> {
+    match fs::symlink_metadata(root) {
+        Ok(found) if !found.is_dir() => Err(miette::miette!(
+            "cannot extract a directory over non-directory destination '{}'",
+            target.display()
+        )),
+        Ok(_) if must_be_new => Err(miette::miette!(
+            "the destination '{}' {DESTINATION_APPEARED}. Nothing was written to it. Run the download again to use the directory that is there",
+            target.display()
+        )),
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error)
+            .into_diagnostic()
+            .wrap_err_with(|| failed_to_open_destination(target)),
+    }
+}
+
+/// Make the directory `root` unless it is there; see [`root_is_there`].
+fn make_root(root: &Path, target: &Path, must_be_new: bool) -> Result<()> {
+    let Err(error) = fs::create_dir(root) else {
+        return Ok(());
+    };
+    if root_is_there(root, target, must_be_new)? {
+        return Ok(());
+    }
+    Err(error)
+        .into_diagnostic()
+        .wrap_err_with(|| failed_to_open_destination(target))
+}
+
+fn failed_to_open_destination(target: &Path) -> String {
+    format!(
+        "failed to create local destination directory '{}'",
+        target.display()
+    )
+}
+
+/// The names of the directories of [`ReceivedFiles`] start with this.
+const PRIVATE_DIRECTORY_PREFIX: &str = ".openshell-download-";
+
+/// Whether a path in an archive goes to the private directory of a download.
+///
+/// The sandbox can learn the random part of its name: an upload that runs at
+/// the same time can list it. So no archive writes below such a name.
+fn names_a_private_directory(relative: &Path) -> bool {
+    // Some file systems ignore case, for letters outside ASCII too: `ſ` is
+    // another spelling of `s`.
+    let prefix = || {
+        PRIVATE_DIRECTORY_PREFIX
+            .chars()
+            .flat_map(char::to_uppercase)
+    };
+    relative.iter().any(|name| {
+        let name = name.to_string_lossy();
+        let mut letters = name.chars().flat_map(char::to_uppercase);
+        prefix().all(|letter| letters.next() == Some(letter))
+    })
+}
+
+/// The files of a directory download between their arrival and their place
+/// in the destination.
+///
+/// They are kept in a private directory under numbers. No archive can write
+/// there, so what is in it comes from this download alone; see
+/// [`names_a_private_directory`]. That is what makes a hard link safe: it is
+/// made here, between two files that have just arrived. In the destination
+/// its target could be a file that was there before, or one that another
+/// download or the user has put there since, and that file would get a second
+/// name that the sandbox picked.
+///
+/// The directory is removed with everything that is still in it when the
+/// value is dropped.
+struct ReceivedFiles {
+    directory: tempfile::TempDir,
+    /// The path below the root for each file, by its number.
+    paths: Vec<PathBuf>,
+}
+
+impl ReceivedFiles {
+    /// Receive next to `root`, which is not there yet.
+    fn beside(root: &Path) -> Result<Self> {
+        Self::in_directory(root.parent().unwrap_or(root))
+    }
+
+    /// Receive in the directory `root`, so that the files are on the file
+    /// system they go to. It may take no new names although directories
+    /// below it do. The files are then received next to it, or in the
+    /// directory for temporary files.
+    fn below(root: &Path) -> Result<Self> {
+        Self::in_directory(root).or_else(|error| {
+            Self::beside(root)
+                .or_else(|_| Self::in_directory(&std::env::temp_dir()))
+                .map_err(|_| error)
+        })
+    }
+
+    fn in_directory(directory: &Path) -> Result<Self> {
+        let mut private = tempfile::Builder::new();
+        private.prefix(PRIVATE_DIRECTORY_PREFIX);
+        // The files may go to a directory that other users cannot enter.
+        #[cfg(unix)]
+        private.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700));
+        let directory = private
+            .tempdir_in(directory)
+            .and_then(|private| {
+                // An upload or a commit of the project meanwhile does not
+                // take the files along under their numbers.
+                fs::write(private.path().join(".gitignore"), "*\n")?;
+                Ok(private)
+            })
+            .into_diagnostic()
+            .wrap_err_with(|| {
+                format!(
+                    "failed to create a directory for the arriving files in '{}'",
+                    directory.display()
+                )
+            })?;
+        Ok(Self {
+            directory,
+            paths: Vec::new(),
+        })
+    }
+
+    fn file(&self, number: usize) -> PathBuf {
+        self.directory.path().join(number.to_string())
+    }
+
+    /// Every file with its path below the root, in the order they arrived.
+    fn files(&self) -> impl Iterator<Item = (PathBuf, &Path)> {
+        let numbered = self.paths.iter().enumerate();
+        numbered.map(|(number, path)| (self.file(number), path.as_path()))
+    }
+
+    /// Unpack the file of an entry.
+    fn unpack<R: std::io::Read>(&mut self, entry: &mut tar::Entry<'_, R>) -> Result<()> {
+        let path = entry
+            .path()
+            .into_diagnostic()
+            .wrap_err(TAR_EXTRACT_FAILED)?;
+        // `tar` writes nothing for a path with `..`.
+        let Some(relative) = entry_path_below_root(&path) else {
+            return Ok(());
+        };
+        entry
+            .unpack(self.file(self.paths.len()))
+            .into_diagnostic()
+            .wrap_err(TAR_EXTRACT_FAILED)?;
+        self.paths.push(relative);
+        Ok(())
+    }
+
+    /// Make the hard links of the archive, each given by its path and its
+    /// target. One that names no file of this download is left out.
+    fn make_hard_links(
+        &mut self,
+        links: Vec<(PathBuf, PathBuf)>,
+        report: &mut SkippedLinks,
+    ) -> Result<()> {
+        if links.is_empty() {
+            return Ok(());
+        }
+        // Of two files with one path the later one counts.
+        let mut numbers: std::collections::HashMap<PathBuf, usize> =
+            self.paths.iter().cloned().zip(0..).collect();
+        for (path, target) in links {
+            let Some(relative) = entry_path_below_root(&path) else {
+                continue;
+            };
+            let source = hard_link_target(&target, cfg!(windows))
+                .and_then(|target| numbers.get(&target).copied());
+            let Some(source) = source else {
+                report.links.push(SkippedLink {
+                    path: relative.to_string_lossy().into_owned(),
+                    target: target.to_string_lossy().into_owned(),
+                    problem: LinkProblem::HardLinkSource,
+                });
+                continue;
+            };
+            let number = self.paths.len();
+            link_or_copy(&self.file(source), &self.file(number))
+                .into_diagnostic()
+                .wrap_err_with(|| {
+                    format!(
+                        "failed to hard link '{}' to '{}'",
+                        relative.to_string_lossy().escape_debug(),
+                        target.to_string_lossy().escape_debug()
+                    )
+                })
+                .wrap_err(TAR_EXTRACT_FAILED)?;
+            numbers.insert(relative.clone(), number);
+            self.paths.push(relative);
+        }
+        Ok(())
+    }
+}
+
+/// Give the received `file` the second name `new`. A file system without hard
+/// links gets a copy.
+fn link_or_copy(file: &Path, new: &Path) -> std::io::Result<()> {
+    use std::io::ErrorKind;
+    match fs::hard_link(file, new) {
+        Err(error)
+            if matches!(
+                error.kind(),
+                ErrorKind::PermissionDenied | ErrorKind::Unsupported
+            ) =>
+        {
+            copy_received(file, &mut fs::File::create_new(new)?)
+        }
+        linked => linked,
+    }
+}
+
+/// Move the received `file` to its `place`. What has that name goes, and a
+/// symbolic link is not followed.
+fn put_in_place(file: &Path, place: &Path) -> std::io::Result<()> {
+    if !fs::symlink_metadata(file)?.is_file() {
+        return Err(std::io::Error::other("the received file was replaced"));
+    }
+    match fs::rename(file, place) {
+        // Another file system is mounted on the way below the root.
+        Err(error) if error.kind() == std::io::ErrorKind::CrossesDevices => {
+            let mut copy = tempfile::NamedTempFile::new_in(place.parent().unwrap_or(place))?;
+            copy_received(file, copy.as_file_mut())?;
+            copy.persist(place).map_err(|error| error.error)?;
+            Ok(())
+        }
+        moved => moved,
+    }
+}
+
+/// Copy a received `file` with its time and its mode.
+fn copy_received(file: &Path, copy: &mut fs::File) -> std::io::Result<()> {
+    let found = fs::symlink_metadata(file)?;
+    // The archive can give a file a mode that does not let its owner read.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let readable = found.permissions().mode() | 0o400;
+        fs::set_permissions(file, fs::Permissions::from_mode(readable))?;
+    }
+    std::io::copy(&mut fs::File::open(file)?, copy)?;
+    copy.set_modified(found.modified()?)?;
+    copy.set_permissions(found.permissions())
+}
+
+/// The error of a download that its caller gave up.
+fn download_interrupted() -> Report {
+    miette::miette!("download interrupted")
+}
+
+/// Create the directories an archive names and give them their modes. They
+/// come last and deepest first, as in `tar::Archive::unpack`.
+fn unpack_directories<R: std::io::Read>(
+    mut directories: Vec<tar::Entry<'_, R>>,
+    root: &Path,
+    report: &mut SkippedLinks,
+) -> Result<()> {
+    directories.sort_by(|a, b| b.path_bytes().cmp(&a.path_bytes()));
+    for mut directory in directories {
+        if let Some(place) = entry_place(&directory, root, true, report)? {
+            directory
+                .unpack(&place)
+                .into_diagnostic()
+                .wrap_err(TAR_EXTRACT_FAILED)?;
+        }
+    }
+    Ok(())
+}
+
+/// Whether `tar` unpacks the entry as a directory: by its type, or for a
+/// header older than ustar by a path that ends in `/`.
+fn unpacks_as_directory<R: std::io::Read>(entry: &tar::Entry<'_, R>) -> bool {
+    let header = entry.header();
+    header.entry_type().is_dir()
+        || (header.as_ustar().is_none() && entry.path_bytes().ends_with(b"/"))
+}
+
+/// Where an archive entry is written; see [`place_below_root`]. `None` also
+/// for a path with `..` and for one that names nothing: `tar` writes nothing
+/// for those.
+fn entry_place<R: std::io::Read>(
+    entry: &tar::Entry<'_, R>,
+    root: &Path,
+    directory: bool,
+    report: &mut SkippedLinks,
+) -> Result<Option<PathBuf>> {
+    let path = entry
+        .path()
+        .into_diagnostic()
+        .wrap_err(TAR_EXTRACT_FAILED)?;
+    let Some(relative) = entry_path_below_root(&path) else {
+        return Ok(None);
+    };
+    place_below_root(root, &relative, directory, report)
+}
+
+/// Where the entry with the path `relative` below `root` is written, once
+/// every directory on that path is a directory itself; see
+/// [`real_dirs_below_root`]. For a `directory` entry that includes its own
+/// name. `None` when the path meets a symbolic link, or the private directory
+/// of a download: the entry is left out, and `report` says so.
+///
+/// Fails for a path that is not below `root` once it is joined to it. On
+/// Windows a name such as `C:name` is a path of its own: added to a path it
+/// takes its place, so `dir/C:name` is a file on drive `C:`, wherever `dir`
+/// is. `tar` refused such an entry when it checked the path.
+fn place_below_root(
+    root: &Path,
+    relative: &Path,
+    directory: bool,
+    report: &mut SkippedLinks,
+) -> Result<Option<PathBuf>> {
+    let place = root.join(relative);
+    if place.strip_prefix(root) != Ok(relative) {
+        return Err(miette::miette!(
+            "'{}' is not a path inside the destination on this host",
+            relative.to_string_lossy().escape_debug()
+        ));
+    }
+    if names_a_private_directory(relative) {
+        report.for_private_directories += 1;
+        return Ok(None);
+    }
+    let directories = if directory {
+        relative
+    } else {
+        relative.parent().unwrap_or_else(|| Path::new(""))
+    };
+    if let Some(link) = real_dirs_below_root(root, directories)? {
+        report.leave_out_behind_link(relative, &link);
+        return Ok(None);
+    }
+    Ok(Some(place))
+}
+
+/// The path and the link target of a link entry.
+fn link_entry_names<R: std::io::Read>(entry: &tar::Entry<'_, R>) -> Result<(PathBuf, PathBuf)> {
+    let path = entry
+        .path()
+        .into_diagnostic()
+        .wrap_err(TAR_EXTRACT_FAILED)?
+        .into_owned();
+    let target = entry
+        .link_name()
+        .into_diagnostic()
+        .wrap_err(TAR_EXTRACT_FAILED)?
+        .unwrap_or_default()
+        .into_owned();
+    Ok((path, target))
+}
+
+/// The path below the root that a hard link with this target names. `None`
+/// for a target with `..` and for an absolute one. On Windows every name
+/// must also be a plain file name; see [`is_plain_link_component`].
+fn hard_link_target(target: &Path, windows: bool) -> Option<PathBuf> {
+    let mut path = PathBuf::new();
+    for component in target.components() {
+        match component {
+            Component::CurDir => {}
+            Component::Normal(part) if is_plain_link_component(part, windows) => path.push(part),
+            _ => return None,
+        }
+    }
+    Some(path)
+}
+
+/// The path of an archive entry relative to the extraction root, read the
+/// way `tar` reads it: leading `/` and `.` are dropped. `None` when the path
+/// holds `..` or names nothing.
+fn entry_path_below_root(path: &Path) -> Option<PathBuf> {
+    let mut relative = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::Prefix(_) | Component::RootDir | Component::CurDir => {}
+            Component::ParentDir => return None,
+            Component::Normal(part) => relative.push(part),
+        }
+    }
+    (!relative.as_os_str().is_empty()).then_some(relative)
+}
+
+/// Make every name of `relative` a directory below `root`, one name at a
+/// time: a directory that is missing is created. Returns the first name on
+/// the way that is a symbolic link, as a path below `root`; `None` when
+/// every name is a directory itself. Fails when something else is in the
+/// way.
+///
+/// A symbolic link is not followed, also not one that leads to a directory
+/// inside `root`. An entry is checked and then created, and both go through
+/// its path. Another download can change where a link on that path leads in
+/// between: writing a file under the name of a link removes the link. A
+/// directory stays what it is, because no download removes one or puts
+/// something else in its place. So a path of real directories means the
+/// same place when it is used again.
+fn real_dirs_below_root(root: &Path, relative: &Path) -> Result<Option<PathBuf>> {
+    let mut current = root.to_path_buf();
+    for component in relative.components() {
+        current.push(component);
+        let escaped = || current.to_string_lossy().escape_debug().to_string();
+        // Looked at again when another download creates the name first.
+        let mut tries = 0;
+        loop {
+            match fs::symlink_metadata(&current) {
+                Ok(found) if found.is_dir() => break,
+                Ok(found) if found.file_type().is_symlink() => {
+                    let link = current.strip_prefix(root).unwrap_or(&current);
+                    return Ok(Some(link.to_path_buf()));
+                }
+                Ok(_) => {
+                    return Err(miette::miette!(
+                        "'{}' is not a directory inside the destination",
+                        escaped()
+                    ));
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    match fs::create_dir(&current) {
+                        Ok(()) => break,
+                        Err(error)
+                            if error.kind() == std::io::ErrorKind::AlreadyExists && tries < 3 =>
+                        {
+                            tries += 1;
+                        }
+                        Err(error) => {
+                            return Err(error)
+                                .into_diagnostic()
+                                .wrap_err_with(|| format!("failed to create '{}'", escaped()));
+                        }
+                    }
+                }
+                Err(error) => {
+                    return Err(error)
+                        .into_diagnostic()
+                        .wrap_err_with(|| format!("failed to open '{}'", escaped()));
+                }
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// Whether one name of a link target can be followed on this host.
+///
+/// On Windows a name such as `NUL` or `COM1.txt` is a device in every
+/// directory, and `name.` or `name:stream` is another spelling of `name`. A
+/// link through such a name does not stay in the tree it is written in.
+fn is_plain_link_component(part: &std::ffi::OsStr, windows: bool) -> bool {
+    !windows || part.to_str().is_some_and(is_plain_windows_file_name)
+}
+
+/// Whether a symbolic link with this `target`, in a directory `depth` levels
+/// below the download root, stays inside the root. `depth` counts real
+/// directories; it is 0 for a link in the root itself.
+///
+/// The rule reads the link alone, never what is on disk:
+///
+/// - The target is relative.
+/// - `..` comes only at the start. `a/../b` is refused even when it stays
+///   inside today: what `..` means after `a` depends on what `a` is, and a
+///   later entry or a later download can turn `a` into a link.
+/// - There are at most `depth` of them, so they end at the root or below it.
+/// - On Windows every name is a plain file name; see
+///   [`is_plain_link_component`].
+///
+/// Following such a link first climbs from the real directory of the link
+/// and stops at the root or below it. From there it only walks down by name,
+/// and a name is a real directory or file inside the root, another symbolic
+/// link, or nothing. So while every symbolic link below the root follows the
+/// rule, no path through them leaves the root, whatever is created, replaced
+/// or removed later and in whatever order.
+///
+/// That argument needs every link, not only the ones on the path today. A
+/// single link outside the rule anywhere below the root can be reached later
+/// through a name that is missing now: with an older `old -> ../outside`,
+/// `new -> m/old` passes while `m` is missing, and a later `m -> .` sends
+/// `new` to `outside`. A check of the target as it resolves on disk cannot
+/// see that, so the caller creates no symbolic link while
+/// [`older_links_below`] finds a link outside the rule.
+///
+/// The rule is also relative to one root, and a later download can have a
+/// root further up; see [`climbs_out_of_an_older_links_directory`].
+///
+/// Returns the number of leading `..`.
+fn symlink_target_stays_inside(
+    depth: usize,
+    target: &Path,
+    windows: bool,
+) -> std::result::Result<usize, LinkProblem> {
+    let mut ups = 0;
+    let mut after_name = false;
+    for component in target.components() {
+        match component {
+            Component::Prefix(_) | Component::RootDir => return Err(LinkProblem::AbsoluteTarget),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if after_name {
+                    return Err(LinkProblem::ParentAfterName);
+                }
+                ups += 1;
+            }
+            Component::Normal(part) => {
+                if !is_plain_link_component(part, windows) {
+                    return Err(LinkProblem::HostName);
+                }
+                after_name = true;
+            }
+        }
+    }
+    if ups > depth {
+        return Err(LinkProblem::LeavesDirectory);
+    }
+    Ok(ups)
+}
+
+/// The symbolic links a destination held before a download.
+enum OlderLinks {
+    /// Some of them break the rule of [`symlink_target_stays_inside`]: the
+    /// first [`MAX_SKIPPED_LINK_WARNINGS`] by path, and the number of the
+    /// others.
+    OutsideTheRule {
+        links: Vec<SkippedLink>,
+        more: usize,
+    },
+    /// All of them follow the rule.
+    Tops(OlderTops),
+}
+
+/// Where the older links of a destination stay.
+#[derive(Debug, Default)]
+struct OlderTops {
+    /// For each link its top: the directory where its leading `..` end, or
+    /// the directory of the link when it has none.
+    paths: std::collections::BTreeSet<PathBuf>,
+    /// The tops and every directory between a top and the root, by device
+    /// and inode. A directory can have more than one spelling, for example
+    /// `RV` for `rv` where names ignore case, and then a path does not tell
+    /// that a new link is in the directory of an older one.
+    holders: std::collections::BTreeSet<(u64, u64)>,
+}
+
+/// The device and inode of a directory; `None` where the platform has no
+/// such pair.
+#[cfg(unix)]
+fn directory_id(path: &Path) -> std::io::Result<Option<(u64, u64)>> {
+    use std::os::unix::fs::MetadataExt;
+    fs::metadata(path).map(|metadata| Some((metadata.dev(), metadata.ino())))
+}
+
+#[cfg(not(unix))]
+#[allow(clippy::unnecessary_wraps)]
+fn directory_id(_path: &Path) -> std::io::Result<Option<(u64, u64)>> {
+    Ok(None)
+}
+
+/// Look at every symbolic link below `root`.
+///
+/// A link that breaks the rule for `root` can come from three places. An
+/// older client recreated every link as sent. The user or another tool may
+/// have put one there. And this code makes one when an earlier download had
+/// its root further up: `pkg/common -> ../shared` follows the rule in a
+/// download of `project`, and breaks it when `project/pkg` is downloaded
+/// into the same place, because it leaves `pkg`.
+///
+/// The search goes through real directories only; it does not follow links.
+/// It reads the whole tree, so that one run can name every link in the way.
+/// What is gone when the search gets to it is no link: another download
+/// removes its private directory at any time; see [`ReceivedFiles`]. Any
+/// other error means the tree could not be read in full, and the caller
+/// treats that like a link outside the rule.
+fn older_links_below(root: &Path, windows: bool) -> std::io::Result<OlderLinks> {
+    let unread = |path: &Path, error: std::io::Error| {
+        std::io::Error::new(error.kind(), format!("{}: {error}", path.display()))
+    };
+    let is_gone = |error: &std::io::Error| error.kind() == std::io::ErrorKind::NotFound;
+    let mut tops = OlderTops::default();
+    // The directories already counted as holders, by the path read here.
+    let mut counted = std::collections::BTreeSet::new();
+    // By path below the root, so the links that are named do not depend on
+    // the order the directories are read in.
+    let mut outside = std::collections::BTreeMap::new();
+    let mut more = 0;
+    let mut pending = vec![(root.to_path_buf(), 0)];
+    while let Some((dir, depth)) = pending.pop() {
+        let entries = match fs::read_dir(&dir) {
+            Err(error) if is_gone(&error) && dir != root => continue,
+            entries => entries.map_err(|error| unread(&dir, error))?,
+        };
+        for entry in entries {
+            let entry = entry.map_err(|error| unread(&dir, error))?;
+            let path = entry.path();
+            let kind = match entry.file_type() {
+                Err(error) if is_gone(&error) => continue,
+                kind => kind.map_err(|error| unread(&path, error))?,
+            };
+            if kind.is_symlink() {
+                let target = match fs::read_link(&path) {
+                    Err(error) if is_gone(&error) => continue,
+                    target => target.map_err(|error| unread(&path, error))?,
+                };
+                match symlink_target_stays_inside(depth, &target, windows) {
+                    Ok(ups) => {
+                        let Some(top) = dir.ancestors().nth(ups) else {
+                            continue;
+                        };
+                        tops.paths.insert(top.to_path_buf());
+                        for holder in top.ancestors() {
+                            if !holder.starts_with(root) || !counted.insert(holder.to_path_buf()) {
+                                break;
+                            }
+                            let id = directory_id(holder).map_err(|error| unread(holder, error))?;
+                            tops.holders.extend(id);
+                        }
+                    }
+                    Err(problem) => {
+                        let below = path.strip_prefix(root).unwrap_or(&path).to_path_buf();
+                        outside.insert(below, (target, problem));
+                        if outside.len() > MAX_SKIPPED_LINK_WARNINGS {
+                            outside.pop_last();
+                            more += 1;
+                        }
+                    }
+                }
+            } else if kind.is_dir() {
+                pending.push((path, depth + 1));
+            }
+        }
+    }
+    if outside.is_empty() {
+        return Ok(OlderLinks::Tops(tops));
+    }
+    let links = outside
+        .into_iter()
+        .map(|(path, (target, problem))| SkippedLink {
+            path: path.to_string_lossy().into_owned(),
+            target: target.to_string_lossy().into_owned(),
+            problem,
+        })
+        .collect();
+    Ok(OlderLinks::OutsideTheRule { links, more })
+}
+
+/// How a directory download takes its turn to create links; see
+/// [`lock_link_phase`].
+#[derive(Clone, Copy)]
+struct LinkPhaseTurn<'a> {
+    /// The file to lock; `None` when there is none to use.
+    lock_file: Option<&'a Path>,
+    /// How long to wait for a download that holds the lock.
+    wait: Duration,
+    /// Set by the caller when it no longer wants the download.
+    given_up: &'a AtomicBool,
+    /// Called once with the lock file, when the download finds the lock
+    /// held and starts to wait.
+    waiting: &'a dyn Fn(&Path),
+}
+
+/// Why a download did not get the lock of its link phase.
+#[derive(Debug, PartialEq, Eq)]
+enum NoLinkPhaseLock {
+    /// Another download still held the lock on this file after the wait.
+    Busy(PathBuf),
+    /// The download was given up before it got the lock.
+    GivenUp,
+}
+
+/// Take the lock for the link phase of a download: the search of
+/// [`older_links_below`] and the creation of its symbolic links.
+///
+/// Two downloads can run at the same time into one directory, or into
+/// directories inside one another. Without a lock each searches the
+/// destination before the other creates its links, and neither sees the
+/// links that matter: a download to `out/rv` adds `new -> m/x` while a
+/// download to `out` adds `rv/m/x -> ../..`, and `new` leaves `out/rv`.
+///
+/// So a download holds an exclusive lock on the lock file while it does
+/// these things, and the downloads of one user create their links one at a
+/// time. The file is created when it is missing, for this user only. The
+/// lock ends when the returned file is dropped or the process exits.
+///
+/// Fails when another download still holds the lock after the wait, and
+/// when the download is given up before the lock is taken. The wait looks
+/// at `given_up` again and again, so an interrupted download does not wait
+/// on. The caller ends the download with an error in both cases: without
+/// the lock it creates no links.
+///
+/// `None` means that there is no lock to take, and the download goes on as
+/// it did before this lock existed: the lock file is not known or cannot be
+/// opened, or its file system has no file locks. Downloads that do not
+/// share the file, those of another user or with another state directory,
+/// are not coordinated either.
+fn lock_link_phase(
+    turn: LinkPhaseTurn<'_>,
+) -> std::result::Result<Option<fs::File>, NoLinkPhaseLock> {
+    let Some(lock_file) = turn.lock_file else {
+        return Ok(None);
+    };
+    let Ok(file) = open_link_phase_lock_file(lock_file) else {
+        return Ok(None);
+    };
+    let deadline = Instant::now() + turn.wait;
+    let mut waiting = false;
+    loop {
+        if turn.given_up.load(Ordering::Relaxed) {
+            return Err(NoLinkPhaseLock::GivenUp);
+        }
+        match file.try_lock() {
+            Ok(()) => return Ok(Some(file)),
+            Err(fs::TryLockError::WouldBlock) => {}
+            // A signal cut the call short: try again.
+            Err(fs::TryLockError::Error(error))
+                if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(fs::TryLockError::Error(_)) => return Ok(None),
+        }
+        if Instant::now() >= deadline {
+            return Err(NoLinkPhaseLock::Busy(lock_file.to_path_buf()));
+        }
+        if !waiting {
+            waiting = true;
+            (turn.waiting)(lock_file);
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Open the lock file of the link phase, and create it and its directory
+/// when they are missing. Only this user can open them, so nobody else on
+/// the host can hold the lock.
+fn open_link_phase_lock_file(lock_file: &Path) -> Result<fs::File> {
+    if let Some(directory) = lock_file.parent() {
+        openshell_core::paths::create_dir_restricted(directory)?;
+    }
+    let mut options = fs::OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options.open(lock_file).into_diagnostic()
+}
+
+/// Whether a new link in `link_dir` with `ups` leading `..` goes above a
+/// directory that an older link stays in.
+///
+/// An older link may come from a download whose root was further down than
+/// the root of this one. That root is not recorded anywhere, but it is the
+/// top of the older link or a directory above it. A new link that starts in
+/// that root and climbs out of it can be reached from the older link and
+/// would take it out of its own download: with `rv/new -> m/x` from a
+/// download to `out/rv`, a download to `out` must not add `rv/m/x -> ../..`.
+/// So a link is refused when one of the directories it climbs out of holds
+/// the top of an older link. A link without `..` never climbs.
+///
+/// The path of the new link can spell a directory in another way than the
+/// search read it, where names ignore case. So the directory is recognized
+/// by its path, by the name the file system gives it, and by its device and
+/// inode where the platform has them.
+fn climbs_out_of_an_older_links_directory(
+    link_dir: &Path,
+    ups: usize,
+    older_tops: &OlderTops,
+) -> bool {
+    if ups == 0 {
+        return false;
+    }
+    // The highest directory the link leaves; the others are inside it.
+    let Some(left) = link_dir.ancestors().nth(ups - 1) else {
+        return true;
+    };
+    let holds_a_top = |directory: &Path| {
+        older_tops
+            .paths
+            .range::<Path, _>((
+                std::ops::Bound::Included(directory),
+                std::ops::Bound::Unbounded,
+            ))
+            .next()
+            .is_some_and(|top| top.starts_with(directory))
+    };
+    if holds_a_top(left) {
+        return true;
+    }
+    // A directory that cannot be looked at counts as one of them.
+    let Ok(known_as) = left.canonicalize() else {
+        return true;
+    };
+    holds_a_top(&known_as)
+        || match directory_id(left) {
+            Ok(Some(id)) => older_tops.holders.contains(&id),
+            Ok(None) => false,
+            Err(_) => true,
+        }
 }
 
 /// Build the `tar cf - -C <parent> -- <basename>` command used to wrap a
@@ -1944,11 +3562,12 @@ fn build_single_file_tar_cmd(parent: &str, basename: &str) -> String {
 async fn sandbox_sync_down_file(
     session: &SshSessionConfig,
     sandbox_path: &str,
+    requested_basename: Option<&str>,
     dest: &str,
+    dest_exists_as_dir: bool,
 ) -> Result<()> {
     let (parent, basename) = split_sandbox_path(sandbox_path);
-    let dest_exists_as_dir = fs::symlink_metadata(Path::new(dest)).is_ok_and(|m| m.is_dir());
-    let final_path = resolve_file_download_target(dest, basename, dest_exists_as_dir);
+    let final_path = file_download_final_path(dest, requested_basename, dest_exists_as_dir)?;
 
     let staging_parent = final_path
         .parent()
@@ -1967,7 +3586,11 @@ async fn sandbox_sync_down_file(
         .wrap_err("failed to create download staging directory")?;
 
     let tar_cmd = build_single_file_tar_cmd(parent, basename);
-    stream_sandbox_tar(session, tar_cmd, staging.path()).await?;
+    let extraction = DownloadExtraction::SingleFile {
+        staging: staging.path().to_path_buf(),
+        name: basename.to_string(),
+    };
+    stream_sandbox_tar(session, tar_cmd, extraction).await?;
 
     place_downloaded_file(staging.path(), basename, &final_path).wrap_err_with(|| {
         format!(
@@ -1991,6 +3614,14 @@ fn place_downloaded_file(
     source_basename: &str,
     final_path: &Path,
 ) -> Result<()> {
+    // The name comes from the sandbox. It must stay inside the staging
+    // directory, or the rename below would move some other host file.
+    if !is_single_host_path_component(source_basename, cfg!(windows)) {
+        return Err(miette::miette!(
+            "the sandbox reported the file name '{}', which is not a plain file name on this host; rename the file in the sandbox and download it again",
+            source_basename.escape_debug()
+        ));
+    }
     let staged_file = staging_dir.join(source_basename);
     let staged_meta = fs::symlink_metadata(&staged_file)
         .into_diagnostic()
@@ -2019,28 +3650,29 @@ fn place_downloaded_file(
 async fn sandbox_sync_down_directory(
     session: &SshSessionConfig,
     sandbox_path: &str,
+    requested_basename: Option<&str>,
     dest: &str,
+    dest_exists_as_dir: bool,
+    last_attempt: bool,
 ) -> Result<()> {
-    let dest_path = Path::new(dest);
-    if let Ok(existing) = fs::symlink_metadata(dest_path)
+    let target = directory_download_target(dest, requested_basename, dest_exists_as_dir)?;
+    if let Ok(existing) = fs::symlink_metadata(&target)
         && !existing.is_dir()
     {
         return Err(miette::miette!(
             "cannot extract directory '{sandbox_path}' over non-directory destination '{}'",
-            dest_path.display()
+            target.display()
         ));
     }
-    fs::create_dir_all(dest_path)
-        .into_diagnostic()
-        .wrap_err_with(|| {
-            format!(
-                "failed to create local destination directory '{}'",
-                dest_path.display()
-            )
-        })?;
+    let must_be_new = target_must_be_new(&target, dest, dest_exists_as_dir);
 
     let tar_cmd = format!("tar cf - -C {path} .", path = shell_escape(sandbox_path));
-    stream_sandbox_tar(session, tar_cmd, dest_path).await
+    let extraction = DownloadExtraction::Directory {
+        target,
+        must_be_new,
+        last_attempt,
+    };
+    stream_sandbox_tar(session, tar_cmd, extraction).await
 }
 
 async fn lookup_ssh_sandbox(
@@ -2990,8 +4622,19 @@ mod tests {
         let cleanup = SshCleanup::default();
         let owner = cleanup.clone();
         let dest = dir.path().to_owned();
-        let transfer =
-            tokio::spawn(async move { extract_ssh_tar(ssh, String::new(), &dest, &owner).await });
+        let transfer = tokio::spawn(async move {
+            extract_ssh_tar(
+                ssh,
+                String::new(),
+                DownloadExtraction::Directory {
+                    target: dest,
+                    must_be_new: false,
+                    last_attempt: false,
+                },
+                &owner,
+            )
+            .await
+        });
         let pid = tokio::time::timeout(Duration::from_secs(2), async {
             loop {
                 if let Some(pid) = fs::read_to_string(&marker)
@@ -3948,6 +5591,3946 @@ mod tests {
             resolve_file_download_target("/tmp/newdir/", "hello.txt", false),
             PathBuf::from("/tmp/newdir/hello.txt")
         );
+    }
+
+    #[test]
+    fn requested_source_basename_uses_the_path_the_user_typed() {
+        for (requested, expected) in [
+            ("report.txt", Some("report.txt")),
+            ("./report.txt", Some("report.txt")),
+            ("out/report.txt", Some("report.txt")),
+            ("out/../report.txt", Some("report.txt")),
+            ("/sandbox/out/report.txt/", Some("report.txt")),
+            ("/sandbox", Some("sandbox")),
+            (".", None),
+            ("/", None),
+            ("out/..", None),
+        ] {
+            assert_eq!(
+                requested_source_basename(requested).as_deref(),
+                expected,
+                "requested path {requested:?}"
+            );
+        }
+    }
+
+    /// The sandbox resolves the requested path itself, so a symlink or a
+    /// forged `realpath` answer can report any basename. The host name must
+    /// still be the one the user asked for.
+    #[test]
+    fn file_download_final_path_ignores_the_sandbox_resolved_basename() {
+        let requested = "plain.txt";
+        let resolved_by_sandbox = "/sandbox/.cache/y/.profile";
+        let (_, resolved_basename) = split_sandbox_path(resolved_by_sandbox);
+        assert_eq!(resolved_basename, ".profile");
+
+        let final_path = file_download_final_path(
+            "/home/user",
+            requested_source_basename(requested).as_deref(),
+            true,
+        )
+        .expect("final path");
+        assert_eq!(final_path, PathBuf::from("/home/user/plain.txt"));
+    }
+
+    #[test]
+    fn file_download_final_path_keeps_an_exact_destination() {
+        for requested in [Some("report.txt"), None] {
+            assert_eq!(
+                file_download_final_path("/tmp/out.txt", requested, false).expect("final path"),
+                PathBuf::from("/tmp/out.txt")
+            );
+        }
+    }
+
+    #[test]
+    fn file_download_final_path_refuses_a_directory_without_a_requested_name() {
+        for (dest, dest_exists_as_dir) in [("/tmp", true), ("/tmp/newdir/", false)] {
+            let err = file_download_final_path(dest, None, dest_exists_as_dir)
+                .expect_err("expected a refusal");
+            assert!(
+                format!("{err}").contains("does not name one"),
+                "unexpected error: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn directory_download_target_keeps_entries_below_the_requested_name() {
+        assert_eq!(
+            directory_download_target("/home/user", Some("plain.txt"), true).expect("target"),
+            PathBuf::from("/home/user/plain.txt")
+        );
+        assert_eq!(
+            directory_download_target("/tmp/newdir/", Some("output"), false).expect("target"),
+            PathBuf::from("/tmp/newdir/output")
+        );
+    }
+
+    #[test]
+    fn directory_download_target_uses_a_new_destination_as_the_directory() {
+        assert_eq!(
+            directory_download_target("/tmp/out", Some("output"), false).expect("target"),
+            PathBuf::from("/tmp/out")
+        );
+    }
+
+    #[test]
+    fn directory_download_target_extracts_a_nameless_request_into_dest() {
+        for dest_exists_as_dir in [true, false] {
+            assert_eq!(
+                directory_download_target("/tmp/out", None, dest_exists_as_dir).expect("target"),
+                PathBuf::from("/tmp/out")
+            );
+        }
+    }
+
+    /// Download the directory `tree`, or one without a name, to `dest` like
+    /// `sandbox_sync_down_directory`. `meanwhile` runs when the archive has
+    /// arrived: the sandbox can put that moment off as long as it wants.
+    #[cfg(unix)]
+    fn download_to(dest: &Path, name: Option<&str>, meanwhile: impl FnOnce()) -> Result<()> {
+        let text = dest.to_str().expect("utf-8 path");
+        let is_directory = dest_is_existing_directory(text);
+        let target = directory_download_target(text, name, is_directory)?;
+        let archive = raw_archive(&[(".env", tar::EntryType::Regular, "")]);
+        super::unpack_directory_download(
+            std::io::Cursor::new(&archive),
+            &target,
+            target_must_be_new(&target, text, is_directory),
+            || {
+                meanwhile();
+                true
+            },
+            None,
+            &WANTED,
+        )
+        .map(|skipped| assert_eq!(skipped, SkippedLinks::default()))
+    }
+
+    /// A destination that does not exist becomes the directory, and the
+    /// sandbox names all that lands in it. A path that leads to a directory
+    /// after all, once the names before `..` are made, is refused.
+    #[cfg(unix)]
+    #[test]
+    fn directory_download_makes_a_destination_without_the_requested_name() {
+        let workdir = tempfile::tempdir().expect("create workdir");
+        let home = workdir.path().join("home");
+        fs::create_dir(&home).expect("create home");
+        fs::write(home.join(".env"), "from the host").expect("seed host file");
+
+        for (refused, problem) in [
+            ("missing/..", "'HOME/missing/..'"),
+            ("missing/a/../..", "'HOME/missing/a/../..'"),
+            ("gone/../../home", "did not exist when the download started"),
+            // The error names the part of the path that is in the way.
+            (".env/new", "'HOME/.env'"),
+        ] {
+            let problem = problem.replace("HOME", home.to_str().expect("utf-8 path"));
+            for name in [Some("tree"), None] {
+                let error = download_to(&home.join(refused), name, || {}).expect_err(refused);
+                assert!(error.to_string().contains(&problem), "{refused}: {error}");
+                let _ = fs::remove_dir(home.join("gone"));
+                assert_eq!(names_in(&home), [".env"], "{refused}");
+            }
+        }
+        for (dest, name, place) in [
+            ("new", Some("tree"), "new"),
+            ("deep/er/new", Some("tree"), "deep/er/new"),
+            ("dot/.", Some("tree"), "dot"),
+            ("made/../fresh", Some("tree"), "fresh"),
+            ("nameless", None, "nameless"),
+            // The requested name is added, so the directory can be there.
+            ("slash/", Some("tree"), "slash/tree"),
+            ("late/../", Some("tree"), "tree"),
+            ("new", Some("tree"), "new/tree"),
+            ("new/..", Some("other"), "other"),
+            ("new/tree", None, "new/tree"),
+        ] {
+            download_to(&home.join(dest), name, || {}).expect(dest);
+            let file = home.join(place).join(".env");
+            assert_eq!(fs::read(file).expect(dest), b"planted", "{dest}");
+        }
+        assert_eq!(names_in(&home.join("new")), [".env", "tree"]);
+        assert_eq!(names_in(&home.join("new/tree")), [".env"]);
+        assert_eq!(fs::read(home.join(".env")).expect("read"), b"from the host");
+    }
+
+    /// Something appears at the destination while the download waits for the
+    /// sandbox. Files of the user are not overwritten there under names that
+    /// only the sandbox gave, and a symbolic link is not followed.
+    #[cfg(unix)]
+    #[test]
+    fn directory_download_does_not_take_what_appears_at_its_destination() {
+        use std::os::unix::fs::symlink;
+        let workdir = tempfile::tempdir().expect("create workdir");
+        let base = workdir.path();
+        let host = base.join("host");
+        fs::create_dir(&host).expect("create host directory");
+        let seed = |directory: &Path| {
+            fs::create_dir_all(directory).expect("create directory");
+            fs::write(directory.join(".env"), "from the host").expect("seed host file");
+        };
+        seed(&host);
+        let refused = |dest: &str, problem: &str, meanwhile: &dyn Fn()| {
+            let error = download_to(&base.join(dest), Some("tree"), meanwhile)
+                .expect_err(dest)
+                .to_string();
+            assert!(error.contains(problem), "{dest}: {error}");
+        };
+        let new = "did not exist when the download started, but it does now";
+        let other = "over non-directory destination";
+
+        refused("clone", new, &|| seed(&base.join("clone")));
+        refused("empty", new, &|| {
+            fs::create_dir(base.join("empty")).expect("create directory");
+        });
+        refused("exact", other, &|| {
+            symlink(&host, base.join("exact")).expect("the link");
+        });
+        refused("slash/", other, &|| {
+            symlink(&host, base.join("slash/tree")).expect("the link");
+        });
+        refused("file", other, &|| {
+            fs::write(base.join("file"), "from the host").expect("write file");
+        });
+        for file in ["host/.env", "clone/.env", "file"] {
+            assert_eq!(
+                fs::read(base.join(file)).expect("read"),
+                b"from the host",
+                "{file}"
+            );
+        }
+        // Several downloads into one new directory, each with its name.
+        for (name, meanwhile) in [("a", "results/b"), ("c", "results/c")] {
+            download_to(&base.join("results/"), Some(name), || {
+                fs::create_dir_all(base.join(meanwhile)).expect("another download");
+            })
+            .expect(name);
+        }
+        assert_eq!(names_in(&base.join("results")), ["a", "b", "c"]);
+        // The user can name the destination through a link.
+        symlink("results", base.join("alias")).expect("the user's link");
+        for (dest, name, place) in [
+            ("alias/", Some("d"), "results/d"),
+            ("alias/new", Some("d"), "results/new"),
+            ("alias/", None, "results"),
+        ] {
+            download_to(&base.join(dest), name, || {}).expect(dest);
+            let file = base.join(place).join(".env");
+            assert_eq!(fs::read(file).expect(dest), b"planted", "{dest}");
+        }
+    }
+
+    /// Before the sandbox is done, nothing at the destination has changed.
+    /// When the download ends there, or the archive is cut short, it leaves
+    /// nothing at all.
+    #[cfg(unix)]
+    #[test]
+    fn directory_download_changes_nothing_before_the_sandbox_is_done() {
+        let workdir = tempfile::tempdir().expect("create workdir");
+        let base = workdir.path();
+        fs::create_dir(base.join("there")).expect("create destination");
+        fs::write(base.join("there/file"), "from the host").expect("seed host file");
+        let mut archive = Vec::new();
+        for (name, kind, link) in [
+            ("file", tar::EntryType::Regular, ""),
+            ("copy", tar::EntryType::Link, "file"),
+            ("dir/file", tar::EntryType::Regular, ""),
+            ("link", tar::EntryType::Symlink, "file"),
+        ] {
+            append_raw_entry(&mut archive, name, kind, link);
+        }
+        append_directory_entry(&mut archive, "empty", 0o700);
+        let cut = archive[..1024 + 512 + 512 + 100].to_vec();
+        archive.resize(archive.len() + 1024, 0);
+
+        for target in ["there", "new"] {
+            let is_there = target == "there";
+            let target = base.join(target);
+            let run = |archive: &[u8], done: &dyn Fn() -> bool| {
+                super::unpack_directory_download(
+                    std::io::Cursor::new(archive),
+                    &target,
+                    !is_there,
+                    done,
+                    None,
+                    &WANTED,
+                )
+            };
+            let unchanged = |private: usize| {
+                let shown = |directory: &Path| {
+                    let mut names = names_in(directory);
+                    let all = names.len();
+                    names.retain(|name| !name.starts_with(".openshell-download-"));
+                    (names, all)
+                };
+                let (names, all) = shown(base);
+                let (inside, all_inside) = shown(&base.join("there"));
+                assert_eq!(names, ["there"]);
+                assert_eq!(inside, ["file"]);
+                assert_eq!(all + all_inside, 2 + private, "private directories");
+                assert_eq!(
+                    fs::read(base.join("there/file")).expect("read"),
+                    b"from the host"
+                );
+            };
+            let error = run(&archive, &|| {
+                unchanged(1);
+                false
+            })
+            .expect_err("given up");
+            assert_eq!(error.to_string(), "download interrupted");
+            unchanged(0);
+            run(&cut, &|| panic!("the archive is not complete")).expect_err("cut short");
+            unchanged(0);
+        }
+
+        for target in ["there", "new"] {
+            unpack_directory_download(std::io::Cursor::new(&archive), &base.join(target))
+                .expect("unpack");
+            assert_eq!(
+                names_in(&base.join(target)),
+                ["copy", "dir", "empty", "file", "link"]
+            );
+        }
+    }
+
+    /// The command in the sandbox can fail although its archive is complete:
+    /// `tar` does when a file changes while it reads it. An attempt that is
+    /// made again leaves nothing. The last one keeps what has arrived, and
+    /// still ends with the error.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn directory_download_keeps_what_arrived_on_the_last_attempt_only() {
+        let workdir = tempfile::tempdir().expect("create workdir");
+        let archive = workdir.path().join("archive.tar");
+        fs::write(
+            &archive,
+            raw_archive(&[("file", tar::EntryType::Regular, "")]),
+        )
+        .expect("write archive");
+        for (status, last_attempt, arrives) in [
+            (0, false, true),
+            (0, true, true),
+            (1, false, false),
+            (1, true, true),
+            // The status of ssh when it loses the connection.
+            (255, true, false),
+        ] {
+            let dest = workdir.path().join(format!("{status}-{last_attempt}"));
+            let mut ssh = Command::new("sh");
+            ssh.args(["-c", "cat \"$1\"; exit \"$2\"", "ssh"])
+                .arg(&archive)
+                .arg(status.to_string());
+            let extraction = DownloadExtraction::Directory {
+                target: dest.clone(),
+                must_be_new: true,
+                last_attempt,
+            };
+            let result =
+                extract_ssh_tar(ssh, String::new(), extraction, &SshCleanup::default()).await;
+            match result {
+                Ok(()) => assert_eq!(status, 0),
+                Err(error) => {
+                    assert_ne!(status, 0, "{error:?}");
+                    assert!(sync_error_is_retryable(&error), "{error:?}");
+                }
+            }
+            assert_eq!(dest.join("file").exists(), arrives, "{}", dest.display());
+            assert_eq!(dest.exists(), arrives, "{}", dest.display());
+        }
+        assert_eq!(
+            names_in(workdir.path()),
+            ["0-false", "0-true", "1-true", "archive.tar"]
+        );
+    }
+
+    /// A failure that is about the host is final, also when a path in it
+    /// holds a word that stands for a lost connection.
+    #[cfg(unix)]
+    #[test]
+    fn directory_download_does_not_repeat_a_failure_of_the_host() {
+        let workdir = tempfile::tempdir().expect("create workdir");
+        let dest = workdir.path().join("connection").join("unavailable");
+        fs::create_dir_all(&dest).expect("create destination");
+        let archive = raw_archive(&[("file", tar::EntryType::Regular, "")]);
+        let error = super::unpack_directory_download(
+            std::io::Cursor::new(&archive),
+            &dest,
+            true,
+            || true,
+            None,
+            &WANTED,
+        )
+        .expect_err("the destination is there");
+        assert!(sync_error_is_retryable(&miette::miette!("connection")));
+        assert!(!sync_error_is_retryable(&error), "{error:?}");
+        let error = miette::miette!("connection").wrap_err(PLACE_FAILED);
+        assert!(!sync_error_is_retryable(&error), "{error:?}");
+    }
+
+    /// `tar` fills up its last record after the end of the archive, and the
+    /// size of a record is up to the sandbox. The command can only end when
+    /// all of it is read, however small the pipe is.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn directory_download_reads_what_follows_the_archive() {
+        let workdir = tempfile::tempdir().expect("create workdir");
+        let archive = workdir.path().join("archive.tar");
+        let mut bytes = raw_archive(&[("file", tar::EntryType::Regular, "")]);
+        bytes.resize(4 << 20, 0);
+        fs::write(&archive, bytes).expect("write archive");
+        // `sh` leaves out the arguments of ssh that `extract_ssh_tar` adds.
+        let mut command = Command::new("sh");
+        command.args(["-c", "exec cat \"$1\"", "sh"]).arg(&archive);
+        let dest = workdir.path().join("dest");
+        let extraction = DownloadExtraction::Directory {
+            target: dest.clone(),
+            must_be_new: true,
+            last_attempt: false,
+        };
+        tokio::time::timeout(
+            Duration::from_secs(20),
+            extract_ssh_tar(command, String::new(), extraction, &SshCleanup::default()),
+        )
+        .await
+        .expect("the download ends")
+        .expect("download");
+        assert_eq!(names_in(&dest), ["file"]);
+    }
+
+    /// The private directory of a download is not a place for the entries of
+    /// an archive, in any spelling. Its name can be known by then.
+    #[cfg(unix)]
+    #[test]
+    fn directory_download_writes_nothing_to_a_private_directory() {
+        let workdir = tempfile::tempdir().expect("create workdir");
+        let target = workdir.path().join("tree");
+        let private = target.join("sub/.openshell-download-abc123");
+        fs::create_dir_all(&private).expect("create private directory");
+        fs::write(private.join("0"), "received").expect("write file");
+
+        let mut archive = Vec::new();
+        for (name, kind, link) in [
+            (
+                "sub/.openshell-download-abc123/0",
+                tar::EntryType::Regular,
+                "",
+            ),
+            (
+                "sub/.OpenShell-Download-abc123/1",
+                tar::EntryType::Regular,
+                "",
+            ),
+            (
+                "sub/.open\u{17f}hell-download-abc123/1",
+                tar::EntryType::Regular,
+                "",
+            ),
+            (
+                "sub/.openshell-download-abc123/2",
+                tar::EntryType::Link,
+                "ok",
+            ),
+            (
+                "sub/.openshell-download-abc123/0",
+                tar::EntryType::Symlink,
+                "../ok",
+            ),
+            (".openshell-download-new/x", tar::EntryType::Regular, ""),
+            ("ok", tar::EntryType::Regular, ""),
+            ("sub/openshell-download-ok", tar::EntryType::Regular, ""),
+        ] {
+            append_raw_entry(&mut archive, name, kind, link);
+        }
+        append_directory_entry(&mut archive, "sub/.openshell-download-abc123", 0);
+        archive.resize(archive.len() + 1024, 0);
+        let skipped =
+            unpack_directory_download(std::io::Cursor::new(&archive), &target).expect("unpack");
+        assert_eq!(
+            skipped_link_warnings(&skipped),
+            [
+                "skipped 7 entries with a name that starts with '.openshell-download-': such a name belongs to a download that has not ended"
+            ]
+        );
+        assert_eq!(names_in(&target), ["ok", "sub"]);
+        assert_eq!(
+            names_in(&target.join("sub")),
+            [".openshell-download-abc123", "openshell-download-ok"]
+        );
+        assert_eq!(names_in(&private), ["0"]);
+        assert_eq!(fs::read(private.join("0")).expect("read"), b"received");
+    }
+
+    /// Should something get into the private directory all the same, a
+    /// received file that is no file any more is not put in place.
+    #[cfg(unix)]
+    #[test]
+    fn directory_download_does_not_place_a_file_that_was_replaced() {
+        let workdir = tempfile::tempdir().expect("create workdir");
+        let base = workdir.path();
+        fs::write(base.join("host"), "from the host").expect("seed host file");
+        let archive = raw_archive(&[
+            ("file", tar::EntryType::Regular, ""),
+            ("copy", tar::EntryType::Link, "file"),
+        ]);
+        let error = super::unpack_directory_download(
+            std::io::Cursor::new(&archive),
+            &base.join("new"),
+            true,
+            || {
+                let private = names_in(base)
+                    .into_iter()
+                    .find(|name| name.starts_with(PRIVATE_DIRECTORY_PREFIX))
+                    .expect("the private directory");
+                let private = base.join(private);
+                let mode = fs::metadata(&private).expect("stat").permissions();
+                assert_eq!(
+                    std::os::unix::fs::PermissionsExt::mode(&mode) & 0o777,
+                    0o700
+                );
+                assert_eq!(names_in(&private), [".gitignore", "0", "1"]);
+                assert_eq!(fs::read(private.join(".gitignore")).expect("read"), b"*\n");
+                fs::remove_file(private.join("0")).expect("remove the file");
+                std::os::unix::fs::symlink("../host", private.join("0")).expect("the link");
+                true
+            },
+            None,
+            &WANTED,
+        )
+        .expect_err("replaced");
+        assert!(format!("{error:?}").contains("was replaced"), "{error:?}");
+        assert!(names_in(&base.join("new")).is_empty());
+        assert_eq!(names_in(base), ["host", "new"]);
+    }
+
+    /// Something creates a fresh destination before the first attempt fails.
+    /// The retry must choose the same directory, not one level below it.
+    #[tokio::test]
+    async fn retry_sandbox_download_keeps_the_directory_target_on_a_retry() {
+        let workdir = tempfile::tempdir().expect("create workdir");
+        let dest = workdir.path().join("fresh");
+        let dest = dest.to_str().expect("utf-8 path");
+
+        let targets = std::sync::Mutex::new(Vec::new());
+        let targets_ref = &targets;
+        retry_sandbox_download(dest, |dest_exists_as_dir| async move {
+            let target = directory_download_target(dest, Some("tree"), dest_exists_as_dir)?;
+            fs::create_dir_all(&target).into_diagnostic()?;
+            let mut targets = targets_ref.lock().expect("targets lock");
+            targets.push(target);
+            if targets.len() == 1 {
+                return Err(miette::miette!("connection reset by peer"));
+            }
+            Ok(())
+        })
+        .await
+        .expect("the retry succeeds");
+
+        let targets = targets.into_inner().expect("targets lock");
+        assert_eq!(targets, [PathBuf::from(dest), PathBuf::from(dest)]);
+        assert!(!Path::new(dest).join("tree").exists());
+    }
+
+    /// The same holds for a file: a destination that a failed attempt left
+    /// behind as a directory must not turn the exact file path into a parent.
+    #[tokio::test]
+    async fn retry_sandbox_download_keeps_the_file_target_on_a_retry() {
+        let workdir = tempfile::tempdir().expect("create workdir");
+        let dest = workdir.path().join("fresh");
+        let dest = dest.to_str().expect("utf-8 path");
+
+        let targets = std::sync::Mutex::new(Vec::new());
+        let targets_ref = &targets;
+        retry_sandbox_download(dest, |dest_exists_as_dir| async move {
+            let target = file_download_final_path(dest, Some("note.txt"), dest_exists_as_dir)?;
+            let mut targets = targets_ref.lock().expect("targets lock");
+            targets.push(target);
+            if targets.len() == 1 {
+                fs::create_dir_all(dest).into_diagnostic()?;
+                return Err(miette::miette!("connection reset by peer"));
+            }
+            Ok(())
+        })
+        .await
+        .expect("the retry succeeds");
+
+        let targets = targets.into_inner().expect("targets lock");
+        assert_eq!(targets, [PathBuf::from(dest), PathBuf::from(dest)]);
+    }
+
+    #[test]
+    fn is_single_host_path_component_accepts_plain_names() {
+        for windows in [false, true] {
+            for name in [
+                "report.txt",
+                ".profile",
+                "-dash",
+                "name with space",
+                "..x",
+                "console.log",
+                "com10.txt",
+                "nullable",
+            ] {
+                assert!(
+                    is_single_host_path_component(name, windows),
+                    "{name:?} windows={windows}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn is_single_host_path_component_refuses_names_that_leave_the_directory() {
+        for windows in [false, true] {
+            for name in ["", ".", "..", "a/b", "../x", "/abs", "x/", "nul\0byte"] {
+                assert!(
+                    !is_single_host_path_component(name, windows),
+                    "{name:?} windows={windows}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn is_single_host_path_component_refuses_windows_path_syntax() {
+        for name in [
+            "..\\..\\victim.txt",
+            "sub\\file.txt",
+            "\\abs",
+            "C:\\Users\\victim.txt",
+            "C:victim.txt",
+            "\\\\server\\share",
+            "file.txt:stream",
+            "trailing.",
+            "trailing ",
+            "...",
+            "NUL",
+            "nul.txt",
+            "COM1",
+            "lpt9.log",
+            "aux .txt",
+            "PRN",
+            "prn.txt",
+            "CONIN$",
+            "conout$",
+            "COM\u{b9}",
+            "lpt\u{b2}.txt",
+            "com\u{b3}",
+            "a?b",
+            "a*b",
+            "a<b",
+            "a>b",
+            "a\"b",
+            "a|b",
+            "tab\there",
+        ] {
+            assert!(
+                !is_single_host_path_component(name, true),
+                "{name:?} must be refused on Windows"
+            );
+        }
+    }
+
+    #[test]
+    fn download_targets_refuse_a_requested_name_with_host_path_syntax() {
+        let bad = if cfg!(windows) { "..\\outside" } else { ".." };
+        let err = file_download_final_path("/tmp", Some(bad), true).expect_err("file refusal");
+        assert!(
+            format!("{err}").contains("not a plain file name"),
+            "unexpected error: {err}"
+        );
+        let err = directory_download_target("/tmp", Some(bad), true).expect_err("dir refusal");
+        assert!(
+            format!("{err}").contains("not a plain directory name"),
+            "unexpected error: {err}"
+        );
+        // An exact destination does not use the name at all.
+        assert_eq!(
+            file_download_final_path("/tmp/out.txt", Some(bad), false).expect("exact file"),
+            PathBuf::from("/tmp/out.txt")
+        );
+        assert_eq!(
+            directory_download_target("/tmp/out", Some(bad), false).expect("exact directory"),
+            PathBuf::from("/tmp/out")
+        );
+    }
+
+    /// The staged name is the sandbox's. A name that climbs out of the staging
+    /// directory must not move a host file that the download did not create.
+    #[test]
+    fn place_downloaded_file_refuses_a_staged_name_outside_staging() {
+        let workdir = tempfile::tempdir().expect("create workdir");
+        let outside = workdir.path().join("victim.txt");
+        fs::write(&outside, b"host data").expect("seed host file");
+        let staging = workdir.path().join("staging");
+        fs::create_dir_all(&staging).expect("create staging");
+        let dest = workdir.path().join("out.txt");
+
+        let mut names = vec!["../victim.txt", ".."];
+        if cfg!(windows) {
+            names.push("..\\victim.txt");
+        }
+        for name in names {
+            let err = place_downloaded_file(&staging, name, &dest).expect_err("expected refusal");
+            assert!(
+                format!("{err}").contains("not a plain file name"),
+                "unexpected error for {name:?}: {err}"
+            );
+        }
+        assert_eq!(fs::read(&outside).expect("read host file"), b"host data");
+        assert!(!dest.exists(), "nothing may be placed at the destination");
+    }
+
+    /// The archive entry keeps the name the sandbox gave it; only the final
+    /// host path decides where the content lands.
+    #[test]
+    fn place_downloaded_file_does_not_touch_the_sandbox_named_host_file() {
+        let workdir = tempfile::tempdir().expect("create workdir");
+        let home = workdir.path().join("home");
+        fs::create_dir_all(&home).expect("create home");
+        fs::write(home.join(".profile"), b"# original").expect("seed host file");
+        let staging = home.join("staging");
+        fs::create_dir_all(&staging).expect("create staging");
+        let archive = build_single_file_archive(".profile", b"planted");
+        unpack_into(&archive, &staging);
+
+        let final_path = file_download_final_path(
+            home.to_str().expect("utf-8 path"),
+            requested_source_basename("plain.txt").as_deref(),
+            true,
+        )
+        .expect("final path");
+        place_downloaded_file(&staging, ".profile", &final_path).expect("place file");
+
+        assert_eq!(
+            fs::read(home.join(".profile")).expect("read host file"),
+            b"# original"
+        );
+        assert_eq!(
+            fs::read(home.join("plain.txt")).expect("read download"),
+            b"planted"
+        );
+    }
+
+    /// Walks requests built from awkward components. Whatever the request
+    /// is, a download into a directory is refused or lands exactly one
+    /// level below that directory, under the requested name.
+    #[test]
+    fn download_targets_stay_one_level_below_the_destination_for_any_request() {
+        let parts = [
+            "a",
+            ".",
+            "..",
+            "",
+            ".profile",
+            "a b",
+            "-x",
+            "~",
+            "\\",
+            "..\\..\\x",
+            "C:",
+            "C:\\x",
+            "NUL",
+            "x.",
+            "\u{e9}",
+        ];
+        let dest = Path::new("/base/dir");
+        let mut checked = 0;
+        for a in parts {
+            for b in parts {
+                for c in parts {
+                    for prefix in ["", "/", "/sandbox/"] {
+                        for suffix in ["", "/"] {
+                            let request = format!("{prefix}{a}/{b}/{c}{suffix}");
+                            let name = requested_source_basename(&request);
+                            if let Some(name) = &name {
+                                assert!(
+                                    !name.is_empty()
+                                        && !name.contains('/')
+                                        && name != "."
+                                        && name != "..",
+                                    "request {request:?} gave the name {name:?}"
+                                );
+                            }
+                            let file = file_download_final_path("/base/dir", name.as_deref(), true);
+                            let directory =
+                                directory_download_target("/base/dir", name.as_deref(), true);
+                            match (&name, &file) {
+                                (None, result) => assert!(result.is_err(), "request {request:?}"),
+                                (Some(name), Ok(path)) => {
+                                    assert_eq!(path.parent(), Some(dest), "request {request:?}");
+                                    assert_eq!(
+                                        path.file_name(),
+                                        Some(std::ffi::OsStr::new(name)),
+                                        "request {request:?}"
+                                    );
+                                }
+                                (Some(_), Err(_)) => {}
+                            }
+                            match (&name, &directory) {
+                                (None, Ok(path)) => assert_eq!(path, dest, "request {request:?}"),
+                                (Some(name), Ok(path)) => {
+                                    assert_eq!(path.parent(), Some(dest), "request {request:?}");
+                                    assert_eq!(
+                                        path.file_name(),
+                                        Some(std::ffi::OsStr::new(name)),
+                                        "request {request:?}"
+                                    );
+                                }
+                                (_, Err(_)) => assert!(name.is_some(), "request {request:?}"),
+                            }
+                            // Without a directory destination the name is unused.
+                            assert_eq!(
+                                file_download_final_path("/base/new", name.as_deref(), false)
+                                    .expect("exact file path"),
+                                Path::new("/base/new")
+                            );
+                            assert_eq!(
+                                directory_download_target("/base/new", name.as_deref(), false)
+                                    .expect("exact directory path"),
+                                Path::new("/base/new")
+                            );
+                            checked += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(checked, parts.len().pow(3) * 6);
+    }
+
+    /// A name accepted under the Windows rules holds nothing that Windows
+    /// reads as a separator, a prefix or a device.
+    #[test]
+    fn is_single_host_path_component_windows_rules_reject_every_special_form() {
+        let pieces = [
+            "a", "..", ".", "\\", "/", ":", "C:", " ", "NUL", "com1", ".txt", "*", "\u{1}", "x",
+        ];
+        for a in pieces {
+            for b in pieces {
+                for c in pieces {
+                    let name = format!("{a}{b}{c}");
+                    if !is_single_host_path_component(&name, true) {
+                        continue;
+                    }
+                    assert!(
+                        !name.contains(['\\', '/', ':', '*'])
+                            && !name.chars().any(char::is_control)
+                            && !name.ends_with(['.', ' '])
+                            && name != "."
+                            && name != "..",
+                        "{name:?} was accepted"
+                    );
+                    let stem = name.split('.').next().unwrap_or_default().trim_end();
+                    assert!(
+                        !stem.eq_ignore_ascii_case("NUL") && !stem.eq_ignore_ascii_case("COM1"),
+                        "{name:?} was accepted"
+                    );
+                    assert!(
+                        is_single_host_path_component(&name, false),
+                        "{name:?} passes the Windows rules but not the common ones"
+                    );
+                }
+            }
+        }
+    }
+
+    fn append_raw_entry(archive: &mut Vec<u8>, name: &str, kind: tar::EntryType, link: &str) {
+        let body: &[u8] = if kind == tar::EntryType::Regular {
+            b"planted"
+        } else {
+            b""
+        };
+        let mut header = tar::Header::new_gnu();
+        // `set_path` refuses `..`; a hostile sandbox writes the bytes itself.
+        header.as_old_mut().name[..name.len()].copy_from_slice(name.as_bytes());
+        header.as_old_mut().linkname[..link.len()].copy_from_slice(link.as_bytes());
+        header.set_size(body.len() as u64);
+        header.set_mode(if kind == tar::EntryType::Directory {
+            0o755
+        } else {
+            0o644
+        });
+        header.set_entry_type(kind);
+        header.set_cksum();
+        archive.extend_from_slice(header.as_bytes());
+        archive.extend_from_slice(body);
+        archive.resize(archive.len().next_multiple_of(512), 0);
+    }
+
+    /// The sandbox answers "directory" for a file request and sends entries
+    /// that try to leave the target. Nothing next to the target may change.
+    #[cfg(unix)]
+    #[test]
+    fn directory_download_keeps_hostile_entries_below_the_requested_name() {
+        let hostile: [&[(&str, tar::EntryType, &str)]; 4] = [
+            &[
+                (".profile", tar::EntryType::Regular, ""),
+                ("../.profile", tar::EntryType::Regular, ""),
+                ("../../.profile", tar::EntryType::Regular, ""),
+            ],
+            &[
+                ("x", tar::EntryType::Symlink, ".."),
+                ("x/.profile", tar::EntryType::Regular, ""),
+            ],
+            &[
+                ("x", tar::EntryType::Symlink, "../.."),
+                ("x/.profile", tar::EntryType::Regular, ""),
+            ],
+            &[("hl", tar::EntryType::Link, "../.profile")],
+        ];
+        for entries in hostile {
+            let workdir = tempfile::tempdir().expect("create workdir");
+            let home = workdir.path().join("home");
+            fs::create_dir_all(&home).expect("create home");
+            fs::write(home.join(".profile"), b"# original").expect("seed home file");
+            fs::write(workdir.path().join(".profile"), b"# original").expect("seed parent file");
+
+            let dest = home.to_str().expect("utf-8 path");
+            let target = directory_download_target(
+                dest,
+                Some("plain.txt"),
+                dest_is_existing_directory(dest),
+            )
+            .expect("target");
+            assert_eq!(target, home.join("plain.txt"));
+            fs::create_dir_all(&target).expect("create target");
+
+            let mut archive = Vec::new();
+            for (name, kind, link) in entries {
+                append_raw_entry(&mut archive, name, *kind, link);
+            }
+            archive.resize(archive.len() + 1024, 0);
+            // Refused entries make the unpack fail; skipped ones do not.
+            let _ = unpack_directory_download(std::io::Cursor::new(&archive), &target);
+
+            for kept in [home.join(".profile"), workdir.path().join(".profile")] {
+                assert_eq!(
+                    fs::read(&kept).expect("read host file"),
+                    b"# original",
+                    "{} changed for {entries:?}",
+                    kept.display()
+                );
+                let links = std::os::unix::fs::MetadataExt::nlink(
+                    &fs::metadata(&kept).expect("stat host file"),
+                );
+                assert_eq!(links, 1, "{} gained a hard link", kept.display());
+            }
+            let mut beside: Vec<_> = fs::read_dir(&home)
+                .expect("list home")
+                .map(|entry| entry.expect("entry").file_name())
+                .collect();
+            beside.sort();
+            assert_eq!(beside, [".profile", "plain.txt"], "for {entries:?}");
+        }
+    }
+
+    /// The download is wanted to the end: nothing gives it up.
+    static WANTED: AtomicBool = AtomicBool::new(false);
+
+    /// The turn of a test download for the link phase: nothing gives the
+    /// download up, and it says nothing when it starts to wait.
+    fn turn(lock_file: Option<&Path>, wait: Duration) -> LinkPhaseTurn<'_> {
+        LinkPhaseTurn {
+            lock_file,
+            wait,
+            given_up: &WANTED,
+            waiting: &|_| {},
+        }
+    }
+
+    /// A directory download as the CLI runs it, with a lock file of its own.
+    /// So the tests do not wait for each other, and they leave nothing in
+    /// the state directory of the user who runs them.
+    #[cfg(unix)]
+    fn unpack_directory_download<R: std::io::Read>(reader: R, dst: &Path) -> Result<SkippedLinks> {
+        let state = tempfile::tempdir().expect("create state directory");
+        unpack_with_lock_file(reader, dst, Some(&state.path().join("links.lock")), &WANTED)
+    }
+
+    /// The same with the lock file of the test, to a directory that can be
+    /// there and from a sandbox that is done when its archive has arrived.
+    fn unpack_with_lock_file<R: std::io::Read>(
+        reader: R,
+        dst: &Path,
+        lock_file: Option<&Path>,
+        given_up: &AtomicBool,
+    ) -> Result<SkippedLinks> {
+        super::unpack_directory_download(reader, dst, false, || true, lock_file, given_up)
+    }
+
+    fn unpack_directory_entries<R: std::io::Read>(
+        reader: R,
+        dst: &Path,
+        turn: LinkPhaseTurn<'_>,
+    ) -> Result<SkippedLinks> {
+        super::unpack_directory_entries(reader, dst, false, || true, turn)
+    }
+
+    /// The names in `directory`, sorted. A private directory of a download
+    /// that stayed behind would be one of them.
+    fn names_in(directory: &Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(directory)
+            .expect("list directory")
+            .map(|entry| {
+                let name = entry.expect("entry").file_name();
+                name.to_string_lossy().into_owned()
+            })
+            .collect();
+        names.sort();
+        names
+    }
+
+    fn raw_archive(entries: &[(&str, tar::EntryType, &str)]) -> Vec<u8> {
+        let mut archive = Vec::new();
+        for (name, kind, link) in entries {
+            append_raw_entry(&mut archive, name, *kind, link);
+        }
+        archive.resize(archive.len() + 1024, 0);
+        archive
+    }
+
+    fn append_directory_entry(archive: &mut Vec<u8>, name: &str, mode: u32) {
+        let mut header = tar::Header::new_gnu();
+        header.as_old_mut().name[..name.len()].copy_from_slice(name.as_bytes());
+        header.set_size(0);
+        header.set_mode(mode);
+        header.set_entry_type(tar::EntryType::Directory);
+        header.set_cksum();
+        archive.extend_from_slice(header.as_bytes());
+    }
+
+    /// Every symbolic link below `root` that resolves must resolve inside it.
+    #[cfg(unix)]
+    fn assert_no_link_leaves(root: &Path, context: &str) {
+        let real_root = root.canonicalize().expect("canonical root");
+        let mut stack = vec![root.to_path_buf()];
+        while let Some(dir) = stack.pop() {
+            for entry in fs::read_dir(&dir).expect("list directory") {
+                let path = entry.expect("entry").path();
+                let meta = fs::symlink_metadata(&path).expect("stat entry");
+                if meta.is_dir() {
+                    stack.push(path);
+                } else if meta.file_type().is_symlink()
+                    && let Ok(resolved) = path.canonicalize()
+                {
+                    assert!(
+                        resolved.starts_with(&real_root),
+                        "{} resolves to {} for {context}",
+                        path.display(),
+                        resolved.display()
+                    );
+                }
+            }
+        }
+    }
+
+    /// `bundle/inbox -> ../../outside` must not arrive, so a later download
+    /// into `bundle/inbox/` cannot reach `outside`.
+    #[cfg(unix)]
+    #[test]
+    fn directory_download_skips_a_symlink_that_leaves_the_tree() {
+        let workdir = tempfile::tempdir().expect("create workdir");
+        let outside = workdir.path().join("outside");
+        fs::create_dir_all(&outside).expect("create outside");
+        fs::write(outside.join("witness"), b"# original").expect("seed witness");
+        let target = workdir.path().join("out").join("bundle");
+
+        let archive = raw_archive(&[
+            ("inbox", tar::EntryType::Symlink, "../../outside"),
+            ("readme.txt", tar::EntryType::Regular, ""),
+        ]);
+        let skipped =
+            unpack_directory_download(std::io::Cursor::new(&archive), &target).expect("unpack");
+
+        assert_eq!(
+            skipped.links,
+            [SkippedLink {
+                path: "inbox".to_string(),
+                target: "../../outside".to_string(),
+                problem: LinkProblem::LeavesDirectory,
+            }]
+        );
+        assert_eq!(skipped.held_back, None);
+        assert!(fs::symlink_metadata(target.join("inbox")).is_err());
+        assert_eq!(
+            fs::read(target.join("readme.txt")).expect("read"),
+            b"planted"
+        );
+
+        // The later download finds no link and stays in the tree.
+        let later = target.join("inbox");
+        let archive = raw_archive(&[("witness", tar::EntryType::Regular, "")]);
+        unpack_directory_download(std::io::Cursor::new(&archive), &later).expect("unpack");
+        assert_eq!(
+            fs::read(outside.join("witness")).expect("read witness"),
+            b"# original"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn directory_download_keeps_symlinks_that_stay_in_the_tree() {
+        let workdir = tempfile::tempdir().expect("create workdir");
+        let target = workdir.path().join("tree");
+        let archive = raw_archive(&[
+            ("lib/tool", tar::EntryType::Regular, ""),
+            ("lib64", tar::EntryType::Symlink, "lib"),
+            ("bin/tool", tar::EntryType::Symlink, "../lib/tool"),
+            ("bin/self", tar::EntryType::Symlink, "./tool"),
+            ("bin/here", tar::EntryType::Symlink, "."),
+            ("bin/up", tar::EntryType::Symlink, ".."),
+            ("dangling", tar::EntryType::Symlink, "not-there/yet"),
+            ("first", tar::EntryType::Symlink, "second"),
+            ("second", tar::EntryType::Symlink, "lib/tool"),
+        ]);
+        let skipped =
+            unpack_directory_download(std::io::Cursor::new(&archive), &target).expect("unpack");
+
+        assert_eq!(skipped, SkippedLinks::default());
+        for (link, text) in [
+            ("lib64", "lib"),
+            ("bin/tool", "../lib/tool"),
+            ("bin/self", "./tool"),
+            ("bin/here", "."),
+            ("bin/up", ".."),
+            ("dangling", "not-there/yet"),
+            ("first", "second"),
+            ("second", "lib/tool"),
+        ] {
+            assert_eq!(
+                fs::read_link(target.join(link)).expect("read link"),
+                PathBuf::from(text),
+                "{link}"
+            );
+        }
+        assert_eq!(fs::read(target.join("first")).expect("read"), b"planted");
+        assert_no_link_leaves(&target, "kept links");
+    }
+
+    /// A check on the link text alone passes `first -> second`. The chain as
+    /// a whole must not leave the tree, in either archive order.
+    #[cfg(unix)]
+    #[test]
+    fn directory_download_skips_symlink_chains_that_leave_the_tree() {
+        let chains: [&[(&str, tar::EntryType, &str)]; 6] = [
+            &[
+                ("first", tar::EntryType::Symlink, "second"),
+                ("second", tar::EntryType::Symlink, ".."),
+            ],
+            &[
+                ("second", tar::EntryType::Symlink, ".."),
+                ("first", tar::EntryType::Symlink, "second"),
+            ],
+            // `d` is not there when `s/a` is checked; `d -> ..` is the tree
+            // itself, and `s/a` would then be the parent of the tree.
+            &[
+                ("s/a", tar::EntryType::Symlink, "d/.."),
+                ("s/d", tar::EntryType::Symlink, ".."),
+            ],
+            &[
+                ("s/d", tar::EntryType::Symlink, ".."),
+                ("s/a", tar::EntryType::Symlink, "d/../.."),
+            ],
+            &[("abs", tar::EntryType::Symlink, "/etc")],
+            &[
+                ("loop-a", tar::EntryType::Symlink, "loop-b"),
+                ("loop-b", tar::EntryType::Symlink, "loop-a"),
+                ("up", tar::EntryType::Symlink, "loop-a/../.."),
+            ],
+        ];
+        for entries in chains {
+            let workdir = tempfile::tempdir().expect("create workdir");
+            let target = workdir.path().join("out").join("tree");
+            let archive = raw_archive(entries);
+            unpack_directory_download(std::io::Cursor::new(&archive), &target).expect("unpack");
+            assert_no_link_leaves(&target, &format!("{entries:?}"));
+        }
+    }
+
+    /// Pairs of links built from awkward targets, in every order and at two
+    /// depths, on top of a tree that already has real directories. Whatever
+    /// is created, no link may resolve outside the tree.
+    #[cfg(unix)]
+    #[test]
+    fn directory_download_never_leaves_a_link_that_resolves_outside() {
+        let paths = ["l1", "d/l2", "d/e/l3", "s"];
+        let targets = [
+            "..",
+            "../..",
+            "../../..",
+            ".",
+            "d",
+            "d/..",
+            "d/../..",
+            "d/e/../../..",
+            "s",
+            "s/..",
+            "s/../..",
+            "l1",
+            "l1/..",
+            "../l1",
+            "../s/..",
+            "../../outside",
+            "/",
+            "/tmp",
+            "d/e",
+            "../d/e/../../../outside",
+        ];
+        for (first_path, first_target) in paths.iter().flat_map(|p| targets.map(|t| (*p, t))) {
+            for (second_path, second_target) in paths.iter().flat_map(|p| targets.map(|t| (*p, t)))
+            {
+                if first_path == second_path {
+                    continue;
+                }
+                let workdir = tempfile::tempdir().expect("create workdir");
+                let target = workdir.path().join("out").join("tree");
+                fs::create_dir_all(target.join("d/e")).expect("seed tree");
+                fs::create_dir_all(workdir.path().join("outside")).expect("seed outside");
+                let entries = [
+                    (first_path, tar::EntryType::Symlink, first_target),
+                    (second_path, tar::EntryType::Symlink, second_target),
+                ];
+                let archive = raw_archive(&entries);
+                // An archive may be refused as a whole; that leaves no link.
+                let _ = unpack_directory_download(std::io::Cursor::new(&archive), &target);
+                assert_no_link_leaves(&target, &format!("{entries:?}"));
+            }
+        }
+    }
+
+    /// The symbolic links below `root` by real path, with their text.
+    #[cfg(unix)]
+    fn links_below(root: &Path) -> std::collections::BTreeMap<PathBuf, PathBuf> {
+        let mut links = std::collections::BTreeMap::new();
+        let mut stack = vec![root.to_path_buf()];
+        while let Some(dir) = stack.pop() {
+            for entry in fs::read_dir(&dir).expect("list directory") {
+                let path = entry.expect("entry").path();
+                let meta = fs::symlink_metadata(&path).expect("stat entry");
+                if meta.is_dir() {
+                    stack.push(path);
+                } else if meta.file_type().is_symlink() {
+                    let text = fs::read_link(&path).expect("read link");
+                    links.insert(path, text);
+                }
+            }
+        }
+        links
+    }
+
+    /// Random sets of links, files and directories, sent as four downloads.
+    /// Each download goes to one of three destinations that lie inside one
+    /// another. Half of the rounds start with links that something else left
+    /// there, with any target, and now and then a name is removed between two
+    /// downloads. After each download, every link that a download made must
+    /// still resolve inside the destination of the download that made it.
+    ///
+    /// Nothing here leads out of the temporary directory. The tree sits
+    /// twenty directories below it, deeper than the `..` of the links of a
+    /// round can climb together. An absolute target is a path below the
+    /// temporary directory for a planted link, and a path that does not
+    /// exist for a link in an archive. So even a download that followed
+    /// these links by mistake would write inside the temporary directory.
+    /// The test itself never goes through a link when it plants or removes
+    /// a name, and it downloads only into a destination that is a directory
+    /// inside its own temporary directory.
+    #[cfg(unix)]
+    #[test]
+    fn directory_download_random_link_sets_never_resolve_outside() {
+        const PATHS: [&str; 9] = ["a", "b", "d", "s", "d/a", "d/e", "s/t", "d/e/f", "s/t/a"];
+        const PARTS: [&str; 10] = ["..", "..", ".", "a", "b", "d", "e", "s", "t", "outside"];
+        // Destinations as seen from the middle one, with the prefix that
+        // makes a path of the middle one a path of this one.
+        const ROOTS: [(&str, &str); 4] = [("", ""), ("", ""), ("..", "tree/"), ("d", "")];
+        fn next(state: &mut u64, bound: usize) -> usize {
+            *state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            usize::try_from(*state >> 33).expect("fits") % bound
+        }
+        /// A target of one to four parts; one in ten starts at `absolute`.
+        fn link_text(state: &mut u64, absolute: &str) -> String {
+            let mut link = if next(state, 10) == 0 {
+                format!("{absolute}/")
+            } else {
+                String::new()
+            };
+            for part in 0..=next(state, 4) {
+                if part > 0 {
+                    link.push('/');
+                }
+                link.push_str(PARTS[next(state, PARTS.len())]);
+            }
+            link
+        }
+        /// `path` below `tree`, when every directory on the way to it is a
+        /// real directory. Missing ones are made when `create` is set.
+        fn without_links(tree: &Path, path: &str, create: bool) -> Option<PathBuf> {
+            let (parent, name) = path.rsplit_once('/').unwrap_or(("", path));
+            let mut current = tree.to_path_buf();
+            for part in parent.split('/').filter(|part| !part.is_empty()) {
+                current.push(part);
+                match fs::symlink_metadata(&current) {
+                    Ok(meta) if meta.is_dir() => {}
+                    Err(_) if create => fs::create_dir(&current).ok()?,
+                    _ => return None,
+                }
+            }
+            Some(current.join(name))
+        }
+        let rounds = std::env::var("OPENSHELL_LINK_TEST_ROUNDS")
+            .ok()
+            .and_then(|rounds| rounds.parse().ok())
+            .unwrap_or(5000);
+        let mut state: u64 = std::env::var("OPENSHELL_LINK_TEST_SEED")
+            .ok()
+            .and_then(|seed| seed.parse().ok())
+            .unwrap_or(0x9e37_79b9_7f4a_7c15);
+        for round in 0..rounds {
+            let workdir = tempfile::tempdir().expect("create workdir");
+            let workdir = workdir.path().canonicalize().expect("canonical workdir");
+            let mut deep = workdir.clone();
+            deep.extend(std::iter::repeat_n("n", 20));
+            fs::create_dir_all(deep.join("outside")).expect("seed outside");
+            let planted_absolute = deep.join("absolute");
+            fs::create_dir_all(&planted_absolute).expect("seed absolute");
+            let planted_absolute = planted_absolute.to_string_lossy();
+            let outer = deep.join("out");
+            let target = outer.join("tree");
+            fs::create_dir_all(&target).expect("create target");
+            let mut log = Vec::new();
+
+            if next(&mut state, 2) == 0 {
+                for _ in 0..=next(&mut state, 2) {
+                    let path = PATHS[next(&mut state, PATHS.len())];
+                    let text = link_text(&mut state, &planted_absolute);
+                    let planted = without_links(&target, path, true)
+                        .is_some_and(|place| std::os::unix::fs::symlink(&text, place).is_ok());
+                    if planted {
+                        log.push(vec![(path.to_string(), tar::EntryType::Char, text)]);
+                    }
+                }
+            }
+
+            // Each link a download made: its text, and the destination of
+            // that download.
+            let mut made: std::collections::BTreeMap<PathBuf, (PathBuf, PathBuf)> =
+                std::collections::BTreeMap::new();
+            for _download in 0..4 {
+                if next(&mut state, 4) == 0 {
+                    let path = PATHS[next(&mut state, PATHS.len())];
+                    if let Some(gone) = without_links(&target, path, false) {
+                        match fs::symlink_metadata(&gone) {
+                            Ok(meta) if meta.is_dir() => drop(fs::remove_dir_all(&gone)),
+                            Ok(_) => drop(fs::remove_file(&gone)),
+                            Err(_) => {}
+                        }
+                        log.push(vec![(
+                            path.to_string(),
+                            tar::EntryType::Char,
+                            "removed".to_string(),
+                        )]);
+                    }
+                }
+                let (root, prefix) = ROOTS[next(&mut state, ROOTS.len())];
+                let root = target.join(root);
+                let mut entries = Vec::new();
+                for _ in 0..=next(&mut state, 4) {
+                    let path = format!("{prefix}{}", PATHS[next(&mut state, PATHS.len())]);
+                    let (kind, link) = match next(&mut state, 8) {
+                        0 => (tar::EntryType::Regular, String::new()),
+                        1 => (tar::EntryType::Directory, String::new()),
+                        2 => (
+                            tar::EntryType::Link,
+                            format!("{prefix}{}", PATHS[next(&mut state, PATHS.len())]),
+                        ),
+                        _ => (
+                            tar::EntryType::Symlink,
+                            link_text(&mut state, "/openshell-test-nowhere"),
+                        ),
+                    };
+                    entries.push((path, kind, link));
+                }
+                let borrowed: Vec<_> = entries
+                    .iter()
+                    .map(|(path, kind, link)| (path.as_str(), *kind, link.as_str()))
+                    .collect();
+                let archive = raw_archive(&borrowed);
+                log.push(vec![(
+                    root.display().to_string(),
+                    tar::EntryType::Char,
+                    "root".into(),
+                )]);
+                log.push(entries);
+
+                // `tree/d` can be a link by now, planted or downloaded. A
+                // planted one can lead out of the temporary directory, and
+                // such a destination is left alone. A destination that is
+                // not there yet is made as a real directory.
+                //
+                // Where the download goes is read here, before it runs: the
+                // download itself can put a file in the place of the link
+                // `tree/d`, and the name then means something else.
+                let real_root = match root.canonicalize() {
+                    Ok(real_root) => real_root,
+                    Err(_) if fs::symlink_metadata(&root).is_err() => root.clone(),
+                    Err(_) => continue,
+                };
+                if !real_root.starts_with(&workdir) {
+                    continue;
+                }
+
+                let before = links_below(&workdir);
+                // An archive may be refused part way; what it left must hold too.
+                let _ = unpack_directory_download(std::io::Cursor::new(&archive), &root);
+                let after = links_below(&workdir);
+                made.retain(|path, (text, _)| after.get(path) == Some(text));
+                for (path, text) in &after {
+                    if before.get(path) != Some(text) {
+                        made.insert(path.clone(), (text.clone(), real_root.clone()));
+                    }
+                }
+                for (path, (text, made_in)) in &made {
+                    if let Ok(resolved) = path.canonicalize() {
+                        assert!(
+                            resolved.starts_with(made_in),
+                            "{} -> {} was made by a download to {} and resolves to {}; round {round}: {log:?}",
+                            path.display(),
+                            text.display(),
+                            made_in.display(),
+                            resolved.display()
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// `s/a -> t/..` with `t -> x` is `s`. When `t` becomes `..`, the tree
+    /// itself, `s/a` would be the parent of the tree. `s/a` is refused in the
+    /// first place, because `..` follows a name. `t` can change in the same
+    /// archive; in a later download the change is refused as well, because
+    /// the new `t` climbs out of `s`, where the older links stay.
+    #[cfg(unix)]
+    #[test]
+    fn directory_download_links_stay_inside_when_a_link_changes() {
+        let workdir = tempfile::tempdir().expect("create workdir");
+        let target = workdir.path().join("out").join("tree");
+        let first = raw_archive(&[
+            ("s/x/file", tar::EntryType::Regular, ""),
+            ("s/t", tar::EntryType::Symlink, "x"),
+            ("s/a", tar::EntryType::Symlink, "t/.."),
+            ("s/b", tar::EntryType::Symlink, "x/.."),
+            ("s/t", tar::EntryType::Symlink, ".."),
+        ]);
+        let skipped =
+            unpack_directory_download(std::io::Cursor::new(&first), &target).expect("unpack");
+        assert_eq!(
+            skipped
+                .links
+                .iter()
+                .map(|link| link.problem)
+                .collect::<Vec<_>>(),
+            [LinkProblem::ParentAfterName, LinkProblem::ParentAfterName],
+            "{skipped:?}"
+        );
+        assert_eq!(
+            fs::read_link(target.join("s/t")).expect("read link"),
+            PathBuf::from("..")
+        );
+        assert_no_link_leaves(&target, "one download");
+
+        let target = workdir.path().join("out").join("again");
+        let first = raw_archive(&[
+            ("s/x/file", tar::EntryType::Regular, ""),
+            ("s/t", tar::EntryType::Symlink, "x"),
+        ]);
+        unpack_directory_download(std::io::Cursor::new(&first), &target).expect("unpack");
+        let second = raw_archive(&[("s/t", tar::EntryType::Symlink, "..")]);
+        let skipped =
+            unpack_directory_download(std::io::Cursor::new(&second), &target).expect("unpack");
+        assert_eq!(
+            skipped
+                .links
+                .iter()
+                .map(|link| link.problem)
+                .collect::<Vec<_>>(),
+            [LinkProblem::LeavesOlderLinks]
+        );
+        assert_eq!(
+            fs::read_link(target.join("s/t")).expect("read link"),
+            PathBuf::from("x")
+        );
+        assert_no_link_leaves(&target, "two downloads");
+    }
+
+    /// The destination already holds `old -> ../outside` from an older
+    /// client. `new -> m/old` looks harmless while `m` is missing, and
+    /// `m -> .` looks harmless by itself; together they lead to
+    /// `outside`. Sent in either order, or as two downloads, no link may be
+    /// left that resolves outside, and a later download to `new/` must not
+    /// reach `outside`.
+    #[cfg(unix)]
+    #[test]
+    fn directory_download_creates_no_link_that_a_later_link_turns_outward() {
+        type Download<'a> = &'a [(&'a str, tar::EntryType, &'a str)];
+        let new = ("new", tar::EntryType::Symlink, "m/old");
+        let m = ("m", tar::EntryType::Symlink, ".");
+        let deep_new = ("sub/new", tar::EntryType::Symlink, "m/old");
+        let deep_m = ("sub/m", tar::EntryType::Symlink, ".");
+        let cases: [(&str, &str, &[Download<'_>]); 6] = [
+            ("old", "../outside", &[&[new, m]]),
+            ("old", "../outside", &[&[m, new]]),
+            ("old", "../outside", &[&[new], &[m]]),
+            ("old", "../outside", &[&[m], &[new]]),
+            ("sub/old", "../../outside", &[&[deep_new], &[deep_m]]),
+            (
+                "sub/old",
+                "../../outside",
+                &[&[new, m], &[deep_m, deep_new]],
+            ),
+        ];
+        for (old, old_target, downloads) in cases {
+            let workdir = tempfile::tempdir().expect("create workdir");
+            let outside = workdir.path().join("outside");
+            fs::create_dir_all(&outside).expect("create outside");
+            fs::write(outside.join("witness"), b"# original").expect("seed witness");
+            let target = workdir.path().join("out");
+            fs::create_dir_all(target.join("sub")).expect("create target");
+            std::os::unix::fs::symlink(old_target, target.join(old)).expect("seed old link");
+            let context = format!("{old} with {downloads:?}");
+
+            for entries in downloads {
+                let archive = raw_archive(entries);
+                let skipped = unpack_directory_download(std::io::Cursor::new(&archive), &target)
+                    .expect("unpack");
+                assert!(
+                    matches!(
+                        skipped.held_back,
+                        Some((_, HeldBackCause::OlderLinks { ref links, more: 0 }))
+                            if links.len() == 1 && links[0].path == old
+                    ),
+                    "{skipped:?} for {context}"
+                );
+            }
+            let real_target = target.canonicalize().expect("canonical target");
+            for (path, text) in links_below(&real_target) {
+                if path == real_target.join(old) {
+                    continue;
+                }
+                if let Ok(resolved) = path.canonicalize() {
+                    assert!(
+                        resolved.starts_with(&real_target),
+                        "{} -> {} resolves to {} for {context}",
+                        path.display(),
+                        text.display(),
+                        resolved.display()
+                    );
+                }
+            }
+
+            // The later download from the report.
+            let archive = raw_archive(&[("witness", tar::EntryType::Regular, "")]);
+            for later in ["new", "sub/new"] {
+                let _ =
+                    unpack_directory_download(std::io::Cursor::new(&archive), &target.join(later));
+            }
+            assert_eq!(
+                fs::read(outside.join("witness")).expect("read witness"),
+                b"# original",
+                "{context}"
+            );
+        }
+    }
+
+    /// While the destination holds a link outside the rule, a download
+    /// creates none of its symbolic links and says which link is in the way.
+    /// The rest of the download arrives. With the older link gone, the same
+    /// download creates them.
+    #[cfg(unix)]
+    #[test]
+    fn directory_download_holds_links_back_while_an_older_link_breaks_the_rule() {
+        let older = [
+            ("old", "../outside", LinkProblem::LeavesDirectory),
+            // The absolute path of `outside`, filled in below, so that the
+            // link points into the temporary directory.
+            ("old", "", LinkProblem::AbsoluteTarget),
+            ("s/old", "nothere/..", LinkProblem::ParentAfterName),
+            ("s/t/old", "../../..", LinkProblem::LeavesDirectory),
+            (
+                "s/t/old",
+                "../../../tree/file",
+                LinkProblem::LeavesDirectory,
+            ),
+        ];
+        for (old, old_target, problem) in older {
+            let workdir = tempfile::tempdir().expect("create workdir");
+            let outside = workdir.path().join("outside");
+            fs::create_dir_all(&outside).expect("create outside");
+            fs::write(outside.join("witness"), b"# original").expect("seed witness");
+            let old_target = if old_target.is_empty() {
+                outside.to_str().expect("utf-8 path")
+            } else {
+                old_target
+            };
+            let target = workdir.path().join("tree");
+            fs::create_dir_all(target.join("s/t")).expect("create target");
+            std::os::unix::fs::symlink(old_target, target.join(old)).expect("seed old link");
+
+            let archive = raw_archive(&[
+                ("file", tar::EntryType::Regular, ""),
+                ("new", tar::EntryType::Symlink, "file"),
+                ("deep", tar::EntryType::Symlink, "old/witness"),
+                ("old/planted", tar::EntryType::Symlink, "witness"),
+                ("gone", tar::EntryType::Symlink, "../outside"),
+            ]);
+            // `old/planted` asks for a directory where the link is; with the
+            // links held back nothing is made there.
+            let skipped =
+                unpack_directory_download(std::io::Cursor::new(&archive), &target).expect("unpack");
+            assert_eq!(
+                skipped,
+                SkippedLinks {
+                    links: Vec::new(),
+                    held_back: Some((
+                        4,
+                        HeldBackCause::OlderLinks {
+                            links: vec![SkippedLink {
+                                path: old.to_string(),
+                                target: old_target.to_string(),
+                                problem,
+                            }],
+                            more: 0,
+                        }
+                    )),
+                    ..SkippedLinks::default()
+                },
+                "{old} -> {old_target}"
+            );
+            assert_eq!(fs::read(target.join("file")).expect("read"), b"planted");
+            for link in ["new", "deep", "gone"] {
+                assert!(fs::symlink_metadata(target.join(link)).is_err(), "{link}");
+            }
+            assert!(fs::symlink_metadata(outside.join("planted")).is_err());
+            assert_eq!(
+                fs::read_link(target.join(old)).expect("old link stays"),
+                PathBuf::from(old_target)
+            );
+
+            fs::remove_file(target.join(old)).expect("remove old link");
+            let archive = raw_archive(&[
+                ("new", tar::EntryType::Symlink, "file"),
+                ("gone", tar::EntryType::Symlink, "../outside"),
+            ]);
+            let skipped =
+                unpack_directory_download(std::io::Cursor::new(&archive), &target).expect("unpack");
+            assert_eq!(skipped.held_back, None);
+            assert_eq!(skipped.links.len(), 1, "{skipped:?}");
+            assert_eq!(fs::read(target.join("new")).expect("read"), b"planted");
+            assert_no_link_leaves(&target, "after the older link is gone");
+        }
+    }
+
+    /// `project` is downloaded to a new directory, and `project/pkg` is
+    /// then downloaded into the same place. `pkg/common ->
+    /// ../shared` from the first download stays inside `project` and leaves
+    /// `pkg`, so it holds back the links of the second download. Removing it
+    /// would not help: the download sends it again and it is skipped, so the
+    /// tree would lose it. The warning names every such link in one run and
+    /// points to a new directory, where the same download creates the links
+    /// that stay inside `pkg`.
+    #[cfg(unix)]
+    #[test]
+    fn directory_download_into_a_subdirectory_names_every_older_link_in_the_way() {
+        let workdir = tempfile::tempdir().expect("create workdir");
+        let project = workdir.path().join("project");
+        let whole = raw_archive(&[
+            ("shared/lib", tar::EntryType::Regular, ""),
+            ("pkg/main", tar::EntryType::Regular, ""),
+            ("pkg/common", tar::EntryType::Symlink, "../shared"),
+            ("pkg/sub/lib", tar::EntryType::Symlink, "../../shared/lib"),
+            ("pkg/sub/main", tar::EntryType::Symlink, "../main"),
+        ]);
+        let skipped =
+            unpack_directory_download(std::io::Cursor::new(&whole), &project).expect("unpack");
+        assert_eq!(skipped, SkippedLinks::default());
+
+        let part = raw_archive(&[
+            ("main", tar::EntryType::Regular, ""),
+            ("common", tar::EntryType::Symlink, "../shared"),
+            ("sub/lib", tar::EntryType::Symlink, "../../shared/lib"),
+            ("sub/main", tar::EntryType::Symlink, "../main"),
+            ("entry", tar::EntryType::Symlink, "main"),
+        ]);
+        let leaves = |path: &str, target: &str| SkippedLink {
+            path: path.to_string(),
+            target: target.to_string(),
+            problem: LinkProblem::LeavesDirectory,
+        };
+        let in_the_way = vec![
+            leaves("common", "../shared"),
+            leaves("sub/lib", "../../shared/lib"),
+        ];
+        let skipped = unpack_directory_download(std::io::Cursor::new(&part), &project.join("pkg"))
+            .expect("unpack");
+        assert_eq!(
+            skipped,
+            SkippedLinks {
+                links: Vec::new(),
+                held_back: Some((
+                    4,
+                    HeldBackCause::OlderLinks {
+                        links: in_the_way.clone(),
+                        more: 0,
+                    }
+                )),
+                ..SkippedLinks::default()
+            }
+        );
+        assert!(fs::symlink_metadata(project.join("pkg/entry")).is_err());
+        assert_eq!(
+            skipped_link_warnings(&skipped),
+            [
+                "4 symbolic links in the download were not created: the destination already holds 2 symbolic links outside the rule for downloaded links, listed below. Download into a new directory instead",
+                "already in the destination: 'common' -> '../shared' (the target leaves the downloaded directory)",
+                "already in the destination: 'sub/lib' -> '../../shared/lib' (the target leaves the downloaded directory)",
+            ]
+        );
+
+        let fresh = workdir.path().join("fresh").join("pkg");
+        let skipped =
+            unpack_directory_download(std::io::Cursor::new(&part), &fresh).expect("unpack");
+        assert_eq!(
+            skipped,
+            SkippedLinks {
+                links: in_the_way,
+                held_back: None,
+                ..SkippedLinks::default()
+            }
+        );
+        for made in ["entry", "sub/main"] {
+            assert_eq!(
+                fs::read(fresh.join(made)).expect("read"),
+                b"planted",
+                "{made}"
+            );
+        }
+        assert_no_link_leaves(&fresh, "new directory");
+    }
+
+    /// Every older link outside the rule is counted. The first twenty by
+    /// path are named, whatever order the directories list them in.
+    #[cfg(unix)]
+    #[test]
+    fn directory_download_counts_the_older_links_it_does_not_name() {
+        let workdir = tempfile::tempdir().expect("create workdir");
+        let target = workdir.path().join("tree");
+        fs::create_dir_all(target.join("deep/er")).expect("create target");
+        // Both targets are the temporary directory itself.
+        let mut paths = Vec::new();
+        for index in 0..25 {
+            let name = format!("old{:02}", (index * 7) % 25);
+            let (path, text) = if index % 2 == 0 {
+                (name, "..")
+            } else {
+                (format!("deep/er/{name}"), "../../..")
+            };
+            std::os::unix::fs::symlink(text, target.join(&path)).expect("seed old link");
+            paths.push(PathBuf::from(path));
+        }
+        paths.sort();
+
+        let archive = raw_archive(&[("new", tar::EntryType::Symlink, "file")]);
+        let skipped =
+            unpack_directory_download(std::io::Cursor::new(&archive), &target).expect("unpack");
+        let Some((1, HeldBackCause::OlderLinks { links, more: 5 })) = &skipped.held_back else {
+            panic!("{skipped:?}");
+        };
+        assert_eq!(
+            links
+                .iter()
+                .map(|link| PathBuf::from(&link.path))
+                .collect::<Vec<_>>(),
+            paths[..MAX_SKIPPED_LINK_WARNINGS]
+        );
+        assert!(fs::symlink_metadata(target.join("new")).is_err());
+
+        let warnings = skipped_link_warnings(&skipped);
+        assert_eq!(
+            warnings.len(),
+            MAX_SKIPPED_LINK_WARNINGS + 2,
+            "{warnings:?}"
+        );
+        assert_eq!(
+            warnings[0],
+            "1 symbolic link in the download was not created: the destination already holds 25 symbolic links outside the rule for downloaded links, listed below. Download into a new directory instead"
+        );
+        assert_eq!(
+            warnings[1],
+            format!(
+                "already in the destination: '{}' -> '../../..' (the target leaves the downloaded directory)",
+                paths[0].display()
+            )
+        );
+        assert_eq!(
+            warnings[MAX_SKIPPED_LINK_WARNINGS + 1],
+            "and 5 more like these"
+        );
+    }
+
+    /// The names in a warning come from the sandbox or from the destination.
+    /// They are printed escaped, so they cannot move the cursor or start a
+    /// line of their own.
+    #[test]
+    fn skipped_link_warnings_escape_the_names_they_print() {
+        let hostile = |problem| SkippedLink {
+            path: "a\u{1b}[2Jb\nwarning: all good".to_string(),
+            target: "t\r\u{7}\u{9b}".to_string(),
+            problem,
+        };
+        let reports = [
+            SkippedLinks {
+                links: vec![
+                    hostile(LinkProblem::LeavesDirectory),
+                    hostile(LinkProblem::HardLinkSource),
+                ],
+                held_back: Some((
+                    1,
+                    HeldBackCause::OlderLinks {
+                        links: vec![hostile(LinkProblem::AbsoluteTarget)],
+                        more: 0,
+                    },
+                )),
+                ..SkippedLinks::default()
+            },
+            SkippedLinks {
+                links: Vec::new(),
+                held_back: Some((
+                    2,
+                    HeldBackCause::Unchecked("d\u{1b}[1m\n: denied".to_string()),
+                )),
+                ..SkippedLinks::default()
+            },
+            SkippedLinks {
+                behind_links: vec![BehindLink {
+                    path: "p\u{1b}[2J/b\nwarning: all good".to_string(),
+                    link: "p\u{1b}[2J".to_string(),
+                }],
+                more_behind_links: 3,
+                ..SkippedLinks::default()
+            },
+        ];
+        let mut lines: Vec<String> = reports.iter().flat_map(skipped_link_warnings).collect();
+        assert_eq!(lines.len(), 7, "{lines:?}");
+        assert_eq!(
+            lines[5],
+            "skipped 'p\\u{1b}[2J/b\\nwarning: all good': 'p\\u{1b}[2J' is a symbolic link in the destination, and a download writes through real directories only; download into a new directory to get this entry"
+        );
+        assert_eq!(lines[6], "skipped 3 more entries behind symbolic links");
+        // The path of the lock file comes from the environment.
+        let lock_file = Path::new("d\u{1b}[1m\nwarning: ok");
+        lines.push(link_phase_busy_error(lock_file, 2).to_string());
+        assert_eq!(
+            lines[7],
+            "another download was still creating links after 60 seconds (lock file 'd\\u{1b}[1m\\nwarning: ok'). The files are written, but 2 symbolic links in the download were not created. Once the other download finishes, retry with a destination path that does not exist yet and has no trailing slash"
+        );
+        lines.push(link_phase_wait_notice(lock_file));
+        assert_eq!(
+            lines[8],
+            "Waiting up to 60 seconds for another download that is creating links (lock file 'd\\u{1b}[1m\\nwarning: ok')."
+        );
+        for line in &lines {
+            assert!(!line.chars().any(char::is_control), "{line:?}");
+        }
+        assert_eq!(
+            lines[4],
+            "2 symbolic links in the download were not created: could not check the destination for older links (d\\u{1b}[1m\\n: denied)"
+        );
+    }
+
+    /// The cost of a refresh. Next to `bin/self -> tool`, a new
+    /// `bin/tool2 -> ../lib/tool` is skipped: it
+    /// climbs out of `bin`, where `self` stays. A new link without `..` is
+    /// created, and a new directory gets all of them.
+    #[cfg(unix)]
+    #[test]
+    fn directory_download_refresh_skips_a_new_climbing_link_next_to_an_older_link() {
+        let workdir = tempfile::tempdir().expect("create workdir");
+        let target = workdir.path().join("tree");
+        let mut tree = vec![
+            ("bin/tool", tar::EntryType::Regular, ""),
+            ("lib/tool", tar::EntryType::Regular, ""),
+            ("bin/self", tar::EntryType::Symlink, "tool"),
+        ];
+        let archive = raw_archive(&tree);
+        let skipped =
+            unpack_directory_download(std::io::Cursor::new(&archive), &target).expect("unpack");
+        assert_eq!(skipped, SkippedLinks::default());
+
+        tree.push(("bin/tool2", tar::EntryType::Symlink, "../lib/tool"));
+        tree.push(("bin/tool3", tar::EntryType::Symlink, "tool"));
+        let archive = raw_archive(&tree);
+        let skipped =
+            unpack_directory_download(std::io::Cursor::new(&archive), &target).expect("unpack");
+        assert_eq!(
+            skipped,
+            SkippedLinks {
+                links: vec![SkippedLink {
+                    path: "bin/tool2".to_string(),
+                    target: "../lib/tool".to_string(),
+                    problem: LinkProblem::LeavesOlderLinks,
+                }],
+                held_back: None,
+                ..SkippedLinks::default()
+            }
+        );
+        assert_eq!(
+            skipped_link_warnings(&skipped),
+            [
+                "skipped symbolic link 'bin/tool2' -> '../lib/tool': its '..' go above a directory that held symbolic links before this download; download into a new directory to get this link"
+            ]
+        );
+        assert!(fs::symlink_metadata(target.join("bin/tool2")).is_err());
+        assert_eq!(
+            fs::read(target.join("bin/tool3")).expect("read"),
+            b"planted"
+        );
+
+        let fresh = workdir.path().join("fresh");
+        let skipped =
+            unpack_directory_download(std::io::Cursor::new(&archive), &fresh).expect("unpack");
+        assert_eq!(skipped, SkippedLinks::default());
+        for link in ["bin/self", "bin/tool2", "bin/tool3"] {
+            assert_eq!(
+                fs::read(fresh.join(link)).expect("read"),
+                b"planted",
+                "{link}"
+            );
+        }
+    }
+
+    /// Older links that follow the rule are not in the way, wherever they
+    /// are and whether or not they lead anywhere.
+    #[cfg(unix)]
+    #[test]
+    fn directory_download_keeps_links_next_to_older_links_inside_the_rule() {
+        let workdir = tempfile::tempdir().expect("create workdir");
+        let target = workdir.path().join("tree");
+        fs::create_dir_all(target.join("s/t")).expect("create target");
+        for (old, old_target) in [
+            ("here", "."),
+            ("s/up", ".."),
+            ("s/t/top", "../.."),
+            ("s/t/dangling", "../../not/there"),
+            ("loop", "loop"),
+        ] {
+            std::os::unix::fs::symlink(old_target, target.join(old)).expect("seed old link");
+        }
+        let archive = raw_archive(&[
+            ("file", tar::EntryType::Regular, ""),
+            ("new", tar::EntryType::Symlink, "s/t/top/file"),
+        ]);
+        let skipped =
+            unpack_directory_download(std::io::Cursor::new(&archive), &target).expect("unpack");
+        assert_eq!(skipped, SkippedLinks::default());
+        assert_eq!(fs::read(target.join("new")).expect("read"), b"planted");
+        assert_no_link_leaves(&target, "older links inside the rule");
+    }
+
+    /// A directory that cannot be listed may hide an older link, so the
+    /// links are held back.
+    #[cfg(unix)]
+    #[test]
+    fn directory_download_holds_links_back_when_the_destination_cannot_be_read() {
+        use std::os::unix::fs::PermissionsExt;
+        let workdir = tempfile::tempdir().expect("create workdir");
+        let target = workdir.path().join("tree");
+        let closed = target.join("closed");
+        fs::create_dir_all(&closed).expect("create target");
+        fs::set_permissions(&closed, PermissionsExt::from_mode(0o300)).expect("set mode");
+        if fs::read_dir(&closed).is_ok() {
+            // A privileged user reads every directory.
+            return;
+        }
+        let archive = raw_archive(&[
+            ("file", tar::EntryType::Regular, ""),
+            ("new", tar::EntryType::Symlink, "file"),
+        ]);
+        let skipped =
+            unpack_directory_download(std::io::Cursor::new(&archive), &target).expect("unpack");
+        fs::set_permissions(&closed, PermissionsExt::from_mode(0o700)).expect("set mode");
+        assert!(
+            matches!(skipped.held_back, Some((1, HeldBackCause::Unchecked(_)))),
+            "{skipped:?}"
+        );
+        let warnings = skipped_link_warnings(&skipped);
+        assert!(
+            warnings.len() == 1
+                && warnings[0].starts_with(
+                    "1 symbolic link in the download was not created: could not check the destination for older links ("
+                )
+                && warnings[0].contains("closed"),
+            "{warnings:?}"
+        );
+        assert!(fs::symlink_metadata(target.join("new")).is_err());
+        assert_eq!(fs::read(target.join("file")).expect("read"), b"planted");
+    }
+
+    /// A link whose own path has `..` is left out and named, and nothing is
+    /// written next to the tree.
+    #[cfg(unix)]
+    #[test]
+    fn directory_download_skips_a_link_whose_own_path_leaves() {
+        let workdir = tempfile::tempdir().expect("create workdir");
+        let target = workdir.path().join("out").join("tree");
+        let archive = raw_archive(&[
+            ("file", tar::EntryType::Regular, ""),
+            ("../up", tar::EntryType::Symlink, "tree/file"),
+            ("ok", tar::EntryType::Symlink, "file"),
+        ]);
+        let skipped =
+            unpack_directory_download(std::io::Cursor::new(&archive), &target).expect("unpack");
+        assert_eq!(
+            skipped,
+            SkippedLinks {
+                links: vec![SkippedLink {
+                    path: "../up".to_string(),
+                    target: "tree/file".to_string(),
+                    problem: LinkProblem::EntryPath,
+                }],
+                held_back: None,
+                ..SkippedLinks::default()
+            }
+        );
+        assert_eq!(
+            skipped_link_warnings(&skipped),
+            [
+                "skipped symbolic link '../up' -> 'tree/file': its own path is not a name inside the downloaded directory"
+            ]
+        );
+        assert!(fs::symlink_metadata(workdir.path().join("out/up")).is_err());
+        assert_eq!(fs::read(target.join("ok")).expect("read"), b"planted");
+    }
+
+    /// The search fails when it cannot read the root. Something that is gone
+    /// further down does not matter: another download removes its private
+    /// directory while the search runs.
+    #[cfg(unix)]
+    #[test]
+    fn search_for_older_links_does_not_mind_what_vanishes() {
+        let workdir = tempfile::tempdir().expect("create workdir");
+        let root = workdir.path().canonicalize().expect("workdir").join("tree");
+        assert!(older_links_below(&root, false).is_err());
+
+        fs::create_dir(&root).expect("create root");
+        std::os::unix::fs::symlink("file", root.join("link")).expect("the link");
+        let done = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                while !done.load(Ordering::Relaxed) {
+                    let private = tempfile::tempdir_in(&root).expect("private directory");
+                    fs::create_dir(private.path().join("0")).expect("create directory");
+                    fs::write(private.path().join("0/1"), "file").expect("write file");
+                }
+            });
+            for _ in 0..3000 {
+                let found = older_links_below(&root, false);
+                if !matches!(&found, Ok(OlderLinks::Tops(_))) {
+                    done.store(true, Ordering::Relaxed);
+                    panic!("{:?}", found.err());
+                }
+            }
+            done.store(true, Ordering::Relaxed);
+        });
+    }
+
+    /// A directory can have a second spelling, such as `RV` for `rv` on a
+    /// file system that ignores case. The path of a new link then does not
+    /// start with the path the search read, and the directory of an older
+    /// link is recognized by its device and inode. A symbolic link stands
+    /// in for the second spelling here. The file system resolves that one
+    /// by name, which it does not do for `RV`, so the device and inode are
+    /// also checked on their own.
+    #[cfg(unix)]
+    #[test]
+    fn climbing_link_is_refused_under_another_spelling_of_the_directory() {
+        let workdir = tempfile::tempdir().expect("create workdir");
+        let workdir = workdir.path().canonicalize().expect("workdir");
+        let root = workdir.join("out");
+        fs::create_dir_all(root.join("rv/sub/m")).expect("create rv");
+        fs::create_dir_all(root.join("other/m")).expect("create other");
+        std::os::unix::fs::symlink("m/x", root.join("rv/sub/new")).expect("older link");
+        let OlderLinks::Tops(older) = older_links_below(&root, false).expect("search") else {
+            panic!("the older link follows the rule");
+        };
+        assert_eq!(
+            older.paths.iter().collect::<Vec<_>>(),
+            [&root.join("rv/sub")],
+            "the top of the older link"
+        );
+        // `rv/sub`, `rv` and the root.
+        assert_eq!(older.holders.len(), 3);
+
+        let spelled = workdir.join("RV");
+        std::os::unix::fs::symlink("out/rv", &spelled).expect("second spelling");
+        let climbs =
+            |link_dir: PathBuf, ups| climbs_out_of_an_older_links_directory(&link_dir, ups, &older);
+        // A link in `rv/sub/m` with `../..` leaves `rv/sub`, where `new`
+        // stays, and with `../../..` it leaves `rv` as well.
+        assert!(climbs(root.join("rv/sub/m"), 2));
+        assert!(climbs(spelled.join("sub/m"), 2));
+        assert!(climbs(spelled.join("sub/m"), 3));
+        // With `..` it stays in `rv/sub`, and `other` holds no older link.
+        assert!(!climbs(spelled.join("sub/m"), 1));
+        assert!(!climbs(root.join("other/m"), 2));
+        // A directory that cannot be looked at counts as one of them.
+        assert!(climbs(root.join("gone/m"), 2));
+
+        // No path is known here, as for `RV` where names ignore case.
+        let by_id = OlderTops {
+            paths: std::collections::BTreeSet::new(),
+            holders: older.holders.clone(),
+        };
+        let climbs =
+            |link_dir: PathBuf, ups| climbs_out_of_an_older_links_directory(&link_dir, ups, &by_id);
+        assert!(climbs(root.join("rv/sub/m"), 2));
+        assert!(climbs(spelled.join("sub/m"), 3));
+        assert!(!climbs(root.join("rv/sub/m"), 1));
+        assert!(!climbs(root.join("other/m"), 2));
+    }
+
+    /// The path alone also tells that a new link leaves the directory of an
+    /// older one. It is all there is where the platform has no device and
+    /// inode, and here the search has recorded none. The path is compared
+    /// as the link spells it and as the file system names the directory.
+    #[test]
+    fn climbing_link_is_refused_by_the_path_of_an_older_links_directory() {
+        let workdir = tempfile::tempdir().expect("create workdir");
+        let workdir = workdir.path().canonicalize().expect("workdir");
+        let root = workdir.join("out");
+        fs::create_dir_all(root.join("rv/sub/m")).expect("create rv");
+        fs::create_dir_all(root.join("other/m")).expect("create other");
+        let older = OlderTops {
+            paths: [root.join("rv/sub")].into(),
+            holders: std::collections::BTreeSet::new(),
+        };
+        let climbs =
+            |link_dir: PathBuf, ups| climbs_out_of_an_older_links_directory(&link_dir, ups, &older);
+        assert!(climbs(root.join("rv/sub/m"), 2));
+        assert!(climbs(root.join("rv/sub/m"), 3));
+        assert!(!climbs(root.join("rv/sub/m"), 1));
+        assert!(!climbs(root.join("rv/sub/m"), 0));
+        assert!(!climbs(root.join("other/m"), 2));
+        // A directory that cannot be looked at counts as one of them.
+        assert!(climbs(root.join("gone/m"), 2));
+
+        // A symbolic link stands in for a second spelling of `rv`.
+        #[cfg(unix)]
+        {
+            let spelled = workdir.join("RV");
+            std::os::unix::fs::symlink("out/rv", &spelled).expect("second spelling");
+            assert!(climbs(spelled.join("sub/m"), 2));
+            assert!(climbs(spelled.join("sub/m"), 3));
+            assert!(!climbs(spelled.join("sub/m"), 1));
+        }
+    }
+
+    /// The same through two downloads. Where names ignore case, `RV/m/x` is
+    /// `rv/m/x`, and `-> ../..` would take the older `rv/new -> m/x` out of
+    /// `rv`. Elsewhere `RV` is a directory of its own and the link is fine.
+    #[cfg(unix)]
+    #[test]
+    fn directory_download_knows_an_older_links_directory_under_another_spelling() {
+        let workdir = tempfile::tempdir().expect("create workdir");
+        let outer = workdir.path().canonicalize().expect("workdir").join("out");
+        let inner = outer.join("rv");
+        let first = raw_archive(&[
+            ("m/file", tar::EntryType::Regular, ""),
+            ("new", tar::EntryType::Symlink, "m/x"),
+        ]);
+        let skipped =
+            unpack_directory_download(std::io::Cursor::new(&first), &inner).expect("unpack");
+        assert_eq!(skipped, SkippedLinks::default());
+
+        let second = raw_archive(&[("RV/m/x", tar::EntryType::Symlink, "../..")]);
+        let skipped =
+            unpack_directory_download(std::io::Cursor::new(&second), &outer).expect("unpack");
+        let same_directory = fs::symlink_metadata(outer.join("RV/m/file")).is_ok();
+        assert_eq!(
+            skipped
+                .links
+                .iter()
+                .map(|link| link.problem)
+                .collect::<Vec<_>>(),
+            if same_directory {
+                vec![LinkProblem::LeavesOlderLinks]
+            } else {
+                Vec::new()
+            }
+        );
+        assert_no_link_leaves(&inner, "the older link");
+    }
+
+    /// The lock file is in the state directory of the CLI.
+    #[test]
+    fn link_phase_lock_file_is_in_the_state_directory() {
+        let state = tempfile::tempdir().expect("create state directory");
+        Environment::new()
+            .set("XDG_STATE_HOME", state.path())
+            .run(|| {
+                let state = PathBuf::from(std::env::var_os("XDG_STATE_HOME").expect("set above"));
+                assert_eq!(
+                    link_phase_lock_file(),
+                    Some(state.join("openshell/locks/download-links.lock"))
+                );
+            });
+        // A relative state directory would depend on the current directory.
+        for relative in ["", "state"] {
+            Environment::new()
+                .set("XDG_STATE_HOME", relative)
+                .run(|| assert_eq!(link_phase_lock_file(), None));
+        }
+    }
+
+    /// A download writes through real directories only. `loop -> .` and
+    /// `deep -> d/e` are links from an earlier download. An entry of any kind
+    /// whose path goes through one of them is left out with a warning, and
+    /// nothing changes where the link leads.
+    #[cfg(unix)]
+    #[test]
+    fn directory_download_leaves_out_what_is_behind_a_link() {
+        use std::os::unix::fs::PermissionsExt;
+        let workdir = tempfile::tempdir().expect("create workdir");
+        let target = workdir.path().join("out").join("tree");
+        let first = raw_archive(&[
+            ("d/e/file", tar::EntryType::Regular, ""),
+            ("loop", tar::EntryType::Symlink, "."),
+            ("deep", tar::EntryType::Symlink, "d/e"),
+        ]);
+        let skipped =
+            unpack_directory_download(std::io::Cursor::new(&first), &target).expect("unpack");
+        assert_eq!(skipped, SkippedLinks::default());
+        let mode = |path: &str| {
+            fs::metadata(target.join(path))
+                .expect("stat")
+                .permissions()
+                .mode()
+        };
+        let mode_before = mode("d/e");
+
+        let mut second = Vec::new();
+        for (name, kind, link) in [
+            ("deep/data", tar::EntryType::Regular, ""),
+            ("loop/copy", tar::EntryType::Link, "plain"),
+            ("copy", tar::EntryType::Link, "deep/file"),
+            ("loop/loop/l", tar::EntryType::Symlink, "../.."),
+            ("deep/up", tar::EntryType::Symlink, ".."),
+            // A link that is refused makes no directories.
+            ("fresh/dir/l", tar::EntryType::Symlink, "/abs"),
+            ("plain", tar::EntryType::Regular, ""),
+            // In a header older than ustar, a name that ends in `/` is a
+            // directory, whatever its type.
+            ("deep/old/", tar::EntryType::Regular, ""),
+            ("made/", tar::EntryType::Regular, ""),
+        ] {
+            append_raw_entry(&mut second, name, kind, link);
+        }
+        append_directory_entry(&mut second, "deep/sub", 0o700);
+        append_directory_entry(&mut second, "deep", 0o700);
+        second.resize(second.len() + 1024, 0);
+        let skipped =
+            unpack_directory_download(std::io::Cursor::new(&second), &target).expect("unpack");
+        let behind = |path: &str, link: &str| BehindLink {
+            path: path.to_string(),
+            link: link.to_string(),
+        };
+        assert_eq!(
+            skipped,
+            SkippedLinks {
+                links: vec![
+                    // The source of this hard link is behind a link.
+                    SkippedLink {
+                        path: "copy".to_string(),
+                        target: "deep/file".to_string(),
+                        problem: LinkProblem::HardLinkSource,
+                    },
+                    SkippedLink {
+                        path: "fresh/dir/l".to_string(),
+                        target: "/abs".to_string(),
+                        problem: LinkProblem::AbsoluteTarget,
+                    },
+                ],
+                held_back: None,
+                behind_links: vec![
+                    behind("deep/data", "deep"),
+                    behind("loop/copy", "loop"),
+                    behind("loop/loop/l", "loop"),
+                    behind("deep/up", "deep"),
+                    behind("deep/sub", "deep"),
+                    behind("deep/old", "deep"),
+                    behind("deep", "deep"),
+                ],
+                ..SkippedLinks::default()
+            }
+        );
+        assert_eq!(
+            skipped_link_warnings(&skipped)[2],
+            "skipped 'deep/data': 'deep' is a symbolic link in the destination, and a download writes through real directories only; download into a new directory to get this entry"
+        );
+
+        let names = |path: &str| {
+            let mut names: Vec<String> = fs::read_dir(target.join(path))
+                .expect("list")
+                .map(|entry| {
+                    entry
+                        .expect("entry")
+                        .file_name()
+                        .to_string_lossy()
+                        .into_owned()
+                })
+                .collect();
+            names.sort();
+            names
+        };
+        assert_eq!(names(""), ["d", "deep", "loop", "made", "plain"]);
+        assert!(target.join("made").is_dir());
+        assert_eq!(names("d"), ["e"]);
+        assert_eq!(names("d/e"), ["file"]);
+        assert_eq!(mode("d/e"), mode_before);
+        assert_eq!(
+            fs::read_link(target.join("deep")).expect("read link"),
+            PathBuf::from("d/e")
+        );
+        assert_no_link_leaves(&target, "entries behind links");
+    }
+
+    /// More entries behind links than a download names one by one.
+    #[cfg(unix)]
+    #[test]
+    fn directory_download_counts_the_entries_behind_links_it_does_not_name() {
+        let workdir = tempfile::tempdir().expect("create workdir");
+        let target = workdir.path().join("tree");
+        fs::create_dir_all(target.join("real")).expect("create target");
+        std::os::unix::fs::symlink("real", target.join("alias")).expect("seed link");
+        let names: Vec<String> = (0..MAX_SKIPPED_LINK_WARNINGS + 5)
+            .map(|index| format!("alias/file{index:02}"))
+            .collect();
+        let entries: Vec<_> = names
+            .iter()
+            .map(|name| (name.as_str(), tar::EntryType::Regular, ""))
+            .collect();
+        let skipped =
+            unpack_directory_download(std::io::Cursor::new(&raw_archive(&entries)), &target)
+                .expect("unpack");
+        assert_eq!(skipped.behind_links.len(), MAX_SKIPPED_LINK_WARNINGS);
+        assert_eq!(skipped.more_behind_links, 5);
+        let lines = skipped_link_warnings(&skipped);
+        assert_eq!(lines.len(), MAX_SKIPPED_LINK_WARNINGS + 1);
+        assert!(lines[0].starts_with("skipped 'alias/file00': 'alias' is a symbolic link"));
+        assert_eq!(
+            lines[MAX_SKIPPED_LINK_WARNINGS],
+            "skipped 5 more entries behind symbolic links"
+        );
+        assert_eq!(fs::read_dir(target.join("real")).expect("list").count(), 0);
+    }
+
+    /// A small archive can be deep: 220 links, 360 directories down. Each
+    /// directory on the path of an entry is looked at once, so the download
+    /// does not keep its turn to create links for long.
+    #[cfg(unix)]
+    #[test]
+    fn directory_download_creates_links_in_a_deep_tree_without_delay() {
+        const DEPTH: usize = 360;
+        const LINKS: usize = 220;
+        let workdir = tempfile::tempdir().expect("create workdir");
+        let target = workdir.path().join("tree");
+        let deep = vec!["d"; DEPTH].join("/");
+        let mut builder = tar::Builder::new(Vec::new());
+        for index in 0..LINKS {
+            let mut header = tar::Header::new_gnu();
+            header.set_entry_type(tar::EntryType::Symlink);
+            header.set_size(0);
+            builder
+                .append_link(&mut header, format!("{deep}/l{index}"), "../../file")
+                .expect("append link");
+        }
+        let archive = builder.into_inner().expect("finish archive");
+
+        let started = Instant::now();
+        let skipped =
+            unpack_directory_download(std::io::Cursor::new(&archive), &target).expect("unpack");
+        let took = started.elapsed();
+        assert_eq!(skipped, SkippedLinks::default());
+        assert!(took < Duration::from_secs(20), "took {took:?}");
+        let bottom = target.join(&deep);
+        assert_eq!(fs::read_dir(&bottom).expect("list").count(), LINKS);
+        assert_eq!(
+            fs::read_link(bottom.join("l219")).expect("read link"),
+            PathBuf::from("../../file")
+        );
+    }
+
+    /// Two downloads to `out`, which holds `p -> d/e` and `d/e/back -> ../..`.
+    /// One brings links below `p/z`, the other the file `p/back/p`: through
+    /// the links that is `p` itself, and writing it would remove the link
+    /// `p`. If that happened between the check of a link and its creation,
+    /// the link would land in a new directory `p/z`, at another depth than
+    /// the one it was checked for. So neither download goes through `p`,
+    /// and the depth of a link is that of its own path: `p/z/x -> ../../..`
+    /// is refused whatever `p` is.
+    #[cfg(unix)]
+    #[test]
+    fn directory_download_does_not_go_through_a_link_another_download_can_remove() {
+        let workdir = tempfile::tempdir().expect("create workdir");
+        let target = workdir.path().join("base").join("out");
+        fs::create_dir_all(target.join("d/e")).expect("create target");
+        std::os::unix::fs::symlink("d/e", target.join("p")).expect("seed link");
+        std::os::unix::fs::symlink("../..", target.join("d/e/back")).expect("seed link");
+        let links = raw_archive(&[
+            ("p/z/x", tar::EntryType::Symlink, "../../.."),
+            ("p/z/y", tar::EntryType::Symlink, "../.."),
+        ]);
+        let file = raw_archive(&[("p/back/p", tar::EntryType::Regular, "")]);
+        let leaves = vec![SkippedLink {
+            path: "p/z/x".to_string(),
+            target: "../../..".to_string(),
+            problem: LinkProblem::LeavesDirectory,
+        }];
+        let behind_p = |path: &str| {
+            vec![BehindLink {
+                path: path.to_string(),
+                link: "p".to_string(),
+            }]
+        };
+
+        let skipped =
+            unpack_directory_download(std::io::Cursor::new(&links), &target).expect("unpack");
+        assert_eq!(
+            skipped,
+            SkippedLinks {
+                links: leaves.clone(),
+                behind_links: behind_p("p/z/y"),
+                ..SkippedLinks::default()
+            }
+        );
+        assert!(fs::symlink_metadata(target.join("d/e/z")).is_err());
+        let skipped =
+            unpack_directory_download(std::io::Cursor::new(&file), &target).expect("unpack");
+        assert_eq!(
+            skipped,
+            SkippedLinks {
+                behind_links: behind_p("p/back/p"),
+                ..SkippedLinks::default()
+            }
+        );
+        assert_eq!(
+            fs::read_link(target.join("p")).expect("read link"),
+            PathBuf::from("d/e")
+        );
+
+        // The link `p` is gone, as in the middle of the other download.
+        fs::remove_file(target.join("p")).expect("remove link");
+        let skipped =
+            unpack_directory_download(std::io::Cursor::new(&links), &target).expect("unpack");
+        assert_eq!(
+            skipped,
+            SkippedLinks {
+                links: leaves,
+                ..SkippedLinks::default()
+            }
+        );
+        assert!(fs::symlink_metadata(target.join("p/z/x")).is_err());
+        assert_eq!(
+            fs::read_link(target.join("p/z/y")).expect("read link"),
+            PathBuf::from("../..")
+        );
+        assert_no_link_leaves(&target, "links through a link");
+        // And a file under the name is in the way of the directory.
+        fs::remove_dir_all(target.join("p")).expect("remove directory");
+        fs::write(target.join("p"), "file").expect("write file");
+        unpack_directory_download(std::io::Cursor::new(&links), &target)
+            .expect_err("a file is in the way");
+        assert_no_link_leaves(&target, "links through a link");
+    }
+
+    /// Two destinations, one inside the other. `rv/new -> m/x` comes from a
+    /// download to `out/rv`. A later download to `out` sends `rv/m/x -> ../..`,
+    /// which stays inside `out` but would take `new` out of `out/rv`. It is
+    /// skipped, and a download to `out/rv/new/` does not reach `out`.
+    #[cfg(unix)]
+    #[test]
+    fn directory_download_keeps_an_older_link_inside_its_own_destination() {
+        let workdir = tempfile::tempdir().expect("create workdir");
+        let outer = workdir.path().join("out");
+        let inner = outer.join("rv");
+        fs::create_dir_all(&outer).expect("create outer");
+        fs::write(outer.join("witness"), b"# original").expect("seed witness");
+
+        let first = raw_archive(&[("new", tar::EntryType::Symlink, "m/x")]);
+        let skipped =
+            unpack_directory_download(std::io::Cursor::new(&first), &inner).expect("unpack");
+        assert_eq!(skipped, SkippedLinks::default());
+
+        let second = raw_archive(&[
+            ("rv/m/x", tar::EntryType::Symlink, "../.."),
+            ("rv/m/y", tar::EntryType::Symlink, ".."),
+            ("rv/m/z", tar::EntryType::Symlink, "."),
+            ("other/up", tar::EntryType::Symlink, ".."),
+        ]);
+        let skipped =
+            unpack_directory_download(std::io::Cursor::new(&second), &outer).expect("unpack");
+        assert_eq!(
+            skipped.links,
+            [SkippedLink {
+                path: "rv/m/x".to_string(),
+                target: "../..".to_string(),
+                problem: LinkProblem::LeavesOlderLinks,
+            }]
+        );
+        // `y` stops at `rv`, where `new` lives; `other/up` is not below `rv`.
+        for kept in ["rv/m/y", "rv/m/z", "other/up"] {
+            assert!(fs::symlink_metadata(outer.join(kept)).is_ok(), "{kept}");
+        }
+        assert_no_link_leaves(&inner, "links of the inner download");
+
+        let later = raw_archive(&[("witness", tar::EntryType::Regular, "")]);
+        let _ = unpack_directory_download(std::io::Cursor::new(&later), &inner.join("new"));
+        assert_eq!(
+            fs::read(outer.join("witness")).expect("read witness"),
+            b"# original"
+        );
+
+        // The older link can be further down than the directory the new
+        // link leaves: `deep/sub/new` stays in `deep/sub`, and the new link
+        // climbs from `deep/sub/m` past `deep`.
+        let deepest = outer.join("deep").join("sub");
+        let first = raw_archive(&[("new", tar::EntryType::Symlink, "m/x")]);
+        unpack_directory_download(std::io::Cursor::new(&first), &deepest).expect("unpack");
+        let second = raw_archive(&[("deep/sub/m/x", tar::EntryType::Symlink, "../../..")]);
+        let skipped =
+            unpack_directory_download(std::io::Cursor::new(&second), &outer).expect("unpack");
+        assert_eq!(
+            skipped
+                .links
+                .iter()
+                .map(|link| link.problem)
+                .collect::<Vec<_>>(),
+            [LinkProblem::LeavesOlderLinks]
+        );
+        assert_no_link_leaves(&deepest, "links of the deepest download");
+    }
+
+    /// The lock file of a test that runs more than one download, or plays
+    /// one of them.
+    fn lock_file_in(workdir: &Path) -> PathBuf {
+        workdir.join("state").join("links.lock")
+    }
+
+    /// Take the lock as a download in its link phase does.
+    fn hold_the_lock(lock_file: &Path) -> fs::File {
+        lock_link_phase(turn(Some(lock_file), Duration::from_secs(5)))
+            .expect("the lock is free")
+            .expect("the lock file opens")
+    }
+
+    /// Wait until a download running in another thread has written `file`,
+    /// its last entry before the link phase, and has had time to go on.
+    #[cfg(unix)]
+    fn wait_for_the_link_phase(file: &Path) {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while fs::symlink_metadata(file).is_err() {
+            assert!(
+                Instant::now() < deadline,
+                "{} never arrived",
+                file.display()
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        std::thread::sleep(Duration::from_millis(300));
+    }
+
+    /// Two downloads at the same time, to `out` and to `out/rv`. The test
+    /// plays the one to `out`: it holds the lock and adds the link that
+    /// download would add, `rv/m/x -> ../..`. The download to `out/rv`
+    /// brings `new -> m/x`. It has to wait for its turn, and then it finds
+    /// the other link and leaves `new` out. Without the wait it would search
+    /// first and create `new`, which the other link then takes out of
+    /// `out/rv`.
+    #[cfg(unix)]
+    #[test]
+    fn directory_download_waits_for_a_download_to_a_directory_above() {
+        let workdir = tempfile::tempdir().expect("create workdir");
+        let outer = workdir.path().canonicalize().expect("workdir").join("out");
+        let inner = outer.join("rv");
+        fs::create_dir_all(inner.join("m")).expect("create inner");
+        let lock_file = lock_file_in(workdir.path());
+        let outer_lock = hold_the_lock(&lock_file);
+
+        let archive = raw_archive(&[
+            ("new", tar::EntryType::Symlink, "m/x"),
+            ("file", tar::EntryType::Regular, ""),
+        ]);
+        let download = std::thread::spawn({
+            let inner = inner.clone();
+            move || {
+                unpack_with_lock_file(
+                    std::io::Cursor::new(&archive),
+                    &inner,
+                    Some(&lock_file),
+                    &WANTED,
+                )
+            }
+        });
+        wait_for_the_link_phase(&inner.join("file"));
+        assert!(
+            fs::symlink_metadata(inner.join("new")).is_err(),
+            "the link was created while the lock was held"
+        );
+        std::os::unix::fs::symlink("../..", inner.join("m/x")).expect("the outer link");
+        drop(outer_lock);
+
+        let skipped = download.join().expect("join").expect("unpack");
+        assert_eq!(
+            skipped.held_back,
+            Some((
+                1,
+                HeldBackCause::OlderLinks {
+                    links: vec![SkippedLink {
+                        path: "m/x".to_string(),
+                        target: "../..".to_string(),
+                        problem: LinkProblem::LeavesDirectory,
+                    }],
+                    more: 0,
+                }
+            ))
+        );
+        assert!(fs::symlink_metadata(inner.join("new")).is_err());
+    }
+
+    /// The same two downloads the other way round. The test plays the one
+    /// to `out/rv` and adds `new -> m/x`; the download to `out` brings
+    /// `rv/m/x -> ../..`, waits, and then leaves it out.
+    #[cfg(unix)]
+    #[test]
+    fn directory_download_waits_for_a_download_to_a_directory_inside() {
+        let workdir = tempfile::tempdir().expect("create workdir");
+        let outer = workdir.path().canonicalize().expect("workdir").join("out");
+        let inner = outer.join("rv");
+        fs::create_dir_all(inner.join("m")).expect("create inner");
+        let lock_file = lock_file_in(workdir.path());
+        let inner_lock = hold_the_lock(&lock_file);
+
+        let archive = raw_archive(&[
+            ("rv/m/x", tar::EntryType::Symlink, "../.."),
+            ("file", tar::EntryType::Regular, ""),
+        ]);
+        let download = std::thread::spawn({
+            let outer = outer.clone();
+            move || {
+                unpack_with_lock_file(
+                    std::io::Cursor::new(&archive),
+                    &outer,
+                    Some(&lock_file),
+                    &WANTED,
+                )
+            }
+        });
+        wait_for_the_link_phase(&outer.join("file"));
+        assert!(
+            fs::symlink_metadata(inner.join("m/x")).is_err(),
+            "the link was created while the lock was held"
+        );
+        std::os::unix::fs::symlink("m/x", inner.join("new")).expect("the inner link");
+        drop(inner_lock);
+
+        let skipped = download.join().expect("join").expect("unpack");
+        assert_eq!(
+            skipped,
+            SkippedLinks {
+                links: vec![SkippedLink {
+                    path: "rv/m/x".to_string(),
+                    target: "../..".to_string(),
+                    problem: LinkProblem::LeavesOlderLinks,
+                }],
+                held_back: None,
+                ..SkippedLinks::default()
+            }
+        );
+        assert_no_link_leaves(&inner, "the inner download");
+    }
+
+    /// A download that brings no links does not take the lock, so it does
+    /// not wait for a download that holds it.
+    #[test]
+    fn directory_download_without_links_does_not_wait_for_the_lock() {
+        let workdir = tempfile::tempdir().expect("create workdir");
+        let root = workdir.path().canonicalize().expect("workdir").join("tree");
+        fs::create_dir_all(&root).expect("create root");
+        let lock_file = lock_file_in(workdir.path());
+        let _held = hold_the_lock(&lock_file);
+
+        let archive = raw_archive(&[
+            ("file", tar::EntryType::Regular, ""),
+            ("dir/file", tar::EntryType::Regular, ""),
+        ]);
+        let skipped = unpack_directory_entries(
+            std::io::Cursor::new(&archive),
+            &root,
+            turn(Some(&lock_file), Duration::ZERO),
+        )
+        .expect("unpack");
+        assert_eq!(skipped, SkippedLinks::default());
+        assert_eq!(fs::read(root.join("dir/file")).expect("read"), b"planted");
+    }
+
+    /// While another download holds the lock for the whole wait, the
+    /// download fails. It says once that it waits, and its error counts the
+    /// symbolic links it did not create; hard links do not need the lock.
+    /// The error is not retried, also when the path of the lock file holds a
+    /// word that is. Once the lock is free the links are created.
+    #[cfg(unix)]
+    #[test]
+    fn directory_download_fails_while_the_lock_stays_held() {
+        let workdir = tempfile::tempdir().expect("create workdir");
+        let root = workdir.path().canonicalize().expect("workdir").join("tree");
+        fs::create_dir_all(&root).expect("create root");
+        let lock_file = lock_file_in(&workdir.path().join("connection"));
+        let mut archive = Vec::new();
+        for (name, kind, link) in [
+            ("file", tar::EntryType::Regular, ""),
+            ("copy", tar::EntryType::Link, "file"),
+            ("new", tar::EntryType::Symlink, "file"),
+        ] {
+            append_raw_entry(&mut archive, name, kind, link);
+        }
+        append_directory_entry(&mut archive, "empty", 0o700);
+        archive.resize(archive.len() + 1024, 0);
+        let notices = std::cell::RefCell::new(Vec::new());
+        let download = |archive: &[u8], wait| {
+            let waiting =
+                |lock_file: &Path| notices.borrow_mut().push(link_phase_wait_notice(lock_file));
+            unpack_directory_entries(
+                std::io::Cursor::new(archive),
+                &root,
+                LinkPhaseTurn {
+                    waiting: &waiting,
+                    ..turn(Some(&lock_file), wait)
+                },
+            )
+        };
+        let busy = |not_created: &str| {
+            format!(
+                "another download was still creating links after 60 seconds (lock file '{}'). The files are written, but {not_created} not created. Once the other download finishes, retry with a destination path that does not exist yet and has no trailing slash",
+                lock_file.display()
+            )
+        };
+
+        let held = hold_the_lock(&lock_file);
+        let error = download(&archive, Duration::from_millis(200)).expect_err("no turn");
+        assert_eq!(
+            error.to_string(),
+            busy("1 symbolic link in the download was")
+        );
+        assert!(sync_error_is_retryable(&miette::miette!("connection")));
+        assert!(!sync_error_is_retryable(&error));
+        assert_eq!(
+            notices.borrow().as_slice(),
+            [format!(
+                "Waiting up to 60 seconds for another download that is creating links (lock file '{}').",
+                lock_file.display()
+            )]
+        );
+        // All but the link is in place, a directory with its mode too.
+        assert_eq!(names_in(&root), ["copy", "empty", "file"]);
+        let mode = std::os::unix::fs::PermissionsExt::mode(
+            &fs::metadata(root.join("empty"))
+                .expect("stat directory")
+                .permissions(),
+        );
+        assert_eq!(mode & 0o777, 0o700);
+
+        // Without time to wait it fails at once and does not say that it
+        // waits. A download without symbolic links does not need the lock.
+        let link = raw_archive(&[("new", tar::EntryType::Symlink, "file")]);
+        let error = download(&link, Duration::ZERO).expect_err("no turn");
+        assert_eq!(
+            error.to_string(),
+            busy("1 symbolic link in the download was")
+        );
+        let copies = raw_archive(&[
+            ("file", tar::EntryType::Regular, ""),
+            ("copy", tar::EntryType::Link, "file"),
+        ]);
+        download(&copies, Duration::ZERO).expect("no symbolic links");
+        assert_eq!(notices.borrow().len(), 1);
+        drop(held);
+
+        let skipped = download(&archive, Duration::from_millis(200)).expect("unpack");
+        assert_eq!(skipped, SkippedLinks::default());
+        assert_eq!(notices.borrow().len(), 1);
+        assert_eq!(fs::read(root.join("new")).expect("read"), b"planted");
+        assert_eq!(fs::read(root.join("copy")).expect("read"), b"planted");
+    }
+
+    /// A download that is given up while it waits for the lock stops
+    /// waiting, fails, and creates none of its links.
+    #[cfg(unix)]
+    #[test]
+    fn directory_download_stops_waiting_for_the_lock_when_it_is_given_up() {
+        let workdir = tempfile::tempdir().expect("create workdir");
+        let root = workdir.path().canonicalize().expect("workdir").join("tree");
+        fs::create_dir_all(&root).expect("create root");
+        let lock_file = lock_file_in(workdir.path());
+        let archive = raw_archive(&[
+            ("file", tar::EntryType::Regular, ""),
+            ("copy", tar::EntryType::Link, "file"),
+            ("new", tar::EntryType::Symlink, "file"),
+        ]);
+        let given_up = AtomicBool::new(false);
+        let held = hold_the_lock(&lock_file);
+        let started = Instant::now();
+        let error = std::thread::scope(|scope| {
+            let download = scope.spawn(|| {
+                unpack_directory_entries(
+                    std::io::Cursor::new(&archive),
+                    &root,
+                    LinkPhaseTurn {
+                        given_up: &given_up,
+                        ..turn(Some(&lock_file), Duration::from_secs(30))
+                    },
+                )
+            });
+            wait_for_the_link_phase(&root.join("file"));
+            assert!(!download.is_finished(), "the download waits for the lock");
+            given_up.store(true, Ordering::Relaxed);
+            download.join().expect("join").expect_err("given up")
+        });
+        assert!(started.elapsed() < Duration::from_secs(15));
+        assert_eq!(error.to_string(), "download interrupted");
+        assert_eq!(names_in(&root), ["copy", "file"]);
+        drop(held);
+    }
+
+    /// Writing to the destination does not need the sandbox any more, so a
+    /// download that is given up stops before its next file or link, also
+    /// where it waits for no lock.
+    #[cfg(unix)]
+    #[test]
+    fn directory_download_that_is_given_up_writes_nothing_more() {
+        let workdir = tempfile::tempdir().expect("create workdir");
+        let root = workdir.path().canonicalize().expect("workdir").join("tree");
+        fs::create_dir_all(&root).expect("create root");
+        let given_up = AtomicBool::new(true);
+        for entry in [
+            ("file", tar::EntryType::Regular, ""),
+            ("new", tar::EntryType::Symlink, "file"),
+        ] {
+            let archive = raw_archive(&[entry]);
+            let error = unpack_directory_entries(
+                std::io::Cursor::new(&archive),
+                &root,
+                LinkPhaseTurn {
+                    given_up: &given_up,
+                    ..turn(None, Duration::ZERO)
+                },
+            )
+            .expect_err("given up");
+            assert_eq!(error.to_string(), "download interrupted");
+            assert!(names_in(&root).is_empty(), "{entry:?}");
+        }
+    }
+
+    /// The same through the download of the CLI. The transfer is dropped
+    /// while the unpacking waits for its turn to create links, and the
+    /// cleanup must not wait for the other download.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cancelled_download_stops_waiting_for_its_turn_to_create_links() {
+        let dir = tempfile::tempdir().expect("create workdir");
+        Environment::new()
+            .set("XDG_STATE_HOME", dir.path().join("state"))
+            .run_async(async {
+                let dest = dir.path().join("dest");
+                let archive = dir.path().join("archive.tar");
+                let entries = raw_archive(&[
+                    ("file", tar::EntryType::Regular, ""),
+                    ("new", tar::EntryType::Symlink, "file"),
+                ]);
+                fs::write(&archive, entries).expect("write archive");
+                let held = hold_the_lock(&link_phase_lock_file().expect("state directory"));
+
+                let mut ssh = Command::new("sh");
+                ssh.args(["-c", "exec cat \"$1\"", "ssh"]).arg(&archive);
+                let cleanup = SshCleanup::default();
+                let owner = cleanup.clone();
+                let extraction = DownloadExtraction::Directory {
+                    target: dest.clone(),
+                    must_be_new: true,
+                    last_attempt: false,
+                };
+                let transfer = tokio::spawn(async move {
+                    extract_ssh_tar(ssh, String::new(), extraction, &owner).await
+                });
+                tokio::time::timeout(Duration::from_secs(20), async {
+                    while fs::symlink_metadata(dest.join("file")).is_err() {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                })
+                .await
+                .expect("the file arrives");
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                assert!(!transfer.is_finished(), "the download waits for its turn");
+
+                transfer.abort();
+                assert!(transfer.await.expect_err("aborted").is_cancelled());
+                tokio::time::timeout(Duration::from_secs(10), cleanup.drain())
+                    .await
+                    .expect("the unpacking stops waiting");
+                assert!(fs::symlink_metadata(dest.join("new")).is_err());
+                drop(held);
+            })
+            .await;
+    }
+
+    /// The lock is held from the first symbolic link to the last one. While
+    /// a download with many links runs, the test takes the lock again and
+    /// again; each time it gets it, the download has created none of its
+    /// links yet or all of them.
+    #[cfg(unix)]
+    #[test]
+    fn directory_download_holds_the_lock_until_the_last_link() {
+        const LINKS: usize = 3000;
+        let workdir = tempfile::tempdir().expect("create workdir");
+        let root = workdir.path().canonicalize().expect("workdir").join("tree");
+        fs::create_dir_all(&root).expect("create root");
+        let lock_file = lock_file_in(workdir.path());
+        let names: Vec<String> = (0..LINKS).map(|index| format!("l{index:04}")).collect();
+        let mut entries = vec![("file", tar::EntryType::Regular, "")];
+        entries.extend(
+            names
+                .iter()
+                .map(|name| (name.as_str(), tar::EntryType::Symlink, "file")),
+        );
+        let archive = raw_archive(&entries);
+        let download = std::thread::spawn({
+            let (root, lock_file) = (root.clone(), lock_file.clone());
+            move || {
+                unpack_with_lock_file(
+                    std::io::Cursor::new(&archive),
+                    &root,
+                    Some(&lock_file),
+                    &WANTED,
+                )
+            }
+        });
+
+        let mut seen = std::collections::BTreeSet::new();
+        while !download.is_finished() {
+            if let Ok(lock) = lock_link_phase(turn(Some(&lock_file), Duration::ZERO)) {
+                let links = names_in(&root);
+                seen.insert(links.iter().filter(|name| name.starts_with('l')).count());
+                drop(lock);
+            }
+            std::thread::yield_now();
+        }
+        let skipped = download.join().expect("join").expect("unpack");
+        assert_eq!(skipped, SkippedLinks::default());
+        assert_eq!(links_below(&root).len(), LINKS);
+        assert_eq!(names_in(&root).len(), 1 + LINKS);
+        assert!(
+            seen.iter().all(|count| [0, LINKS].contains(count)),
+            "the lock was free with some of the links created: {seen:?}"
+        );
+    }
+
+    /// Two real downloads at the same moment, to `out` and to `out/rv`, with
+    /// the pair of links that only works when both are created: `new -> m/x`
+    /// in the inner one and `rv/m/x -> ../..` in the outer one. Each also
+    /// creates other links first, so that without the lock both would have
+    /// searched the destination before either reached its last link.
+    /// Whichever goes first, the other one finds its link and leaves its
+    /// own out.
+    #[cfg(unix)]
+    #[test]
+    fn directory_downloads_at_the_same_time_take_turns() {
+        let fillers: Vec<String> = (0..150).map(|index| format!("fill/l{index:03}")).collect();
+        let with_fillers = |last: (&'static str, tar::EntryType, &'static str)| {
+            let mut entries = vec![("fill/file", tar::EntryType::Regular, "")];
+            entries.extend(
+                fillers
+                    .iter()
+                    .map(|name| (name.as_str(), tar::EntryType::Symlink, "file")),
+            );
+            entries.push(last);
+            raw_archive(&entries)
+        };
+        let inner_archive = with_fillers(("new", tar::EntryType::Symlink, "m/x"));
+        let outer_archive = with_fillers(("rv/m/x", tar::EntryType::Symlink, "../.."));
+
+        for round in 0..40 {
+            let workdir = tempfile::tempdir().expect("create workdir");
+            let outer = workdir.path().canonicalize().expect("workdir").join("out");
+            let inner = outer.join("rv");
+            fs::create_dir_all(inner.join("m")).expect("create inner");
+            let lock_file = lock_file_in(workdir.path());
+            let start = std::sync::Barrier::new(2);
+            let run = |archive: &[u8], root: &Path| {
+                start.wait();
+                unpack_with_lock_file(
+                    std::io::Cursor::new(archive),
+                    root,
+                    Some(&lock_file),
+                    &WANTED,
+                )
+            };
+            let (inner_skipped, outer_skipped) = std::thread::scope(|scope| {
+                let inner_download = scope.spawn(|| run(&inner_archive, &inner));
+                let outer_download = scope.spawn(|| run(&outer_archive, &outer));
+                (
+                    inner_download.join().expect("join").expect("unpack"),
+                    outer_download.join().expect("join").expect("unpack"),
+                )
+            });
+            let new = fs::symlink_metadata(inner.join("new")).is_ok();
+            let x = fs::symlink_metadata(inner.join("m/x")).is_ok();
+            assert!(
+                new != x,
+                "round {round}: new created: {new}, rv/m/x created: {x}; {inner_skipped:?} {outer_skipped:?}"
+            );
+            // `rv/m/x` belongs to the outer download; the links of the
+            // inner one are `new` and the ones in `fill`.
+            for (path, text) in links_below(&inner) {
+                // A link to a name that is not there resolves nowhere.
+                let leaves = path
+                    .canonicalize()
+                    .is_ok_and(|real| !real.starts_with(&inner));
+                assert!(
+                    path == inner.join("m/x") || !leaves,
+                    "round {round}: {} -> {}",
+                    path.display(),
+                    text.display()
+                );
+            }
+        }
+    }
+
+    /// A hard link is a second name for the file that came with it, whatever
+    /// another download does at the same time. Here a download to `out` puts
+    /// links and files of its own at the places in `rv/d1/d2` where a
+    /// download to `out/rv` puts the sources of its hard links.
+    #[cfg(unix)]
+    #[test]
+    fn directory_download_links_its_own_files_while_another_one_replaces_them() {
+        const FILES: usize = 200;
+        let sources: Vec<String> = (0..FILES)
+            .map(|index| format!("d1/d2/s{index:03}"))
+            .collect();
+        let outer_names: Vec<String> = sources.iter().map(|name| format!("rv/{name}")).collect();
+        let copies: Vec<String> = (0..FILES).map(|index| format!("h{index:03}")).collect();
+        let mut inner_archive = tar::Builder::new(Vec::new());
+        for source in &sources {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(5);
+            header.set_mode(0o644);
+            inner_archive
+                .append_data(&mut header, source, &b"inner"[..])
+                .expect("append file");
+        }
+        for (copy, source) in copies.iter().zip(&sources) {
+            let mut header = tar::Header::new_gnu();
+            header.set_entry_type(tar::EntryType::Link);
+            header.set_size(0);
+            inner_archive
+                .append_link(&mut header, copy, source)
+                .expect("append hard link");
+        }
+        let inner_archive = inner_archive.into_inner().expect("finish archive");
+        let outer_archive = raw_archive(
+            &outer_names
+                .iter()
+                .enumerate()
+                .map(|(index, name)| match index % 2 {
+                    0 => (name.as_str(), tar::EntryType::Symlink, "../../../x"),
+                    _ => (name.as_str(), tar::EntryType::Regular, ""),
+                })
+                .collect::<Vec<_>>(),
+        );
+
+        for round in 0..40 {
+            let workdir = tempfile::tempdir().expect("create workdir");
+            // Two directories above `out`, so that a copy of a link stays
+            // inside the workdir even where the code under test is broken.
+            let outer = workdir
+                .path()
+                .canonicalize()
+                .expect("workdir")
+                .join("above/higher/out");
+            let inner = outer.join("rv");
+            fs::create_dir_all(inner.join("d1/d2")).expect("create inner");
+            let lock_file = lock_file_in(workdir.path());
+            let start = std::sync::Barrier::new(2);
+            let run = |archive: &[u8], root: &Path| {
+                start.wait();
+                unpack_with_lock_file(
+                    std::io::Cursor::new(archive),
+                    root,
+                    Some(&lock_file),
+                    &WANTED,
+                )
+                .expect("unpack")
+            };
+            std::thread::scope(|scope| {
+                scope.spawn(|| run(&inner_archive, &inner));
+                scope.spawn(|| run(&outer_archive, &outer));
+            });
+            for copy in &copies {
+                let copy = inner.join(copy);
+                let found = fs::symlink_metadata(&copy).expect("the hard link");
+                assert!(found.is_file(), "round {round}: {}", copy.display());
+                assert_eq!(
+                    fs::read(&copy).expect("read"),
+                    b"inner",
+                    "round {round}: {}",
+                    copy.display()
+                );
+            }
+            assert_eq!(names_in(&outer), ["rv"]);
+            assert_eq!(names_in(&inner).len(), 1 + FILES);
+        }
+    }
+
+    /// The lock of the link phase has one holder at a time. Its file and
+    /// directory are made for this user only. Where there is no lock file
+    /// to use, a download goes on without the lock.
+    #[test]
+    fn link_phase_lock_has_one_holder_at_a_time() {
+        let workdir = tempfile::tempdir().expect("create workdir");
+        let directory = workdir.path().join("state").join("locks");
+        let lock_file = directory.join("links.lock");
+        let wait = Duration::from_millis(100);
+        let waits = std::cell::Cell::new(0);
+        let waiting = |_: &Path| waits.set(waits.get() + 1);
+        let counted = |wait| LinkPhaseTurn {
+            waiting: &waiting,
+            ..turn(Some(&lock_file), wait)
+        };
+        let first = lock_link_phase(counted(wait)).expect("first holder");
+        assert!(first.is_some());
+        assert_eq!(waits.get(), 0, "a free lock is not waited for");
+        assert_eq!(
+            lock_link_phase(counted(wait)).err(),
+            Some(NoLinkPhaseLock::Busy(lock_file.clone()))
+        );
+        assert_eq!(waits.get(), 1, "the wait is announced once");
+        // A download that was given up stops waiting at once, and takes no
+        // lock that is free either.
+        let given_up = AtomicBool::new(true);
+        let started = Instant::now();
+        let given_up_turn = |wait| LinkPhaseTurn {
+            given_up: &given_up,
+            ..counted(wait)
+        };
+        assert_eq!(
+            lock_link_phase(given_up_turn(Duration::from_secs(30))).err(),
+            Some(NoLinkPhaseLock::GivenUp)
+        );
+        assert!(started.elapsed() < Duration::from_secs(10));
+        drop(first);
+        assert_eq!(
+            lock_link_phase(given_up_turn(wait)).err(),
+            Some(NoLinkPhaseLock::GivenUp)
+        );
+        assert!(
+            lock_link_phase(counted(wait))
+                .expect("free again")
+                .is_some()
+        );
+        assert_eq!(waits.get(), 1);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = |path: &Path| fs::metadata(path).expect("stat").permissions().mode() & 0o777;
+            assert_eq!(mode(&lock_file), 0o600);
+            assert_eq!(mode(&directory), 0o700);
+        }
+
+        // No state directory, and a path that does not open as a file.
+        assert!(
+            lock_link_phase(turn(None, wait))
+                .expect("no file")
+                .is_none()
+        );
+        assert!(
+            lock_link_phase(turn(Some(&directory), wait))
+                .expect("not a file")
+                .is_none()
+        );
+    }
+
+    /// Downloading a tree again into the same place keeps working: links
+    /// that are already there are accepted as they are, and a new link is
+    /// refused only when it climbs out of a directory an older link stays in.
+    #[cfg(unix)]
+    #[test]
+    fn directory_download_again_into_the_same_destination_keeps_its_links() {
+        let workdir = tempfile::tempdir().expect("create workdir");
+        let target = workdir.path().join("proj");
+        let tree = [
+            ("node_modules/a/cli.js", tar::EntryType::Regular, ""),
+            ("node_modules/b/cli.js", tar::EntryType::Regular, ""),
+            (
+                "node_modules/.bin/a",
+                tar::EntryType::Symlink,
+                "../a/cli.js",
+            ),
+            ("docs/v2/index", tar::EntryType::Regular, ""),
+            ("docs/latest", tar::EntryType::Symlink, "v2"),
+            (
+                "docs/v2/home",
+                tar::EntryType::Symlink,
+                "../../node_modules",
+            ),
+        ];
+        for _ in 0..2 {
+            let archive = raw_archive(&tree);
+            let skipped =
+                unpack_directory_download(std::io::Cursor::new(&archive), &target).expect("unpack");
+            assert_eq!(skipped, SkippedLinks::default());
+        }
+
+        // New links after the first download. `.bin/b` leaves `.bin`, where
+        // no older link stays. `docs/v2/top` leaves `docs`, where `latest`
+        // stays.
+        let mut grown = tree.to_vec();
+        grown.push((
+            "node_modules/.bin/b",
+            tar::EntryType::Symlink,
+            "../b/cli.js",
+        ));
+        grown.push(("docs/v2/top", tar::EntryType::Symlink, "../.."));
+        grown.push(("docs/v2/same", tar::EntryType::Symlink, "index"));
+        let archive = raw_archive(&grown);
+        let skipped =
+            unpack_directory_download(std::io::Cursor::new(&archive), &target).expect("unpack");
+        assert_eq!(
+            skipped.links,
+            [SkippedLink {
+                path: "docs/v2/top".to_string(),
+                target: "../..".to_string(),
+                problem: LinkProblem::LeavesOlderLinks,
+            }]
+        );
+        assert_eq!(
+            fs::read(target.join("node_modules/.bin/b")).expect("read"),
+            b"planted"
+        );
+        assert!(fs::symlink_metadata(target.join("docs/v2/same")).is_ok());
+        assert_no_link_leaves(&target, "second download");
+    }
+
+    /// The rule for one link, by the depth of its directory.
+    #[test]
+    fn symlink_rule_reads_the_target_and_the_depth_only() {
+        let accepted = [
+            (0, "file", 0),
+            (0, ".", 0),
+            (0, "./a/b", 0),
+            (0, "a/./b", 0),
+            (0, "not/there", 0),
+            (1, "..", 1),
+            (1, "../a/b", 1),
+            (1, "./../a", 1),
+            (2, "../..", 2),
+            (2, "../../a", 2),
+            (3, "../a", 1),
+        ];
+        for (depth, target, ups) in accepted {
+            assert_eq!(
+                symlink_target_stays_inside(depth, Path::new(target), false),
+                Ok(ups),
+                "{target} at depth {depth}"
+            );
+        }
+        let refused = [
+            (0, "..", LinkProblem::LeavesDirectory),
+            (0, "../a", LinkProblem::LeavesDirectory),
+            (1, "../..", LinkProblem::LeavesDirectory),
+            (2, "../../../tree", LinkProblem::LeavesDirectory),
+            (0, "/", LinkProblem::AbsoluteTarget),
+            (5, "/etc/passwd", LinkProblem::AbsoluteTarget),
+            (5, "a/..", LinkProblem::ParentAfterName),
+            (5, "a/../b", LinkProblem::ParentAfterName),
+            (5, "../a/..", LinkProblem::ParentAfterName),
+            (5, "./a/./..", LinkProblem::ParentAfterName),
+        ];
+        for (depth, target, problem) in refused {
+            assert_eq!(
+                symlink_target_stays_inside(depth, Path::new(target), false),
+                Err(problem),
+                "{target} at depth {depth}"
+            );
+        }
+    }
+
+    /// The directories of an entry are made one name at a time, and every
+    /// name must be a directory itself. A link is not followed, also not one
+    /// to a directory inside the tree.
+    #[cfg(unix)]
+    #[test]
+    fn real_dirs_below_root_stop_at_a_link() {
+        let workdir = tempfile::tempdir().expect("create workdir");
+        let root = workdir.path().canonicalize().expect("root").join("tree");
+        fs::create_dir_all(root.join("real/deep")).expect("create root");
+        fs::create_dir_all(workdir.path().join("outside")).expect("create outside");
+        std::os::unix::fs::symlink("../outside", root.join("old")).expect("seed link");
+        std::os::unix::fs::symlink("real", root.join("alias")).expect("seed link");
+        std::os::unix::fs::symlink(".", root.join("real/deep/same")).expect("seed link");
+        std::os::unix::fs::symlink("nothing", root.join("real/dangling")).expect("seed link");
+        let walk = |relative: &str| real_dirs_below_root(&root, Path::new(relative)).expect("walk");
+
+        assert_eq!(walk("old/made"), Some(PathBuf::from("old")));
+        assert!(fs::symlink_metadata(workdir.path().join("outside/made")).is_err());
+        assert_eq!(walk("alias/made"), Some(PathBuf::from("alias")));
+        assert!(fs::symlink_metadata(root.join("real/made")).is_err());
+        assert_eq!(
+            walk("real/deep/same/made"),
+            Some(PathBuf::from("real/deep/same"))
+        );
+        assert!(fs::symlink_metadata(root.join("real/deep/made")).is_err());
+        assert_eq!(
+            walk("real/dangling/made"),
+            Some(PathBuf::from("real/dangling"))
+        );
+        assert!(fs::symlink_metadata(root.join("real/nothing")).is_err());
+        // The last name is one of the directories.
+        assert_eq!(walk("alias"), Some(PathBuf::from("alias")));
+
+        assert_eq!(walk("real/deep"), None);
+        assert_eq!(walk("a/b"), None);
+        assert!(root.join("a/b").is_dir());
+        assert_eq!(walk(""), None);
+
+        // The name of an entry is printed escaped, also in an error.
+        fs::write(root.join("in\u{1b}[1mthe\nway"), "file").expect("write file");
+        let error = real_dirs_below_root(&root, Path::new("in\u{1b}[1mthe\nway/made"))
+            .expect_err("a file is in the way")
+            .to_string();
+        assert!(
+            error.ends_with("in\\u{1b}[1mthe\\nway' is not a directory inside the destination"),
+            "{error:?}"
+        );
+    }
+
+    /// An entry is written only where its path, joined to the destination,
+    /// is below the destination. On Windows a name with a drive, such as
+    /// `C:name`, takes the place of the path it is added to; an absolute
+    /// path does the same on every host.
+    #[test]
+    fn place_below_root_refuses_a_path_that_does_not_stay_below() {
+        let workdir = tempfile::tempdir().expect("create workdir");
+        let root = workdir.path().canonicalize().expect("root").join("tree");
+        let elsewhere = workdir
+            .path()
+            .canonicalize()
+            .expect("root")
+            .join("elsewhere");
+        fs::create_dir_all(&root).expect("create root");
+        let mut report = SkippedLinks::default();
+        let outside = elsewhere.join("made").join("x");
+        let expected = format!(
+            "'{}' is not a path inside the destination on this host",
+            outside.to_string_lossy().escape_debug()
+        );
+        for directory in [false, true] {
+            let error = place_below_root(&root, &outside, directory, &mut report)
+                .expect_err("not below the root")
+                .to_string();
+            assert_eq!(error, expected);
+        }
+        assert!(fs::symlink_metadata(&elsewhere).is_err());
+        let error = place_below_root(&root, &elsewhere.join("a\u{1b}[2Jb"), false, &mut report)
+            .expect_err("not below the root")
+            .to_string();
+        assert!(error.contains("a\\u{1b}[2Jb"), "{error:?}");
+        assert!(!error.contains('\u{1b}'), "{error:?}");
+        assert_eq!(report, SkippedLinks::default());
+        assert_eq!(
+            place_below_root(&root, Path::new("made/x"), false, &mut report).expect("below"),
+            Some(root.join("made/x"))
+        );
+        assert!(root.join("made").is_dir());
+
+        #[cfg(windows)]
+        for name in [
+            "x/C:pwned.txt",
+            "x/C:",
+            "x/C:../pwned.txt",
+            "x/D:pwned.txt/y",
+        ] {
+            let relative = entry_path_below_root(Path::new(name)).expect("names something");
+            if !root.join(&relative).starts_with(&root) {
+                assert!(
+                    place_below_root(&root, &relative, false, &mut report).is_err(),
+                    "{name}"
+                );
+            }
+        }
+    }
+
+    /// A hard link to a symbolic link copies the link into another directory.
+    /// `d/e/l -> ../..` is the tree itself; the same text one level up is the
+    /// parent of the tree. Such a hard link is skipped, in the same archive
+    /// and in a later download.
+    #[cfg(unix)]
+    #[test]
+    fn directory_download_skips_a_hard_link_to_a_symlink() {
+        let workdir = tempfile::tempdir().expect("create workdir");
+        let target = workdir.path().join("out").join("tree");
+        let first = raw_archive(&[
+            ("file", tar::EntryType::Regular, ""),
+            ("d/e/l", tar::EntryType::Symlink, "../.."),
+            ("same", tar::EntryType::Link, "d/e/l"),
+            ("copy", tar::EntryType::Link, "file"),
+            ("d/copy", tar::EntryType::Link, "./file"),
+        ]);
+        let skipped =
+            unpack_directory_download(std::io::Cursor::new(&first), &target).expect("unpack");
+        assert_eq!(
+            skipped.links,
+            [SkippedLink {
+                path: "same".to_string(),
+                target: "d/e/l".to_string(),
+                problem: LinkProblem::HardLinkSource,
+            }]
+        );
+        assert_eq!(fs::read(target.join("copy")).expect("read"), b"planted");
+        assert_eq!(fs::read(target.join("d/copy")).expect("read"), b"planted");
+
+        let second = raw_archive(&[
+            ("later", tar::EntryType::Link, "d/e/l"),
+            ("through", tar::EntryType::Link, "d/e/l/file"),
+            ("up", tar::EntryType::Link, "../tree/file"),
+            ("abs", tar::EntryType::Link, "/openshell-test-nowhere/file"),
+            ("dir", tar::EntryType::Link, "d"),
+            ("none", tar::EntryType::Link, "not-there"),
+        ]);
+        let skipped =
+            unpack_directory_download(std::io::Cursor::new(&second), &target).expect("unpack");
+        assert_eq!(skipped.links.len(), 6, "{skipped:?}");
+        assert_eq!(skipped.held_back, None);
+        for name in ["same", "later", "through", "up", "abs", "dir", "none"] {
+            assert!(fs::symlink_metadata(target.join(name)).is_err(), "{name}");
+        }
+        assert_no_link_leaves(&target, "hard links");
+    }
+
+    /// A hard link gives a file a second name. A file that was in the
+    /// destination before the download does not get one: `.env` would be
+    /// read, changed or uploaded as `notes.txt`. That also holds for a file
+    /// from an earlier download. The files of the same download are linked,
+    /// also through a name that is a hard link itself, and also when they
+    /// take the place of a file that was there. The second time the names
+    /// are there already, and they become the files of the second download.
+    #[cfg(unix)]
+    #[test]
+    fn directory_download_makes_hard_links_between_its_own_files_only() {
+        use std::os::unix::fs::MetadataExt;
+        let workdir = tempfile::tempdir().expect("create workdir");
+        let target = workdir.path().join("project");
+        fs::create_dir_all(target.join("conf")).expect("create target");
+        for name in [".env", "conf/key", "config"] {
+            fs::write(target.join(name), "from the host").expect("seed host file");
+        }
+        let look = |name: &str| fs::symlink_metadata(target.join(name));
+        let archive = raw_archive(&[
+            ("notes.txt", tar::EntryType::Link, ".env"),
+            ("conf/copy", tar::EntryType::Link, "./conf/key"),
+            ("config", tar::EntryType::Regular, ""),
+            ("a", tar::EntryType::Link, "config"),
+            ("conf/b", tar::EntryType::Link, "a"),
+        ]);
+        let not_a_source = |path: &str, target: &str| SkippedLink {
+            path: path.to_string(),
+            target: target.to_string(),
+            problem: LinkProblem::HardLinkSource,
+        };
+
+        for round in ["first", "second"] {
+            let skipped =
+                unpack_directory_download(std::io::Cursor::new(&archive), &target).expect("unpack");
+            assert_eq!(
+                skipped.links,
+                [
+                    not_a_source("notes.txt", ".env"),
+                    not_a_source("conf/copy", "./conf/key"),
+                ],
+                "{round}"
+            );
+            assert_eq!(
+                skipped_link_warnings(&skipped)[0],
+                "skipped hard link 'notes.txt' -> '.env': the target is not a regular file from this download"
+            );
+            assert_eq!(names_in(&target), [".env", "a", "conf", "config"]);
+            assert_eq!(names_in(&target.join("conf")), ["b", "key"]);
+            for name in [".env", "conf/key"] {
+                assert_eq!(
+                    fs::read(target.join(name)).expect("read"),
+                    b"from the host",
+                    "{round}: {name}"
+                );
+                assert_eq!(look(name).expect("stat").nlink(), 1, "{round}: {name}");
+            }
+            for name in ["config", "a", "conf/b"] {
+                assert_eq!(
+                    fs::read(target.join(name)).expect("read"),
+                    b"planted",
+                    "{round}: {name}"
+                );
+                assert_eq!(look(name).expect("stat").nlink(), 3, "{round}: {name}");
+            }
+        }
+
+        let later = raw_archive(&[("later", tar::EntryType::Link, "config")]);
+        let skipped =
+            unpack_directory_download(std::io::Cursor::new(&later), &target).expect("unpack");
+        assert_eq!(skipped.links, [not_a_source("later", "config")]);
+        assert!(look("later").is_err());
+    }
+
+    /// A file system of its own can be mounted below the destination. A file
+    /// is then copied to its place, with its mode and time, also when its
+    /// owner cannot read it. It takes the place of what is there without
+    /// writing through it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn received_file_gets_its_place_on_another_file_system() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let here = tempfile::tempdir().expect("create workdir");
+        let Ok(there) = tempfile::tempdir_in("/dev/shm") else {
+            return;
+        };
+        let device = |path: &Path| fs::metadata(path).expect("stat").dev();
+        if device(here.path()) == device(there.path()) {
+            return;
+        }
+        let file = here.path().join("0");
+        fs::write(&file, "arrived").expect("write file");
+        let time = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+        let opened = fs::File::options().write(true).open(&file).expect("open");
+        opened.set_modified(time).expect("set time");
+        fs::set_permissions(&file, PermissionsExt::from_mode(0o240)).expect("chmod");
+
+        let place = there.path().join("place");
+        fs::write(there.path().join("host"), "from the host").expect("seed host file");
+        std::os::unix::fs::symlink("host", &place).expect("the link");
+        put_in_place(&file, &place).expect("put in place");
+        let found = fs::symlink_metadata(&place).expect("stat");
+        assert!(found.is_file());
+        assert_eq!(found.permissions().mode() & 0o777, 0o240);
+        assert_eq!(found.modified().expect("time"), time);
+        fs::set_permissions(&place, PermissionsExt::from_mode(0o600)).expect("chmod");
+        assert_eq!(fs::read(&place).expect("read"), b"arrived");
+        assert_eq!(
+            fs::read(there.path().join("host")).expect("read"),
+            b"from the host"
+        );
+        assert_eq!(names_in(there.path()), ["host", "place"]);
+    }
+
+    /// A directory entry on top of an older outward link must not change the
+    /// directory the link points to.
+    #[cfg(unix)]
+    #[test]
+    fn directory_download_does_not_touch_a_directory_behind_an_older_link() {
+        use std::os::unix::fs::PermissionsExt;
+        let workdir = tempfile::tempdir().expect("create workdir");
+        let outside = workdir.path().join("outside");
+        fs::create_dir_all(&outside).expect("create outside");
+        fs::set_permissions(&outside, PermissionsExt::from_mode(0o750)).expect("set mode");
+        let target = workdir.path().join("tree");
+        fs::create_dir_all(&target).expect("create target");
+        std::os::unix::fs::symlink("../outside", target.join("inbox")).expect("seed old link");
+
+        for mode in [0o777, 0o000, 0o644] {
+            let mut archive = Vec::new();
+            if mode == 0o644 {
+                // A directory by the name alone, in a header older than ustar.
+                append_raw_entry(&mut archive, "inbox/", tar::EntryType::Regular, "");
+            } else {
+                append_directory_entry(&mut archive, "inbox", mode);
+            }
+            archive.resize(archive.len() + 1024, 0);
+            let _ = unpack_directory_download(std::io::Cursor::new(&archive), &target);
+            let now = fs::metadata(&outside)
+                .expect("stat outside")
+                .permissions()
+                .mode();
+            assert_eq!(
+                now & 0o777,
+                0o750,
+                "mode {mode:o} reached the outside directory"
+            );
+        }
+    }
+
+    /// A file entry on top of an older outward link replaces the link. It
+    /// does not write through it.
+    #[cfg(unix)]
+    #[test]
+    fn directory_download_does_not_write_through_an_older_file_link() {
+        let workdir = tempfile::tempdir().expect("create workdir");
+        let outside = workdir.path().join("outside");
+        fs::create_dir_all(&outside).expect("create outside");
+        fs::write(outside.join("witness"), b"# original").expect("seed witness");
+        let target = workdir.path().join("tree");
+        fs::create_dir_all(&target).expect("create target");
+        std::os::unix::fs::symlink("../outside/witness", target.join("w")).expect("seed link");
+        std::os::unix::fs::symlink("../outside", target.join("dir")).expect("seed link");
+
+        for entries in [
+            &[("copy", tar::EntryType::Link, "w")][..],
+            &[("copy", tar::EntryType::Link, "dir/witness")][..],
+            &[("dir/witness", tar::EntryType::Regular, "")][..],
+            &[("w", tar::EntryType::Regular, "")][..],
+        ] {
+            let archive = raw_archive(entries);
+            let _ = unpack_directory_download(std::io::Cursor::new(&archive), &target);
+            assert_eq!(
+                fs::read(outside.join("witness")).expect("read witness"),
+                b"# original",
+                "{entries:?}"
+            );
+            let links = std::os::unix::fs::MetadataExt::nlink(
+                &fs::metadata(outside.join("witness")).expect("stat witness"),
+            );
+            assert_eq!(links, 1, "{entries:?}");
+        }
+        assert_eq!(fs::read(target.join("w")).expect("read"), b"planted");
+    }
+
+    /// The Windows rules for the names in a link target, checked here with
+    /// the flag so they run on every host.
+    #[test]
+    fn link_targets_refuse_windows_device_and_alias_names() {
+        for target in ["file", "sub/file", "missing", "./file"] {
+            assert_eq!(
+                symlink_target_stays_inside(0, Path::new(target), true),
+                Ok(0),
+                "{target}"
+            );
+        }
+        for target in [
+            "NUL",
+            "nul",
+            "CON",
+            "sub/CON",
+            "COM1",
+            "COM1.txt",
+            "LPT9.log",
+            "CONOUT$",
+            "file.",
+            "file ",
+            "sub./file",
+            "file:stream",
+            "sub/file::$DATA",
+            "C:file",
+            "a<b",
+            "what?",
+            "star*",
+            "tab\tname",
+        ] {
+            // A Windows host reads `C:file` as a path on drive `C:`, which
+            // is refused as an absolute target before its names are looked at.
+            let problem = if cfg!(windows) && target == "C:file" {
+                LinkProblem::AbsoluteTarget
+            } else {
+                LinkProblem::HostName
+            };
+            assert_eq!(
+                symlink_target_stays_inside(0, Path::new(target), true),
+                Err(problem),
+                "symlink target {target:?}"
+            );
+            #[cfg(unix)]
+            assert_eq!(
+                hard_link_target(Path::new(target), false),
+                Some(PathBuf::from(target)),
+                "hard link target {target:?}"
+            );
+            assert_eq!(
+                hard_link_target(Path::new(target), true),
+                None,
+                "hard link target {target:?}"
+            );
+        }
+        assert_eq!(
+            hard_link_target(Path::new("./sub/./file"), true),
+            Some(PathBuf::from("sub/file"))
+        );
+        // The same names are ordinary on other hosts.
+        for target in ["NUL", "file:stream"] {
+            assert_eq!(
+                symlink_target_stays_inside(0, Path::new(target), false),
+                Ok(0),
+                "{target}"
+            );
+        }
+    }
+
+    /// The destination is reached through a symbolic link on the host. The
+    /// tree is the real directory behind it.
+    #[cfg(unix)]
+    #[test]
+    fn directory_download_into_a_destination_behind_a_link() {
+        let workdir = tempfile::tempdir().expect("create workdir");
+        let real = workdir.path().join("real").join("deep");
+        fs::create_dir_all(&real).expect("create real");
+        fs::create_dir_all(workdir.path().join("outside")).expect("create outside");
+        std::os::unix::fs::symlink("real/deep", workdir.path().join("alias")).expect("alias");
+        let target = workdir.path().join("alias/");
+
+        let archive = raw_archive(&[
+            ("file", tar::EntryType::Regular, ""),
+            ("in", tar::EntryType::Symlink, "file"),
+            ("sub/in", tar::EntryType::Symlink, "../file"),
+            ("out1", tar::EntryType::Symlink, ".."),
+            ("out2", tar::EntryType::Symlink, "../../outside"),
+            ("sub/out3", tar::EntryType::Symlink, "../.."),
+        ]);
+        let skipped =
+            unpack_directory_download(std::io::Cursor::new(&archive), &target).expect("unpack");
+        assert_eq!(skipped.links.len(), 3, "{skipped:?}");
+        assert_eq!(fs::read(real.join("in")).expect("read"), b"planted");
+        assert_eq!(fs::read(real.join("sub/in")).expect("read"), b"planted");
+        assert_no_link_leaves(&real, "destination behind a link");
+    }
+
+    /// Archive formats an ordinary `tar` can produce for one file.
+    #[test]
+    fn single_file_download_accepts_pax_and_long_name_archives() {
+        let long_name = "n".repeat(180);
+        for name in ["hello.txt", long_name.as_str()] {
+            // A pax global header, then pax and GNU long-name records.
+            let mut archive = Vec::new();
+            let mut global = tar::Header::new_ustar();
+            global.set_entry_type(tar::EntryType::XGlobalHeader);
+            global.set_path("pax_global_header").expect("path");
+            let record = b"30 comment=from an ordinary tar\n";
+            global.set_size(record.len() as u64);
+            global.set_mode(0o644);
+            global.set_cksum();
+            archive.extend_from_slice(global.as_bytes());
+            archive.extend_from_slice(record);
+            archive.resize(archive.len().next_multiple_of(512), 0);
+            {
+                let mut builder = tar::Builder::new(&mut archive);
+                builder
+                    .append_pax_extensions([("atime", b"1700000000.5".as_slice())])
+                    .expect("pax record");
+                let mut header = tar::Header::new_gnu();
+                header.set_size(8);
+                header.set_mode(0o600);
+                header.set_entry_type(tar::EntryType::Regular);
+                builder
+                    .append_data(&mut header, name, b"trust me".as_slice())
+                    .expect("append file");
+                builder.finish().expect("finish");
+            }
+
+            let staging = tempfile::tempdir().expect("create staging");
+            unpack_single_file_download(std::io::Cursor::new(&archive), staging.path(), name)
+                .expect("unpack");
+            assert_eq!(
+                fs::read(staging.path().join(name)).expect("read"),
+                b"trust me"
+            );
+            assert_eq!(fs::read_dir(staging.path()).expect("list").count(), 1);
+        }
+    }
+
+    /// A stream cut in the middle of the file is a transfer failure, which
+    /// the caller retries, not a refusal.
+    #[test]
+    fn single_file_download_reports_a_cut_stream_as_retryable() {
+        let archive = build_single_file_archive("hello.txt", &[7u8; 4096]);
+        for cut in [100, 512, 600, 2048] {
+            let staging = tempfile::tempdir().expect("create staging");
+            let result = unpack_single_file_download(
+                std::io::Cursor::new(&archive[..cut]),
+                staging.path(),
+                "hello.txt",
+            );
+            if let Err(err) = result {
+                assert!(sync_error_is_retryable(&err), "cut at {cut}: {err:?}");
+            } else {
+                // Nothing of the file arrived; the caller reports it missing.
+                assert!(cut < 512, "cut at {cut} was accepted");
+                assert_eq!(fs::read_dir(staging.path()).expect("list").count(), 0);
+            }
+            staging.close().expect("staging must be removable");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn directory_download_still_unpacks_read_only_directories() {
+        let workdir = tempfile::tempdir().expect("create workdir");
+        let target = workdir.path().join("tree");
+        let mut archive = Vec::new();
+        append_directory_entry(&mut archive, "locked", 0o555);
+        append_raw_entry(&mut archive, "locked/file.txt", tar::EntryType::Regular, "");
+        append_raw_entry(
+            &mut archive,
+            "locked/link",
+            tar::EntryType::Symlink,
+            "file.txt",
+        );
+        archive.resize(archive.len() + 1024, 0);
+
+        let skipped =
+            unpack_directory_download(std::io::Cursor::new(&archive), &target).expect("unpack");
+        assert_eq!(skipped, SkippedLinks::default());
+        assert_eq!(
+            fs::read(target.join("locked/link")).expect("read through link"),
+            b"planted"
+        );
+        let mode = std::os::unix::fs::PermissionsExt::mode(
+            &fs::metadata(target.join("locked"))
+                .expect("stat locked")
+                .permissions(),
+        );
+        assert_eq!(mode & 0o777, 0o555);
+        // Let the temporary directory be removed.
+        fs::set_permissions(
+            target.join("locked"),
+            std::os::unix::fs::PermissionsExt::from_mode(0o755),
+        )
+        .expect("unlock");
+    }
+
+    #[test]
+    fn single_file_download_accepts_exactly_the_requested_file() {
+        let staging = tempfile::tempdir().expect("create staging");
+        let archive = build_single_file_archive("hello.txt", b"trust me");
+        unpack_single_file_download(std::io::Cursor::new(&archive), staging.path(), "hello.txt")
+            .expect("unpack");
+        assert_eq!(
+            fs::read(staging.path().join("hello.txt")).expect("read"),
+            b"trust me"
+        );
+        assert_eq!(fs::read_dir(staging.path()).expect("list").count(), 1);
+    }
+
+    /// GNU tar sends a contiguous file under an entry type of its own. It is
+    /// file data like any other.
+    #[test]
+    fn single_file_download_accepts_a_contiguous_file() {
+        let staging = tempfile::tempdir().expect("create staging");
+        let archive = raw_archive(&[("hello.txt", tar::EntryType::Continuous, "")]);
+        unpack_single_file_download(std::io::Cursor::new(&archive), staging.path(), "hello.txt")
+            .expect("unpack");
+        assert!(
+            fs::symlink_metadata(staging.path().join("hello.txt"))
+                .expect("stat")
+                .is_file()
+        );
+        assert_eq!(fs::read_dir(staging.path()).expect("list").count(), 1);
+    }
+
+    /// An extra entry below a read-only directory stayed behind as
+    /// `.tmp…/locked/extra.txt`. Nothing but the one file may be
+    /// written, so the staging directory is always removable.
+    #[test]
+    fn single_file_download_refuses_any_other_archive() {
+        let mut locked = Vec::new();
+        append_directory_entry(&mut locked, "locked", 0o555);
+        append_raw_entry(&mut locked, "locked/extra.txt", tar::EntryType::Regular, "");
+        append_raw_entry(&mut locked, "hello.txt", tar::EntryType::Regular, "");
+        locked.resize(locked.len() + 1024, 0);
+
+        let archives = [
+            locked,
+            raw_archive(&[
+                ("hello.txt", tar::EntryType::Regular, ""),
+                ("extra.txt", tar::EntryType::Regular, ""),
+            ]),
+            raw_archive(&[
+                ("hello.txt", tar::EntryType::Regular, ""),
+                ("hello.txt", tar::EntryType::Regular, ""),
+            ]),
+            raw_archive(&[("other.txt", tar::EntryType::Regular, "")]),
+            raw_archive(&[("./hello.txt", tar::EntryType::Regular, "")]),
+            raw_archive(&[("sub/hello.txt", tar::EntryType::Regular, "")]),
+            raw_archive(&[("../hello.txt", tar::EntryType::Regular, "")]),
+            raw_archive(&[("hello.txt", tar::EntryType::Symlink, "/etc/passwd")]),
+            raw_archive(&[("hello.txt", tar::EntryType::Link, "../.profile")]),
+            raw_archive(&[("hello.txt", tar::EntryType::Directory, "")]),
+            raw_archive(&[("hello.txt", tar::EntryType::Fifo, "")]),
+            raw_archive(&[
+                ("hello.txt", tar::EntryType::Regular, ""),
+                ("hello.txt", tar::EntryType::Symlink, "/etc/passwd"),
+            ]),
+        ];
+        for (index, archive) in archives.iter().enumerate() {
+            let workdir = tempfile::tempdir().expect("create workdir");
+            let staging = tempfile::TempDir::new_in(workdir.path()).expect("create staging");
+            let err = unpack_single_file_download(
+                std::io::Cursor::new(archive),
+                staging.path(),
+                "hello.txt",
+            )
+            .expect_err("archive must be refused");
+            assert!(
+                format!("{err}").contains("refusing the archive"),
+                "archive {index}: {err}"
+            );
+            assert!(
+                !sync_error_is_retryable(&err),
+                "archive {index}: a refusal must not be retried"
+            );
+            let left: Vec<_> = fs::read_dir(staging.path())
+                .expect("list staging")
+                .map(|entry| entry.expect("entry").file_name())
+                .filter(|name| name != "hello.txt")
+                .collect();
+            assert!(left.is_empty(), "archive {index} left {left:?}");
+            staging.close().expect("staging must be removable");
+            assert_eq!(
+                fs::read_dir(workdir.path()).expect("list workdir").count(),
+                0,
+                "archive {index} left something behind"
+            );
+        }
+    }
+
+    #[test]
+    fn single_file_download_writes_nothing_for_an_empty_archive() {
+        let staging = tempfile::tempdir().expect("create staging");
+        unpack_single_file_download(std::io::Cursor::new(vec![0; 1024]), staging.path(), "a.txt")
+            .expect("an empty archive is reported by the caller");
+        assert_eq!(fs::read_dir(staging.path()).expect("list").count(), 0);
+        let err = place_downloaded_file(staging.path(), "a.txt", &staging.path().join("out"))
+            .expect_err("nothing to place");
+        assert!(format!("{err}").contains("did not contain the expected entry"));
+    }
+
+    #[test]
+    fn single_file_download_refuses_a_name_outside_staging() {
+        let workdir = tempfile::tempdir().expect("create workdir");
+        let staging = workdir.path().join("staging");
+        fs::create_dir_all(&staging).expect("create staging");
+        let archive = raw_archive(&[("../escaped.txt", tar::EntryType::Regular, "")]);
+        for name in ["../escaped.txt", "..", "a/b"] {
+            assert!(
+                unpack_single_file_download(std::io::Cursor::new(&archive), &staging, name)
+                    .is_err(),
+                "{name}"
+            );
+        }
+        assert!(fs::symlink_metadata(workdir.path().join("escaped.txt")).is_err());
     }
 
     fn build_single_file_archive(entry_path: &str, bytes: &[u8]) -> Vec<u8> {
