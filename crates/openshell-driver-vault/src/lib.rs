@@ -17,7 +17,7 @@ use openshell_core::proto::credentials::v1::{
     credential_driver_server::CredentialDriver,
 };
 use openshell_core::{Error, Result as CoreResult};
-use reqwest::{Certificate, StatusCode, Url};
+use reqwest::{Certificate, RequestBuilder, StatusCode, Url};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tonic::{Request, Response, Status};
@@ -386,6 +386,47 @@ impl VaultCredentialDriver {
         Ok((token, Duration::from_secs(lease_duration)))
     }
 
+    /// Send a secret request, and once more with a new token if Vault denies
+    /// `token`.
+    ///
+    /// Vault answers 403 both for a revoked token and for a policy denial, so a
+    /// denied token is not kept in the cache until its lease runs out.
+    async fn send_secret_request(
+        &self,
+        request: RequestBuilder,
+        token: &str,
+        operation: &str,
+        path: &str,
+    ) -> Result<reqwest::Response, Status> {
+        let send = async |request: RequestBuilder, token: &str| {
+            request
+                .header("X-Vault-Token", token)
+                .send()
+                .await
+                .map_err(|err| {
+                    Status::unavailable(format!(
+                        "Vault secret {operation} failed for path '{path}': {err}"
+                    ))
+                })
+        };
+
+        let retry = request.try_clone();
+        let response = send(request, token).await?;
+        if response.status() != StatusCode::FORBIDDEN {
+            return Ok(response);
+        }
+
+        self.cached_token
+            .lock()
+            .await
+            .take_if(|cached| cached.token == token);
+        let new_token = self.auth_token().await?;
+        match retry {
+            Some(retry) if new_token != token => send(retry, &new_token).await,
+            _ => Ok(response),
+        }
+    }
+
     async fn resolve_secret_value(
         &self,
         reference: &VaultSecretReference,
@@ -393,17 +434,8 @@ impl VaultCredentialDriver {
     ) -> Result<String, Status> {
         let url = self.url_for_path(&reference.api_path)?;
         let response = self
-            .client
-            .get(url)
-            .header("X-Vault-Token", token)
-            .send()
-            .await
-            .map_err(|err| {
-                Status::unavailable(format!(
-                    "Vault secret read failed for path '{}': {err}",
-                    reference.api_path
-                ))
-            })?;
+            .send_secret_request(self.client.get(url), token, "read", &reference.api_path)
+            .await?;
         let status = response.status();
         if !status.is_success() {
             return Err(vault_secret_status(status, &reference.api_path));
@@ -429,19 +461,10 @@ impl VaultCredentialDriver {
             KvVersion::V1 => serde_json::json!({ &reference.key: value }),
             KvVersion::V2 => serde_json::json!({ "data": { &reference.key: value } }),
         };
+        let request = self.client.post(url).json(&body);
         let response = self
-            .client
-            .post(url)
-            .header("X-Vault-Token", token)
-            .json(&body)
-            .send()
-            .await
-            .map_err(|err| {
-                Status::unavailable(format!(
-                    "Vault secret write failed for path '{}': {err}",
-                    reference.api_path
-                ))
-            })?;
+            .send_secret_request(request, token, "write", &reference.api_path)
+            .await?;
         let status = response.status();
         if status.is_success() {
             Ok(())
@@ -453,16 +476,8 @@ impl VaultCredentialDriver {
     async fn delete_secret_value(&self, api_path: &str, token: &str) -> Result<(), Status> {
         let url = self.url_for_path(api_path)?;
         let response = self
-            .client
-            .delete(url)
-            .header("X-Vault-Token", token)
-            .send()
-            .await
-            .map_err(|err| {
-                Status::unavailable(format!(
-                    "Vault secret delete failed for path '{api_path}': {err}"
-                ))
-            })?;
+            .send_secret_request(self.client.delete(url), token, "delete", api_path)
+            .await?;
         let status = response.status();
         if status.is_success() || status == StatusCode::NOT_FOUND {
             Ok(())
@@ -993,7 +1008,7 @@ mod tests {
     use rcgen::{CertificateParams, IsCa};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tonic::Code;
-    use wiremock::matchers::{body_string_contains, header, method, path};
+    use wiremock::matchers::{body_string_contains, header, header_exists, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     use super::*;
@@ -1836,6 +1851,92 @@ mod tests {
                 workspace: "default".to_string(),
                 provider_id: "prov-123".to_string(),
             }])
+            .await
+            .unwrap_err();
+
+        assert_eq!(err.code(), Code::PermissionDenied);
+    }
+
+    async fn mount_kubernetes_logins(mock_server: &MockServer, tokens: [&str; 2]) {
+        for token in tokens {
+            Mock::given(method("POST"))
+                .and(path("/v1/auth/kubernetes/login"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "auth": { "client_token": token, "lease_duration": 3600 }
+                })))
+                .up_to_n_times(1)
+                .expect(1)
+                .mount(mock_server)
+                .await;
+        }
+    }
+
+    fn kubernetes_driver(mock_server: &MockServer, jwt_path: &Path) -> VaultCredentialDriver {
+        VaultCredentialDriver::from_config(&table(&[
+            ("address", toml::Value::String(mock_server.uri())),
+            ("auth_method", toml::Value::String("kubernetes".to_string())),
+            ("role", toml::Value::String("openshell-gateway".to_string())),
+            (
+                "service_account_token_path",
+                toml::Value::String(jwt_path.display().to_string()),
+            ),
+        ]))
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn revoked_cached_token_is_replaced() {
+        let mock_server = MockServer::start().await;
+        mount_kubernetes_logins(&mock_server, ["old-token", "new-token"]).await;
+        let secret = ResponseTemplate::new(200)
+            .set_body_json(serde_json::json!({ "data": { "data": { "value": "ghp-test" } } }));
+        Mock::given(method("GET"))
+            .and(header("x-vault-token", "old-token"))
+            .respond_with(secret.clone())
+            .up_to_n_times(1)
+            .mount(&mock_server)
+            .await;
+        Mock::given(method("GET"))
+            .and(header("x-vault-token", "old-token"))
+            .respond_with(ResponseTemplate::new(403))
+            .expect(1)
+            .mount(&mock_server)
+            .await;
+        Mock::given(method("GET"))
+            .and(header("x-vault-token", "new-token"))
+            .respond_with(secret)
+            .expect(2)
+            .mount(&mock_server)
+            .await;
+        let jwt_file = token_file("jwt-test\n");
+        let driver = kubernetes_driver(&mock_server, jwt_file.path());
+
+        for _ in 0..3 {
+            let token = driver.auth_token().await.unwrap();
+            let value = driver
+                .resolve_secret_value(&test_reference(), &token)
+                .await
+                .unwrap();
+            assert_eq!(value, "ghp-test");
+        }
+    }
+
+    #[tokio::test]
+    async fn policy_denial_is_retried_once() {
+        let mock_server = MockServer::start().await;
+        mount_kubernetes_logins(&mock_server, ["first-token", "second-token"]).await;
+        Mock::given(method("POST"))
+            .and(header_exists("x-vault-token"))
+            .respond_with(ResponseTemplate::new(403))
+            .expect(2)
+            .mount(&mock_server)
+            .await;
+        let jwt_file = token_file("jwt-test\n");
+        let driver = kubernetes_driver(&mock_server, jwt_file.path());
+
+        let token = driver.auth_token().await.unwrap();
+        let err = driver
+            .store_secret_value(&test_reference(), "ghp-test", &token)
             .await
             .unwrap_err();
 
