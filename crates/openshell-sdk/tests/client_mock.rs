@@ -1627,24 +1627,24 @@ async fn create_sandbox_with_retry_retries_a_lock_timeout_then_succeeds() {
 
 #[tokio::test]
 async fn create_sandbox_with_retry_annotates_budget_exhaustion() {
+    // The second delay cannot fit in the budget, so the retry loop stops there
+    // however long the RPCs take.
     let state = Arc::new(MockState {
-        create_errors: vec![lock_timeout_status(Duration::from_millis(1)); 200],
+        create_errors: vec![
+            lock_timeout_status(Duration::from_millis(1)),
+            lock_timeout_status(Duration::from_hours(1)),
+        ],
         ..Default::default()
     });
     let endpoint = start_mock(state.clone()).await;
     let client = connect(&endpoint).await;
 
     let err = client
-        .create_sandbox_with_retry(
-            named_sandbox("my-box"),
-            CreateRetryOptions {
-                budget: Duration::from_millis(20),
-            },
-        )
+        .create_sandbox_with_retry(named_sandbox("my-box"), retry_options())
         .await
         .unwrap_err();
     let attempts = state.create_requests.lock().await.len();
-    assert!(attempts > 1, "the create should have been retried");
+    assert_eq!(attempts, 2, "the create should have been retried once");
     assert!(
         err.mutation_lock_timeout(),
         "the surfaced failure is the last lock timeout"

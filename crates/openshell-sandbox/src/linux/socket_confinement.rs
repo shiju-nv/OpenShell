@@ -191,7 +191,7 @@ mod tests {
         listener.set_nonblocking(true).unwrap();
         let port = listener.local_addr().unwrap().port();
 
-        let connect_from = |source: Ipv4Addr, destination: Ipv4Addr| {
+        let connect_from = |source: Ipv4Addr, destination: Ipv4Addr, port: u16| {
             let client = new_socket(Domain::IPV4, Type::STREAM);
             client.bind(&SocketAddr::from((source, 0)).into()).unwrap();
             client
@@ -203,13 +203,22 @@ mod tests {
         };
 
         // The host's own address is matched against its real interface.
-        assert!(connect_from(local, local).is_err());
+        assert!(connect_from(local, local, port).is_err());
         assert_eq!(
             listener.accept().unwrap_err().kind(),
             io::ErrorKind::WouldBlock
         );
 
-        let client = connect_from(local, Ipv4Addr::LOCALHOST).expect("same-namespace client");
+        // Some hosts drop this traffic before any socket sees it. For example,
+        // kubelet blocks non-loopback sources from reaching 127.0.0.0/8.
+        let unconfined = TcpListener::bind((Ipv4Addr::UNSPECIFIED, 0)).unwrap();
+        let unconfined_port = unconfined.local_addr().unwrap().port();
+        if connect_from(local, Ipv4Addr::LOCALHOST, unconfined_port).is_err() {
+            eprintln!("skipping: this host blocks non-loopback sources to loopback");
+            return;
+        }
+
+        let client = connect_from(local, Ipv4Addr::LOCALHOST, port).expect("same-namespace client");
         let (_, peer) = listener.accept().unwrap();
         assert_eq!(peer, client.local_addr().unwrap().as_socket().unwrap());
         assert_eq!(peer.ip(), std::net::IpAddr::V4(local));

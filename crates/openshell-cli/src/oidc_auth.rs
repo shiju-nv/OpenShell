@@ -1379,14 +1379,8 @@ mod tests {
     // ---------------------------------------------------------------
 
     use crate::callback::{CALLBACK_BIND_ADDRESS_ENV, CALLBACK_PORT_ENV};
-    use crate::test_utils::Environment;
+    use crate::test_utils::{Environment, free_fixed_port};
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-
-    /// Bind an ephemeral loopback listener, return its (now freed) port.
-    async fn free_loopback_port() -> u16 {
-        let listener = TcpListener::bind("127.0.0.1:0").await.expect("probe bind");
-        listener.local_addr().expect("probe addr").port()
-    }
 
     /// Read the fixed port under test back from the environment (the
     /// `Environment` harness re-enters the test in a child process with the
@@ -1419,7 +1413,7 @@ mod tests {
 
     #[tokio::test]
     async fn browser_flow_honors_fixed_port_and_wildcard_bind() {
-        let port = free_loopback_port().await;
+        let port = free_fixed_port();
         Environment::new()
             .set(CALLBACK_PORT_ENV, port.to_string())
             .set(CALLBACK_BIND_ADDRESS_ENV, "0.0.0.0")

@@ -136,13 +136,7 @@ fn bind_error(addr: SocketAddr, source: std::io::Error) -> miette::Report {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_utils::Environment;
-
-    /// Bind an ephemeral loopback listener, return its (now freed) port.
-    async fn free_loopback_port() -> u16 {
-        let listener = TcpListener::bind("127.0.0.1:0").await.expect("probe bind");
-        listener.local_addr().expect("probe addr").port()
-    }
+    use crate::test_utils::{Environment, free_fixed_port};
 
     /// Read the fixed port under test back from the environment.
     ///
@@ -286,7 +280,7 @@ mod tests {
 
     #[tokio::test]
     async fn binds_fixed_port_when_callback_port_is_set() {
-        let port = free_loopback_port().await;
+        let port = free_fixed_port();
         Environment::new()
             .set(CALLBACK_PORT_ENV, port.to_string())
             .remove(CALLBACK_BIND_ADDRESS_ENV)
@@ -303,7 +297,7 @@ mod tests {
 
     #[tokio::test]
     async fn fixed_port_in_use_reports_clear_error() {
-        let port = free_loopback_port().await;
+        let port = free_fixed_port();
         Environment::new()
             .set(CALLBACK_PORT_ENV, port.to_string())
             .remove(CALLBACK_BIND_ADDRESS_ENV)
@@ -354,7 +348,7 @@ mod tests {
 
     #[tokio::test]
     async fn fixed_port_and_bind_address_combine() {
-        let port = free_loopback_port().await;
+        let port = free_fixed_port();
         Environment::new()
             .set(CALLBACK_PORT_ENV, port.to_string())
             .set(CALLBACK_BIND_ADDRESS_ENV, "0.0.0.0")

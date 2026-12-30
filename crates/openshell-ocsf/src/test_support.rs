@@ -3,7 +3,7 @@
 
 //! Helpers for asserting on emitted OCSF events in producer tests.
 
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 
 use tracing_subscriber::layer::SubscriberExt;
 
@@ -28,10 +28,20 @@ impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for OcsfCapture {
     }
 }
 
+/// `tracing` caches callsite interest process-wide. With one live dispatcher,
+/// a new callsite takes its interest from whichever thread reaches it first, so
+/// a concurrent test without a subscriber can disable the callsite for this
+/// capture. A second live dispatcher makes `tracing` consult all of them.
+///
+/// This does not set the global default, which test binaries may own.
+static KEEP_CALLSITES_ENABLED: LazyLock<tracing::Dispatch> =
+    LazyLock::new(|| tracing::Dispatch::new(tracing_subscriber::registry()));
+
 impl OcsfCapture {
     /// Install as the thread's default subscriber until the guard drops.
     #[must_use]
     pub fn install(&self) -> tracing::subscriber::DefaultGuard {
+        LazyLock::force(&KEEP_CALLSITES_ENABLED);
         tracing::subscriber::set_default(tracing_subscriber::registry().with(self.clone()))
     }
 
@@ -66,6 +76,20 @@ mod tests {
                 .message(message)
                 .build()
         );
+    }
+
+    #[test]
+    fn captures_a_callsite_first_reached_by_a_thread_without_a_subscriber() {
+        let capture = OcsfCapture::default();
+        let _guard = capture.install();
+        let emit_shared = || emit("shared callsite");
+
+        std::thread::scope(|scope| {
+            scope.spawn(emit_shared).join().unwrap();
+        });
+        emit_shared();
+
+        assert_eq!(capture.events().len(), 1);
     }
 
     #[test]
