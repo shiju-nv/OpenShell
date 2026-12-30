@@ -41,7 +41,7 @@ use tokio::sync::Mutex;
 /// The runner directory on the test host, laid out as the README describes.
 const RUNNER_ENV: &str = "OPENSHELL_TEST_MCP_CONFORMANCE_RUNNER";
 const IMAGE_ENV: &str = "OPENSHELL_TEST_MCP_CONFORMANCE_IMAGE";
-const DEFAULT_IMAGE: &str = "ghcr.io/ai-openshell/openshell/e2e-mcp-conformance";
+const DEFAULT_IMAGE: &str = "ghcr.io/ai-openshell/openshell/e2e-workloads:mcp-conformance-latest";
 /// The MCP revision the scenarios run under.
 const SPEC_VERSION: &str = "2025-11-25";
 /// How long the reference client may run in the sandbox.

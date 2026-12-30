@@ -17,12 +17,12 @@ let
 in
 lib.mapAttrs (
   name: image:
-  assert builtins.match "[a-z0-9]+(-[a-z0-9]+)*" name != null;
+  assert builtins.match "e2e-[a-z0-9]+(-[a-z0-9]+)*" name != null;
   image
   // {
     key = lib.replaceStrings [ "-" ] [ "_" ] name;
     local = "openshell/${name}:dev";
-    remote = "ghcr.io/ai-openshell/openshell/${name}";
+    remotePrefix = "ghcr.io/ai-openshell/openshell/e2e-workloads:${lib.removePrefix "e2e-" name}";
     archive = "images/openshell-${name}-dev.tar";
   }
 ) images

@@ -40,8 +40,9 @@ in
           source = builtins.readFile file;
         in
         lib.assertMsg (
-          lib.hasInfix ''"${image.override}"'' source && lib.hasInfix ''"${image.remote}"'' source
-        ) "${toString file} must use ${image.override} and ${image.remote}";
+          lib.hasInfix ''"${image.override}"'' source
+          && lib.hasInfix ''"${image.remotePrefix}-latest"'' source
+        ) "${toString file} must use ${image.override} and ${image.remotePrefix}-latest";
       private = layers.mkLayer {
         name = "private";
         dirs = [

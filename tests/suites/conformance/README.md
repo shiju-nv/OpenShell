@@ -50,8 +50,10 @@ export PATH="$CARGO_TARGET_DIR/debug:$PATH"
 
 #### Select the workload image
 
-Conformance uses `ghcr.io/ai-openshell/openshell/e2e-python` by default
-(`latest` on Docker and Kubernetes). To use a different image, set
+Conformance uses `ghcr.io/ai-openshell/openshell/e2e-workloads:python-latest`
+by default. On Kubernetes, set `image_pull_policy = "always"` under
+`[openshell.drivers.kubernetes]` to refresh this rolling tag on each run.
+To use a different image, set
 `OPENSHELL_TEST_PYTHON_IMAGE` on the test host to the full image reference.
 
 For offline use, build and select the local image:

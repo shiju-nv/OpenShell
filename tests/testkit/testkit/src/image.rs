@@ -14,7 +14,7 @@ const DEFAULT_BASE_IMAGE: &str = "nvcr.io/nvidia/base/ubuntu:24.04";
 /// match it, and its connections are denied.
 const PYTHON_IMAGE_ENV: &str = "OPENSHELL_TEST_PYTHON_IMAGE";
 /// The Python workload built from `tests/workload/Dockerfile`.
-const DEFAULT_PYTHON_IMAGE: &str = "ghcr.io/ai-openshell/openshell/e2e-python";
+const DEFAULT_PYTHON_IMAGE: &str = "ghcr.io/ai-openshell/openshell/e2e-workloads:python-latest";
 
 /// The paths `python3` runs from in [`python_image`] images, as network
 /// policy binaries: the system Python, the pullable uv image's Python, and the

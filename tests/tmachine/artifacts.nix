@@ -15,6 +15,17 @@ let
   workloads = import ../workload/images.nix { inherit (pkgs) lib; };
   imagesByName = builtins.attrValues workloads;
   forEachImage = command: pkgs.lib.concatMapStringsSep "\n" command imagesByName;
+  # The store path identifies the entire checked-in Docker context, independent
+  # of checkout location and host platform. Arguments can come from outside it.
+  inputTag =
+    image:
+    "inputs-"
+    + builtins.hashString "sha256" (
+      builtins.toJSON {
+        context = builtins.path { path = ../../. + "/${image.context}"; };
+        args = image.buildArgs or { };
+      }
+    );
   toolchainEnv = pkgs.lib.foldl' (env: toolchain: env // toolchain.env) { } (
     builtins.attrValues toolchains
   );
@@ -129,8 +140,14 @@ rec {
               args = pkgs.lib.mapAttrsToList (k: v: "--build-arg=${k}=${v}") (image.buildArgs or { });
             in
             ''
-              docker build --platform linux/${dockerArch} --tag ${image.local} \
-                ${pkgs.lib.escapeShellArgs (args ++ [ image.context ])}
+              published=${image.remotePrefix}-${inputTag image}
+              if [[ "$1" == archive && "''${GITHUB_ACTIONS:-}" == true ]] &&
+                 docker pull --platform linux/${dockerArch} "$published"; then
+                docker tag "$published" ${image.local}
+              else
+                docker build --platform linux/${dockerArch} --tag ${image.local} \
+                  ${pkgs.lib.escapeShellArgs (args ++ [ image.context ])}
+              fi
             ''
           )}
           if [[ "$1" == archive ]]; then
@@ -140,13 +157,13 @@ rec {
           ;;
         push)
           ${forEachImage (image: ''
-            docker tag ${image.local} "${image.remote}:$2-${dockerArch}"
-            docker push "${image.remote}:$2-${dockerArch}"
+            docker tag ${image.local} "${image.remotePrefix}-$2-${dockerArch}"
+            docker push "${image.remotePrefix}-$2-${dockerArch}"
           '')}
           ;;
         merge)
-          bash ${../workload/merge.sh} ${
-            pkgs.lib.concatMapStringsSep " " (image: ''"${image.remote}:$2"'') imagesByName
+          bash ${../workload/merge.sh} "$2" ${
+            pkgs.lib.concatMapStringsSep " " (image: "${image.remotePrefix}-${inputTag image}") imagesByName
           }
           ;;
         runner)
