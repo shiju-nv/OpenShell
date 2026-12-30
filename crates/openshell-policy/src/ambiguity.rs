@@ -62,9 +62,10 @@ struct EndpointRef<'a> {
 /// remaining metadata, which must remain at least as restrictive.
 #[must_use]
 pub fn find_endpoint_ambiguities(policy: &SandboxPolicy) -> Vec<EndpointAmbiguity> {
-    let endpoints = policy
-        .network_policies
-        .iter()
+    let mut rules = policy.network_policies.iter().collect::<Vec<_>>();
+    rules.sort_by_key(|(key, _)| *key);
+    let endpoints = rules
+        .into_iter()
         .flat_map(|(key, rule)| {
             let policy_name = if rule.name.is_empty() {
                 key.as_str()
@@ -1175,6 +1176,44 @@ mod tests {
         narrower_sql.path = "/v1/**".to_string();
         narrower_sql.protocol = "sql".to_string();
         assert_less_restrictive(narrower_sql, broader_jsonrpc, "protocol");
+    }
+
+    #[test]
+    fn conflicts_are_reported_in_policy_key_order() {
+        let line = |left: &str, right: &str, values: &str| {
+            format!(
+                "network policies '{left}' endpoint[0] (example.com:443) and '{right}' endpoint[0] (example.com:443) overlap on port(s) 443 with conflicting metadata: tls={values}"
+            )
+        };
+        let expected = vec![
+            line("alpha", "beta", "0 vs 1"),
+            line("beta", "gamma", "1 vs 0"),
+            line("beta", "zeta", "1 vs 0"),
+        ];
+        // Each map gets its own random hasher, so build a fresh one per pass.
+        for _ in 0..32 {
+            let mut policy = SandboxPolicy::default();
+            for key in ["zeta", "beta", "gamma", "alpha"] {
+                let mut endpoint = endpoint("example.com", 443);
+                if key == "beta" {
+                    endpoint.tls = NetworkTlsMode::Skip as i32;
+                }
+                policy.network_policies.insert(
+                    key.to_string(),
+                    NetworkPolicyRule {
+                        name: key.to_string(),
+                        endpoints: vec![endpoint],
+                        ..Default::default()
+                    },
+                );
+            }
+
+            let rendered = find_endpoint_ambiguities(&policy)
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>();
+            assert_eq!(rendered, expected);
+        }
     }
 
     #[test]

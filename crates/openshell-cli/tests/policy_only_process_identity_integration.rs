@@ -183,3 +183,50 @@ async fn authored_policy_lint_matches_gateway_file_validation() {
         }
     }
 }
+
+#[tokio::test]
+async fn authored_policy_lint_matches_gateway_endpoint_conflicts() {
+    let server = run_server().await;
+    let yaml = "version: 1\nnetwork_policies:\n  zeta:\n    endpoints:\n      - {host: example.com, port: 443, tls: skip}\n  beta:\n    endpoints:\n      - {host: example.com, port: 443}\n  alpha:\n    endpoints:\n      - {host: example.com, port: 443}\n";
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("policy.yaml");
+    std::fs::write(&file, yaml).unwrap();
+    let conflicts = |message: &str| {
+        message
+            .lines()
+            .filter(|line| line.contains("overlap on port"))
+            .map(|line| line.trim_start_matches("- ").to_string())
+            .collect::<Vec<_>>()
+    };
+
+    let policy = openshell_policy::parse_sandbox_policy(yaml).unwrap();
+    let expected = openshell_policy::find_endpoint_ambiguities(&policy)
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>();
+    assert_eq!(expected.len(), 2);
+
+    for attempt in 0..5 {
+        let lint = run::sandbox_policy_lint(file.to_str().unwrap())
+            .expect_err("lint must reject conflicting endpoints");
+        assert_eq!(conflicts(&format!("{lint}")), expected);
+
+        let mut client = grpc_client(&server.endpoint, &server.tls).await.unwrap();
+        let error = client
+            .create_sandbox(CreateSandboxRequest {
+                name: format!("conflict-{attempt}"),
+                spec: Some(SandboxSpec {
+                    policy: Some(policy.clone()),
+                    ..Default::default()
+                }),
+                workspace_scope: Some(openshell_core::proto::workspace_selector(
+                    "default".to_string(),
+                )),
+                ..Default::default()
+            })
+            .await
+            .expect_err("gateway must reject conflicting endpoints");
+        assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+        assert_eq!(conflicts(error.message()), expected);
+    }
+}
