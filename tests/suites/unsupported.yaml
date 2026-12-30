@@ -13,6 +13,9 @@
 #       - ubuntu-k3s-postgres/k3s-ha   # a tmachine row: <environment>/<installer>
 #       - kubernetes          # a host lane: kubernetes
 #
+# Each linked issue must have the state:frozen label so the stale bot won't
+# close it while the test is skipped.
+#
 # Add an entry when a migration finds a bug, and delete it in the PR that fixes
 # the bug. A test can appear more than once with different issues, but not twice
 # for one environment. See tests/testkit/README.md#unsupported-tests.
