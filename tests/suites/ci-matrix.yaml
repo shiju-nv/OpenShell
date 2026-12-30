@@ -109,6 +109,7 @@ suites:
   features/routable-host-ip:          { family: features, package: routable-host-ip }
   features/service-exposure:          { family: features, package: service-exposure }
   features/service-router-envoy:      { family: features, package: service-router-envoy, test_threads: 1, test_timeout: 420 }
+  features/workloads:                 { family: features, package: workloads }
 
 rows:
   # Kubernetes (k3s).
@@ -188,3 +189,4 @@ rows:
   - { suite: features/oidc-auth,                 environment: ubuntu-k3s-oidc,                             installer: k3s-tls }
   - { suite: drivers/kubernetes/trace-export,    environment: ubuntu-k3s-otlp,                             installer: k3s }
   - { suite: features/otlp-relay,                environment: ubuntu-k3s-otlp,                             installer: k3s }
+  - { suite: features/workloads,                 environment: ubuntu-k3s-workloads,                        installer: k3s }

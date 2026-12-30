@@ -43,6 +43,7 @@ regardless of how it was provisioned.
 | Docker, Podman or VM driver behavior | [Desktop driver suites](https://github.com/ai-openshell/desktop/tree/main/tests/suites/drivers) |
 | State survives a disruption the runner applies between `seed` and `verify` | [Continuity](tests/suites/continuity/README.md) |
 | The test itself changes shared settings or disrupts a service | [Destructive](tests/suites/destructive/README.md) |
+| A real tool doing a realistic task, such as a build with `make` | [Workloads feature package](tests/suites/features/workloads/README.md) |
 
 ### Sharing a gateway
 

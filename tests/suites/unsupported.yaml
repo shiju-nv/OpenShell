@@ -57,3 +57,10 @@
   issue: https://github.com/ai-openshell/openshell/issues/6651
   environments:
     - ubuntu-k3s-spire-additional-ca/k3s-spire
+
+# The sandbox seccomp filter denies setresuid even when the IDs don't change,
+# so make can't start the compiler (#4102).
+- test: make::make_builds_a_c_program
+  issue: https://github.com/ai-openshell/openshell/issues/4102
+  environments:
+    - ubuntu-k3s-workloads/k3s

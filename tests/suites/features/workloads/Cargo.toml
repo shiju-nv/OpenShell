@@ -1,0 +1,20 @@
+# SPDX-License-Identifier: Apache-2.0
+
+[package]
+name = "workloads"
+description = "Features suite: real tools doing realistic tasks in sandboxes"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.95"
+license = "Apache-2.0"
+repository = "https://github.com/ai-openshell/openshell"
+publish = false
+
+# One target per tool.
+[[test]]
+name = "make"
+path = "tests/make.rs"
+harness = false
+
+[dependencies]
+openshell-testkit = { path = "../../../testkit/testkit" }
