@@ -6002,13 +6002,7 @@ pub async fn workspace_create(
 ) -> Result<()> {
     use openshell_core::proto::CreateWorkspaceRequest;
 
-    let labels = label_args
-        .iter()
-        .filter_map(|arg| {
-            let (k, v) = arg.split_once('=')?;
-            Some((k.to_string(), v.to_string()))
-        })
-        .collect::<HashMap<String, String>>();
+    let labels = parse_key_value_pairs(label_args, "--label")?;
 
     let mut client = grpc_client(server, tls).await?;
     let response = client
@@ -11810,5 +11804,24 @@ mod tests {
         assert!(!forward_requires_session_token(&Status::permission_denied(
             "authorization_token is required for ForwardTcp"
         )));
+    }
+
+    #[tokio::test]
+    async fn workspace_create_rejects_a_label_without_a_value() {
+        let err = super::workspace_create(
+            "http://127.0.0.1:1",
+            "team",
+            &["env:dev".to_string()],
+            "table",
+            &super::TlsOptions::default(),
+        )
+        .await
+        .expect_err("malformed label should be rejected");
+
+        assert!(
+            err.to_string()
+                .contains("--label expects KEY=VALUE, got 'env:dev'"),
+            "{err}"
+        );
     }
 }
