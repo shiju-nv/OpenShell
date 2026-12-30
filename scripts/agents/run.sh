@@ -809,7 +809,7 @@ prepare_immutable_sandbox_source() {
         tar --exclude './gator/logs' --exclude './logs' -cf - .
     ) | (
         cd "$build_context"
-        tar -xf -
+        tar -xpf -
     )
 
     rm -rf "$build_context/openshell-agent-payload"

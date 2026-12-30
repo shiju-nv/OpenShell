@@ -22,7 +22,7 @@ cat > "$tmp/bin/docker" <<'SH'
 set -euo pipefail
 if [[ "$1" == --version ]]; then echo 'Docker test stub'; exit 0; fi
 [[ "$1 $2" == 'buildx build' ]] || exit 91
-cp -R "${!#}" "$CAPTURE_CONTEXT"
+cp -pR "${!#}" "$CAPTURE_CONTEXT"
 exit 77
 SH
 chmod +x "$tmp/bin/openshell" "$tmp/bin/docker"
@@ -52,6 +52,16 @@ grep -Fq '{{RUN_MODE}}' "$tmp/first/openshell-agent-payload/agent-prompt.md"
 grep -Fq '{{OPTION_REVIEWER}}' "$tmp/first/openshell-agent-payload/agent-prompt.md"
 grep -Fq '{{OPTION_SPECIALIST_BUDGET}}' "$tmp/first/openshell-agent-payload/agent-prompt.md"
 echo 'ok - different assignments and runtime settings produce identical tooling build contexts'
+
+(
+    umask 077
+    capture_build private-umask 'Review PR #123' --watch 15
+)
+ruby -e '
+  source_mode, staged_mode = ARGV.map { |path| File.stat(path).mode & 0o777 }
+  abort "staged policy permissions changed: %03o became %03o" % [source_mode, staged_mode] unless staged_mode == source_mode
+' "$SCRIPT_DIR/../../.agents/agents/gator/policy.yaml" "$tmp/private-umask/policy.yaml"
+echo 'ok - Docker build context preserves policy permissions under umask 077'
 
 # Gator targets only ai-openshell repositories, so the launcher rejects others
 # before building anything.
