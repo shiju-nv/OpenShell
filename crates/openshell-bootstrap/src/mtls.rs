@@ -77,7 +77,9 @@ pub fn store_pki_bundle(name: &str, bundle: &PkiBundle) -> Result<()> {
     Ok(())
 }
 
-fn cli_mtls_dir(name: &str) -> Result<PathBuf> {
+/// Directory that holds a gateway's client mTLS materials, as written by
+/// [`store_pki_bundle`].
+pub fn cli_mtls_dir(name: &str) -> Result<PathBuf> {
     Ok(user_gateway_dir(name)?.join("mtls"))
 }
 

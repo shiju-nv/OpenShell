@@ -194,7 +194,7 @@ Package-managed local gateways generate this bundle automatically for the `opens
 When you register a package-managed local gateway with `openshell gateway add <endpoint> --local --name openshell`, the CLI refreshes its mTLS bundle from the package-managed TLS directory.
 On Homebrew, the gateway service also mirrors the gateway CA into `$HOME/.local/state/openshell/homebrew/tls` before startup so Docker Desktop can bind-mount gateway trust into supervisor containers. The driver does not mount the user client certificate or private key.
 
-The CLI loads its mTLS bundle from `~/.config/openshell/gateways/<name>/mtls/`:
+The CLI loads its mTLS bundle from `~/.config/openshell/gateways/<name>/mtls/`, where `<name>` is the gateway name exactly as registered:
 
 | File | Purpose |
 |---|---|

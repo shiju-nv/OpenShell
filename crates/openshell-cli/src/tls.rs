@@ -131,53 +131,41 @@ pub struct TlsMaterials {
 
 /// Resolve the TLS cert directory for a known gateway name.
 fn tls_dir_for_gateway(name: &str) -> Option<PathBuf> {
-    let safe_name = sanitize_name(name);
-    let base = xdg_config_dir().ok()?.join("openshell").join("gateways");
-    Some(base.join(safe_name).join("mtls"))
+    // An unregistered `--gateway-endpoint` URL is used as the gateway name.
+    if name.contains("://") {
+        return tls_dir_for_endpoint(name);
+    }
+    openshell_bootstrap::mtls::cli_mtls_dir(name).ok()
+}
+
+/// Resolve the TLS cert directory for an endpoint URL or host.
+///
+/// Characters that are not portable in a directory name become `_`.
+fn tls_dir_for_endpoint(endpoint: &str) -> Option<PathBuf> {
+    let dir_name = endpoint.replace(
+        |ch: char| !ch.is_ascii_alphanumeric() && !matches!(ch, '.' | '-' | '_'),
+        "_",
+    );
+    openshell_bootstrap::mtls::cli_mtls_dir(&dir_name).ok()
 }
 
 /// Fallback TLS directory resolution from a server URL.
 ///
 /// Used when no gateway name is set (e.g., `SshProxy` which receives a raw URL).
 fn default_tls_dir(server: &str) -> Option<PathBuf> {
-    let mut name = std::env::var("OPENSHELL_GATEWAY")
-        .ok()
-        .filter(|value| !value.trim().is_empty());
-
-    if name.is_none()
-        && let Ok(uri) = server.parse::<hyper::Uri>()
-        && let Some(host) = uri.host()
+    if let Ok(name) = std::env::var("OPENSHELL_GATEWAY")
+        && !name.trim().is_empty()
     {
-        name = Some(
-            if host == "127.0.0.1" || host.eq_ignore_ascii_case("localhost") {
-                "openshell".to_string()
-            } else {
-                host.to_string()
-            },
-        );
+        return tls_dir_for_gateway(&name);
     }
 
-    let name = name.unwrap_or_else(|| "openshell".to_string());
-    let safe_name = sanitize_name(&name);
-    let base = xdg_config_dir().ok()?.join("openshell").join("gateways");
-    Some(base.join(safe_name).join("mtls"))
-}
-
-fn sanitize_name(value: &str) -> String {
-    value
-        .chars()
-        .map(|ch| {
-            if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | '_') {
-                ch
-            } else {
-                '_'
-            }
-        })
-        .collect()
-}
-
-fn xdg_config_dir() -> Result<PathBuf> {
-    openshell_core::paths::xdg_config_dir()
+    let uri = server.parse::<hyper::Uri>().ok();
+    let host = uri
+        .as_ref()
+        .and_then(hyper::Uri::host)
+        .filter(|host| *host != "127.0.0.1" && !host.eq_ignore_ascii_case("localhost"))
+        .unwrap_or("openshell");
+    tls_dir_for_endpoint(host)
 }
 
 pub fn require_tls_materials(server: &str, tls: &TlsOptions) -> Result<TlsMaterials> {
@@ -397,6 +385,7 @@ pub async fn grpc_client(server: &str, tls: &TlsOptions) -> Result<GrpcClient> {
 mod tests {
     use super::{GatewayInterceptor, TlsOptions, sdk_client_config};
     use crate::TEST_ENV_LOCK;
+    use crate::test_utils::{Environment, with_tmp_xdg, with_tmp_xdg_env};
     use openshell_otel::EnvTraceContextInterceptor;
     use openshell_sdk::{AuthConfig, EdgeAuthInterceptor};
     use std::io::Write;
@@ -444,6 +433,55 @@ mod tests {
                 );
             },
         );
+    }
+
+    #[test]
+    fn default_paths_match_the_stored_mtls_dir_for_any_gateway_name() {
+        let tmp = tempfile::tempdir().unwrap();
+        with_tmp_xdg(tmp.path(), |_| {
+            for name in ["my gw", "dev@box", "网关"] {
+                let stored = openshell_bootstrap::mtls::cli_mtls_dir(name).unwrap();
+                let tls = TlsOptions::new(None, None, None)
+                    .with_gateway_name(name)
+                    .with_default_paths("https://127.0.0.1:8443");
+
+                assert_eq!(tls.ca, Some(stored.join("ca.crt")), "{name}");
+                assert_eq!(tls.cert, Some(stored.join("tls.crt")), "{name}");
+                assert_eq!(tls.key, Some(stored.join("tls.key")), "{name}");
+            }
+        });
+    }
+
+    #[test]
+    fn default_paths_for_an_unregistered_endpoint_use_a_portable_dir_name() {
+        let tmp = tempfile::tempdir().unwrap();
+        with_tmp_xdg(tmp.path(), |root| {
+            let endpoint = "https://gw.example:8443";
+            let tls = TlsOptions::default()
+                .with_gateway_name(endpoint)
+                .with_default_paths(endpoint);
+
+            let dir = root.join("openshell/gateways/https___gw.example_8443/mtls");
+            assert_eq!(tls.ca, Some(dir.join("ca.crt")));
+        });
+    }
+
+    #[test]
+    fn default_paths_without_a_gateway_name_come_from_the_endpoint_host() {
+        let tmp = tempfile::tempdir().unwrap();
+        let env = Environment::new().remove("OPENSHELL_GATEWAY");
+        with_tmp_xdg_env(tmp.path(), env, |root| {
+            for (endpoint, dir_name) in [
+                ("https://[::1]:8443", "___1_"),
+                ("https://gw.example:8443", "gw.example"),
+                ("https://localhost:8443", "openshell"),
+            ] {
+                let tls = TlsOptions::default().with_default_paths(endpoint);
+
+                let dir = root.join("openshell/gateways").join(dir_name).join("mtls");
+                assert_eq!(tls.ca, Some(dir.join("ca.crt")), "{endpoint}");
+            }
+        });
     }
 
     #[test]
