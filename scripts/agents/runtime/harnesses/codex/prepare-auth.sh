@@ -17,12 +17,16 @@ const fs = require("fs");
 const path = `${process.env.HOME}/.codex/auth.json`;
 const b64u = (obj) => Buffer.from(JSON.stringify(obj)).toString("base64url");
 const now = Math.floor(Date.now() / 1000);
+// Plan and residency claims from the host login. Without them OpenAI rejects
+// residency-restricted workspaces.
+const authClaims = process.env.CODEX_AUTH_CLAIMS;
 const fallbackIdToken = [
   b64u({ alg: "none", typ: "JWT" }),
   b64u({
     iss: "https://auth.openai.com",
     aud: "codex",
     sub: "openshell-agent",
+    ...(authClaims && { "https://api.openai.com/auth": JSON.parse(authClaims) }),
     email: "agent@openshell.local",
     iat: now,
     exp: now + 3600,

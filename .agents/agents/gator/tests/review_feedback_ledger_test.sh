@@ -554,7 +554,7 @@ rg -q 'COPY bin/review-team /usr/local/bin/review-team' \
   "$GATOR_DIR/Dockerfile"
 ruby -ryaml -e '
   manifest = YAML.load_file(ARGV.fetch(0))
-  abort unless manifest.fetch("payload_version") == 35
+  abort unless manifest.fetch("payload_version") == 37
   resource = manifest.fetch("resources").find {
     |entry| entry.fetch("id") == "gator-review-findings-schema"
   }

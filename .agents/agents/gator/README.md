@@ -110,6 +110,7 @@ The launcher:
 - For `--harness codex`, imports `providers/codex-gator.yaml`, creates or updates the `codex-gator` provider from `$HOME/.codex/auth.json`, and stores the refresh token as gateway-only refresh material.
 - For `--harness codex`, reuses gateway-managed refresh for `CODEX_AUTH_ACCESS_TOKEN`. Initial setup and explicit resets configure and rotate it once.
 - Passes the non-secret Codex account ID from host auth as `CODEX_ACCOUNT_ID`. The harness writes it literally into `auth.json` for local workspace discovery; access tokens remain opaque provider placeholders and refresh tokens remain gateway-only.
+- When the configured Codex access token has a data or compute residency claim, passes it and the plan type as `CODEX_AUTH_CLAIMS`. The harness adds them to the placeholder ID token; without them OpenAI rejects the workspace and Codex reports a failed token refresh.
 - Enables `agent_policy_proposals_enabled` and `proposal_approval_mode=auto` on the gator sandbox only. Gateway-global values for these keys take precedence; the launcher does not change them.
 - Uses the gator image policy copied to `/etc/openshell/policy.yaml`.
 - Installs the Gator `gh` wrapper to check same-head history, prevent duplicate dispositions, and require versioned review payloads. It deduplicates App approvals separately from code-review comments.
