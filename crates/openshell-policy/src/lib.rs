@@ -1927,14 +1927,11 @@ fn validate_sandbox_policy_with_mcp_presence(
                     });
                 }
             }
-            if ep.host.contains('*') && (ep.host.starts_with("*.") || ep.host.starts_with("**.")) {
-                let label_count = ep.host.split('.').count();
-                if label_count <= 2 {
-                    violations.push(PolicyViolation::TldWildcard {
-                        policy_name: name.clone(),
-                        host: ep.host.clone(),
-                    });
-                }
+            if is_tld_wildcard(&ep.host) {
+                violations.push(PolicyViolation::TldWildcard {
+                    policy_name: name.clone(),
+                    host: ep.host.clone(),
+                });
             }
             if host_wildcard_shape_invalid(&ep.host) {
                 violations.push(PolicyViolation::InvalidHostWildcard {
@@ -2491,6 +2488,13 @@ fn validate_endpoint_settings(settings: &[NetworkEndpoint]) -> Vec<PolicyViolati
         }));
     }
     violations
+}
+
+/// A well-formed wildcard host with at most two labels, such as `*.com`,
+/// `api*.com`, or `example.*`, is too broad. The sandbox runtime rejects
+/// these, so the gateway must too.
+fn is_tld_wildcard(host: &str) -> bool {
+    host.contains('*') && !host_wildcard_shape_invalid(host) && host.split('.').count() <= 2
 }
 
 fn host_wildcard_shape_invalid(host: &str) -> bool {
@@ -5611,6 +5615,33 @@ network_policies:
                 .iter()
                 .any(|v| matches!(v, PolicyViolation::TldWildcard { .. }))
         );
+    }
+
+    #[test]
+    fn validate_rejects_partial_label_tld_wildcards() {
+        for host in ["api*.com", "*foo.com", "example.*"] {
+            let mut policy = restrictive_default_policy();
+            policy.network_policies.insert(
+                "bad".into(),
+                NetworkPolicyRule {
+                    name: "bad-rule".into(),
+                    endpoints: vec![NetworkEndpoint {
+                        host: host.into(),
+                        port: 443,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+            );
+
+            let violations = validate_sandbox_policy(&policy).unwrap_err();
+            assert!(
+                violations
+                    .iter()
+                    .any(|v| matches!(v, PolicyViolation::TldWildcard { .. })),
+                "expected TLD wildcard {host:?} to be rejected, got {violations:?}"
+            );
+        }
     }
 
     #[test]
