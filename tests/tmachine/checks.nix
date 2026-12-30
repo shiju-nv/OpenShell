@@ -268,6 +268,7 @@ in
     assert checkWorkload workloads.e2e-python ../testkit/testkit/src/image.rs;
     assert checkWorkload workloads.e2e-mcp-conformance
       ../suites/features/mcp-conformance/tests/mcp_conformance.rs;
+    assert checkWorkload workloads.e2e-litellm ../suites/features/workloads/tests/litellm.rs;
     assert checkWorkload workloads.e2e-make ../suites/features/workloads/tests/make.rs;
     assert
       consumer.images.inputs.openshell_workload_e2e_python == "images/openshell-e2e-python-dev.tar";

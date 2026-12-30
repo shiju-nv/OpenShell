@@ -12,9 +12,16 @@ publish = false
 
 # One target per tool.
 [[test]]
+name = "litellm"
+path = "tests/litellm.rs"
+harness = false
+
+[[test]]
 name = "make"
 path = "tests/make.rs"
 harness = false
 
 [dependencies]
+host-server-support = { path = "../../../support/host-server" }
 openshell-testkit = { path = "../../../testkit/testkit" }
+serde_json = "1"

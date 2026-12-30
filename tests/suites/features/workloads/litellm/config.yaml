@@ -1,0 +1,18 @@
+# SPDX-License-Identifier: Apache-2.0
+
+model_list:
+  - model_name: allowed
+    litellm_params:
+      model: openai/allowed
+      api_base: os.environ/ALLOWED_URL
+      api_key: fake
+  - model_name: blocked
+    litellm_params:
+      model: openai/blocked
+      api_base: os.environ/BLOCKED_URL
+      api_key: fake
+general_settings:
+  # Only the chat request should contact the blocked port.
+  disable_model_info_refresh: true
+router_settings:
+  num_retries: 0

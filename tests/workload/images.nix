@@ -13,6 +13,10 @@ let
       context = "tests/suites/features/mcp-conformance/image";
       override = "OPENSHELL_TEST_MCP_CONFORMANCE_IMAGE";
     };
+    e2e-litellm = {
+      context = "tests/suites/features/workloads/litellm";
+      override = "OPENSHELL_TEST_LITELLM_IMAGE";
+    };
     e2e-make = {
       context = "tests/suites/features/workloads/make";
       override = "OPENSHELL_TEST_MAKE_IMAGE";
