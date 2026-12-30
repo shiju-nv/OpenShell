@@ -8,6 +8,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use indexmap::IndexMap;
 use openshell_bootstrap::GatewayMetadataSource;
 use openshell_core::auth::EdgeAuthInterceptor;
+use openshell_core::metadata::ObjectId;
 use openshell_core::proto::open_shell_client::OpenShellClient;
 use openshell_core::proto::setting_value;
 use openshell_core::settings::{self, SettingValueKind};
@@ -618,6 +619,9 @@ pub struct App {
     pub all_workspaces: bool,
     pub workspace_names: Vec<String>,
     pub pending_workspace_refresh: bool,
+    /// Set when the workspace scope changes, so the next list refresh keeps the
+    /// cursor at the top instead of following an object from the old scope.
+    pub reset_list_selection: bool,
     /// Monotonic identity for the active background list refresh.
     pub list_refresh_generation: u64,
     /// Active list refresh task. New ticks do not overlap this task.
@@ -1023,6 +1027,7 @@ impl App {
             all_workspaces: false,
             workspace_names: Vec::new(),
             pending_workspace_refresh: false,
+            reset_list_selection: false,
             list_refresh_generation: 0,
             list_refresh_handle: None,
             draft_counts_refresh_generation: 0,
@@ -1246,10 +1251,10 @@ impl App {
                 }
             }
         }
-        // Reset selection indices so the cursor doesn't point past the end
-        // of the new workspace's (potentially shorter) sandbox/provider lists.
+        // Start the cursor at the top of the new workspace's lists.
         self.sandbox_selected = 0;
         self.provider_selected = 0;
+        self.reset_list_selection = true;
         self.pending_workspace_refresh = true;
     }
 
@@ -3269,6 +3274,40 @@ impl App {
     // Helpers
     // ------------------------------------------------------------------
 
+    /// After a list refresh, keep the cursor on the sandbox that was selected
+    /// before it. If that sandbox is gone, clamp the cursor and cancel a
+    /// pending delete so the confirmation cannot apply to a different row.
+    pub fn reselect_sandbox(&mut self, previous_id: Option<&str>) {
+        let index = previous_id.and_then(|id| self.sandbox_ids.iter().position(|s| s == id));
+        if let Some(index) = index {
+            self.sandbox_selected = index;
+        } else {
+            self.confirm_delete = false;
+            self.sandbox_selected = self
+                .sandbox_selected
+                .min(self.sandbox_count.saturating_sub(1));
+        }
+    }
+
+    /// After a list refresh, keep the cursor on the provider that was selected
+    /// before it. If that provider is gone, clamp the cursor and cancel a
+    /// pending delete so the confirmation cannot apply to a different row.
+    pub fn reselect_provider(&mut self, previous_id: Option<&str>) {
+        let index = previous_id.and_then(|id| {
+            self.provider_entries
+                .iter()
+                .position(|entry| entry.provider.object_id() == id)
+        });
+        if let Some(index) = index {
+            self.provider_selected = index;
+        } else {
+            self.confirm_provider_delete = false;
+            self.provider_selected = self
+                .provider_selected
+                .min(self.provider_count.saturating_sub(1));
+        }
+    }
+
     /// Get the name of the currently selected sandbox.
     pub fn selected_sandbox_name(&self) -> Option<&str> {
         self.sandbox_names
@@ -4177,6 +4216,7 @@ mod tests {
         assert!(!app.all_workspaces);
         assert_eq!(app.provider_selected, 0);
         assert_eq!(app.sandbox_selected, 0);
+        assert!(app.reset_list_selection);
         assert!(app.pending_workspace_refresh);
 
         app.handle_key(key(KeyCode::Char('w')));
@@ -4216,6 +4256,78 @@ mod tests {
         // Both real workspaces must be reachable by repeated cycling.
         assert!(named_scopes.iter().any(|w| w == "team-a"));
         assert!(named_scopes.iter().any(|w| w == "team-b"));
+    }
+
+    // -- selection across list refreshes ------------------------------------
+
+    fn set_sandbox_rows(app: &mut App, ids: &[&str]) {
+        app.sandbox_ids = ids.iter().map(ToString::to_string).collect();
+        app.sandbox_names = ids.iter().map(|id| format!("{id}-name")).collect();
+        app.sandbox_count = ids.len();
+    }
+
+    fn set_provider_rows(app: &mut App, ids: &[&str]) {
+        app.provider_entries = ids
+            .iter()
+            .map(|id| ProviderListEntry {
+                provider: openshell_core::proto::Provider {
+                    metadata: Some(openshell_core::proto::ObjectMeta {
+                        id: (*id).to_string(),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                profile: None,
+            })
+            .collect();
+        app.provider_count = ids.len();
+    }
+
+    #[tokio::test]
+    async fn sandbox_selection_follows_the_sandbox_across_refresh() {
+        let mut app = test_app();
+        set_sandbox_rows(&mut app, &["a", "b", "c"]);
+        app.sandbox_selected = 1;
+        app.confirm_delete = true;
+
+        // Another client deletes "a"; "b" moves up a row.
+        set_sandbox_rows(&mut app, &["b", "c"]);
+        app.reselect_sandbox(Some("b"));
+
+        assert_eq!(app.selected_sandbox_name(), Some("b-name"));
+        assert!(app.confirm_delete, "the pending delete still targets b");
+    }
+
+    #[tokio::test]
+    async fn sandbox_refresh_cancels_delete_when_the_sandbox_is_gone() {
+        let mut app = test_app();
+        set_sandbox_rows(&mut app, &["a", "b", "c"]);
+        app.sandbox_selected = 2;
+        app.confirm_delete = true;
+
+        set_sandbox_rows(&mut app, &["a", "b"]);
+        app.reselect_sandbox(Some("c"));
+
+        assert_eq!(app.sandbox_selected, 1);
+        assert!(!app.confirm_delete, "the delete must not move to b");
+    }
+
+    #[tokio::test]
+    async fn provider_selection_follows_the_provider_across_refresh() {
+        let mut app = test_app();
+        set_provider_rows(&mut app, &["a", "b", "c"]);
+        app.provider_selected = 1;
+        app.confirm_provider_delete = true;
+
+        set_provider_rows(&mut app, &["b", "c"]);
+        app.reselect_provider(Some("b"));
+        assert_eq!(app.provider_selected, 0);
+        assert!(app.confirm_provider_delete);
+
+        set_provider_rows(&mut app, &["c"]);
+        app.reselect_provider(Some("b"));
+        assert_eq!(app.provider_selected, 0);
+        assert!(!app.confirm_provider_delete);
     }
 
     // -- selected_sandbox_workspace ----------------------------------------

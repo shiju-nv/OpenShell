@@ -2055,17 +2055,18 @@ fn apply_list_refresh(app: &mut App, result: ListRefreshResult) {
         return;
     }
     app.cancel_draft_counts_refresh();
+    let follow_selection = !std::mem::take(&mut app.reset_list_selection);
 
     match result.workspaces {
         Ok(workspaces) => app.workspace_names = workspaces,
         Err(message) => app.status_text = message,
     }
     match result.providers {
-        Ok(providers) => apply_provider_refresh(app, providers),
+        Ok(providers) => apply_provider_refresh(app, providers, follow_selection),
         Err(message) => app.status_text = message,
     }
     match result.sandboxes {
-        Ok(sandboxes) => apply_sandbox_refresh(app, sandboxes),
+        Ok(sandboxes) => apply_sandbox_refresh(app, sandboxes, follow_selection),
         Err(message) => app.status_text = message,
     }
 }
@@ -2233,12 +2234,17 @@ async fn fetch_providers(
     })
 }
 
-fn apply_provider_refresh(app: &mut App, refresh: ProviderListRefresh) {
+fn apply_provider_refresh(app: &mut App, refresh: ProviderListRefresh, follow_selection: bool) {
     let ProviderListRefresh {
         providers,
         profiles,
         workspace_profiles,
     } = refresh;
+    let previous_id = app
+        .provider_entries
+        .get(app.provider_selected)
+        .filter(|_| follow_selection)
+        .map(|entry| entry.provider.object_id().to_string());
     app.provider_profiles = workspace_profiles;
     app.sync_create_provider_types();
 
@@ -2270,9 +2276,7 @@ fn apply_provider_refresh(app: &mut App, refresh: ProviderListRefresh) {
         .iter()
         .map(|p| p.object_workspace().to_string())
         .collect();
-    if app.provider_selected >= app.provider_count && app.provider_count > 0 {
-        app.provider_selected = app.provider_count - 1;
-    }
+    app.reselect_provider(previous_id.as_deref());
 }
 
 async fn collect_provider_profile_pages<F, Fut>(
@@ -2677,7 +2681,16 @@ fn sandbox_notes_for_view(
     notes
 }
 
-fn apply_sandbox_refresh(app: &mut App, sandboxes: Vec<openshell_core::proto::Sandbox>) {
+fn apply_sandbox_refresh(
+    app: &mut App,
+    sandboxes: Vec<openshell_core::proto::Sandbox>,
+    follow_selection: bool,
+) {
+    let previous_id = app
+        .sandbox_ids
+        .get(app.sandbox_selected)
+        .filter(|_| follow_selection)
+        .cloned();
     app.sandbox_count = sandboxes.len();
     app.sandbox_ids = sandboxes
         .iter()
@@ -2811,9 +2824,7 @@ fn apply_sandbox_refresh(app: &mut App, sandboxes: Vec<openshell_core::proto::Sa
         .map(|s| s.object_workspace().to_string())
         .collect();
 
-    if app.sandbox_selected >= app.sandbox_count && app.sandbox_count > 0 {
-        app.sandbox_selected = app.sandbox_count - 1;
-    }
+    app.reselect_sandbox(previous_id.as_deref());
 }
 
 /// Re-fetch only the sandbox policy when a version change is detected.
@@ -3541,5 +3552,73 @@ network_policies:
             text.iter()
                 .any(|line| line == "      Allow: GET    /repos/**")
         );
+    }
+}
+
+#[cfg(test)]
+mod list_refresh_tests {
+    use super::*;
+
+    fn test_app() -> App {
+        let channel = Endpoint::from_static("http://127.0.0.1:1").connect_lazy();
+        let client = OpenShellClient::with_interceptor(channel, EdgeAuthInterceptor::noop());
+        App::new(
+            client,
+            "test".to_string(),
+            "http://127.0.0.1:1".to_string(),
+            "default".to_string(),
+            theme::Theme::dark(),
+        )
+    }
+
+    fn sandbox(id: &str) -> openshell_core::proto::Sandbox {
+        openshell_core::proto::Sandbox {
+            metadata: Some(openshell_core::proto::ObjectMeta {
+                id: id.to_string(),
+                name: format!("{id}-name"),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    fn refresh(app: &App, ids: &[&str]) -> ListRefreshResult {
+        ListRefreshResult {
+            generation: app.list_refresh_generation,
+            gateway_name: app.gateway_name.clone(),
+            workspace: app.current_workspace.clone(),
+            all_workspaces: app.all_workspaces,
+            workspaces: Ok(app.workspace_names.clone()),
+            providers: Err(String::new()),
+            sandboxes: Ok(ids.iter().map(|id| sandbox(id)).collect()),
+        }
+    }
+
+    #[tokio::test]
+    async fn list_refresh_follows_the_selected_sandbox() {
+        let mut app = test_app();
+        let result = refresh(&app, &["a", "b", "c"]);
+        apply_list_refresh(&mut app, result);
+        app.sandbox_selected = 1;
+
+        let result = refresh(&app, &["new", "a", "b", "c"]);
+        apply_list_refresh(&mut app, result);
+
+        assert_eq!(app.sandbox_selected, 2);
+    }
+
+    #[tokio::test]
+    async fn list_refresh_after_workspace_change_keeps_the_cursor_at_the_top() {
+        let mut app = test_app();
+        app.workspace_names = vec!["default".to_string()];
+        let result = refresh(&app, &["a", "b"]);
+        apply_list_refresh(&mut app, result);
+
+        app.cycle_workspace();
+        assert!(app.all_workspaces);
+        let result = refresh(&app, &["other", "a", "b"]);
+        apply_list_refresh(&mut app, result);
+
+        assert_eq!(app.sandbox_selected, 0);
     }
 }
