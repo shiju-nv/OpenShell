@@ -151,6 +151,7 @@ rows:
   - { suite: features/middleware-http-hooks,     environment: ubuntu-k3s,                                  installer: k3s-middleware-http-hooks }
   - { suite: destructive/kubernetes-naming-upgrade, environment: ubuntu-k3s-regcred,                       installer: k3s-naming-upgrade-managed }
   - { suite: destructive/kubernetes-naming-upgrade, environment: ubuntu-k3s,                           installer: k3s-naming-upgrade-shared }
+  - { suite: conformance,                        environment: ubuntu-k3s,                                  installer: k3s-shared-supervisor }
   - { suite: drivers/kubernetes/shared-supervisor, environment: ubuntu-k3s,                                installer: k3s-shared-supervisor }
   - { suite: drivers/kubernetes/logging,         environment: ubuntu-k3s,                                  installer: k3s-shared-supervisor }
   - { suite: destructive/kubernetes-logging,     environment: ubuntu-k3s,                                  installer: k3s-shared-supervisor }

@@ -26,7 +26,8 @@ follow the [conformance walkthrough](tests/suites/conformance/README.md#running-
   inside it with nextest, and collects the results.
 - The [CI matrix](tests/suites/ci-matrix.yaml) defines which suites run in which
   environments. Each row pairs a suite with an environment and an installer.
-  CI uses the same runner you can use locally.
+  CI runs conformance with both dedicated supervisors (`k3s`) and a shared
+  supervisor (`k3s-shared-supervisor`) using the same runner you can use locally.
 
 The contract between a test and its environment is a set of environment
 variables. Any environment that satisfies that contract can run the test,
