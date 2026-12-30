@@ -194,13 +194,13 @@ Name of the gateway ClusterRoleBinding.
 quay.io/ai-openshell/sandbox
 {{- end }}
 
-{{/* Whether Helm must propagate a sandbox runtime image override. */}}
+{{/* Published charts pin the runtime to appVersion; local charts use the binary default. */}}
 {{- define "openshell.sandboxRuntimeImageOverrideEnabled" -}}
 {{- $defaultRepository := include "openshell.defaultSandboxRuntimeRepository" . -}}
 {{- $global := .Values.global.image -}}
 {{- $registry := .Values.sandboxRuntime.image.registry | default $global.registry -}}
 {{- $repository := ternary (printf "%s/%s" $registry .Values.sandboxRuntime.image.repository) .Values.sandboxRuntime.image.repository (ne $registry "") -}}
-{{- if or (ne $repository $defaultRepository) .Values.sandboxRuntime.image.tag .Values.sandboxRuntime.image.digest .Values.global.image.tag -}}true{{- end -}}
+{{- if or (ne .Chart.AppVersion "0.0.0") (ne $repository $defaultRepository) .Values.sandboxRuntime.image.tag .Values.sandboxRuntime.image.digest .Values.global.image.tag -}}true{{- end -}}
 {{- end }}
 
 {{/* Sandbox runtime image override. */}}

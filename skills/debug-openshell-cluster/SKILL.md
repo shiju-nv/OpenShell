@@ -50,6 +50,12 @@ Use `openshell --help` and nested `--help` output as the authority for the insta
 
 ## Workflow
 
+For floating dev Helm upgrades, chart version `0.0.0-dev` uses the source commit
+SHA as `appVersion` and the default gateway, supervisor, and sandbox runtime
+image tag. Compare the installed chart's `appVersion` with rendered images and
+any image overrides when diagnosing version skew. Upgrades roll gateway and
+shared supervisor workloads; existing user sandbox pods keep their runtime.
+
 For gateway rollout skew, compare per-pod supervisor session and host counts.
 Idle sessions rebalance gradually after scale-out. Gateway Deployments default
 to one surge pod, zero unavailable pods, and ten seconds of stable readiness;

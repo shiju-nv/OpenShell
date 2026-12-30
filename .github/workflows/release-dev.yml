@@ -213,7 +213,7 @@ jobs:
           robot: ai-openshell+openshell_release
           clients: docker
 
-      # The SHA tag backs the 0.0.0-dev.<sha> chart, which pins appVersion to it.
+      # Both dev chart variants select this build through their SHA appVersion.
       - name: Promote images as dev
         env:
           SOURCE_SHA: ${{ github.sha }}
@@ -456,7 +456,7 @@ jobs:
         id: charts
         with:
           chart-version: 0.0.0-dev
-          app-version: dev
+          app-version: ${{ github.sha }}
           release-kind: dev
           pin-sha: ${{ github.sha }}
 

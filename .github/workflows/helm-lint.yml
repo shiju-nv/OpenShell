@@ -45,6 +45,9 @@ jobs:
             mise.toml
             mise.lock
             tasks/helm.toml
+            .github/actions/release-helm-oci/**
+            .github/workflows/release-dev.yml
+            .github/workflows/release-publish.yml
             .github/workflows/helm-lint.yml
 
   helm-lint:

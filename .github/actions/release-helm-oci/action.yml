@@ -16,7 +16,7 @@ inputs:
   app-version:
     description: >
       Chart.yaml appVersion and default image tag
-      (e.g. 0.6.0 for tag releases, dev for dev).
+      (e.g. 0.6.0 for tag releases, full source commit SHA for dev).
     required: true
   release-kind:
     description: "dev or public — controls the duplicate-version guard."

@@ -204,10 +204,21 @@ On OpenShift 4.22+, end-to-end TLS is supported via `BackendTLSPolicy`. See the
 | --- | --- | --- |
 | `<semver>` (e.g. `0.6.0`) | Tagged GitHub release | Tracks the matching gateway, sandbox, and supervisor image versions. Recommended for production. |
 | `<semver>-pre.N` (e.g. `0.1.0-pre.3`) | A specific prerelease candidate | Immutable candidate pin that tracks images with the same exact version. |
-| `0.0.0-dev` | Latest commit on `main` | Floating tag, overwritten on every push. `appVersion` is `dev`, so images resolve to the `:dev` tag. |
+| `0.0.0-dev` | Latest published development build from `main` | Floating chart tag. Each publication sets `appVersion` to the full source commit SHA, selecting matching build-specific images. |
 | `0.0.0-dev.<commit-sha>` | A specific commit on `main` | Per-commit pin. Chart version and `appVersion` both use the full 40-character commit SHA, which matches the image tag pushed by CI. |
 
 Prerelease and `dev` tags are intended for testing changes ahead of a release. Production deployments should pin to a stable tagged release.
+
+With image overrides unset, upgrading the floating dev chart advances the gateway,
+shared supervisors, and sandbox runtime to the same source build. Changed image
+references trigger normal gateway and shared-supervisor rollouts; transient mixed
+versions can occur during rollout. Future sandbox launches use the selected runtime,
+while existing user sandbox pods keep their running runtime. Images are published
+before the chart.
+
+Published charts set `sandbox_runtime_image` and `supervisor_image` in
+`[openshell.drivers.kubernetes]` from `appVersion`. Explicit `gatewayConfig`,
+component image values, and gateway environment overrides still take precedence.
 
 ## Configuration
 
