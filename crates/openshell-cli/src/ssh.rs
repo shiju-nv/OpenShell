@@ -2558,6 +2558,29 @@ fn ssh_config_includes_path(contents: &str, path: &Path) -> bool {
     })
 }
 
+/// Read an SSH config file, treating only a missing file as empty. Callers write
+/// the result back, so any other error must stop them from replacing the file.
+fn read_ssh_config(path: &Path) -> Result<String> {
+    match fs::read_to_string(path) {
+        Ok(contents) => Ok(contents),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        Err(err) => Err(err)
+            .into_diagnostic()
+            .wrap_err_with(|| format!("failed to read {}", path.display())),
+    }
+}
+
+/// Whether `line` opens a `Host` or `Match` block. SSH config keywords are
+/// case-insensitive, may be quoted, and may be separated from their arguments
+/// by `=`.
+fn starts_ssh_config_block(line: &str) -> bool {
+    let keyword = line
+        .split(|c: char| c.is_ascii_whitespace() || matches!(c, '=' | '"'))
+        .find(|word| !word.is_empty())
+        .unwrap_or_default();
+    keyword.eq_ignore_ascii_case("host") || keyword.eq_ignore_ascii_case("match")
+}
+
 fn ensure_openshell_include(main_config: &Path, managed_config: &Path) -> Result<()> {
     if let Some(parent) = main_config.parent() {
         fs::create_dir_all(parent)
@@ -2566,16 +2589,13 @@ fn ensure_openshell_include(main_config: &Path, managed_config: &Path) -> Result
     }
 
     let include_line = render_include_line(managed_config);
-    let contents = fs::read_to_string(main_config).unwrap_or_default();
+    let contents = read_ssh_config(main_config)?;
     let mut lines: Vec<&str> = contents.lines().collect();
     lines.retain(|line| !ssh_config_includes_path(line, managed_config));
 
     let insert_at = lines
         .iter()
-        .position(|line| {
-            let trimmed = line.trim_start();
-            trimmed.starts_with("Host ") || trimmed.starts_with("Match ")
-        })
+        .position(|line| starts_ssh_config_block(line))
         .unwrap_or(lines.len());
 
     let mut out = Vec::new();
@@ -2693,7 +2713,7 @@ pub fn install_ssh_config(gateway: &str, name: &str, workspace: &str) -> Result<
     }
 
     let alias = host_alias(name, workspace);
-    let contents = fs::read_to_string(&managed_config).unwrap_or_default();
+    let contents = read_ssh_config(&managed_config)?;
     let updated = replace_earlier_release_entries(&upsert_host_block(&contents, &alias, &block));
     fs::write(&managed_config, updated)
         .into_diagnostic()
@@ -3225,6 +3245,46 @@ mod tests {
 
         assert!(result.is_err());
         assert!(Instant::now() >= deadline);
+    }
+
+    #[test]
+    fn ensure_openshell_include_keeps_a_config_it_cannot_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let main_config = dir.path().join("config");
+        let original = b"# caf\xe9\nHost prod\n    User deploy\n";
+        fs::write(&main_config, original).unwrap();
+
+        let err = ensure_openshell_include(&main_config, Path::new("/managed")).unwrap_err();
+
+        assert!(err.to_string().contains("failed to read"), "{err}");
+        assert_eq!(fs::read(&main_config).unwrap(), original);
+    }
+
+    #[test]
+    fn ensure_openshell_include_goes_before_the_first_block() {
+        let dir = tempfile::tempdir().unwrap();
+        let main_config = dir.path().join("config");
+        for block in [
+            "Host prod",
+            "host prod",
+            "Host\tprod",
+            "Host=prod",
+            "\"Host\" prod",
+            "match all",
+        ] {
+            fs::write(
+                &main_config,
+                format!("HostName fallback\n\n{block}\n    User deploy\n"),
+            )
+            .unwrap();
+
+            ensure_openshell_include(&main_config, Path::new("/managed")).unwrap();
+
+            assert_eq!(
+                fs::read_to_string(&main_config).unwrap(),
+                format!("HostName fallback\n\nInclude \"/managed\"\n\n{block}\n    User deploy\n"),
+            );
+        }
     }
 
     #[test]
