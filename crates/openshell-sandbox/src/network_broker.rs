@@ -35,6 +35,10 @@ use tokio::sync::{mpsc, oneshot};
 const SOCKET_CAPACITY: usize = 4_096;
 const SOCKET_FD_HEADROOM: usize = 64;
 const OPEN_QUEUE_CAPACITY: usize = 256;
+/// Concurrent identity resolves. Each holds at most one executable plus one
+/// procfs descriptor at a time and may hash, so the cap keeps identity work
+/// well inside the descriptor headroom kept for sockets and execs.
+const RESOLVE_CONCURRENCY: usize = 8;
 const DNS_QUEUE_CAPACITY: usize = 256;
 const DNS_WORKER_CAPACITY: usize = 256;
 const DNS_QUERY_TIMEOUT: Duration = Duration::from_secs(10);
@@ -101,6 +105,43 @@ fn acquire_resolution_slot(active: &Arc<AtomicUsize>) -> io::Result<PendingOpenS
         })
         .map(|_| PendingOpenSlot(Arc::clone(active)))
         .map_err(|_| io::Error::from_raw_os_error(libc::EAGAIN))
+}
+
+#[derive(Debug)]
+struct ResolvePermits {
+    available: Mutex<usize>,
+    released: std::sync::Condvar,
+}
+
+impl ResolvePermits {
+    fn new(permits: usize) -> Arc<Self> {
+        Arc::new(Self {
+            available: Mutex::new(permits),
+            released: std::sync::Condvar::new(),
+        })
+    }
+
+    /// Block until a resolve permit is free.
+    fn acquire(self: &Arc<Self>) -> ResolvePermit {
+        let mut available = lock(&self.available);
+        while *available == 0 {
+            available = self
+                .released
+                .wait(available)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+        *available -= 1;
+        ResolvePermit(Arc::clone(self))
+    }
+}
+
+struct ResolvePermit(Arc<ResolvePermits>);
+
+impl Drop for ResolvePermit {
+    fn drop(&mut self) {
+        *lock(&self.0.available) += 1;
+        self.0.released.notify_one();
+    }
 }
 
 /// One external TCP open blocked in `connect(2)` until the supervisor decides.
@@ -236,8 +277,7 @@ struct NotificationQueues {
     protected_control_port: Option<u16>,
     protected_ports: Arc<[u16]>,
     identity_resolver: ProcfsIdentityResolver,
-    /// Serializes identity resolution across connect workers.
-    resolve_lock: Arc<Mutex<()>>,
+    resolve_permits: Arc<ResolvePermits>,
     /// Live connect workers; see `acquire_resolution_slot`.
     resolving_opens: Arc<AtomicUsize>,
     pending: mpsc::Sender<PendingTcpOpen>,
@@ -259,7 +299,7 @@ pub struct NetworkBroker {
     dns_address: SocketAddr,
     healthy: Arc<AtomicBool>,
     #[cfg(test)]
-    resolve_lock: Arc<Mutex<()>>,
+    resolve_permits: Arc<ResolvePermits>,
     #[cfg(test)]
     resolving_opens: Arc<AtomicUsize>,
 }
@@ -352,7 +392,7 @@ impl NetworkBroker {
         let (pending_dns_tx, pending_dns_rx) = mpsc::channel(DNS_QUEUE_CAPACITY);
         let active_opens = Arc::new(AtomicUsize::new(0));
         let resolving_opens = Arc::new(AtomicUsize::new(0));
-        let resolve_lock = Arc::new(Mutex::new(()));
+        let resolve_permits = ResolvePermits::new(RESOLVE_CONCURRENCY);
         let dns_relay = start_dns_relay(dns_address, pending_dns_tx)?;
         let dns_address = dns_relay.address;
         let descriptor_soft_limit = descriptor_soft_limit()?;
@@ -365,7 +405,7 @@ impl NetworkBroker {
             protected_control_port,
             protected_ports: Arc::from(protected_ports),
             identity_resolver,
-            resolve_lock: Arc::clone(&resolve_lock),
+            resolve_permits: Arc::clone(&resolve_permits),
             resolving_opens: Arc::clone(&resolving_opens),
             pending: pending_tx,
             dns_relay,
@@ -447,7 +487,7 @@ impl NetworkBroker {
             dns_address,
             healthy,
             #[cfg(test)]
-            resolve_lock,
+            resolve_permits,
             #[cfg(test)]
             resolving_opens,
         })
@@ -1075,7 +1115,7 @@ fn connect_socket(
         active_opens,
         resolving_opens,
         identity_resolver,
-        resolve_lock,
+        resolve_permits,
         decision_timeout,
         protected_control_port,
         protected_ports,
@@ -1232,16 +1272,16 @@ fn connect_socket(
             // Contained only up to a successful queue put: after it, a queued
             // open still expects a supervisor decision, not EIO.
             let Some(slot) = respond_contained(&worker_listener, &notification, || {
-                // One resolve at a time, so a burst from one uncached binary
-                // hashes it once and then hits the digest cache.
+                // The resolver hashes each uncached executable once across
+                // concurrent workers; different executables hash in parallel.
                 let identity = {
-                    let _serialized_resolve = lock(&resolve_lock);
+                    let _resolving = resolve_permits.acquire();
                     // A connect cancelled while waiting must not spend a hash.
                     worker_listener.validate_id(notification.id)?;
                     identity_resolver.resolve(notification.tid)
                 };
                 // Taken after the resolve, so a held slot is a queued open
-                // bounded by the decision timeout, not by queued hashing.
+                // bounded by the decision timeout, not by cold hashing.
                 let slot = acquire_pending_open_slot(&active_opens)?;
                 worker_listener.validate_id(notification.id)?;
                 pending
@@ -3188,7 +3228,9 @@ mod tests {
             }
         };
 
-        let resolve = lock(&broker.resolve_lock);
+        let resolve: Vec<_> = (0..RESOLVE_CONCURRENCY)
+            .map(|_| broker.resolve_permits.acquire())
+            .collect();
         let (tid_tx, tid_rx) = std::sync::mpsc::channel();
         let client = std::thread::spawn(move || {
             launcher
@@ -3221,6 +3263,33 @@ mod tests {
             tokio::time::timeout(Duration::from_millis(250), broker.accept()).await
         });
         assert!(queued.is_err(), "a cancelled connect must not be queued");
+    }
+
+    #[test]
+    fn resolve_permits_bound_concurrent_resolves() {
+        let permits = ResolvePermits::new(RESOLVE_CONCURRENCY);
+        let held: Vec<_> = (0..RESOLVE_CONCURRENCY)
+            .map(|_| permits.acquire())
+            .collect();
+        let (acquired_tx, acquired_rx) = std::sync::mpsc::channel();
+        let waiter = {
+            let permits = Arc::clone(&permits);
+            std::thread::spawn(move || {
+                let _permit = permits.acquire();
+                acquired_tx.send(()).unwrap();
+            })
+        };
+        assert!(
+            acquired_rx
+                .recv_timeout(Duration::from_millis(100))
+                .is_err(),
+            "a resolve beyond the bound must wait"
+        );
+        drop(held);
+        acquired_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("released permits admit the waiting resolve");
+        waiter.join().unwrap();
     }
 
     #[test]
@@ -3948,15 +4017,14 @@ mod tests {
 
     #[test]
     fn concurrent_cold_connects_from_one_uncached_binary_all_queue_and_answer() {
-        // The resolve lock serializes connect-time identity resolution across
-        // the open workers, and the slot is acquired only after the resolve,
-        // so workers waiting on the lock hold no slot. The resolution quota
-        // acquired before the spawn bounds the burst's workers well above
-        // its size. A burst of cold connects from one uncached binary must
-        // therefore all queue and be answered: no deadlock on the lock, no
-        // EAGAIN from quota or slot pressure, and no syscall left hanging.
-        // The once-only hashing itself is structural (the lock plus the
-        // resolver's digest cache) and is not directly asserted.
+        // Workers resolving the same uncached executable wait on one shared
+        // hash, and the slot is acquired only after the resolve, so waiting
+        // workers hold no slot. The resolution quota acquired before the
+        // spawn bounds the burst's workers well above its size. A burst of
+        // cold connects from one uncached binary must therefore all queue
+        // and be answered: no deadlock on the shared hash, no EAGAIN from
+        // quota or slot pressure, and no syscall left hanging. The once-only
+        // hashing itself is covered by openshell-binary-identity's tests.
         const BURST: usize = 8;
         let (launcher, listener) =
             crate::linux::workload_launcher::start().expect("start workload launcher");
@@ -3991,7 +4059,7 @@ mod tests {
 
         // Every burst connect must queue and be answered by a decision. The
         // accept timeout is generous because the first worker cold-hashes the
-        // connecting binary while the rest wait on the resolve lock.
+        // connecting binary while the rest wait on that hash.
         for _ in 0..BURST {
             let pending = runtime.block_on(async {
                 tokio::time::timeout(Duration::from_secs(30), broker.accept())
@@ -4097,7 +4165,7 @@ mod tests {
         }
 
         /// Wait until the fixture is opened again: the cold connect's
-        /// identity resolve has started and holds the resolve lock.
+        /// identity resolve has started hashing it.
         fn wait_for_open(&self, timeout: Duration) {
             let deadline = Instant::now() + timeout;
             let mut buffer = [0_u8; 1024];
@@ -4137,12 +4205,13 @@ mod tests {
         use std::io::BufRead as _;
         // The regression: with the open slot acquired only after the resolve,
         // nothing bounded the resolve-phase open workers. During a burst of
-        // cold connects, active_opens stays near zero (every worker waits on
-        // the resolve lock behind the cold hash), so the fail-fast pre-check
-        // never fired and every concurrent connect syscall spawned another
-        // worker. The resolution quota, acquired by the broker thread before
-        // the spawn, must cap the workers so the burst's overflow connects
-        // are answered EAGAIN while the cold resolve is still in flight.
+        // cold connects, active_opens stays near zero (every worker is still
+        // hashing), so the fail-fast pre-check never fired and every
+        // concurrent connect syscall spawned another worker. The resolution
+        // quota, acquired by the broker thread before the spawn, must cap
+        // the workers so the burst's overflow connects are answered EAGAIN
+        // while the cold resolve is still in flight. The burst's warm opens
+        // must also queue without waiting on the unrelated cold hash.
         const CHILD: &str = "OPENSHELL_RESOLUTION_QUOTA_CHILD";
         // More concurrent connects than the quota and slot bounds: the cold
         // child's worker holds one permit for its whole lifetime, so exactly
@@ -4154,8 +4223,8 @@ mod tests {
         if std::env::var_os(CHILD).is_some() {
             // Runs under the inherited workload filter: signal readiness,
             // then wait for the parent's go before making the cold external
-            // connect whose resolve holds the lock and one quota permit
-            // while the burst fires.
+            // connect whose resolve holds one quota permit while the burst
+            // fires.
             io::stdout()
                 .write_all(b"ready\n")
                 .expect("signal readiness");
@@ -4175,7 +4244,7 @@ mod tests {
 
         // A padded copy of this binary is the cold-connecting executable: a
         // fresh inode (a digest-cache miss for the fresh test broker) whose
-        // cold hash keeps the resolve lock busy well past the burst below.
+        // cold hash stays in flight well past the burst below.
         let fixture = tempfile::tempdir().expect("create fixture directory");
         let cold_binary = fixture.path().join("resolution-quota-binary");
         std::fs::copy(std::env::current_exe().unwrap(), &cold_binary).expect("copy test binary");
@@ -4263,7 +4332,7 @@ mod tests {
         // Discard the child's exec open of the fixture, then release the
         // child and wait for its cold connect's identity resolve to open the
         // fixture. That event proves the broker dispatched the cold connect
-        // and its worker holds the resolve lock and one resolution permit,
+        // and its worker is hashing while holding one resolution permit,
         // so the burst below fires against a resolve that is provably in
         // flight. A fixed sleep here could fire the burst before the child's
         // connect was even dispatched.
@@ -4338,12 +4407,12 @@ mod tests {
         // permit into a new worker. Deny each burst open as it is accepted,
         // and hold the cold child's open undecided until every burst connect
         // has been answered. The loop ends on the cold open being accepted,
-        // not on burst completion: the cold worker releases the resolve lock
-        // before it acquires an open slot and queues, so a cold worker
-        // descheduled in that window lets the warm burst workers queue, be
-        // denied, and deliver every result before the cold open lands.
+        // not on burst completion: the warm burst workers queue without
+        // waiting on the cold hash, so they can be denied and deliver every
+        // result before the cold open lands.
         let mut cold_open = None;
         let mut cold_queued_at = None;
+        let mut first_burst_queued_at: Option<Instant> = None;
         let mut burst_arrivals: Option<Vec<(Option<i32>, Instant)>> = None;
         runtime.block_on(async {
             tokio::time::timeout(Duration::from_secs(30), async {
@@ -4375,6 +4444,10 @@ mod tests {
                         cold_queued_at = Some(pending.queued_at);
                         cold_open = Some(pending);
                     } else {
+                        first_burst_queued_at = Some(
+                            first_burst_queued_at
+                                .map_or(pending.queued_at, |first| first.min(pending.queued_at)),
+                        );
                         pending
                             .decide(TcpOpenDecision::Denied(TcpOpenDenial::PolicyDenied))
                             .expect("deny quota burst open");
@@ -4431,15 +4504,11 @@ mod tests {
             "burst beyond the resolution quota must be answered EAGAIN"
         );
         assert_eq!(denied, BURST - EXPECTED_EAGAIN);
-        // The discriminator: the quota's EAGAIN answers arrive while the cold
-        // resolve is still in flight, before the cold open can queue. No
-        // open can queue before the cold hash finishes (the resolve lock
-        // serializes every worker behind it), and without the quota no
-        // EAGAIN can precede the cold open's queueing either: EAGAIN requires
-        // all OPEN_QUEUE_CAPACITY slots held, and the cold open is among the
-        // first to queue behind the hash. An EAGAIN observed before
-        // cold_queued_at can only come from the broker thread's inline quota
-        // rejection.
+        // The quota discriminator is the exact EAGAIN count above: the cold
+        // worker holds no open slot while hashing, so without the quota the
+        // warm burst workers would take every slot and the burst would see
+        // one EAGAIN fewer. The quota's EAGAIN answers also arrive while the
+        // cold resolve is still in flight, before the cold open can queue.
         let first_eagain = first_eagain.expect("burst EAGAIN answers must arrive");
         assert!(
             first_eagain < cold_queued_at,
@@ -4447,6 +4516,18 @@ mod tests {
              queued {:?} after the burst started (fixture hash {hash_duration:?}): the \
              burst was not bounded by the resolution quota during the cold resolve",
             first_eagain.saturating_duration_since(burst_started),
+            cold_queued_at.saturating_duration_since(burst_started),
+        );
+        // Identity resolution is not serialized across executables: the warm
+        // burst opens queue while the unrelated cold hash is still running.
+        let first_burst_queued_at =
+            first_burst_queued_at.expect("permitted burst opens must queue");
+        assert!(
+            first_burst_queued_at < cold_queued_at,
+            "first warm burst open queued {:?} after the burst started, after the cold \
+             open queued {:?} after the burst started (fixture hash {hash_duration:?}): \
+             warm connects waited on an unrelated executable's cold hash",
+            first_burst_queued_at.saturating_duration_since(burst_started),
             cold_queued_at.saturating_duration_since(burst_started),
         );
     }
