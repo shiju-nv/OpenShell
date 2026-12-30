@@ -106,7 +106,8 @@ Manifest paths support these prefixes:
     gateway to delete it after the canonical process exits.
 17. Apply manifest-declared settings to the new sandbox. The launcher never
     changes gateway-global settings. A gateway-global value for the same key
-    takes precedence, and the launcher warns instead of overriding it.
+    takes precedence: the launcher skips that key, and warns only when the
+    global value differs from the manifest's.
 18. Inside the sandbox, run `/etc/openshell/agent-payload/runtime/entrypoint.sh`.
 19. The runtime entrypoint starts
     `/etc/openshell/agent-payload/runtime/supervisor.sh`.

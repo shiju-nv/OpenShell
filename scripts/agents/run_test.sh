@@ -294,3 +294,58 @@ launch_repo
 grep -Fxq 'main_only: yes  # only-if OPTION_REPO=acme/main' "$tmp/openshell.calls"
 if launch_repo --option repo=acme/WIDGETS; then echo 'accepted a value outside the pattern' >&2; exit 1; fi
 echo 'ok - option patterns and placeholders render one provider per repository'
+
+# Manifest settings go on the sandbox, except keys the gateway sets globally:
+# the gateway rejects those, so the launcher skips them and warns only when
+# the global value differs. Without global settings, it sets every key.
+mkdir -p "$tmp/settings-agent"
+cat > "$tmp/settings-agent/agent.yaml" <<'YAML'
+id: fixture
+payload_version: 1
+prompt_template: agent://prompt.md
+harness: {default: codex, supported: {codex: {}}}
+settings:
+  - {key: matches_global, value: true}
+  - {key: differs_global, value: auto}
+  - {key: unset_global, value: enabled}
+YAML
+printf '%s\n' '{{USER_PROMPT}}' > "$tmp/settings-agent/prompt.md"
+cat > "$tmp/bin/openshell" <<'SH'
+#!/usr/bin/env bash
+set -euo pipefail
+printf '%s\n' "$*" >> "$OPENSHELL_CALLS"
+case "$*" in
+    *'gateway info --output json') echo '{"compute_drivers":[{"name":"kubernetes"}]}' ;;
+    *'settings get --global --json') [[ -n "${GLOBAL_SETTINGS_FILE:-}" ]] && cat "$GLOBAL_SETTINGS_FILE" ;;
+    *'sandbox create'*) printf '%s\n' "$@" > "$LAUNCH_ARGS" ;;
+    *) ;;
+esac
+SH
+launch_settings() {
+    : > "$tmp/openshell.calls"
+    PATH="$tmp/bin:$PATH" OPENSHELL_BIN="$tmp/bin/openshell" OPENSHELL_CALLS="$tmp/openshell.calls" \
+        CODEX_AUTH_ACCOUNT_ID=fixture-account LAUNCH_ARGS="$tmp/launch.args" \
+        bash "$SCRIPT_DIR/run.sh" --agent "$tmp/settings-agent" --gateway test --name fixture \
+        --image "$image" --once 'task' > "$tmp/launch.log" 2>&1
+}
+# The unrelated value is larger than any platform's limit on process arguments.
+ruby -rjson -e 'puts JSON.generate({scope: "global", settings: {
+    unrelated: "x" * (4 * 1024 * 1024),
+    matches_global: "true", differs_global: "manual", unset_global: "<unset>"}})' > "$tmp/global-settings.json"
+if ! GLOBAL_SETTINGS_FILE="$tmp/global-settings.json" launch_settings; then
+    echo 'launch failed on a large global settings response' >&2
+    cut -c1-300 "$tmp/launch.log" >&2
+    exit 1
+fi
+if grep -Eq 'settings set fixture --key (matches|differs)_global' "$tmp/openshell.calls"; then
+    echo 'set a sandbox value for a globally managed key' >&2
+    exit 1
+fi
+grep -q 'settings set fixture --key unset_global --value enabled' "$tmp/openshell.calls"
+if grep -q "'matches_global'" "$tmp/launch.log"; then echo 'warned about a matching global value' >&2; exit 1; fi
+grep -Fq "sets 'differs_global' globally to 'manual', not 'auto'" "$tmp/launch.log"
+GLOBAL_SETTINGS_FILE= launch_settings
+for key in matches_global differs_global unset_global; do
+    grep -q "settings set fixture --key $key " "$tmp/openshell.calls"
+done
+echo 'ok - settings managed globally are skipped, and a differing global value warns'
