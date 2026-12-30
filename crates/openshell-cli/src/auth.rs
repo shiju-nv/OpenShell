@@ -226,16 +226,14 @@ pub fn open_browser_url(url: &str) -> std::result::Result<(), String> {
     Ok(())
 }
 
-/// Extract the origin (scheme + host) from a gateway endpoint URL.
+/// Extract the origin of a gateway endpoint URL in the form a browser sends in
+/// its `Origin` header: lowercase host, default port omitted.
 ///
-/// For example, `https://8080-3vdegyusg.brevlab.com/some/path` → `https://8080-3vdegyusg.brevlab.com`.
-/// Returns `None` if the URL cannot be parsed.
+/// For example, `https://Gateway.example.com:443/some/path` → `https://gateway.example.com`.
+/// Returns `None` if the URL cannot be parsed or has no host-based origin.
 fn extract_origin(gateway_endpoint: &str) -> Option<String> {
-    // Split on "://" to get scheme and the rest.
-    let (scheme, rest) = gateway_endpoint.split_once("://")?;
-    // The host (with optional port) is everything before the first '/'.
-    let host = rest.split('/').next().unwrap_or(rest);
-    Some(format!("{scheme}://{host}"))
+    let origin = url::Url::parse(gateway_endpoint).ok()?.origin();
+    origin.is_tuple().then(|| origin.ascii_serialization())
 }
 
 #[derive(Deserialize)]
@@ -324,24 +322,24 @@ async fn handle_callback_request(
         return empty_response(StatusCode::NOT_FOUND, allowed_origin);
     }
 
-    if let Some(expected_origin) = allowed_origin {
-        let request_origin = req
-            .headers()
-            .get(ORIGIN)
-            .and_then(|value| value.to_str().ok());
-        if request_origin != Some(expected_origin) {
-            debug!(
-                request_origin = ?request_origin,
-                allowed_origin = expected_origin,
-                "callback origin mismatch"
-            );
-            let _ = state.take_sender();
-            return json_response(
-                StatusCode::FORBIDDEN,
-                allowed_origin,
-                r#"{"ok":false,"error":"origin not allowed"}"#,
-            );
-        }
+    // Fail closed: without a gateway origin to compare against, no request
+    // origin is trusted.
+    let request_origin = req
+        .headers()
+        .get(ORIGIN)
+        .and_then(|value| value.to_str().ok());
+    if allowed_origin.is_none() || request_origin != allowed_origin {
+        debug!(
+            request_origin = ?request_origin,
+            allowed_origin = ?allowed_origin,
+            "callback origin mismatch"
+        );
+        let _ = state.take_sender();
+        return json_response(
+            StatusCode::FORBIDDEN,
+            allowed_origin,
+            r#"{"ok":false,"error":"origin not allowed"}"#,
+        );
     }
 
     if method == Method::OPTIONS {
@@ -516,6 +514,21 @@ mod tests {
     }
 
     #[test]
+    fn extract_origin_matches_browser_origin_form() {
+        for endpoint in [
+            "https://gateway.example.com:443",
+            "https://Gateway.Example.com",
+            "HTTPS://gateway.example.com/",
+        ] {
+            assert_eq!(
+                extract_origin(endpoint),
+                Some("https://gateway.example.com".to_string()),
+                "{endpoint}"
+            );
+        }
+    }
+
+    #[test]
     fn extract_origin_no_scheme() {
         assert_eq!(extract_origin("gateway.example.com"), None);
     }
@@ -540,6 +553,39 @@ mod tests {
         ));
 
         // Simulate a browser XHR POST.
+        let mut stream = openshell_core::net::connect_tcp_nodelay_best_effort(addr)
+            .await
+            .unwrap();
+        let body = r#"{"token":"test-jwt-123","code":"ABC-1234"}"#;
+        let request = format!(
+            "POST /callback HTTP/1.1\r\n\
+             Host: 127.0.0.1\r\n\
+             Origin: {TEST_GATEWAY}\r\n\
+             Content-Type: application/json\r\n\
+             Content-Length: {}\r\n\r\n\
+             {}",
+            body.len(),
+            body,
+        );
+        stream.write_all(request.as_bytes()).await.unwrap();
+
+        let token = rx.await.unwrap();
+        assert_eq!(token, "test-jwt-123");
+    }
+
+    #[tokio::test]
+    async fn callback_server_accepts_browser_origin_for_explicit_default_port() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = oneshot::channel();
+
+        tokio::spawn(run_callback_server(
+            listener,
+            tx,
+            "ABC-1234".to_string(),
+            "https://Gateway.example.com:443".to_string(),
+        ));
+
         let mut stream = openshell_core::net::connect_tcp_nodelay_best_effort(addr)
             .await
             .unwrap();
@@ -604,6 +650,49 @@ mod tests {
                 .lines()
                 .any(|line| line.eq_ignore_ascii_case("access-control-allow-origin: *")),
             "response should NOT use wildcard origin:\n{response}"
+        );
+    }
+
+    #[tokio::test]
+    async fn callback_server_rejects_all_origins_when_gateway_has_none() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = oneshot::channel();
+
+        // A non-special scheme has an opaque origin that no browser sends.
+        tokio::spawn(run_callback_server(
+            listener,
+            tx,
+            "ABC-1234".to_string(),
+            "grpcs://gateway.example.com".to_string(),
+        ));
+
+        let mut stream = openshell_core::net::connect_tcp_nodelay_best_effort(addr)
+            .await
+            .unwrap();
+        let body = r#"{"token":"jwt","code":"ABC-1234"}"#;
+        let request = format!(
+            "POST /callback HTTP/1.1\r\n\
+             Host: 127.0.0.1\r\n\
+             Origin: {TEST_GATEWAY}\r\n\
+             Content-Type: application/json\r\n\
+             Content-Length: {}\r\n\r\n\
+             {}",
+            body.len(),
+            body,
+        );
+        stream.write_all(request.as_bytes()).await.unwrap();
+
+        let mut buf = vec![0u8; 4096];
+        let n = stream.read(&mut buf).await.unwrap();
+        let response = String::from_utf8_lossy(&buf[..n]);
+        assert!(
+            response.contains("403 Forbidden"),
+            "an endpoint without an origin should reject every callback:\n{response}"
+        );
+        assert!(
+            rx.await.is_err(),
+            "token channel should not receive a value"
         );
     }
 
