@@ -1847,6 +1847,25 @@ async fn sandbox_create_boxed(
                 .as_ref()
                 .and_then(|status| status.provisioning.as_ref())
                 .filter(|record| record.timeout_time.is_some());
+            if structured_output
+                && let Some(timeout) =
+                    timed_out_provisioning.and_then(RetainedProvisioningTimeout::from_record)
+            {
+                let mut value = sandbox_to_json(&last_sandbox);
+                if let Some(object) = value.as_object_mut() {
+                    object.insert(
+                        "retained_provisioning_timeout".to_string(),
+                        timeout.to_json(),
+                    );
+                }
+                // A closed stdout must not hide the timeout and recovery instructions.
+                let _ = crate::output::print_output_single_to_writer(
+                    output,
+                    &mut std::io::stdout().lock(),
+                    &value,
+                    Clone::clone,
+                );
+            }
             let create_result = timed_out_provisioning.map_or_else(
                 || {
                     if last_error_reason.is_empty() {
@@ -1889,6 +1908,51 @@ async fn sandbox_create_boxed(
     }
 }
 
+/// Expiry facts read only from the gateway's persisted provisioning record.
+/// The configured budget is never assumed: change time can move during an
+/// attempt and rejections can extend the repair window.
+struct RetainedProvisioningTimeout {
+    phase: &'static str,
+    gateway_setting: &'static str,
+    /// Gateway-clock seconds from `admission_start_time` to `timeout_time`.
+    elapsed_since_admission_start_seconds: Option<i64>,
+}
+
+impl RetainedProvisioningTimeout {
+    fn from_record(record: &openshell_core::proto::SandboxProvisioning) -> Option<Self> {
+        use openshell_core::time::timestamp_to_millis;
+        let timeout_time = record.timeout_time.as_ref()?;
+        // Preparation persists no start time, so its duration stays unknown.
+        if record.preparation_deadline.is_some() && record.admission_start_time.is_none() {
+            return Some(Self {
+                phase: "preparation",
+                gateway_setting: "image_preparation_timeout_seconds",
+                elapsed_since_admission_start_seconds: None,
+            });
+        }
+        let elapsed = record.admission_start_time.as_ref().and_then(|start| {
+            let start = timestamp_to_millis(start).ok()?;
+            let end = timestamp_to_millis(timeout_time).ok()?;
+            (end >= start).then(|| (end - start) / 1_000)
+        });
+        Some(Self {
+            phase: "admission",
+            gateway_setting: "provisioning_repair_window_seconds",
+            elapsed_since_admission_start_seconds: elapsed,
+        })
+    }
+
+    fn to_json(&self) -> serde_json::Value {
+        let elapsed = self.elapsed_since_admission_start_seconds;
+        serde_json::json!({
+            "phase": self.phase,
+            "gateway_setting": self.gateway_setting,
+            "elapsed_seconds": elapsed,
+            "elapsed_reference": elapsed.map(|_| "admission_start_time"),
+        })
+    }
+}
+
 /// Use the persisted phase to select recovery guidance. Preparation may expire
 /// before any policy is evaluated, so it must not tell the user to repair policy.
 fn retained_sandbox_timeout_message(
@@ -1896,14 +1960,28 @@ fn retained_sandbox_timeout_message(
     error_reason: &str,
     record: &openshell_core::proto::SandboxProvisioning,
 ) -> String {
-    let recovery = if record.preparation_deadline.is_some() && record.admission_start_time.is_none()
-    {
-        "check image preparation and supervisor startup diagnostics and the gateway's `image_preparation_timeout_seconds` budget"
+    let timeout = RetainedProvisioningTimeout::from_record(record);
+    let (phase, recovery) = match timeout.as_ref().map(|timeout| timeout.phase) {
+        Some("preparation") => (
+            "image preparation",
+            "check image preparation and supervisor startup diagnostics and the gateway's `image_preparation_timeout_seconds` budget",
+        ),
+        _ => (
+            "configuration admission",
+            "repair its configuration (the gateway's `provisioning_repair_window_seconds` setting bounds each repair window)",
+        ),
+    };
+    let elapsed = timeout
+        .and_then(|timeout| timeout.elapsed_since_admission_start_seconds)
+        .map(|seconds| format!(" {seconds}s after admission_start_time"))
+        .unwrap_or_default();
+    let reason = if error_reason.is_empty() {
+        String::new()
     } else {
-        "repair its configuration"
+        format!("{error_reason}\n")
     };
     format!(
-        "{error_reason}\nSandbox '{sandbox_name}' was retained. Inspect it with `openshell sandbox get {sandbox_name}`; {recovery}, then run `openshell sandbox start {sandbox_name}` after cleanup completes."
+        "{reason}Sandbox '{sandbox_name}' was retained after provisioning timed out during {phase}{elapsed}. Inspect it with `openshell sandbox get {sandbox_name}`; {recovery}, then run `openshell sandbox start {sandbox_name}` after cleanup completes."
     )
 }
 
@@ -11015,6 +11093,18 @@ mod tests {
         assert!(!message.contains("repair its configuration"));
         assert!(message.contains("openshell sandbox get cold-image"));
         assert!(message.contains("openshell sandbox start cold-image` after cleanup completes"));
+        assert!(message.contains("timed out during image preparation."));
+        assert!(!message.contains("admission_start_time"));
+        // Preparation persists no start time; never report a guessed duration.
+        let json = super::RetainedProvisioningTimeout::from_record(&record)
+            .unwrap()
+            .to_json();
+        assert_eq!(json["phase"], "preparation");
+        assert_eq!(json["gateway_setting"], "image_preparation_timeout_seconds");
+        assert!(json["elapsed_seconds"].is_null());
+        assert!(json["elapsed_reference"].is_null());
+        let message = super::retained_sandbox_timeout_message("cold-image", "", &record);
+        assert!(message.starts_with("Sandbox 'cold-image' was retained"));
 
         // An admission timeout retains preparation timestamps. Its completed
         // transition must select configuration repair rather than a larger budget.
@@ -11034,7 +11124,40 @@ mod tests {
             assert!(
                 message.contains("openshell sandbox start invalid-policy` after cleanup completes")
             );
+            assert!(message.contains("timed out during configuration admission"));
+            assert!(message.contains("provisioning_repair_window_seconds"));
         }
+        // Elapsed time is measured only from the persisted admission start.
+        let message = super::retained_sandbox_timeout_message("invalid-policy", "reason", &record);
+        assert!(message.contains("configuration admission 1200s after admission_start_time."));
+        let json = super::RetainedProvisioningTimeout::from_record(&record)
+            .unwrap()
+            .to_json();
+        assert_eq!(json["phase"], "admission");
+        assert_eq!(
+            json["gateway_setting"],
+            "provisioning_repair_window_seconds"
+        );
+        assert_eq!(json["elapsed_seconds"], 1200);
+        assert_eq!(json["elapsed_reference"], "admission_start_time");
+        let message = super::retained_sandbox_timeout_message(
+            "invalid-policy",
+            "reason",
+            &admission_without_preparation,
+        );
+        assert!(!message.contains("admission_start_time"));
+        let json = super::RetainedProvisioningTimeout::from_record(&admission_without_preparation)
+            .unwrap()
+            .to_json();
+        assert!(json["elapsed_seconds"].is_null());
+        assert!(json["elapsed_reference"].is_null());
+        // A record without a persisted timeout is not a retained timeout.
+        assert!(
+            super::RetainedProvisioningTimeout::from_record(
+                &openshell_core::proto::SandboxProvisioning::default()
+            )
+            .is_none()
+        );
     }
 
     #[test]
