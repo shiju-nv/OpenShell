@@ -68,7 +68,8 @@ struct SandboxState {
     fail_list_provider_profiles: Arc<AtomicBool>,
     reject_cedar_policy: Arc<AtomicBool>,
     health_requests: Arc<AtomicUsize>,
-    deleted_names: Arc<Mutex<Vec<Vec<String>>>>,
+    supports_id_check: Arc<AtomicBool>,
+    delete_requests: Arc<Mutex<Vec<DeleteSandboxRequest>>>,
     create_requests: Arc<Mutex<Vec<CreateSandboxRequest>>>,
     policy_update_requests: Arc<AtomicUsize>,
     /// The policy `GetSandboxConfig` returns.
@@ -392,6 +393,12 @@ impl OpenShell for TestOpenShell {
             sandbox: Some(sandbox),
             service_urls: HashMap::new(),
         });
+        if self.state.supports_id_check.load(Ordering::SeqCst) {
+            response.metadata_mut().insert(
+                openshell_core::proto::SANDBOX_ID_PRECONDITION_HEADER,
+                "1".parse().unwrap(),
+            );
+        }
         if let Some(owner) = owner {
             response.metadata_mut().insert(
                 openshell_core::replica_routing::OWNER_REPLICA_HEADER,
@@ -568,12 +575,11 @@ impl OpenShell for TestOpenShell {
         &self,
         request: tonic::Request<DeleteSandboxRequest>,
     ) -> Result<Response<DeleteSandboxResponse>, Status> {
-        let request = request.into_inner();
         self.state
-            .deleted_names
+            .delete_requests
             .lock()
             .await
-            .push(vec![request.name.clone()]);
+            .push(request.into_inner());
         let delete_failure = self.state.fail_delete_sandbox_message.lock().await.take();
         if let Some(message) = delete_failure {
             return Err(Status::internal(message));
@@ -1571,7 +1577,15 @@ fn test_env_with(
 }
 
 async fn deleted_names(server: &TestServer) -> Vec<Vec<String>> {
-    server.openshell.state.deleted_names.lock().await.clone()
+    server
+        .openshell
+        .state
+        .delete_requests
+        .lock()
+        .await
+        .iter()
+        .map(|request| vec![request.name.clone()])
+        .collect()
 }
 
 async fn create_requests(server: &TestServer) -> Vec<CreateSandboxRequest> {
@@ -1870,6 +1884,50 @@ async fn sandbox_delete_by_name_lists_nothing() {
 
     assert!(state.list_requests.lock().await.is_empty());
     assert_eq!(deleted_names(&server).await, vec![vec!["lead".to_string()]]);
+}
+
+#[tokio::test]
+async fn conditional_delete_requires_one_name_and_gateway_support() {
+    let server = run_server().await;
+    let tls = test_tls(&server);
+    let state = &server.openshell.state;
+    let names = ["lead".to_string(), "worker".to_string()];
+    for (targets, all, id) in [
+        (&names[..], false, "id-lead"),
+        (&names[..0], true, "id-lead"),
+        (&names[..1], false, " "),
+        (&names[..1], false, "id-lead"),
+    ] {
+        let error = run::sandbox_delete_with_id(
+            &server.endpoint,
+            targets,
+            all,
+            "default",
+            &tls,
+            "openshell",
+            Some(id),
+        )
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("--expected-sandbox-id"));
+    }
+    assert!(state.delete_requests.lock().await.is_empty());
+    state.supports_id_check.store(true, Ordering::SeqCst);
+    run::sandbox_delete_with_id(
+        &server.endpoint,
+        &names[..1],
+        false,
+        "default",
+        &tls,
+        "openshell",
+        Some("id-lead"),
+    )
+    .await
+    .unwrap();
+    let requests = state.delete_requests.lock().await;
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].name, "lead");
+    assert_eq!(requests[0].expected_sandbox_id.as_deref(), Some("id-lead"));
 }
 
 #[tokio::test]

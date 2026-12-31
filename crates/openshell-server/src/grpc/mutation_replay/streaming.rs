@@ -56,6 +56,7 @@ async fn authorize(
         crate::auth::workspace_authz::MinWorkspaceRole::User,
     )
     .await?;
+    sandbox::check_exec_target(request, &sandbox)?;
     let mut scope = named_scope(state, sandbox.object_workspace()).await?;
     scope.target_id = Some(sandbox.object_id().into());
     Ok(scope)
@@ -79,6 +80,10 @@ impl Mutation for ExecSandboxRequest {
 
     fn request_id(&self) -> &str {
         &self.request_id
+    }
+
+    fn expected_sandbox_id(&self) -> Option<&str> {
+        self.expected_sandbox_id.as_deref()
     }
 
     fn target_selector(&self) -> Option<(&str, &WorkspaceSelector)> {
@@ -115,6 +120,10 @@ impl Mutation for ExecSandboxInput {
 
     fn request_id(&self) -> &str {
         start(self).map_or("", |request| request.request_id.as_str())
+    }
+
+    fn expected_sandbox_id(&self) -> Option<&str> {
+        start(self).ok().and_then(Mutation::expected_sandbox_id)
     }
 
     fn target_selector(&self) -> Option<(&str, &WorkspaceSelector)> {

@@ -298,6 +298,7 @@ fn refuse_exec_fields_for_sandbox_caller(request: &ExecSandboxRequest) -> Result
         ("cols", request.cols != 0),
         ("rows", request.rows != 0),
         ("no_login_shell", request.no_login_shell),
+        ("expected_sandbox_id", request.expected_sandbox_id.is_some()),
         ("request_id", !request.request_id.is_empty()),
     ];
     if let Some((field, _)) = set.iter().find(|(_, is_set)| *is_set) {
@@ -2193,6 +2194,10 @@ pub(super) async fn handle_get_sandbox(
         sandbox: Some(sandbox),
         service_urls: HashMap::new(),
     });
+    response.metadata_mut().insert(
+        openshell_core::proto::SANDBOX_ID_PRECONDITION_HEADER,
+        tonic::metadata::MetadataValue::from_static("1"),
+    );
     if let Some(value) = owner.and_then(|owner| owner.parse().ok()) {
         response
             .metadata_mut()
@@ -3196,10 +3201,11 @@ async fn handle_delete_sandbox_inner(
     let workspace = super::workspace::resolve_workspace(state.store.as_ref(), &authz.workspace)
         .await?
         .name;
-    // Main's canonical public delete request contains no caller-provided
-    // identity/version fields. The compute layer still binds the resolved
-    // object ID and lifecycle guards before committing deletion.
-    let preconditions = SandboxDeletePreconditions::default();
+    // Compute checks the identity both at resolution and under the lifecycle guard.
+    let preconditions = SandboxDeletePreconditions {
+        expected_sandbox_id: req.expected_sandbox_id,
+        ..Default::default()
+    };
     let result = state
         .compute
         .delete_sandbox_allow_missing_with_preconditions(
@@ -3231,6 +3237,7 @@ async fn delete_caller_child(
     let set = [
         ("workspace_scope", request.workspace_scope.is_some()),
         ("allow_missing", request.allow_missing),
+        ("expected_sandbox_id", request.expected_sandbox_id.is_some()),
         ("request_id", !request.request_id.is_empty()),
     ];
     if let Some((field, _)) = set.iter().find(|(_, is_set)| *is_set) {
@@ -3840,6 +3847,22 @@ fn pty_dimensions(cols: u32, rows: u32) -> (u32, u32) {
     )
 }
 
+pub(super) fn check_exec_target(
+    request: &ExecSandboxRequest,
+    sandbox: &Sandbox,
+) -> Result<(), Status> {
+    if request
+        .expected_sandbox_id
+        .as_deref()
+        .is_some_and(|id| id != sandbox.object_id())
+    {
+        return Err(Status::aborted(
+            "sandbox identity does not match expected_sandbox_id",
+        ));
+    }
+    Ok(())
+}
+
 pub(super) async fn handle_exec_sandbox(
     state: &Arc<ServerState>,
     request: Request<ExecSandboxRequest>,
@@ -3861,7 +3884,7 @@ pub(super) async fn handle_exec_sandbox(
     }
     let (by, target) = (&principal, &req);
     let resolve = move || async move {
-        if let crate::auth::principal::Principal::Sandbox(caller) = by {
+        let sandbox = if let crate::auth::principal::Principal::Sandbox(caller) = by {
             resolve_caller_child(state, caller, &target.sandbox).await
         } else {
             resolve_and_authorize_sandbox_name(
@@ -3874,7 +3897,9 @@ pub(super) async fn handle_exec_sandbox(
                 MinWorkspaceRole::User,
             )
             .await
-        }
+        }?;
+        check_exec_target(target, &sandbox)?;
+        Ok(sandbox)
     };
     let sandbox = resolve().await?;
 
@@ -4507,14 +4532,16 @@ pub(super) async fn handle_exec_sandbox_interactive_start(
 
     let by = &principal;
     let resolve = move || async move {
-        resolve_and_authorize_sandbox_name(
+        let sandbox = resolve_and_authorize_sandbox_name(
             state,
             by,
             &req.sandbox,
             crate::auth::workspace_authz::selected_workspace_name(req.workspace_scope.as_ref())?,
             MinWorkspaceRole::User,
         )
-        .await
+        .await?;
+        check_exec_target(req, &sandbox)?;
+        Ok(sandbox)
     };
     let sandbox = resolve().await?;
 
@@ -6959,6 +6986,7 @@ mod tests {
             handle_delete_sandbox_inner(
                 &delete_state,
                 authed_request(DeleteSandboxRequest {
+                    expected_sandbox_id: None,
                     request_id: String::new(),
                     allow_missing: false,
                     name: "reused-name".to_string(),
@@ -8208,6 +8236,7 @@ mod tests {
 
     fn delete_request(name: &str) -> DeleteSandboxRequest {
         DeleteSandboxRequest {
+            expected_sandbox_id: None,
             request_id: String::new(),
             allow_missing: false,
             name: name.to_string(),
@@ -14926,6 +14955,7 @@ mod tests {
         let err = handle_delete_sandbox(
             &state,
             non_member_request(DeleteSandboxRequest {
+                expected_sandbox_id: None,
                 request_id: String::new(),
                 allow_missing: false,
                 name: ("any").to_string(),

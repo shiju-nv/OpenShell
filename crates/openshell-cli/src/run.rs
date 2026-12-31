@@ -3095,6 +3095,7 @@ pub async fn sandbox_exec_grpc(
         (0, 0)
     };
     let mut request = ExecSandboxRequest {
+        expected_sandbox_id: None,
         request_id: String::new(),
         sandbox: name.to_string(),
         workspace_scope: Some(openshell_core::proto::workspace_selector(
@@ -3664,6 +3665,7 @@ async fn sandbox_exec_streaming_grpc(
     // The start message carries the exec metadata.
     let start = ExecSandboxInput {
         payload: Some(exec_sandbox_input::Payload::Start(ExecSandboxRequest {
+            expected_sandbox_id: None,
             request_id: String::new(),
             sandbox: sandbox.object_name().to_string(),
             workspace_scope: Some(openshell_core::proto::workspace_selector(
@@ -5197,7 +5199,46 @@ pub async fn sandbox_delete(
     tls: &TlsOptions,
     gateway: &str,
 ) -> Result<()> {
+    sandbox_delete_with_id(server, names, all, workspace, tls, gateway, None).await
+}
+
+/// Optionally require the immutable ID observed before deleting a sandbox.
+pub async fn sandbox_delete_with_id(
+    server: &str,
+    names: &[String],
+    all: bool,
+    workspace: &str,
+    tls: &TlsOptions,
+    gateway: &str,
+    expected_sandbox_id: Option<&str>,
+) -> Result<()> {
+    if let Some(id) = expected_sandbox_id
+        && (all || !matches!(names, [name] if !name.trim().is_empty()) || id.trim().is_empty())
+    {
+        return Err(miette!(
+            "--expected-sandbox-id requires exactly one sandbox name and a nonempty ID"
+        ));
+    }
     let mut client = grpc_client(server, tls).await?;
+    if let ([name], Some(_)) = (names, expected_sandbox_id) {
+        // Older gateways silently ignore unknown protobuf fields.
+        let response = client
+            .get_sandbox(GetSandboxRequest {
+                name: name.clone(),
+                workspace_scope: Some(openshell_core::proto::workspace_selector(workspace)),
+            })
+            .await
+            .into_diagnostic()?;
+        let values = response
+            .metadata()
+            .get_all(openshell_core::proto::SANDBOX_ID_PRECONDITION_HEADER);
+        let mut values = values.iter();
+        if !matches!((values.next(), values.next()), (Some(value), None) if value == "1") {
+            return Err(miette!(
+                "gateway did not advertise support for --expected-sandbox-id"
+            ));
+        }
+    }
 
     // Roots that had a child in the `--all` listing. Their children are
     // deleted first, and the gateway refuses a root until those deletes finish.
@@ -5245,8 +5286,10 @@ pub async fn sandbox_delete(
 
     let mut failures = Vec::new();
     for name in &names_to_delete {
-        // Stop any background port forwards for this sandbox before deleting.
-        if let Ok(stopped) = stop_forwards_for_sandbox(workspace, name) {
+        // Forwards and last-used state are keyed only by name and may belong to a replacement.
+        if expected_sandbox_id.is_none()
+            && let Ok(stopped) = stop_forwards_for_sandbox(workspace, name)
+        {
             for port in stopped {
                 eprintln!(
                     "{} Stopped forward of port {port} for sandbox {name}",
@@ -5260,6 +5303,7 @@ pub async fn sandbox_delete(
         }
         let response = match client
             .delete_sandbox(DeleteSandboxRequest {
+                expected_sandbox_id: expected_sandbox_id.map(str::to_owned),
                 request_id: String::new(),
                 allow_missing: true,
                 name: name.clone(),
@@ -5298,7 +5342,9 @@ pub async fn sandbox_delete(
                 continue;
             }
         }
-        clear_last_sandbox_if_matches(gateway, workspace, name);
+        if expected_sandbox_id.is_none() {
+            clear_last_sandbox_if_matches(gateway, workspace, name);
+        }
     }
 
     aggregate_delete_failures("sandbox", &failures)

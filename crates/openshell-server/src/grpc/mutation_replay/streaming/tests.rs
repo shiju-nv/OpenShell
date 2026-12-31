@@ -453,6 +453,36 @@ async fn exec_restart_preserves_pending_and_terminal_fences_and_reauthorizes() {
 }
 
 #[tokio::test]
+async fn conditional_exec_checks_the_authorized_id_before_opening_either_relay() {
+    for interactive in [false, true] {
+        let directory = tempfile::tempdir().unwrap();
+        let state = setup("sqlite::memory:", &directory).await;
+        let mut req = request(&state).await;
+        let id = sandbox_id(&state, &req).await;
+        let mut messages = register(&state, &id);
+        let (mut client, server) = wire_client(state.clone(), None, None).await;
+        for request_id in [String::new(), req.request_id.clone()] {
+            req.request_id = request_id;
+            for (expected, code) in [
+                ("", tonic::Code::InvalidArgument),
+                ("stale", tonic::Code::Aborted),
+            ] {
+                req.expected_sandbox_id = Some(expected.into());
+                let status = exec_rpc(&mut client, req.clone(), interactive)
+                    .await
+                    .unwrap_err();
+                assert_eq!(status.code(), code);
+                assert!(messages.try_recv().is_err());
+            }
+        }
+        req.expected_sandbox_id = Some(id);
+        drop(exec_rpc(&mut client, req, interactive).await.unwrap());
+        receive_relay(&state, &mut messages).await;
+        server.abort();
+    }
+}
+
+#[tokio::test]
 async fn noninteractive_rejects_replacement_between_authorizations() {
     replacement_between_authorizations(false).await;
 }
@@ -464,15 +494,18 @@ async fn interactive_rejects_replacement_between_authorizations() {
 
 async fn replacement_between_authorizations(interactive: bool) {
     // A payload-only transformation must not be mistaken for redirection.
-    for change_command in [false, true] {
+    for (change_command, guarded) in [(false, false), (true, false), (false, true)] {
         let directory = tempfile::tempdir().unwrap();
         let state = setup("sqlite::memory:", &directory).await;
         let mut req = request(&state).await;
+        let id = sandbox_id(&state, &req).await;
+        if guarded {
+            req.expected_sandbox_id = Some(id.clone());
+        }
         let original = change_command.then(|| original_exec(req.clone(), interactive));
         if change_command {
             req.command.push("transformed-argument".into());
         }
-        let id = sandbox_id(&state, &req).await;
         let mut old_messages = register(&state, &id);
         let barrier = Arc::new(AuthorizationBarrier::default());
         let (mut client, server) =
@@ -501,7 +534,11 @@ async fn replacement_between_authorizations(interactive: bool) {
             .unwrap()
             .unwrap()
             .unwrap_err();
-        assert_eq!(reason(&status), "REQUEST_REPLAY_UNAVAILABLE");
+        if guarded {
+            assert_eq!(status.code(), tonic::Code::Aborted);
+        } else {
+            assert_eq!(reason(&status), "REQUEST_REPLAY_UNAVAILABLE");
+        }
         assert!(old_messages.try_recv().is_err());
         assert!(replacement_messages.try_recv().is_err());
         assert!(

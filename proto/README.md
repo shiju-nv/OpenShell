@@ -21,8 +21,10 @@ changing existing APIs; generated SDK naming follows from these definitions.
   `driver_name`, `runtime_class_name`, `rule_name`, and `middleware_name`.
 - Public callers reference entities by canonical name. Keep immutable IDs at
   authentication, persistence, compute-driver, and other internal boundaries.
-  The one exception is the experimental `SandboxParent.id`, returned next to
-  the parent's name, because a name can be reused after a delete.
+  The experimental `SandboxParent.id` accompanies the parent's name because
+  a name can be reused after a delete. The optional `expected_sandbox_id`
+  precondition on delete and exec verifies the authorized, named sandbox.
+  It cannot select a target by ID or replace the workspace and name.
 
 For example:
 

@@ -527,6 +527,7 @@ impl OpenShellClient {
         let response = self
             .unary(|mut grpc| {
                 let request = proto::DeleteSandboxRequest {
+                    expected_sandbox_id: None,
                     request_id: String::new(),
                     allow_missing: opts.allow_missing,
                     name: name.to_string(),
@@ -815,6 +816,7 @@ impl OpenShellClient {
     /// call `exec_sandbox` directly.
     pub async fn exec(&self, name: &str, cmd: &[String], opts: ExecOptions) -> Result<ExecResult> {
         let request = proto::ExecSandboxRequest {
+            expected_sandbox_id: None,
             request_id: String::new(),
             sandbox: name.to_string(),
             workspace_scope: Some(proto::workspace_selector("default")),
@@ -1658,6 +1660,7 @@ impl WorkspaceScopedClient {
             .client
             .unary(|mut grpc| {
                 let request = proto::DeleteSandboxRequest {
+                    expected_sandbox_id: None,
                     request_id: String::new(),
                     allow_missing: opts.allow_missing,
                     name: name.to_string(),
@@ -1811,6 +1814,7 @@ impl WorkspaceScopedClient {
     /// Run a command inside a sandbox and buffer stdout/stderr.
     pub async fn exec(&self, name: &str, cmd: &[String], opts: ExecOptions) -> Result<ExecResult> {
         let request = proto::ExecSandboxRequest {
+            expected_sandbox_id: None,
             request_id: String::new(),
             sandbox: name.to_string(),
             workspace_scope: Some(proto::workspace_selector(&self.workspace)),

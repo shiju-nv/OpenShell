@@ -1945,6 +1945,10 @@ enum SandboxCommands {
         /// Delete all sandboxes.
         #[arg(long, conflicts_with = "names")]
         all: bool,
+
+        /// Delete exactly one sandbox only if its ID still matches.
+        #[arg(long, value_name = "ID", conflicts_with = "all")]
+        expected_sandbox_id: Option<String>,
     },
 
     /// Stop a sandbox while preserving its workspace.
@@ -4085,14 +4089,19 @@ async fn run_async() -> Result<()> {
                             )
                             .await?;
                         }
-                        SandboxCommands::Delete { names, all } => {
-                            run::sandbox_delete(
+                        SandboxCommands::Delete {
+                            names,
+                            all,
+                            expected_sandbox_id,
+                        } => {
+                            run::sandbox_delete_with_id(
                                 endpoint,
                                 &names,
                                 all,
                                 &cli.workspace,
                                 &tls,
                                 &ctx.name,
+                                expected_sandbox_id.as_deref(),
                             )
                             .await?;
                         }

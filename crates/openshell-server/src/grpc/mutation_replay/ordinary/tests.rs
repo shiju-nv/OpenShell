@@ -101,6 +101,7 @@ pub(in crate::grpc::mutation_replay) async fn exercise_protected_backend(url: &s
     configure_key(&mut first, &directory);
     configure_key(&mut second, &directory);
     let req = DeleteSandboxRequest {
+        expected_sandbox_id: None,
         name: "keyed-restart".into(),
         workspace_scope: Some(openshell_core::proto::workspace_selector(
             "default".to_string(),
@@ -145,6 +146,68 @@ pub(in crate::grpc::mutation_replay) async fn exercise_protected_backend(url: &s
             .await
             .unwrap()
             .is_some()
+    );
+}
+
+#[tokio::test]
+async fn conditional_delete_binds_the_id_and_replays_only_the_original_result() {
+    let (_directory, state) = protected_state().await;
+    let sandbox = Sandbox {
+        metadata: Some(meta("selected")),
+        ..Default::default()
+    };
+    state.store.put_message(&sandbox).await.unwrap();
+    let mut req = DeleteSandboxRequest {
+        name: "selected".into(),
+        workspace_scope: Some(openshell_core::proto::workspace_selector("default")),
+        expected_sandbox_id: Some(id()),
+        allow_missing: true,
+        request_id: String::new(),
+    };
+    let status = run(&state, authed_request(req.clone())).await.unwrap_err();
+    assert_eq!(status.code(), Code::Aborted);
+    let lookup = sandbox::handle_get_sandbox(
+        &state,
+        authed_request(openshell_core::proto::GetSandboxRequest {
+            name: req.name.clone(),
+            workspace_scope: req.workspace_scope.clone(),
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        lookup
+            .metadata()
+            .get(openshell_core::proto::SANDBOX_ID_PRECONDITION_HEADER)
+            .unwrap(),
+        "1"
+    );
+    let mut observed = lookup.into_inner().sandbox.unwrap();
+    assert_eq!(observed.object_id(), sandbox.object_id());
+    req.expected_sandbox_id = Some(observed.object_id().into());
+    req.request_id = id();
+    observed
+        .metadata
+        .as_mut()
+        .unwrap()
+        .labels
+        .insert("team".into(), "changed".into());
+    state.store.put_message(&observed).await.unwrap();
+    let result = run(&state, authed_request(req.clone()))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(result.sandbox_id, sandbox.object_id());
+    assert_eq!(replay(&state, req.clone()).await, result);
+    req.request_id.clear();
+    req.name = "missing".into();
+    assert_eq!(
+        run(&state, authed_request(req))
+            .await
+            .unwrap()
+            .into_inner()
+            .outcome(),
+        DeletionOutcome::AlreadyAbsent
     );
 }
 
@@ -272,19 +335,22 @@ async fn durable_sandbox_mutations_hide_unauthorized_workspaces() {
     Arc::get_mut(&mut state).unwrap().admin_role = "openshell-admin".into();
 
     for request_id in [String::new(), id()] {
-        let status = run(
-            &state,
-            non_member_request(DeleteSandboxRequest {
-                name: "hidden".into(),
-                workspace_scope: Some(openshell_core::proto::workspace_selector("default")),
-                allow_missing: false,
-                request_id,
-            }),
-        )
-        .await
-        .unwrap_err();
-        assert_eq!(status.code(), Code::NotFound);
-        assert_eq!(status.message(), "sandbox not found");
+        for expected_sandbox_id in [None, Some(id())] {
+            let status = run(
+                &state,
+                non_member_request(DeleteSandboxRequest {
+                    expected_sandbox_id,
+                    name: "hidden".into(),
+                    workspace_scope: Some(openshell_core::proto::workspace_selector("default")),
+                    allow_missing: false,
+                    request_id: request_id.clone(),
+                }),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(status.code(), Code::NotFound);
+            assert_eq!(status.message(), "sandbox not found");
+        }
     }
 }
 
@@ -382,6 +448,7 @@ async fn sandbox_replay_survives_status_churn_but_never_selects_replacement() {
 async fn keyed_fingerprints_fail_closed_on_missing_or_rotated_keys() {
     let missing = test_server_state().await;
     let req = DeleteSandboxRequest {
+        expected_sandbox_id: None,
         name: "missing".into(),
         workspace_scope: Some(openshell_core::proto::workspace_selector(
             "default".to_string(),
@@ -431,6 +498,7 @@ async fn keyed_fingerprints_fail_closed_on_missing_or_rotated_keys() {
 async fn original_payload_is_identity_and_current_transformation_is_a_replay_guard() {
     let (_directory, state) = protected_state().await;
     let original = DeleteSandboxRequest {
+        expected_sandbox_id: None,
         name: "original".into(),
         workspace_scope: Some(openshell_core::proto::workspace_selector(
             "default".to_string(),
@@ -447,6 +515,19 @@ async fn original_payload_is_identity_and_current_transformation_is_a_replay_gua
             .insert(OriginalMutation(original.encode_to_vec()));
         request
     };
+    for request_id in [String::new(), id()] {
+        let mut guarded = original.clone();
+        guarded.request_id = request_id;
+        let stripped = guarded.clone();
+        guarded.expected_sandbox_id = Some(id());
+        assert_eq!(
+            run(&state, intercepted(&guarded, stripped))
+                .await
+                .unwrap_err()
+                .code(),
+            Code::InvalidArgument
+        );
+    }
     run(&state, intercepted(&original, effective.clone()))
         .await
         .unwrap();

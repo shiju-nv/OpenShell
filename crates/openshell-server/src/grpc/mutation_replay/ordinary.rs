@@ -350,7 +350,7 @@ async fn profile_scope(
 }
 
 macro_rules! mutation {
-    ($req:ty, $resp:ty, $method:literal, $handler:path, $auth:expr, $capture:expr, $restore:expr $(, replay_method = $replay_method:literal)?) => {
+    ($req:ty, $resp:ty, $method:literal, $handler:path, $auth:expr, $capture:expr, $restore:expr $(, replay_method = $replay_method:literal)? $(, identity = $identity:ident)?) => {
         impl Mutation for $req {
             type Output = $resp;
             const METHOD: &'static str = $method;
@@ -359,6 +359,9 @@ macro_rules! mutation {
             fn request_id(&self) -> &str {
                 &self.request_id
             }
+            $(fn expected_sandbox_id(&self) -> Option<&str> {
+                self.$identity.as_deref()
+            })?
             async fn authorize(
                 &self,
                 state: &ServerState,
@@ -405,7 +408,7 @@ macro_rules! scoped_mutation {
 }
 
 macro_rules! sandbox_scoped_mutation {
-    ($req:ty, $resp:ty, $method:literal, $handler:path, $role:ident, $capture:expr, $restore:expr $(, replay_method = $replay_method:literal)?) => {
+    ($req:ty, $resp:ty, $method:literal, $handler:path, $role:ident, $capture:expr, $restore:expr $(, replay_method = $replay_method:literal)? $(, identity = $identity:ident)?) => {
         mutation!(
             $req,
             $resp,
@@ -423,6 +426,7 @@ macro_rules! sandbox_scoped_mutation {
             $capture,
             $restore
             $(, replay_method = $replay_method)?
+            $(, identity = $identity)?
         );
     };
 }
@@ -587,7 +591,8 @@ sandbox_scoped_mutation!(
             sandbox_id: id,
             outcome,
         })
-    }
+    },
+    identity = expected_sandbox_id
 );
 
 sandbox_scoped_mutation!(

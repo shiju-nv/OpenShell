@@ -1752,6 +1752,9 @@ message DeleteSandboxRequest {
   // Optional nonzero UUID for durable at-most-once admission. Successful results
   // can be replayed for 24 hours; see the API errors and retries reference.
   string request_id = 4;
+  // If present, require this nonempty ID on the authorized, named sandbox.
+  // A different ID returns ABORTED. Absence still honors allow_missing.
+  optional string expected_sandbox_id = 5;
 }
 
 // Stop sandbox request.
@@ -2265,6 +2268,9 @@ message ExecSandboxRequest {
   // reattach, or replay output/stdin. Unconfirmed executions remain fenced;
   // confirmed terminal executions retain the fence for 24 hours.
   string request_id = 11;
+  // If present, require this nonempty ID before opening the exec relay.
+  // A different ID returns ABORTED. Applies to interactive start too.
+  optional string expected_sandbox_id = 13;
 }
 
 // One stdout chunk from a sandbox exec.

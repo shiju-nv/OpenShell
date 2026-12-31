@@ -110,6 +110,9 @@ impl SandboxPolicy {
     }
 }
 
+/// An authenticated GetSandbox response advertises ID checks on delete and exec.
+pub const SANDBOX_ID_PRECONDITION_HEADER: &str = "x-openshell-sandbox-id-precondition";
+
 /// Build a selector for one explicitly named workspace.
 pub fn workspace_selector(workspace: impl Into<String>) -> WorkspaceSelector {
     WorkspaceSelector {

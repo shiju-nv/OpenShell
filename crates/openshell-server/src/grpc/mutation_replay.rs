@@ -111,6 +111,9 @@ pub(super) trait Mutation: Message + Default + Send + Sync + 'static {
     // Streaming producers, not returned stream handles, confirm completion.
     const DEFERRED: bool = false;
     fn request_id(&self) -> &str;
+    fn expected_sandbox_id(&self) -> Option<&str> {
+        None
+    }
     /// Name-addressed targets must keep their identity unless an interceptor
     /// actually changes the selector, not merely another request field.
     fn target_selector(&self) -> Option<(&str, &WorkspaceSelector)> {
@@ -151,6 +154,22 @@ pub(super) async fn run<M: Mutation>(
         return Err(rpc_error::invalid_argument(
             "request_id",
             "interceptors must preserve the original request_id",
+        ));
+    }
+    // A caller's condition applies even without durable replay admission.
+    if original.expected_sandbox_id() != request.get_ref().expected_sandbox_id() {
+        return Err(rpc_error::invalid_argument(
+            "expected_sandbox_id",
+            "interceptors must preserve the original expected_sandbox_id",
+        ));
+    }
+    if original
+        .expected_sandbox_id()
+        .is_some_and(|id| id.trim().is_empty())
+    {
+        return Err(rpc_error::invalid_argument(
+            "expected_sandbox_id",
+            "expected_sandbox_id must not be empty",
         ));
     }
     if original.request_id().is_empty() {

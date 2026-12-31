@@ -1245,6 +1245,20 @@ inspect [typed deletion outcomes](/sdk/api-errors#deletion-outcomes).
 openshell sandbox delete my-sandbox
 ```
 
+To delete only the sandbox you inspected, supply the ID returned by `GetSandbox`.
+This option requires one name and a successful lookup. It leaves local forwards
+and the last-used sandbox unchanged so a replacement keeps its local state.
+
+```shell
+openshell sandbox delete my-sandbox --expected-sandbox-id "$sandbox_id"
+```
+
+Upgrade every gateway replica before using this option. Older gateways ignore
+unknown protobuf fields. The CLI checks for support on `GetSandbox` before
+deleting. RPC callers can set `expected_sandbox_id` on `DeleteSandboxRequest`
+or `ExecSandboxRequest`, including the interactive start message. A different
+ID at the authorized name returns `ABORTED` without deleting or running a command.
+
 Delete multiple sandboxes by listing their names in one command:
 
 ```shell
