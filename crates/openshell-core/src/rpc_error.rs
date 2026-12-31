@@ -121,6 +121,30 @@ pub fn failed_precondition(reason: &str, message: impl Into<String>) -> Status {
     )
 }
 
+/// Reason for a create that met a same-name sandbox whose removal is still
+/// in progress. A fresh create may succeed once that removal completes.
+pub const PREVIOUS_SANDBOX_TERMINATING: &str = "PREVIOUS_SANDBOX_TERMINATING";
+
+/// An earlier sandbox with the requested name is still being removed.
+pub fn previous_sandbox_terminating() -> Status {
+    failed_precondition(
+        PREVIOUS_SANDBOX_TERMINATING,
+        "an earlier sandbox with this name is still being removed",
+    )
+}
+
+/// Whether `status` reports [`PREVIOUS_SANDBOX_TERMINATING`] through its
+/// structured details. The message text is never consulted.
+pub fn is_previous_sandbox_terminating(status: &Status) -> bool {
+    status.code() == Code::FailedPrecondition
+        && decode_details(status)
+            .as_ref()
+            .and_then(ErrorDetails::error_info)
+            .is_some_and(|info| {
+                info.reason == PREVIOUS_SANDBOX_TERMINATING && info.domain == ERROR_DOMAIN
+            })
+}
+
 /// A conditional write lost a race. Read fresh state before trying a new write.
 pub fn resource_version_conflict(message: impl Into<String>, version: Option<u64>) -> Status {
     let mut metadata = HashMap::from([("recovery".into(), "REFRESH_STATE".into())]);
@@ -204,6 +228,23 @@ mod tests {
         assert_eq!(info.metadata["recovery"], "REFRESH_STATE");
         assert_eq!(info.metadata["current_resource_version"], "17");
         assert!(details.retry_info().is_none());
+    }
+
+    #[test]
+    fn previous_sandbox_terminating_is_identified_by_reason_not_text() {
+        let status = previous_sandbox_terminating();
+        assert_eq!(status.code(), Code::FailedPrecondition);
+        assert!(is_previous_sandbox_terminating(&status));
+        assert!(!is_previous_sandbox_terminating(
+            &Status::failed_precondition(status.message())
+        ));
+        assert!(!is_previous_sandbox_terminating(&failed_precondition(
+            "OTHER",
+            status.message()
+        )));
+        let wrong_code =
+            Status::with_error_details(Code::Aborted, status.message(), status.get_error_details());
+        assert!(!is_previous_sandbox_terminating(&wrong_code));
     }
 
     #[test]

@@ -1810,7 +1810,7 @@ enum SandboxCommands {
         #[arg(long, value_name = "SECONDS")]
         timeout: Option<std::num::NonZeroU32>,
 
-        /// Seconds to keep retrying while the gateway mutation lock is busy
+        /// Seconds to retry a busy mutation lock or same-name cleanup
         /// (default: 60, or `OPENSHELL_CREATE_RETRY_TIMEOUT`). The budget
         /// bounds the waits between attempts; the attempt in flight when it
         /// runs out can still wait the gateway's lock budget (10s) before the
@@ -1818,8 +1818,7 @@ enum SandboxCommands {
         #[arg(long, value_name = "SECONDS", overrides_with = "no_create_retry")]
         create_retry_timeout: Option<std::num::NonZeroU32>,
 
-        /// Fail immediately when the gateway mutation lock is busy instead of
-        /// retrying.
+        /// Disable retries for a busy mutation lock or same-name cleanup.
         #[arg(long, overrides_with = "create_retry_timeout")]
         no_create_retry: bool,
 

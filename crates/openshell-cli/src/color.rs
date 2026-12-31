@@ -135,6 +135,7 @@ pub fn init(choice: ColorChoice) {
         Box::new(
             miette::MietteHandlerOpts::new()
                 .color(stderr_enabled)
+                .wrap_lines(std::io::stderr().is_terminal())
                 .build(),
         )
     }));

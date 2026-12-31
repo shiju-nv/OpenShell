@@ -728,3 +728,162 @@ mod lifecycle_reconciliation {
         ));
     }
 }
+
+mod previous_sandbox_workload {
+    use super::*;
+    use serde_json::{Value, json};
+
+    const NAME: &str = "default--demo";
+    const NEW_UID: &str = "new-sandbox-uid";
+
+    fn owner(api_version: &str, kind: &str, name: &str, uid: &str, controller: bool) -> Value {
+        json!({
+            "apiVersion": api_version, "kind": kind, "name": name,
+            "uid": uid, "controller": controller
+        })
+    }
+
+    fn old_sandbox() -> Value {
+        owner(
+            "agents.x-k8s.io/v1beta1",
+            "Sandbox",
+            NAME,
+            "old-sandbox-uid",
+            true,
+        )
+    }
+
+    fn workload_pod(deleting: bool, owners: Option<Value>) -> Value {
+        let mut metadata = json!({"name": NAME, "namespace": "openshell", "uid": "old-pod-uid"});
+        if let Some(owners) = owners {
+            metadata["ownerReferences"] = owners;
+        }
+        if deleting {
+            metadata["deletionTimestamp"] = json!("2026-12-31T00:00:00Z");
+        }
+        json!({"apiVersion": "v1", "kind": "Pod", "metadata": metadata})
+    }
+
+    async fn wait_for(pod: Value) -> Result<Pod, KubernetesDriverError> {
+        let service = tower::service_fn(move |request: http::Request<kube::client::Body>| {
+            let pod = pod.clone();
+            async move {
+                // A mismatched Pod is only read: never adopted, patched, or deleted.
+                assert_eq!(request.method(), http::Method::GET);
+                assert_eq!(
+                    request.uri().path(),
+                    "/api/v1/namespaces/openshell/pods/default--demo"
+                );
+                Ok::<_, std::convert::Infallible>(kube_test_response(http::StatusCode::OK, pod))
+            }
+        });
+        let (mut driver, _, _) = scripted_driver(KubernetesComputeConfig::default(), vec![]);
+        driver.client = Client::new(service, "openshell");
+        let pods = Api::<Pod>::namespaced(driver.client.clone(), "openshell");
+        driver
+            .wait_for_bootstrap_workload_pod(&pods, NAME, NEW_UID)
+            .await
+    }
+
+    #[tokio::test]
+    async fn terminating_pod_of_earlier_same_name_sandbox_is_reported_distinctly() {
+        let pod = workload_pod(true, Some(json!([old_sandbox()])));
+        let error = wait_for(pod).await.unwrap_err();
+        assert!(matches!(
+            error,
+            KubernetesDriverError::PreviousSandboxTerminating
+        ));
+        let status = tonic::Status::from(openshell_core::ComputeDriverError::from(error));
+        assert!(openshell_core::rpc_error::is_previous_sandbox_terminating(
+            &status
+        ));
+    }
+
+    #[tokio::test]
+    async fn every_other_owner_mismatch_remains_a_generic_refusal() {
+        let cases = [
+            (
+                "not terminating",
+                workload_pod(false, Some(json!([old_sandbox()]))),
+            ),
+            ("missing owner", workload_pod(true, None)),
+            (
+                "non-controller owner",
+                workload_pod(
+                    true,
+                    Some(json!([owner(
+                        "agents.x-k8s.io/v1beta1",
+                        "Sandbox",
+                        NAME,
+                        "old",
+                        false
+                    )])),
+                ),
+            ),
+            (
+                "wrong controller type",
+                workload_pod(
+                    true,
+                    Some(json!([owner("apps/v1", "ReplicaSet", NAME, "old", true)])),
+                ),
+            ),
+            (
+                "wrong API group",
+                workload_pod(
+                    true,
+                    Some(json!([owner(
+                        "example.com/v1beta1",
+                        "Sandbox",
+                        NAME,
+                        "old",
+                        true
+                    )])),
+                ),
+            ),
+            (
+                "wrong controller name",
+                workload_pod(
+                    true,
+                    Some(json!([owner(
+                        "agents.x-k8s.io/v1beta1",
+                        "Sandbox",
+                        "default--other",
+                        "old",
+                        true
+                    )])),
+                ),
+            ),
+            (
+                "empty controller UID",
+                workload_pod(
+                    true,
+                    Some(json!([owner(
+                        "agents.x-k8s.io/v1beta1",
+                        "Sandbox",
+                        NAME,
+                        "",
+                        true
+                    )])),
+                ),
+            ),
+            (
+                "ambiguous controllers",
+                workload_pod(
+                    true,
+                    Some(json!([
+                        old_sandbox(),
+                        owner("agents.x-k8s.io/v1beta1", "Sandbox", NAME, "other", true)
+                    ])),
+                ),
+            ),
+        ];
+        for (case, pod) in cases {
+            let error = wait_for(pod).await.unwrap_err();
+            assert!(
+                matches!(&error, KubernetesDriverError::Precondition(message)
+                    if message.contains("is not controlled by the created Sandbox UID")),
+                "{case}: {error:?}"
+            );
+        }
+    }
+}

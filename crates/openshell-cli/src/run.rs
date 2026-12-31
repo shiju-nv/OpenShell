@@ -82,6 +82,7 @@ use openshell_core::proto::{
 };
 use openshell_core::rpc_error::{
     MUTATION_LOCK_TIMEOUT, SANDBOX_NOT_READY, decode_details, is_mutation_lock_timeout,
+    is_previous_sandbox_terminating,
 };
 use openshell_core::settings;
 use openshell_core::{ObjectId, ObjectName, ObjectWorkspace};
@@ -669,9 +670,9 @@ impl CreateRetry {
 
     /// Plan the next attempt after a failed create.
     ///
-    /// Only `MUTATION_LOCK_TIMEOUT` retries: every other failure may have run
-    /// after the gateway persisted the create, so repeating it can duplicate a
-    /// sandbox. `attempts_made` counts the create sends so far, so the shared
+    /// Retry a lock timeout or a confirmed terminating predecessor. Other
+    /// failures may have persisted a sandbox. Retrying could duplicate it.
+    /// `attempts_made` counts the create sends so far, so the shared
     /// decision layer can stop at its attempt cap; `waited` is how long the
     /// failed send took.
     fn plan_create(
@@ -680,16 +681,16 @@ impl CreateRetry {
         attempts_made: u32,
         waited: Duration,
     ) -> CreateAttemptPlan {
-        if !is_mutation_lock_timeout(status) {
+        let delay = if is_mutation_lock_timeout(status) {
+            gateway_retry_delay(status)
+        } else if is_previous_sandbox_terminating(status) {
+            // Space the four retries across a typical 30-second Pod grace
+            // period (4 + 8 + 10 + 10 seconds before jitter).
+            gateway_retry_delay(status).or(Some(Duration::from_secs(4)))
+        } else {
             return CreateAttemptPlan::Stop;
-        }
-        match plan_retry(
-            gateway_retry_delay(status),
-            attempts_made,
-            waited,
-            self.seed,
-            self.remaining(),
-        ) {
+        };
+        match plan_retry(delay, attempts_made, waited, self.seed, self.remaining()) {
             RetryPlan::Sleep(delay) => CreateAttemptPlan::Sleep(delay),
             RetryPlan::Stop => CreateAttemptPlan::Stop,
         }
@@ -712,8 +713,11 @@ fn create_retry_annotation(attempts: u32, lock_timeout: Option<&str>) -> String 
     retry_stopped_suffix(attempts, lock_timeout)
 }
 
-/// Report for a lock timeout that ended the retry loop.
+/// Report for a transient create failure that ended the retry loop.
 fn create_timeout_report(status: &Status, attempts: u32) -> miette::Report {
+    if is_previous_sandbox_terminating(status) {
+        return miette::miette!("{}", status.message());
+    }
     miette::miette!(
         "{}{}",
         status.message(),
@@ -760,11 +764,14 @@ async fn create_sandbox_once(
     match client.create_sandbox(request).await {
         Ok(response) => Ok(response.into_inner()),
         Err(status) if status.code() == Code::AlreadyExists => Err(already_exists_report(&status)),
+        Err(status) if is_previous_sandbox_terminating(&status) => {
+            Err(create_timeout_report(&status, 1))
+        }
         Err(status) => Err(miette::miette!(status.to_string())),
     }
 }
 
-/// Send the create, retrying only while the gateway mutation lock is busy.
+/// Retry within one budget for lock contention and same-name cleanup.
 ///
 /// `workspace` scopes the `AlreadyExists` phase poll the way the create request
 /// was scoped: a poll without it would disambiguate the name against the wrong
@@ -808,17 +815,25 @@ async fn create_sandbox_with_retry(
             // the archive is tracked separately. `request_id` stays empty: a
             // non-empty one would engage mutation replay and surface the
             // recorded failure instead of retrying.
-            Err(status) if is_mutation_lock_timeout(&status) => {
+            Err(status)
+                if is_mutation_lock_timeout(&status)
+                    || (!name.is_empty() && is_previous_sandbox_terminating(&status)) =>
+            {
                 let remaining = retry.remaining();
                 match retry.plan_create(&status, create_attempts, sent.elapsed()) {
                     CreateAttemptPlan::Sleep(delay) => {
+                        let previous = is_previous_sandbox_terminating(&status);
+                        let reason = if previous {
+                            status.message().to_string()
+                        } else {
+                            format!("gateway busy ({MUTATION_LOCK_TIMEOUT})")
+                        };
                         eprintln!(
-                            "gateway busy ({MUTATION_LOCK_TIMEOUT}); retrying in {} (attempt {}, budget {} left)",
+                            "{reason}; retrying in {} (attempt {}, budget {} left)",
                             format_retry_delay(delay),
                             create_attempts + 1,
                             format_retry_budget(remaining),
                         );
-                        let message = status.message().to_string();
                         tokio::time::sleep(delay).await;
                         // A late timer wake must not start an attempt outside
                         // the budget; an attempt that starts inside it may
@@ -826,7 +841,10 @@ async fn create_sandbox_with_retry(
                         if retry.remaining().is_zero() {
                             return Err(create_timeout_report(&status, create_attempts));
                         }
-                        lock_timeout = Some(message);
+                        // An older Pod says nothing about who owns a later conflict.
+                        if !previous {
+                            lock_timeout = Some(status.message().to_string());
+                        }
                     }
                     CreateAttemptPlan::Stop => {
                         return Err(create_timeout_report(&status, create_attempts));
@@ -8894,6 +8912,34 @@ mod tests {
                 1,
                 Duration::ZERO
             ),
+            CreateAttemptPlan::Stop
+        );
+    }
+
+    #[test]
+    fn create_retry_requires_proof_of_predecessor_cleanup() {
+        let status = openshell_core::rpc_error::previous_sandbox_terminating();
+        let retry = CreateRetry::new(Duration::from_mins(1), 7);
+        let mut total = Duration::ZERO;
+        for attempt in 1..openshell_core::create_retry::MAX_CREATE_ATTEMPTS {
+            let CreateAttemptPlan::Sleep(delay) =
+                retry.plan_create(&status, attempt, Duration::ZERO)
+            else {
+                panic!("a terminating predecessor should retry within the default budget");
+            };
+            total += delay;
+        }
+        assert!((Duration::from_secs(30)..Duration::from_mins(1)).contains(&total));
+        assert_eq!(
+            retry.plan_create(
+                &Status::failed_precondition(status.message()),
+                1,
+                Duration::ZERO
+            ),
+            CreateAttemptPlan::Stop
+        );
+        assert_eq!(
+            CreateRetry::new(Duration::ZERO, 7).plan_create(&status, 1, Duration::ZERO),
             CreateAttemptPlan::Stop
         );
     }

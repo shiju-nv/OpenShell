@@ -122,6 +122,9 @@ pub enum ComputeDriverError {
     /// A precondition for the operation was not met.
     #[error("{0}")]
     Precondition(String),
+    /// An earlier sandbox with the requested name is still being removed.
+    #[error("an earlier sandbox with this name is still being removed")]
+    PreviousSandboxTerminating,
     /// Generic error message.
     #[error("{0}")]
     Message(String),
@@ -134,6 +137,9 @@ impl From<ComputeDriverError> for tonic::Status {
             ComputeDriverError::NotFound => Self::not_found("sandbox not found"),
             ComputeDriverError::InvalidArgument(m) => Self::invalid_argument(m),
             ComputeDriverError::Precondition(m) => Self::failed_precondition(m),
+            ComputeDriverError::PreviousSandboxTerminating => {
+                crate::rpc_error::previous_sandbox_terminating()
+            }
             ComputeDriverError::Message(m) => Self::internal(m),
         }
     }

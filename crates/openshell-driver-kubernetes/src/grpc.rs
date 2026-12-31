@@ -626,6 +626,24 @@ mod tests {
     }
 
     #[test]
+    fn previous_sandbox_terminating_maps_to_its_stable_reason() {
+        let status: Status =
+            ComputeDriverError::from(KubernetesDriverError::PreviousSandboxTerminating).into();
+
+        assert_eq!(status.code(), tonic::Code::FailedPrecondition);
+        assert!(openshell_core::rpc_error::is_previous_sandbox_terminating(
+            &status
+        ));
+        let generic: Status = ComputeDriverError::from(KubernetesDriverError::Precondition(
+            status.message().to_string(),
+        ))
+        .into();
+        assert!(!openshell_core::rpc_error::is_previous_sandbox_terminating(
+            &generic
+        ));
+    }
+
+    #[test]
     fn invalid_workspace_driver_errors_map_to_invalid_argument_status() {
         let status: Status = ComputeDriverError::from(KubernetesDriverError::InvalidArgument(
             "managed namespace is invalid".to_string(),

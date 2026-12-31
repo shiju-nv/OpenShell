@@ -526,6 +526,9 @@ pub enum KubernetesDriverError {
     InvalidArgument(String),
     #[error("{0}")]
     Precondition(String),
+    /// A same-name workload Pod of a deleted Sandbox is still terminating.
+    #[error("an earlier sandbox with this name is still being removed")]
+    PreviousSandboxTerminating,
     #[error("{0}")]
     Message(String),
 }
@@ -711,6 +714,30 @@ async fn delete_supervisor_pod_and_wait(
     }
 }
 
+/// Whether an unowned workload Pod is the terminating remnant of an earlier
+/// same-name Sandbox. This requires deletion proof and exactly one controller:
+/// a `Sandbox` in the agent-sandbox API group with the same name and a
+/// different, nonempty UID. Every other mismatch remains a strict refusal.
+fn previous_sandbox_workload_terminating(pod: &Pod, sandbox_name: &str, sandbox_uid: &str) -> bool {
+    if pod.metadata.deletion_timestamp.is_none() || sandbox_uid.is_empty() {
+        return false;
+    }
+    let Ok(owner) = sandbox_owner_reference(pod, true) else {
+        return false;
+    };
+    owner.name == sandbox_name
+        && owner.uid != sandbox_uid
+        && pod
+            .metadata
+            .owner_references
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .filter(|reference| reference.controller == Some(true))
+            .count()
+            == 1
+}
+
 impl From<KubernetesDriverError> for openshell_core::ComputeDriverError {
     fn from(err: KubernetesDriverError) -> Self {
         match err {
@@ -719,6 +746,7 @@ impl From<KubernetesDriverError> for openshell_core::ComputeDriverError {
             KubernetesDriverError::StalePreparation => Self::Precondition(err.to_string()),
             KubernetesDriverError::InvalidArgument(m) => Self::InvalidArgument(m),
             KubernetesDriverError::Precondition(m) => Self::Precondition(m),
+            KubernetesDriverError::PreviousSandboxTerminating => Self::PreviousSandboxTerminating,
             KubernetesDriverError::Message(m) => Self::Message(m),
         }
     }
@@ -3434,6 +3462,10 @@ impl KubernetesComputeDriver {
                                 && owner.uid == sandbox_uid
                         });
                     if !owned {
+                        // The workload Pod is named after its Sandbox.
+                        if previous_sandbox_workload_terminating(&pod, pod_name, sandbox_uid) {
+                            return Err(KubernetesDriverError::PreviousSandboxTerminating);
+                        }
                         return Err(KubernetesDriverError::Precondition(format!(
                             "workload Pod {pod_name} is not controlled by the created Sandbox UID"
                         )));

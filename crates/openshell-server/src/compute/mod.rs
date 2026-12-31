@@ -2303,6 +2303,12 @@ impl ComputeRuntime {
                 }
                 let status = match status.code() {
                     Code::AlreadyExists => Status::already_exists("sandbox already exists"),
+                    // Forward only this known reason; other driver details stay internal.
+                    Code::FailedPrecondition
+                        if openshell_core::rpc_error::is_previous_sandbox_terminating(&status) =>
+                    {
+                        openshell_core::rpc_error::previous_sandbox_terminating()
+                    }
                     Code::FailedPrecondition => {
                         Status::failed_precondition(status.message().to_string())
                     }
@@ -12910,6 +12916,54 @@ mod tests {
             .unwrap()
             .expect("pending backend deletion must retain the durable record");
         assert_eq!(retained.phase(), SandboxPhase::Deleting as i32);
+    }
+
+    #[tokio::test]
+    async fn create_compensation_preserves_previous_sandbox_terminating_reason() {
+        let driver = ControlledDriver::new();
+        driver.set_delete_outcome(ControlledDeleteOutcome::Ok(false));
+        *driver.create_error.lock().unwrap() = Some(Status::from(
+            openshell_core::ComputeDriverError::PreviousSandboxTerminating,
+        ));
+        let runtime = test_runtime(driver.clone()).await;
+        let sandbox = sandbox_record(
+            "sb-previous-terminating",
+            "previous-terminating",
+            SandboxPhase::Provisioning,
+        );
+
+        let error = runtime
+            .create_sandbox(sandbox.clone(), None, false)
+            .await
+            .expect_err("terminating predecessor must fail create");
+
+        assert!(openshell_core::rpc_error::is_previous_sandbox_terminating(
+            &error
+        ));
+        assert_eq!(driver.delete_calls(), 1);
+        assert!(
+            runtime
+                .store
+                .get_message::<Sandbox>(sandbox.object_id())
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        // A generic precondition with the same text carries no reason.
+        let driver = ControlledDriver::new();
+        driver.set_delete_outcome(ControlledDeleteOutcome::Ok(false));
+        *driver.create_error.lock().unwrap() =
+            Some(Status::failed_precondition(error.message().to_string()));
+        let runtime = test_runtime(driver).await;
+        let error = runtime
+            .create_sandbox(sandbox, None, false)
+            .await
+            .expect_err("generic precondition must fail create");
+        assert_eq!(error.code(), Code::FailedPrecondition);
+        assert!(!openshell_core::rpc_error::is_previous_sandbox_terminating(
+            &error
+        ));
     }
 
     #[tokio::test]

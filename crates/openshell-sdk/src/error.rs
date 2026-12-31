@@ -236,6 +236,13 @@ impl SdkError {
             .is_some_and(openshell_core::rpc_error::is_mutation_lock_timeout)
     }
 
+    /// Whether create failed because an earlier sandbox with the requested
+    /// name is still being removed. Decided by the status reason, not text.
+    pub fn is_previous_sandbox_terminating(&self) -> bool {
+        self.grpc_status()
+            .is_some_and(openshell_core::rpc_error::is_previous_sandbox_terminating)
+    }
+
     /// Stable string code for cross-language binding consumers.
     ///
     /// Returns one of: `invalid_config`, `tls`, `connect`, `auth`, `io`,
@@ -328,6 +335,17 @@ mod tests {
         assert_eq!(error.grpc_status().unwrap().details(), &[255]);
         assert!(error.error_details().is_none());
         assert!(error.retry_delay().is_none());
+    }
+
+    #[test]
+    fn previous_sandbox_terminating_predicate_uses_the_reason() {
+        let error = SdkError::from_status(rpc_error::previous_sandbox_terminating());
+        assert!(error.is_previous_sandbox_terminating());
+        let text_only = SdkError::from_status(tonic::Status::failed_precondition(
+            error.grpc_status().unwrap().message(),
+        ));
+        assert!(!text_only.is_previous_sandbox_terminating());
+        assert!(!SdkError::connect("offline").is_previous_sandbox_terminating());
     }
 
     #[test]
