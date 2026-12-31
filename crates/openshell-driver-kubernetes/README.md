@@ -566,12 +566,31 @@ scheduled on the node it claims as its pool member ID.
 ## Sandbox Resource
 
 The driver works with the `agents.x-k8s.io` `Sandbox` custom resource. It
-detects the served Sandbox API at runtime, caches the selected API version for
-the gateway process, and uses `v1beta1` when available before falling back to
-`v1alpha1`. Restart the gateway after an in-place Agent Sandbox upgrade so the
-driver can detect served API versions again. Driver events map Kubernetes object
-state and platform events into the shared compute-driver protobuf surface used
-by the gateway.
+detects the served Sandbox API at runtime with a limit-one namespaced LIST,
+using `v1beta1` when available before falling back to `v1alpha1`. Only a 404
+for the collection moves to the next version. A 404 for a named object never
+changes the selection. All clones of a driver share the selection for 30 seconds.
+The next caller probes again, starting with `v1beta1`, so the driver follows an
+in-place Agent Sandbox upgrade without a restart.
+
+On authorization, throttling, timeout or transport errors, the driver keeps the
+previous selection for another interval or returns the error if it has no
+selection. If neither version is served, the driver clears the selection and
+returns an error naming both versions. Probes run one at a time. When there is
+no selection, the next caller probes again immediately.
+
+The driver logs the first selection and every change at info level, and
+publishes the `openshell_kubernetes_sandbox_api_version_selected` gauge with a
+`version` label for each supported version: 1 for the current choice and 0
+otherwise. Sandbox resource watches, both single-namespace and cluster-wide,
+check the shared selection on the same 30-second cadence. A separate task
+runs each check so that a slow probe and a slow event consumer cannot block
+each other. On a change the driver reopens only the Sandbox watch, which relists
+current objects without repeating mutations. After the new watch completes its
+first list, it reports `Deleted` for previously seen sandboxes missing from that
+list. Event watches are left in place. Driver events map Kubernetes
+object state and platform events into the shared compute-driver protobuf
+surface used by the gateway.
 
 Kubernetes API calls use explicit timeouts so gRPC handlers do not block
 indefinitely when the API server is slow or unavailable. The request client's

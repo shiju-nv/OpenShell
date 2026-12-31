@@ -15,6 +15,9 @@ use crate::isolation::{
     KubernetesSandboxRuntimeBoundarySpec, KubernetesSupervisorClaim,
 };
 use crate::lifecycle::LifecycleGates;
+use crate::sandbox_api_version::{
+    SANDBOX_API_VERSION_REVALIDATE_INTERVAL, SandboxApiVersionCache, record_selected_version,
+};
 use crate::sandbox_runtime::{
     BOUNDARY_CERTIFICATE_PATH, BOUNDARY_CONFIG_PATH, BOUNDARY_PRIVATE_KEY_PATH, ClientTlsMaterial,
     SHARED_INSTANCE_KEY, SUPERVISOR_TERMINATION_GRACE_PERIOD_SECONDS, SandboxRuntimeNames,
@@ -90,7 +93,7 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
-use tokio::sync::{OnceCell, mpsc};
+use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 use tracing::{debug, info, warn};
 
@@ -820,6 +823,13 @@ struct AgentSandboxApi {
     resource: ApiResource,
 }
 
+enum SandboxApiProbeError {
+    /// Every supported version returned 404 for the Sandbox collection.
+    Unavailable(String),
+    /// Authorization, throttling, timeout, or transport failure.
+    Failed(String),
+}
+
 // This POC treats the selected Struct as a driver-local typed schema. Once the
 // Kubernetes shape stabilizes, these serde structs may move to driver-local
 // protobuf definitions, but the typed decode should stay inside this driver.
@@ -1274,7 +1284,7 @@ fn kubernetes_request_client(
 pub struct KubernetesComputeDriver {
     client: Client,
     watch_client: Client,
-    sandbox_api_version: Arc<OnceCell<&'static str>>,
+    sandbox_api_version: Arc<SandboxApiVersionCache>,
     lifecycle_gates: Arc<LifecycleGates>,
 
     config: KubernetesComputeConfig,
@@ -1324,7 +1334,7 @@ impl KubernetesComputeDriver {
         Self {
             client: client.clone(),
             watch_client: client,
-            sandbox_api_version: Arc::new(OnceCell::new()),
+            sandbox_api_version: Arc::default(),
             lifecycle_gates: Arc::default(),
 
             config,
@@ -1529,7 +1539,7 @@ impl KubernetesComputeDriver {
         let driver = Self {
             client,
             watch_client,
-            sandbox_api_version: Arc::new(OnceCell::new()),
+            sandbox_api_version: Arc::default(),
             lifecycle_gates: Arc::default(),
 
             config,
@@ -2430,19 +2440,70 @@ impl KubernetesComputeDriver {
         openshell_sandbox_selector_for(&self.config.gateway_id)
     }
 
+    /// Returns the served Agent Sandbox API version, reusing the shared
+    /// selection until it is due for revalidation. A failed revalidation that
+    /// does not prove both versions unavailable keeps the previous selection
+    /// so transient API errors do not interrupt a working driver.
     async fn supported_sandbox_api_version(&self, client: Client) -> Result<&'static str, String> {
-        self.sandbox_api_version
-            .get_or_try_init(
-                || async move { self.detect_supported_sandbox_api_version(client).await },
-            )
-            .await
-            .copied()
+        let cache = &self.sandbox_api_version;
+        if let Some(version) = cache.fresh() {
+            return Ok(version);
+        }
+        let _probe = cache.lock_probe().await;
+        if let Some(version) = cache.fresh() {
+            return Ok(version);
+        }
+        let previous = cache.cached();
+        match self.detect_supported_sandbox_api_version(client).await {
+            Ok(version) => {
+                cache.store(Some(version));
+                if previous != Some(version) {
+                    record_selected_version(SANDBOX_VERSIONS, Some(version));
+                    match previous {
+                        None => info!(
+                            namespace = %self.config.namespace,
+                            sandbox_api_version = %version,
+                            "Selected Agent Sandbox API version"
+                        ),
+                        Some(previous) => info!(
+                            namespace = %self.config.namespace,
+                            previous_sandbox_api_version = %previous,
+                            sandbox_api_version = %version,
+                            "Agent Sandbox API version changed"
+                        ),
+                    }
+                }
+                Ok(version)
+            }
+            Err(SandboxApiProbeError::Unavailable(message)) => {
+                cache.store(None);
+                if previous.is_some() {
+                    record_selected_version(SANDBOX_VERSIONS, None);
+                    warn!(namespace = %self.config.namespace, error = %message, "Agent Sandbox API is no longer served");
+                }
+                Err(message)
+            }
+            Err(SandboxApiProbeError::Failed(message)) => match previous {
+                Some(version) => {
+                    // Retry after another interval instead of on every call.
+                    cache.store(Some(version));
+                    warn!(
+                        namespace = %self.config.namespace,
+                        sandbox_api_version = %version,
+                        error = %message,
+                        "Agent Sandbox API version revalidation failed; keeping current version"
+                    );
+                    Ok(version)
+                }
+                None => Err(message),
+            },
+        }
     }
 
     async fn detect_supported_sandbox_api_version(
         &self,
         client: Client,
-    ) -> Result<&'static str, String> {
+    ) -> Result<&'static str, SandboxApiProbeError> {
         for sandbox_api_version in SANDBOX_VERSIONS {
             let agent_sandbox_api = Self::agent_sandbox_api(
                 client.clone(),
@@ -2455,14 +2516,7 @@ impl KubernetesComputeDriver {
             )
             .await
             {
-                Ok(Ok(_)) => {
-                    debug!(
-                        namespace = %self.config.namespace,
-                        sandbox_api_version = %sandbox_api_version,
-                        "Selected Agent Sandbox API version"
-                    );
-                    return Ok(sandbox_api_version);
-                }
+                Ok(Ok(_)) => return Ok(sandbox_api_version),
                 Ok(Err(err)) if should_try_next_sandbox_api_version(&err) => {
                     debug!(
                         namespace = %self.config.namespace,
@@ -2471,19 +2525,19 @@ impl KubernetesComputeDriver {
                         "Sandbox API version is not available; trying next supported version"
                     );
                 }
-                Ok(Err(err)) => return Err(err.to_string()),
+                Ok(Err(err)) => return Err(SandboxApiProbeError::Failed(err.to_string())),
                 Err(_elapsed) => {
-                    return Err(format!(
+                    return Err(SandboxApiProbeError::Failed(format!(
                         "timed out after {}s waiting for Kubernetes API",
                         KUBE_API_TIMEOUT.as_secs()
-                    ));
+                    )));
                 }
             }
         }
-        Err(format!(
+        Err(SandboxApiProbeError::Unavailable(format!(
             "no supported Agent Sandbox API version is available; tried {}",
             SANDBOX_VERSIONS.join(", ")
-        ))
+        )))
     }
 
     async fn resolve_sandbox_identity_in_namespace(
@@ -6601,124 +6655,62 @@ impl KubernetesComputeDriver {
 
     async fn watch_sandboxes_single_namespace(&self) -> Result<WatchStream, String> {
         let namespace = self.config.namespace.clone();
-        let agent_sandbox_api = self
-            .supported_agent_sandbox_api(self.watch_client.clone(), &self.config.namespace)
+        let sandbox_api_version = self
+            .supported_sandbox_api_version(self.watch_client.clone())
             .await?;
         let event_api: Api<KubeEventObj> = Api::namespaced(self.watch_client.clone(), &namespace);
-        let watcher_config = watcher::Config::default().labels(&openshell_sandbox_label_selector());
-        let mut sandbox_stream = recovering_watcher_stream(
-            watcher::watcher(agent_sandbox_api.api, watcher_config),
-            "sandbox-resource",
-        )
-        .boxed();
-        let mut event_stream = recovering_watcher_stream(
+        let watch_client = self.watch_client.clone();
+        let watch_namespace = namespace.clone();
+        let sandbox_watch = SandboxResourceWatch::new(
+            sandbox_api_version,
+            Box::new(move |version| {
+                let api = Self::agent_sandbox_api(watch_client.clone(), version, &watch_namespace);
+                let watcher_config =
+                    watcher::Config::default().labels(&openshell_sandbox_label_selector());
+                recovering_watcher_stream(
+                    watcher::watcher(api.api, watcher_config),
+                    "sandbox-resource",
+                )
+                .boxed()
+            }),
+        );
+        let event_stream = recovering_watcher_stream(
             watcher::watcher(event_api, watcher::Config::default()),
             "kubernetes-event",
         )
         .boxed();
-        let (tx, rx) = mpsc::channel(256);
-        self.spawn_sandbox_runtime_periodic_reconcile(tx.clone());
-        let readiness_client = self.watch_client.clone();
-        let readiness_shared = self.shared_supervisor.clone();
 
-        tokio::spawn(async move {
-            let mut sandbox_name_to_id = std::collections::HashMap::<String, String>::new();
-            let mut agent_pod_to_id = std::collections::HashMap::<String, String>::new();
-
-            loop {
-                tokio::select! {
-                    event = sandbox_stream.next() => match event {
-                        Some(Event::Apply(obj) | Event::InitApply(obj)) => {
-                            if let Ok((kube_name, sandbox)) = sandbox_from_object_with_sandbox_runtime_readiness(&readiness_client, readiness_shared.as_ref(), &namespace, obj).await {
-                                update_indexes(&mut sandbox_name_to_id, &mut agent_pod_to_id, &kube_name, &sandbox);
-                                let event = WatchSandboxesEvent {
-                                    payload: Some(watch_sandboxes_event::Payload::Sandbox(
-                                        WatchSandboxesSandboxEvent { sandbox: Some(sandbox) }
-                                    )),
-                                };
-                                if tx.send(Ok(event)).await.is_err() {
-                                    break;
-                                }
-                            }
-                        }
-                        Some(Event::Delete(obj)) => {
-                            if is_openshell_managed(&obj)
-                                && let Ok(sandbox_id) = sandbox_id_from_object(&obj)
-                            {
-                                remove_indexes(&mut sandbox_name_to_id, &mut agent_pod_to_id, &sandbox_id);
-                                let event = WatchSandboxesEvent {
-                                    payload: Some(watch_sandboxes_event::Payload::Deleted(
-                                        WatchSandboxesDeletedEvent { sandbox_id }
-                                    )),
-                                };
-                                if tx.send(Ok(event)).await.is_err() {
-                                    break;
-                                }
-                            }
-                        }
-                        Some(Event::Init) => {}
-                        Some(Event::InitDone) => {
-                            info!(namespace = %namespace, "Kubernetes sandbox watcher listed sandboxes");
-                        }
-                        None => {
-                            let _ = tx.send(Err(KubernetesDriverError::Message(
-                                "sandbox watcher stream ended unexpectedly".to_string()
-                            ))).await;
-                            break;
-                        }
-                    },
-                    event = event_stream.next() => match event {
-                        Some(Event::Apply(obj) | Event::InitApply(obj)) => {
-                            if let Some((sandbox_id, event)) = map_kube_event_to_platform(
-                                &sandbox_name_to_id,
-                                &agent_pod_to_id,
-                                &obj,
-                            ) {
-                                let event = WatchSandboxesEvent {
-                                    payload: Some(watch_sandboxes_event::Payload::PlatformEvent(
-                                        WatchSandboxesPlatformEvent { sandbox_id, event: Some(event) }
-                                    )),
-                                };
-                                if tx.send(Ok(event)).await.is_err() {
-                                    break;
-                                }
-                            }
-                        }
-                        Some(Event::Delete(_)) => {}
-                        Some(Event::Init | Event::InitDone) => {
-                            debug!(namespace = %namespace, "Kubernetes event watcher restarted");
-                        }
-                        None => {
-                            let _ = tx.send(Err(KubernetesDriverError::Message(
-                                "kubernetes event watcher stream ended".to_string()
-                            ))).await;
-                            break;
-                        }
-                    },
-                    () = tx.closed() => break,
-                }
-            }
-        });
-
-        Ok(Box::pin(ReceiverStream::new(rx)))
+        Ok(sandbox_watch_stream(
+            sandbox_watch,
+            Some(event_stream),
+            namespace,
+            self.watch_client.clone(),
+            self.clone(),
+        ))
     }
 
     async fn watch_sandboxes_cluster_wide(&self) -> Result<WatchStream, String> {
         let sandbox_api_version = self
             .supported_sandbox_api_version(self.watch_client.clone())
             .await?;
-        let cluster_api =
-            Self::cluster_wide_sandbox_api(self.watch_client.clone(), sandbox_api_version);
+        let watch_client = self.watch_client.clone();
         let selector = self.openshell_sandbox_selector();
-        let watcher_config = watcher::Config::default().labels(&selector);
-        let sandbox_stream = recovering_watcher_stream(
-            watcher::watcher(cluster_api.api, watcher_config),
-            "sandbox-resource",
-        )
-        .boxed();
+        let sandbox_watch = SandboxResourceWatch::new(
+            sandbox_api_version,
+            Box::new(move |version| {
+                let cluster_api = Self::cluster_wide_sandbox_api(watch_client.clone(), version);
+                let watcher_config = watcher::Config::default().labels(&selector);
+                recovering_watcher_stream(
+                    watcher::watcher(cluster_api.api, watcher_config),
+                    "sandbox-resource",
+                )
+                .boxed()
+            }),
+        );
 
-        Ok(cluster_wide_watch_stream(
-            sandbox_stream,
+        Ok(sandbox_watch_stream(
+            sandbox_watch,
+            None,
             self.config.namespace.clone(),
             self.watch_client.clone(),
             self.clone(),
@@ -7168,30 +7160,222 @@ fn sandbox_runtime_readiness_transition_patch(
     })
 }
 
-fn cluster_wide_watch_stream<S>(
-    mut sandbox_stream: S,
+type SandboxEventStream = futures::stream::BoxStream<'static, Event<DynamicObject>>;
+type KubeEventStream = futures::stream::BoxStream<'static, Event<KubeEventObj>>;
+const SANDBOX_WATCH_CAPACITY: usize = 256;
+
+/// Sandbox resource watch that reopens itself when the served Agent Sandbox
+/// API version changes. Only the Sandbox stream is rebuilt; the new watch
+/// relists current objects and no mutation is repeated.
+struct SandboxResourceWatch {
+    version: &'static str,
+    stream: SandboxEventStream,
+    open: Box<dyn Fn(&'static str) -> SandboxEventStream + Send>,
+    revalidate: tokio::time::Interval,
+    /// At most one task. A full outbound channel must not park the probe
+    /// while it holds the shared version lock. Dropping the watch aborts it.
+    probe: tokio::task::JoinSet<Result<&'static str, String>>,
+    /// Managed Sandbox IDs observed and not deleted.
+    observed: HashSet<String>,
+    /// After a version handoff, the IDs the replacement watch has listed so far.
+    handoff: Option<HashSet<String>>,
+}
+
+impl SandboxResourceWatch {
+    fn new(
+        version: &'static str,
+        open: Box<dyn Fn(&'static str) -> SandboxEventStream + Send>,
+    ) -> Self {
+        let mut revalidate = tokio::time::interval_at(
+            tokio::time::Instant::now() + SANDBOX_API_VERSION_REVALIDATE_INTERVAL,
+            SANDBOX_API_VERSION_REVALIDATE_INTERVAL,
+        );
+        revalidate.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        Self {
+            version,
+            stream: open(version),
+            open,
+            revalidate,
+            probe: tokio::task::JoinSet::new(),
+            observed: HashSet::new(),
+            handoff: None,
+        }
+    }
+
+    /// The probe keeps running while the caller handles a Sandbox or Kubernetes Event.
+    async fn next(&mut self, driver: &KubernetesComputeDriver) -> Option<Event<DynamicObject>> {
+        loop {
+            tokio::select! {
+                event = self.stream.next() => return event,
+                _ = self.revalidate.tick(), if self.probe.is_empty() => {
+                    let driver = driver.clone();
+                    self.probe.spawn(async move {
+                        driver.supported_sandbox_api_version(driver.watch_client.clone()).await
+                    });
+                }
+                Some(result) = self.probe.join_next(), if !self.probe.is_empty() => {
+                    self.revalidate.reset();
+                    match result {
+                        Ok(Ok(_)) => {
+                            // A second caller may have revalidated while the
+                            // consumer was blocked. Follow the latest choice.
+                            if let Some(version) = driver.sandbox_api_version.fresh() {
+                                self.follow_served_version(version);
+                            } else {
+                                self.revalidate.reset_immediately();
+                            }
+                        }
+                        Ok(Err(error)) => debug!(%error, "Keeping Sandbox resource watch"),
+                        Err(error) => warn!(%error, "Sandbox API version check stopped"),
+                    }
+                }
+            }
+        }
+    }
+
+    /// Reopens the watch on a different served version. Errors keep the
+    /// current watch, whose kube-runtime backoff continues recovery.
+    fn follow_served_version(&mut self, version: &'static str) {
+        if version != self.version {
+            info!(
+                previous_sandbox_api_version = %self.version,
+                sandbox_api_version = %version,
+                "Rebuilding Sandbox resource watch for the served Agent Sandbox API version"
+            );
+            self.stream = (self.open)(version);
+            self.version = version;
+            self.handoff = Some(HashSet::new());
+        }
+    }
+
+    /// Tracks managed Sandbox IDs. At the `InitDone` that completes the first
+    /// list after a version handoff, returns the observed IDs that list
+    /// omitted. A list that restarts with `Init` starts over.
+    fn reconcile(&mut self, event: &Event<DynamicObject>) -> Vec<String> {
+        match event {
+            Event::Apply(obj) | Event::InitApply(obj) => {
+                if let Some(sandbox_id) = managed_sandbox_id(obj) {
+                    if let Some(listed) = &mut self.handoff {
+                        listed.insert(sandbox_id.clone());
+                    }
+                    self.observed.insert(sandbox_id);
+                }
+            }
+            Event::Delete(obj) => {
+                if let Some(sandbox_id) = managed_sandbox_id(obj) {
+                    self.observed.remove(&sandbox_id);
+                }
+            }
+            Event::Init => {
+                if let Some(listed) = &mut self.handoff {
+                    listed.clear();
+                }
+            }
+            Event::InitDone => {
+                if let Some(listed) = self.handoff.take() {
+                    let mut missing: Vec<_> = self.observed.difference(&listed).cloned().collect();
+                    missing.sort();
+                    self.observed = listed;
+                    return missing;
+                }
+            }
+        }
+        Vec::new()
+    }
+}
+
+fn managed_sandbox_id(obj: &DynamicObject) -> Option<String> {
+    is_openshell_managed(obj)
+        .then(|| sandbox_id_from_object(obj).ok())
+        .flatten()
+}
+
+fn deleted_event(sandbox_id: String) -> WatchSandboxesEvent {
+    WatchSandboxesEvent {
+        payload: Some(watch_sandboxes_event::Payload::Deleted(
+            WatchSandboxesDeletedEvent { sandbox_id },
+        )),
+    }
+}
+
+/// Shared Sandbox watch loop. `event_stream` is the single-namespace
+/// Kubernetes Event watch, mapped to sandboxes through the loop's indexes.
+fn sandbox_watch_stream(
+    mut sandbox_watch: SandboxResourceWatch,
+    event_stream: Option<KubeEventStream>,
     default_namespace: String,
     readiness_client: Client,
     driver: KubernetesComputeDriver,
-) -> WatchStream
-where
-    S: Stream<Item = Event<DynamicObject>> + Send + Unpin + 'static,
-{
-    let (tx, rx) = mpsc::channel(256);
+) -> WatchStream {
+    let (tx, rx) = mpsc::channel(SANDBOX_WATCH_CAPACITY);
     driver.spawn_sandbox_runtime_periodic_reconcile(tx.clone());
-    let readiness_shared = driver.shared_supervisor;
+    let readiness_shared = driver.shared_supervisor.clone();
+    let track_events = event_stream.is_some();
+    let mut event_stream = event_stream.unwrap_or_else(|| futures::stream::pending().boxed());
 
     tokio::spawn(async move {
-        loop {
+        let mut sandbox_name_to_id = std::collections::HashMap::<String, String>::new();
+        let mut agent_pod_to_id = std::collections::HashMap::<String, String>::new();
+
+        'watch: loop {
             tokio::select! {
-                event = sandbox_stream.next() => match event {
+                event = sandbox_watch.next(&driver) => {
+                    let Some(event) = event else {
+                        let _ = tx.send(Err(KubernetesDriverError::Message(
+                            "sandbox watcher stream ended unexpectedly".to_string()
+                        ))).await;
+                        break;
+                    };
+                    let missing = sandbox_watch.reconcile(&event);
+                    match event {
+                        Event::Apply(obj) | Event::InitApply(obj) => {
+                            let ns = obj.metadata.namespace.clone()
+                                .unwrap_or_else(|| default_namespace.clone());
+                            if let Ok((kube_name, sandbox)) = sandbox_from_object_with_sandbox_runtime_readiness(&readiness_client, readiness_shared.as_ref(), &ns, obj).await {
+                                if track_events {
+                                    update_indexes(&mut sandbox_name_to_id, &mut agent_pod_to_id, &kube_name, &sandbox);
+                                }
+                                let event = WatchSandboxesEvent {
+                                    payload: Some(watch_sandboxes_event::Payload::Sandbox(
+                                        WatchSandboxesSandboxEvent { sandbox: Some(sandbox) }
+                                    )),
+                                };
+                                if tx.send(Ok(event)).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                        Event::Delete(obj) => {
+                            if let Some(sandbox_id) = managed_sandbox_id(&obj) {
+                                remove_indexes(&mut sandbox_name_to_id, &mut agent_pod_to_id, &sandbox_id);
+                                if tx.send(Ok(deleted_event(sandbox_id))).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                        Event::Init => {}
+                        Event::InitDone => {
+                            info!(namespace = %default_namespace, "Kubernetes sandbox watcher listed sandboxes");
+                        }
+                    }
+                    for sandbox_id in missing {
+                        info!(sandbox_id = %sandbox_id, "Sandbox absent after Agent Sandbox API version handoff; reporting deletion");
+                        remove_indexes(&mut sandbox_name_to_id, &mut agent_pod_to_id, &sandbox_id);
+                        if tx.send(Ok(deleted_event(sandbox_id))).await.is_err() {
+                            break 'watch;
+                        }
+                    }
+                }
+                event = event_stream.next() => match event {
                     Some(Event::Apply(obj) | Event::InitApply(obj)) => {
-                        let ns = obj.metadata.namespace.clone()
-                            .unwrap_or_else(|| default_namespace.clone());
-                        if let Ok((_kube_name, sandbox)) = sandbox_from_object_with_sandbox_runtime_readiness(&readiness_client, readiness_shared.as_ref(), &ns, obj).await {
+                        if let Some((sandbox_id, event)) = map_kube_event_to_platform(
+                            &sandbox_name_to_id,
+                            &agent_pod_to_id,
+                            &obj,
+                        ) {
                             let event = WatchSandboxesEvent {
-                                payload: Some(watch_sandboxes_event::Payload::Sandbox(
-                                    WatchSandboxesSandboxEvent { sandbox: Some(sandbox) }
+                                payload: Some(watch_sandboxes_event::Payload::PlatformEvent(
+                                    WatchSandboxesPlatformEvent { sandbox_id, event: Some(event) }
                                 )),
                             };
                             if tx.send(Ok(event)).await.is_err() {
@@ -7199,27 +7383,13 @@ where
                             }
                         }
                     }
-                    Some(Event::Delete(obj)) => {
-                        if is_openshell_managed(&obj)
-                            && let Ok(sandbox_id) = sandbox_id_from_object(&obj)
-                        {
-                            let event = WatchSandboxesEvent {
-                                payload: Some(watch_sandboxes_event::Payload::Deleted(
-                                    WatchSandboxesDeletedEvent { sandbox_id }
-                                )),
-                            };
-                            if tx.send(Ok(event)).await.is_err() {
-                                break;
-                            }
-                        }
-                    }
-                    Some(Event::Init) => {}
-                    Some(Event::InitDone) => {
-                        info!("Kubernetes sandbox watcher listed sandboxes");
+                    Some(Event::Delete(_)) => {}
+                    Some(Event::Init | Event::InitDone) => {
+                        debug!(namespace = %default_namespace, "Kubernetes event watcher restarted");
                     }
                     None => {
                         let _ = tx.send(Err(KubernetesDriverError::Message(
-                            "sandbox watcher stream ended unexpectedly".to_string()
+                            "kubernetes event watcher stream ended".to_string()
                         ))).await;
                         break;
                     }
@@ -11394,7 +11564,7 @@ mod tests {
         let driver = KubernetesComputeDriver {
             client: client.clone(),
             watch_client: client,
-            sandbox_api_version: Arc::new(OnceCell::new()),
+            sandbox_api_version: Arc::default(),
             lifecycle_gates: Arc::default(),
 
             config: KubernetesComputeConfig::default(),
@@ -11481,7 +11651,7 @@ mod tests {
         let driver = KubernetesComputeDriver {
             client: client.clone(),
             watch_client: client,
-            sandbox_api_version: Arc::new(OnceCell::new()),
+            sandbox_api_version: Arc::default(),
             lifecycle_gates: Arc::default(),
             config: KubernetesComputeConfig {
                 allow_driver_config: true,
@@ -13246,10 +13416,17 @@ mod tests {
         let source =
             futures::stream::iter([Err(expired_watch_error()), Ok(Event::InitApply(recovered))])
                 .chain(futures::stream::pending());
-        let sandbox_stream = recovering_watcher_stream(source, "sandbox-resource").boxed();
+        let source = std::sync::Mutex::new(Some(
+            recovering_watcher_stream(source, "sandbox-resource").boxed(),
+        ));
+        let sandbox_watch = SandboxResourceWatch::new(
+            SANDBOX_VERSION_V1BETA1,
+            Box::new(move |_| source.lock().unwrap().take().expect("opened once")),
+        );
         let driver = KubernetesComputeDriver::new_for_test(KubernetesComputeConfig::default());
-        let mut outward = cluster_wide_watch_stream(
-            sandbox_stream,
+        let mut outward = sandbox_watch_stream(
+            sandbox_watch,
+            None,
             "default".to_string(),
             driver.watch_client.clone(),
             driver,
@@ -13956,7 +14133,7 @@ mod tests {
         let driver = KubernetesComputeDriver {
             client: client.clone(),
             watch_client: client,
-            sandbox_api_version: Arc::new(OnceCell::new()),
+            sandbox_api_version: Arc::default(),
             lifecycle_gates: Arc::default(),
 
             config: KubernetesComputeConfig::default(),
@@ -14011,7 +14188,7 @@ mod tests {
         let driver = KubernetesComputeDriver {
             client: client.clone(),
             watch_client: client,
-            sandbox_api_version: Arc::new(OnceCell::new()),
+            sandbox_api_version: Arc::default(),
             lifecycle_gates: Arc::default(),
 
             config: KubernetesComputeConfig::default(),
@@ -14533,7 +14710,7 @@ mod tests {
         let driver = KubernetesComputeDriver {
             client: client.clone(),
             watch_client: client,
-            sandbox_api_version: Arc::new(OnceCell::new()),
+            sandbox_api_version: Arc::default(),
             lifecycle_gates: Arc::default(),
 
             config: KubernetesComputeConfig::default(),
@@ -14755,6 +14932,442 @@ mod tests {
     fn sandbox_api_version_probe_keeps_non_404_errors() {
         let err = kube_api_error(403, "sandboxes.agents.x-k8s.io is forbidden");
         assert!(!should_try_next_sandbox_api_version(&err));
+    }
+
+    type SharedState<T> = Arc<std::sync::Mutex<T>>;
+
+    /// Driver whose mock API server serves the Sandbox collection only for
+    /// the version in `served` ("forbidden" answers 403, anything else 404).
+    /// Returns the versions probed by limit-one LISTs.
+    fn served_version_driver(
+        served: &'static str,
+    ) -> (
+        KubernetesComputeDriver,
+        SharedState<&'static str>,
+        SharedState<Vec<String>>,
+    ) {
+        let gate = Arc::new(tokio::sync::Semaphore::new(
+            tokio::sync::Semaphore::MAX_PERMITS,
+        ));
+        gated_served_version_driver(served, gate)
+    }
+
+    /// Like [`served_version_driver`], but each limit-one LIST answers only
+    /// after taking a permit from `gate`.
+    fn gated_served_version_driver(
+        served: &'static str,
+        gate: Arc<tokio::sync::Semaphore>,
+    ) -> (
+        KubernetesComputeDriver,
+        SharedState<&'static str>,
+        SharedState<Vec<String>>,
+    ) {
+        let served = Arc::new(std::sync::Mutex::new(served));
+        let probes = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (state, log) = (served.clone(), probes.clone());
+        let service = tower::service_fn(move |request: http::Request<kube::client::Body>| {
+            let served = *state.lock().unwrap();
+            let path = request.uri().path().to_string();
+            let version = path
+                .strip_prefix("/apis/agents.x-k8s.io/")
+                .filter(|rest| rest.ends_with("/sandboxes"))
+                .and_then(|rest| rest.split('/').next())
+                .map(str::to_string);
+            let probe =
+                version.is_some() && request.uri().query().is_some_and(|q| q.contains("limit=1"));
+            if probe {
+                log.lock().unwrap().push(version.clone().unwrap());
+            }
+            let response = match version {
+                Some(version) if version == served => kube_test_response(
+                    http::StatusCode::OK,
+                    serde_json::json!({
+                        "apiVersion": format!("agents.x-k8s.io/{version}"),
+                        "kind": "SandboxList",
+                        "metadata": {"resourceVersion": "1"},
+                        "items": []
+                    }),
+                ),
+                Some(_) if served == "forbidden" => kube_test_response(
+                    http::StatusCode::FORBIDDEN,
+                    serde_json::json!({
+                        "status": "Failure", "reason": "Forbidden", "code": 403,
+                        "message": "sandboxes.agents.x-k8s.io is forbidden"
+                    }),
+                ),
+                _ => kube_test_not_found("sandboxes", ""),
+            };
+            let gate = gate.clone();
+            async move {
+                if probe {
+                    let _permit = gate.acquire().await.expect("probe gate stays open");
+                }
+                Ok::<_, std::convert::Infallible>(response)
+            }
+        });
+        let mut driver = KubernetesComputeDriver::new_for_test(KubernetesComputeConfig::default());
+        driver.client = Client::new(service, "openshell");
+        driver.watch_client = driver.client.clone();
+        (driver, served, probes)
+    }
+
+    fn take_probes(probes: &SharedState<Vec<String>>) -> Vec<String> {
+        std::mem::take(&mut *probes.lock().unwrap())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn running_driver_follows_served_sandbox_api_version() {
+        let (driver, served, probes) = served_version_driver("forbidden");
+        let selected = || driver.supported_sandbox_api_version(driver.client.clone());
+
+        // Authorization errors never fall back to v1alpha1.
+        let error = selected().await.unwrap_err();
+        assert!(error.contains("forbidden"), "{error}");
+        assert_eq!(take_probes(&probes), ["v1beta1"]);
+
+        *served.lock().unwrap() = SANDBOX_VERSION_V1ALPHA1;
+        assert_eq!(selected().await, Ok(SANDBOX_VERSION_V1ALPHA1));
+        assert_eq!(take_probes(&probes), ["v1beta1", "v1alpha1"]);
+        assert_eq!(selected().await, Ok(SANDBOX_VERSION_V1ALPHA1));
+        assert!(take_probes(&probes).is_empty(), "fresh selection is reused");
+
+        // An Agent Sandbox rollout retires v1alpha1 for v1beta1.
+        *served.lock().unwrap() = SANDBOX_VERSION_V1BETA1;
+        tokio::time::advance(
+            SANDBOX_API_VERSION_REVALIDATE_INTERVAL.saturating_sub(Duration::from_secs(1)),
+        )
+        .await;
+        assert_eq!(selected().await, Ok(SANDBOX_VERSION_V1ALPHA1));
+        assert!(take_probes(&probes).is_empty());
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert_eq!(selected().await, Ok(SANDBOX_VERSION_V1BETA1));
+        assert_eq!(take_probes(&probes), ["v1beta1"]);
+
+        // A failed revalidation keeps the selection and waits an interval.
+        *served.lock().unwrap() = "forbidden";
+        tokio::time::advance(SANDBOX_API_VERSION_REVALIDATE_INTERVAL).await;
+        assert_eq!(selected().await, Ok(SANDBOX_VERSION_V1BETA1));
+        assert_eq!(selected().await, Ok(SANDBOX_VERSION_V1BETA1));
+        assert_eq!(take_probes(&probes), ["v1beta1"]);
+
+        // Neither collection served: explicit error, then immediate recovery.
+        *served.lock().unwrap() = "none";
+        tokio::time::advance(SANDBOX_API_VERSION_REVALIDATE_INTERVAL).await;
+        let error = selected().await.unwrap_err();
+        assert!(error.contains("tried v1beta1, v1alpha1"), "{error}");
+        assert_eq!(take_probes(&probes), ["v1beta1", "v1alpha1"]);
+        *served.lock().unwrap() = SANDBOX_VERSION_V1BETA1;
+        assert_eq!(selected().await, Ok(SANDBOX_VERSION_V1BETA1));
+        assert_eq!(take_probes(&probes), ["v1beta1"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn sandbox_watch_reopens_on_the_newly_served_version() {
+        let (driver, _served, probes) = served_version_driver(SANDBOX_VERSION_V1BETA1);
+        driver
+            .sandbox_api_version
+            .set(SANDBOX_VERSION_V1ALPHA1)
+            .expect("set test Sandbox API version");
+        let opened = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let opened_log = opened.clone();
+        let sandbox_watch = SandboxResourceWatch::new(
+            SANDBOX_VERSION_V1ALPHA1,
+            Box::new(move |version| {
+                opened_log.lock().unwrap().push(version);
+                let object = DynamicObject {
+                    types: None,
+                    metadata: ObjectMeta {
+                        name: Some(format!("sandbox-{version}")),
+                        namespace: Some("openshell".to_string()),
+                        labels: Some(BTreeMap::from([
+                            (LABEL_SANDBOX_ID.to_string(), format!("id-{version}")),
+                            (LABEL_SANDBOX_NAME.to_string(), "sandbox-name".to_string()),
+                            (LABEL_SANDBOX_WORKSPACE.to_string(), "workspace".to_string()),
+                            (
+                                LABEL_MANAGED_BY.to_string(),
+                                LABEL_MANAGED_BY_VALUE.to_string(),
+                            ),
+                        ])),
+                        ..Default::default()
+                    },
+                    data: serde_json::json!({}),
+                };
+                futures::stream::iter([Event::InitApply(object)])
+                    .chain(futures::stream::pending())
+                    .boxed()
+            }),
+        );
+        let mut outward = sandbox_watch_stream(
+            sandbox_watch,
+            None,
+            "openshell".to_string(),
+            driver.watch_client.clone(),
+            driver.clone(),
+        );
+
+        let mut sandbox_ids = Vec::new();
+        while sandbox_ids.len() < 2 {
+            let event = outward
+                .next()
+                .await
+                .expect("watch stays open")
+                .expect("no error");
+            if let Some(watch_sandboxes_event::Payload::Sandbox(event)) = event.payload {
+                sandbox_ids.push(event.sandbox.expect("sandbox payload").id);
+            }
+        }
+        assert_eq!(sandbox_ids, ["id-v1alpha1", "id-v1beta1"]);
+        assert_eq!(
+            *opened.lock().unwrap(),
+            [SANDBOX_VERSION_V1ALPHA1, SANDBOX_VERSION_V1BETA1]
+        );
+        assert_eq!(take_probes(&probes), ["v1beta1"]);
+    }
+
+    fn managed_sandbox_object(name: &str, sandbox_id: &str) -> DynamicObject {
+        DynamicObject {
+            types: None,
+            metadata: ObjectMeta {
+                name: Some(name.to_string()),
+                namespace: Some("openshell".to_string()),
+                labels: Some(BTreeMap::from([
+                    (LABEL_SANDBOX_ID.to_string(), sandbox_id.to_string()),
+                    (LABEL_SANDBOX_NAME.to_string(), name.to_string()),
+                    (LABEL_SANDBOX_WORKSPACE.to_string(), "workspace".to_string()),
+                    (
+                        LABEL_MANAGED_BY.to_string(),
+                        LABEL_MANAGED_BY_VALUE.to_string(),
+                    ),
+                ])),
+                ..Default::default()
+            },
+            data: serde_json::json!({}),
+        }
+    }
+
+    fn sandbox_kube_event(sandbox_name: &str) -> Event<KubeEventObj> {
+        Event::Apply(KubeEventObj {
+            involved_object: k8s_openapi::api::core::v1::ObjectReference {
+                kind: Some("Sandbox".to_string()),
+                name: Some(sandbox_name.to_string()),
+                ..Default::default()
+            },
+            reason: Some("Scheduled".to_string()),
+            ..Default::default()
+        })
+    }
+
+    /// The next outward item as (payload kind, sandbox ID), within ten
+    /// minutes of the paused test clock.
+    async fn next_watch_item(outward: &mut WatchStream) -> (&'static str, String) {
+        let event = tokio::time::timeout(Duration::from_mins(10), outward.next())
+            .await
+            .expect("watch item is delivered")
+            .expect("watch stays open")
+            .expect("no error");
+        match event.payload.expect("payload") {
+            watch_sandboxes_event::Payload::Sandbox(event) => {
+                ("sandbox", event.sandbox.expect("sandbox payload").id)
+            }
+            watch_sandboxes_event::Payload::Deleted(event) => ("deleted", event.sandbox_id),
+            watch_sandboxes_event::Payload::PlatformEvent(event) => ("platform", event.sandbox_id),
+        }
+    }
+
+    fn item(kind: &'static str, sandbox_id: &str) -> (&'static str, String) {
+        (kind, sandbox_id.to_string())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn version_handoff_reports_sandboxes_missing_from_the_replacement_list() {
+        let (driver, _served, _probes) = served_version_driver(SANDBOX_VERSION_V1BETA1);
+        driver
+            .sandbox_api_version
+            .set(SANDBOX_VERSION_V1ALPHA1)
+            .expect("set test Sandbox API version");
+        let (beta_tx, beta_rx) = mpsc::channel(16);
+        let beta = std::sync::Mutex::new(Some(ReceiverStream::new(beta_rx)));
+        let opened = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let opened_log = opened.clone();
+        let sandbox_watch = SandboxResourceWatch::new(
+            SANDBOX_VERSION_V1ALPHA1,
+            Box::new(move |version| {
+                opened_log.lock().unwrap().push(version);
+                if version == SANDBOX_VERSION_V1ALPHA1 {
+                    futures::stream::iter([
+                        Event::Init,
+                        Event::InitApply(managed_sandbox_object("sandbox-a", "id-a")),
+                        Event::InitApply(managed_sandbox_object("sandbox-b", "id-b")),
+                        Event::InitDone,
+                    ])
+                    .chain(futures::stream::pending())
+                    .boxed()
+                } else {
+                    beta.lock()
+                        .unwrap()
+                        .take()
+                        .expect("v1beta1 opened once")
+                        .boxed()
+                }
+            }),
+        );
+        let (events_tx, events_rx) = mpsc::channel(16);
+        let mut outward = sandbox_watch_stream(
+            sandbox_watch,
+            Some(ReceiverStream::new(events_rx).boxed()),
+            "openshell".to_string(),
+            driver.watch_client.clone(),
+            driver.clone(),
+        );
+        assert_eq!(next_watch_item(&mut outward).await, item("sandbox", "id-a"));
+        assert_eq!(next_watch_item(&mut outward).await, item("sandbox", "id-b"));
+
+        // v1beta1 replaces v1alpha1. The replacement's first list fails after
+        // sandbox-a, which is deleted before the restarted list.
+        tokio::time::advance(SANDBOX_API_VERSION_REVALIDATE_INTERVAL).await;
+        let survivor = || Event::InitApply(managed_sandbox_object("sandbox-b", "id-b"));
+        for event in [
+            Event::Init,
+            Event::InitApply(managed_sandbox_object("sandbox-a", "id-a")),
+            Event::Init,
+            survivor(),
+        ] {
+            beta_tx.send(event).await.unwrap();
+        }
+        assert_eq!(next_watch_item(&mut outward).await, item("sandbox", "id-a"));
+        assert_eq!(next_watch_item(&mut outward).await, item("sandbox", "id-b"));
+        assert_eq!(
+            *opened.lock().unwrap(),
+            [SANDBOX_VERSION_V1ALPHA1, SANDBOX_VERSION_V1BETA1]
+        );
+
+        // Nothing is deleted before InitDone; sandbox-a still routes Events.
+        events_tx
+            .send(sandbox_kube_event("sandbox-a"))
+            .await
+            .unwrap();
+        assert_eq!(
+            next_watch_item(&mut outward).await,
+            item("platform", "id-a")
+        );
+        beta_tx.send(Event::InitDone).await.unwrap();
+        assert_eq!(next_watch_item(&mut outward).await, item("deleted", "id-a"));
+
+        // The deleted sandbox's Event index is gone; the survivor's remains.
+        events_tx
+            .send(sandbox_kube_event("sandbox-a"))
+            .await
+            .unwrap();
+        events_tx
+            .send(sandbox_kube_event("sandbox-b"))
+            .await
+            .unwrap();
+        assert_eq!(
+            next_watch_item(&mut outward).await,
+            item("platform", "id-b")
+        );
+
+        // A later relist on the same version does not repeat the deletion.
+        for event in [
+            Event::Init,
+            survivor(),
+            Event::InitDone,
+            Event::Apply(managed_sandbox_object("sandbox-c", "id-c")),
+        ] {
+            beta_tx.send(event).await.unwrap();
+        }
+        assert_eq!(next_watch_item(&mut outward).await, item("sandbox", "id-b"));
+        assert_eq!(next_watch_item(&mut outward).await, item("sandbox", "id-c"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn slow_revalidation_does_not_stall_watch_delivery() {
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        let (driver, _served, probes) =
+            gated_served_version_driver(SANDBOX_VERSION_V1BETA1, gate.clone());
+        driver
+            .sandbox_api_version
+            .set(SANDBOX_VERSION_V1BETA1)
+            .expect("set test Sandbox API version");
+        let (sandbox_tx, sandbox_rx) = mpsc::channel(16);
+        let sandbox_rx = std::sync::Mutex::new(Some(ReceiverStream::new(sandbox_rx)));
+        let opened = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let opened_log = opened.clone();
+        let sandbox_watch = SandboxResourceWatch::new(
+            SANDBOX_VERSION_V1BETA1,
+            Box::new(move |version| {
+                opened_log.lock().unwrap().push(version);
+                sandbox_rx
+                    .lock()
+                    .unwrap()
+                    .take()
+                    .expect("opened once")
+                    .boxed()
+            }),
+        );
+        let (events_tx, events_rx) = mpsc::channel(16);
+        let mut outward = sandbox_watch_stream(
+            sandbox_watch,
+            Some(ReceiverStream::new(events_rx).boxed()),
+            "openshell".to_string(),
+            driver.watch_client.clone(),
+            driver.clone(),
+        );
+
+        tokio::time::advance(SANDBOX_API_VERSION_REVALIDATE_INTERVAL).await;
+        while probes.lock().unwrap().is_empty() {
+            tokio::task::yield_now().await;
+        }
+        let probe_started = tokio::time::Instant::now();
+        for index in 0..3 {
+            let (name, id) = (format!("sandbox-{index}"), format!("id-{index}"));
+            sandbox_tx
+                .send(Event::Apply(managed_sandbox_object(&name, &id)))
+                .await
+                .unwrap();
+            assert_eq!(next_watch_item(&mut outward).await, item("sandbox", &id));
+            events_tx.send(sandbox_kube_event(&name)).await.unwrap();
+            assert_eq!(next_watch_item(&mut outward).await, item("platform", &id));
+        }
+        assert_eq!(
+            take_probes(&probes),
+            ["v1beta1"],
+            "one revalidation stays in flight across events"
+        );
+        assert!(
+            probe_started.elapsed() < KUBE_API_TIMEOUT,
+            "events are delivered before the slow probe times out"
+        );
+        assert_eq!(*opened.lock().unwrap(), [SANDBOX_VERSION_V1BETA1]);
+
+        // Stop polling the outward stream. Once the watch has taken every
+        // input it is blocked sending the last event into a full channel.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            for _ in 0..=SANDBOX_WATCH_CAPACITY {
+                events_tx
+                    .send(sandbox_kube_event("sandbox-0"))
+                    .await
+                    .unwrap();
+            }
+            drop(
+                events_tx
+                    .reserve_many(events_tx.max_capacity())
+                    .await
+                    .unwrap(),
+            );
+        })
+        .await
+        .expect("watch consumed the input while probing");
+        gate.add_permits(1);
+        let selected = tokio::time::timeout(
+            KUBE_API_TIMEOUT,
+            driver.supported_sandbox_api_version(driver.client.clone()),
+        )
+        .await
+        .expect("the watch consumer cannot block other version lookups")
+        .unwrap();
+        assert_eq!(selected, SANDBOX_VERSION_V1BETA1);
+        assert!(take_probes(&probes).is_empty());
     }
 
     fn rendered_env<'a>(container: &'a serde_json::Value, name: &str) -> Option<&'a str> {
@@ -18001,7 +18614,7 @@ mod tests {
         let driver = KubernetesComputeDriver {
             client: client.clone(),
             watch_client: client,
-            sandbox_api_version: Arc::new(OnceCell::new()),
+            sandbox_api_version: Arc::default(),
             lifecycle_gates: Arc::default(),
 
             config,
@@ -18458,7 +19071,7 @@ mod tests {
             let driver = KubernetesComputeDriver {
                 client: client.clone(),
                 watch_client: client,
-                sandbox_api_version: Arc::new(OnceCell::new()),
+                sandbox_api_version: Arc::default(),
                 lifecycle_gates: Arc::default(),
 
                 config: managed_config(&[]),

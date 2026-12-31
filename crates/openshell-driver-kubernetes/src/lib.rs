@@ -10,6 +10,7 @@ mod lifecycle;
 pub mod otel_tracing;
 pub mod prepared_runtime;
 mod resource_admission;
+mod sandbox_api_version;
 mod sandbox_runtime;
 mod shared_supervisor;
 mod sidecar_admission;

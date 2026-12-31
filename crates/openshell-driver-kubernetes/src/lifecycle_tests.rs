@@ -140,7 +140,7 @@ mod lifecycle_reconciliation {
         KubernetesComputeDriver {
             client: client.clone(),
             watch_client: client,
-            sandbox_api_version: Arc::new(OnceCell::new()),
+            sandbox_api_version: Arc::default(),
             lifecycle_gates: Arc::default(),
 
             config: KubernetesComputeConfig::default(),

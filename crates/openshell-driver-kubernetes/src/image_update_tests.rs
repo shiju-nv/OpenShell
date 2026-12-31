@@ -10,11 +10,11 @@ use super::super::{
     SANDBOX_VERSION_V1ALPHA1, WORKSPACE_INIT_MOUNT_PATH, WorkspaceMode,
 };
 use super::*;
+use crate::sandbox_api_version::SandboxApiVersionCache;
 use http_body_util::BodyExt as _;
 use kube::Client;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::sync::OnceCell;
 
 struct ApiState {
     sandbox: serde_json::Value,
@@ -223,7 +223,7 @@ fn fixture(
         }
     });
     let client = Client::new(service, "openshell");
-    let api_version = OnceCell::new();
+    let api_version = SandboxApiVersionCache::new();
     api_version.set(version).unwrap();
     let driver = KubernetesComputeDriver {
         client: client.clone(),

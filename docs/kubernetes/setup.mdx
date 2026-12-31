@@ -84,7 +84,19 @@ The controller pod should reach `Running` status within a few seconds. For clust
 
 ### Upgrade Agent Sandbox
 
-OpenShell detects the served Agent Sandbox `Sandbox` API when the Kubernetes gateway first needs it and caches that choice for the gateway process. If you upgrade Agent Sandbox in place, restart the OpenShell gateway after the Agent Sandbox controller and CRD rollout completes so the gateway can detect the served API versions again. Existing sandboxes keep running during the upgrade, and the restarted gateway can continue managing them.
+Each gateway replica discovers the Agent Sandbox API when it starts a Sandbox watch or runs a Kubernetes driver operation that needs the API. It prefers `v1beta1` over `v1alpha1`. A completed gateway rollout alone does not confirm discovery. Gateways that log `Selected Agent Sandbox API version` at info level recheck the selection about every 30 seconds during a watch and log `Agent Sandbox API version changed` when it changes. Older gateways log the selection only at debug level and keep their first choice until restart. OpenShell v0.0.72 was the first release with `v1beta1` support. Compatibility with every older upgrade path has not been tested.
+
+Follow these steps to migrate in place from a `v1alpha1`-only Agent Sandbox to a `v1beta1`-only release while keeping workspaces.
+
+1. Upgrade OpenShell to v0.0.72 or later and record current sandbox states with `openshell sandbox list`. Keep Sandbox resources, workspace volumes, Agent Sandbox CRDs and sandbox namespaces in place throughout the migration.
+2. From Agent Sandbox v0.4.x, upgrade to v0.5.2 or a later v0.5 fix by following the [v0.5.2 API migration guide](https://github.com/kubernetes-sigs/agent-sandbox/blob/v0.5.2/docs/api-migration-guide.md). If cold-start claims exist, run its pre-upgrade bootstrap while `v1alpha1` is still served. Wait until the controller serving both versions and the conversion webhook are ready.
+3. Run the guide's storage migration. Before retiring `v1alpha1`, verify that `status.storedVersions` lists only `v1beta1` on every affected CRD, and check owner references as the guide describes.
+4. Upgrade to the `v1beta1`-only release by following the [v1.0.3 API migration guide](https://github.com/kubernetes-sigs/agent-sandbox/blob/v1.0.3/docs/api-migration-guide.md). For Helm installs, apply the v1.0 CRDs before the Helm upgrade removes the conversion webhook.
+5. After the controller and CRD rollout, restart gateways that cache their first selection for the life of the process. Enable debug logging on those versions to see the selection. For each replica, set `gateway_pod` to its Pod name and run `kubectl -n openshell logs "$gateway_pod" -c openshell-gateway | grep "Agent Sandbox API version"`. Check that the latest selection or change shows `v1beta1` in the `sandbox_api_version` field. A replica may first need to start its Sandbox watch or perform a driver operation. The `openshell sandbox list` command reads the gateway store and does not trigger API discovery.
+
+Avoid lifecycle changes during the migration. Reads, writes and watches can fail briefly while versions and webhooks change. Before retrying a failed request, check whether it took effect.
+
+The [conversion code](https://github.com/kubernetes-sigs/agent-sandbox/blob/v0.5.2/api/v1alpha1/sandbox_conversion.go) maps `replicas: 0` to `Suspended` and one or unset to `Running`. Stopped sandboxes stay stopped. Running sandboxes can keep serving during the API change. After migration, compare `openshell sandbox list` with the recorded states. Stop and start a test sandbox with persistent storage and confirm its workspace files remain.
 
 ## Install OpenShell
 
