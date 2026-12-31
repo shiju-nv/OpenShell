@@ -441,6 +441,14 @@ is loopback, link-local, or unspecified, including the cloud metadata address
 connections: a workload can reach a service listening on `127.0.0.1` in the
 same sandbox.
 
+On Linux, where the network mode allows IP sockets, a client can send UDP over
+loopback within the sandbox by connecting its socket and sending without flags
+or an explicit destination. A UDP server that is bound but not connected cannot reply
+with `sendto(data, peer)` to an ordinary loopback client. The call fails with
+`EDESTADDRREQ`. The only exception is the private sandbox DNS relay. A client
+timeout alone does not show the cause, so check the results of the server's
+`recvfrom()` and `sendto()` calls.
+
 Use `allowed_ips` to limit the addresses an endpoint can reach, or to let a
 wildcard host such as `*.internal.example` reach private addresses. This rule
 allows read-only access to an internal API only at addresses in `10.20.0.0/16`:
