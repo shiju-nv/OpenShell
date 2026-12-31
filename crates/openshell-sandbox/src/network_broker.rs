@@ -1599,7 +1599,7 @@ fn bind_socket(
         return listener.respond_continue(notification.id);
     }
     let local = read_socket_addr(notification.tid, notification.args[1], notification.args[2])?;
-    if !local.ip().is_loopback() && !local.ip().is_unspecified() {
+    if !bind_address_is_permitted(local.ip()) {
         return Err(io::Error::from_raw_os_error(libc::EACCES));
     }
     let bind_result = {
@@ -1937,6 +1937,12 @@ fn connect_exact(fd: RawFd, address: SocketAddr) -> io::Result<()> {
         Ok(())
     };
     result.and(restore)
+}
+
+/// Permit loopback, IPv4-mapped IPv4 loopback for dual-stack sockets, and the
+/// native wildcard. Mapped wildcard and IPv4-compatible addresses stay denied.
+fn bind_address_is_permitted(ip: IpAddr) -> bool {
+    ip.to_canonical().is_loopback() || ip.is_unspecified()
 }
 
 fn bind_exact(fd: RawFd, address: SocketAddr) -> io::Result<()> {
@@ -4840,6 +4846,132 @@ mod tests {
             })
             .expect("launcher result");
         assert_eq!(errors, [Some(libc::EACCES), Some(libc::EACCES)]);
+    }
+
+    #[test]
+    fn bind_address_classification_accepts_only_mapped_ipv4_loopback() {
+        for (address, permitted) in [
+            ("127.0.0.1", true),
+            ("127.1.2.3", true),
+            ("0.0.0.0", true),
+            ("::1", true),
+            ("::", true),
+            ("::ffff:127.0.0.1", true),
+            ("::ffff:192.0.2.10", false),
+            ("::ffff:0.0.0.0", false),
+            ("::127.0.0.1", false),
+            ("192.0.2.10", false),
+            ("2001:db8::10", false),
+        ] {
+            assert_eq!(
+                bind_address_is_permitted(address.parse().unwrap()),
+                permitted,
+                "{address}"
+            );
+        }
+    }
+
+    /// Setup or `getsockname` failure: the step that failed and its errno.
+    type ProbeSetupError = (&'static str, Option<i32>);
+
+    /// Bind a TCP socket, setting `IPV6_V6ONLY` only when `only_v6` is given.
+    /// The inner result is the bind outcome; socket setup, `IPV6_V6ONLY` and
+    /// `getsockname` failures are the outer error, so they never count as a bind.
+    fn tcp_bind_probe(
+        address: &str,
+        only_v6: Option<bool>,
+    ) -> Result<Result<IpAddr, Option<i32>>, ProbeSetupError> {
+        let address: SocketAddr = address.parse().map_err(|_| ("parse", None))?;
+        let socket = socket2::Socket::new(
+            socket2::Domain::for_address(address),
+            socket2::Type::STREAM,
+            None,
+        )
+        .map_err(|error| ("socket", error.raw_os_error()))?;
+        if let Some(only_v6) = only_v6 {
+            socket
+                .set_only_v6(only_v6)
+                .map_err(|error| ("IPV6_V6ONLY", error.raw_os_error()))?;
+        }
+        if let Err(error) = socket.bind(&address.into()) {
+            return Ok(Err(error.raw_os_error()));
+        }
+        let local = socket
+            .local_addr()
+            .map_err(|error| ("getsockname", error.raw_os_error()))?
+            .as_socket()
+            .ok_or(("getsockname", None))?;
+        if local.port() == 0 {
+            return Err(("getsockname port", None));
+        }
+        Ok(Ok(local.ip()))
+    }
+
+    #[test]
+    fn workload_can_bind_ipv4_mapped_loopback_on_a_dual_stack_socket() {
+        let loopback_v4: IpAddr = Ipv4Addr::LOCALHOST.into();
+        let loopback_v6: IpAddr = Ipv6Addr::LOCALHOST.into();
+        let mapped: IpAddr = "::ffff:127.0.0.1".parse().unwrap();
+        let mut cases = vec![("127.0.0.1:0", None, Ok(loopback_v4))];
+        // Native probes run outside the launcher. Only a missing IPv6 family or
+        // missing native address may skip; any other native outcome fails.
+        let no_family = |errno| matches!(errno, Some(libc::EAFNOSUPPORT | libc::EPROTONOSUPPORT));
+        match tcp_bind_probe("[::1]:0", None) {
+            Ok(Ok(local)) if local == loopback_v6 => {
+                cases.push(("[::1]:0", None, Ok(loopback_v6)));
+            }
+            Ok(Err(Some(libc::EADDRNOTAVAIL))) => {
+                eprintln!(
+                    "skipping native [::1] bind case: [::1] is not configured (EADDRNOTAVAIL)"
+                );
+            }
+            Err(("socket", errno)) if no_family(errno) => {
+                eprintln!(
+                    "skipping native [::1] bind case: IPv6 sockets are unavailable ({errno:?})"
+                );
+            }
+            native => panic!("unexpected native [::1] bind result {native:?}"),
+        }
+        match tcp_bind_probe("[::ffff:127.0.0.1]:0", Some(false)) {
+            Ok(Ok(local)) if local == mapped => {
+                // The broker must deny before bind: natively these addresses
+                // bind or fail with another errno, never EACCES.
+                let denied = Err(Some(libc::EACCES));
+                let v6only = tcp_bind_probe("[::ffff:127.0.0.1]:0", Some(true))
+                    .expect("native IPV6_V6ONLY mapped bind setup");
+                assert!(v6only.is_err(), "native IPV6_V6ONLY bound {v6only:?}");
+                assert_ne!(v6only, denied, "native IPV6_V6ONLY refusal");
+                cases.extend([
+                    ("[::ffff:127.0.0.1]:0", Some(false), Ok(mapped)),
+                    ("[::ffff:127.0.0.1]:0", Some(true), v6only),
+                    ("[::ffff:0.0.0.0]:0", Some(false), denied),
+                    ("[::ffff:192.0.2.10]:0", Some(false), denied),
+                    ("[::127.0.0.1]:0", Some(false), denied),
+                ]);
+            }
+            Err(("socket", errno)) if no_family(errno) => {
+                eprintln!(
+                    "skipping IPv4-mapped bind cases: IPv6 sockets are unavailable ({errno:?})"
+                );
+            }
+            native => panic!("unexpected native dual-stack mapped bind result {native:?}"),
+        }
+        let (launcher, listener) =
+            crate::linux::workload_launcher::start().expect("start workload launcher");
+        let _broker = NetworkBroker::start_for_test(listener).expect("start network broker");
+        let requests: Vec<_> = cases.iter().map(|(a, v6, _)| (*a, *v6)).collect();
+        let results = launcher
+            .execute(move || {
+                requests
+                    .into_iter()
+                    .map(|(address, only_v6)| tcp_bind_probe(address, only_v6))
+                    .collect::<Vec<_>>()
+            })
+            .expect("launcher result");
+        assert_eq!(results.len(), cases.len(), "{results:?}");
+        for ((address, only_v6, expected), result) in cases.into_iter().zip(results) {
+            assert_eq!(result, Ok(expected), "{address} IPV6_V6ONLY={only_v6:?}");
+        }
     }
 
     #[test]
