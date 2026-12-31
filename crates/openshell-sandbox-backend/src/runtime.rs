@@ -1029,9 +1029,31 @@ impl ProcessEventSource {
                 wait,
             })
             .await?;
-        let Response::ProcessEvents { events, lost } = response else {
+        let Response::ProcessEvents {
+            events,
+            lost,
+            workload_seccomp_installed,
+            bound_udp_refusals,
+        } = response
+        else {
             return Err(unexpected_response("process_events", &response));
         };
+        // This future runs on the owning supervisor's sandbox log sink.
+        // Format only known rules and numeric identities, never runtime text.
+        if workload_seccomp_installed {
+            tracing::info!(
+                "Installed workload seccomp rules return EPERM for kill(pid <= 0) and seccomp(SECCOMP_SET_MODE_FILTER)"
+            );
+        }
+        for refusal in bound_udp_refusals {
+            tracing::warn!(
+                pid = refusal.pid,
+                tid = refusal.tid,
+                syscall = "sendto",
+                errno = "EDESTADDRREQ",
+                "Bound, unconnected UDP sockets can send only to the sandbox DNS relay"
+            );
+        }
         Ok((events, lost))
     }
 }
@@ -3991,6 +4013,8 @@ mod tests {
                             Request::ReadProcessEvents { .. } => Response::ProcessEvents {
                                 events: Vec::new(),
                                 lost: 0,
+                                workload_seccomp_installed: false,
+                                bound_udp_refusals: Vec::new(),
                             },
                         },
                     }) {

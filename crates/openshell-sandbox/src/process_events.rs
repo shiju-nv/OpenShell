@@ -10,7 +10,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use openshell_isolation_interface::contract::ProcessInstance;
 use openshell_sandbox_backend::boundary_protocol::{
-    ExitStatusWire, ProcessEventKindWire, ProcessEventWire,
+    BoundUdpRefusalWire, ExitStatusWire, MAX_BOUND_UDP_REFUSALS, ProcessEventKindWire,
+    ProcessEventWire,
 };
 use openshell_sandbox_backend::protobuf::WireMessage;
 
@@ -78,6 +79,8 @@ pub struct ProcessEventLog {
 
 struct State {
     events: VecDeque<ProcessEventWire>,
+    workload_seccomp_installed: bool,
+    bound_udp_refusals: Vec<BoundUdpRefusalWire>,
     next_sequence: u64,
     /// The highest sequence a reader has read past.
     acknowledged: u64,
@@ -90,12 +93,42 @@ impl ProcessEventLog {
             capacity,
             state: Mutex::new(State {
                 events: VecDeque::new(),
+                workload_seccomp_installed: false,
+                bound_udp_refusals: Vec::new(),
                 next_sequence: 1,
                 acknowledged: 0,
                 closed: false,
             }),
             changed: Condvar::new(),
         }
+    }
+
+    pub(crate) fn workload_seccomp_installed(&self) {
+        self.lock().workload_seccomp_installed = true;
+        self.changed.notify_all();
+    }
+
+    pub(crate) fn record_bound_udp_refusal(&self, pid: u32, tid: u32) {
+        // Never block the broker on a reader or evict a lifecycle event.
+        let Ok(mut state) = self.state.try_lock() else {
+            return;
+        };
+        let refusal = BoundUdpRefusalWire { pid, tid };
+        if state.bound_udp_refusals.len() < MAX_BOUND_UDP_REFUSALS
+            && !state.bound_udp_refusals.contains(&refusal)
+        {
+            state.bound_udp_refusals.push(refusal);
+            drop(state);
+            self.changed.notify_all();
+        }
+    }
+
+    pub(crate) fn take_diagnostics(&self) -> (bool, Vec<BoundUdpRefusalWire>) {
+        let mut state = self.lock();
+        (
+            std::mem::take(&mut state.workload_seccomp_installed),
+            std::mem::take(&mut state.bound_udp_refusals),
+        )
     }
 
     pub fn record(&self, process: ProcessInstance, executable: &str, kind: ProcessEventKindWire) {
@@ -149,7 +182,10 @@ impl ProcessEventLog {
         let (state, _) = self
             .changed
             .wait_timeout_while(state, wait, |state| {
-                !state.closed && state.next_sequence <= after.saturating_add(1)
+                !state.closed
+                    && !state.workload_seccomp_installed
+                    && state.bound_udp_refusals.is_empty()
+                    && state.next_sequence <= after.saturating_add(1)
             })
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let first = state
@@ -157,7 +193,8 @@ impl ProcessEventLog {
             .front()
             .map_or(state.next_sequence, |event| event.sequence);
         let lost = first.saturating_sub(after.saturating_add(1));
-        let mut budget = MAX_READ_BYTES;
+        // Each refusal holds at most two uint32 fields and message framing.
+        let mut budget = MAX_READ_BYTES - (16 * MAX_BOUND_UDP_REFUSALS + 2);
         let events = state
             .events
             .iter()
@@ -205,6 +242,26 @@ mod tests {
             parent_pid: 1,
             start_time_ms: 1_000,
         }
+    }
+
+    #[test]
+    fn diagnostics_are_bounded_and_do_not_evict_process_events() {
+        let log = ProcessEventLog::new(1);
+        log.record(process(10), "/bin/sh", ProcessEventKindWire::Launched);
+        log.workload_seccomp_installed();
+        for tid in 11..100 {
+            log.record_bound_udp_refusal(10, tid);
+            log.record_bound_udp_refusal(10, tid);
+        }
+        let (installed, refusals) = log.take_diagnostics();
+        assert!(installed);
+        assert_eq!(refusals.len(), MAX_BOUND_UDP_REFUSALS);
+        assert_eq!(refusals[0], BoundUdpRefusalWire { pid: 10, tid: 11 });
+        assert_eq!(refusals[1], BoundUdpRefusalWire { pid: 10, tid: 12 });
+        assert_eq!(log.take_diagnostics(), (false, Vec::new()));
+        let (events, lost) = log.read(None, MAX_READ, Duration::ZERO);
+        assert_eq!(lost, 0);
+        assert_eq!(sequences(&events), [1]);
     }
 
     #[test]

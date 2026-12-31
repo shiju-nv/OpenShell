@@ -763,12 +763,25 @@ impl WireMessage for w::ResponseEnvelope {
                 kind: kind.to_proto()? as i32,
                 message: message.clone(),
             }),
-            W::ProcessEvents { events, lost } => P::ProcessEvents(p::ProcessEvents {
+            W::ProcessEvents {
+                events,
+                lost,
+                workload_seccomp_installed,
+                bound_udp_refusals,
+            } => P::ProcessEvents(p::ProcessEvents {
                 events: events
                     .iter()
                     .map(WireMessage::to_proto)
                     .collect::<Result<_, _>>()?,
                 lost: *lost,
+                workload_seccomp_installed: *workload_seccomp_installed,
+                bound_udp_refusals: bound_udp_refusals
+                    .iter()
+                    .map(|r| p::BoundUdpRefusal {
+                        pid: r.pid,
+                        tid: r.tid,
+                    })
+                    .collect(),
             }),
         };
         Ok(p::ResponseEnvelope {
@@ -847,6 +860,17 @@ impl WireMessage for w::ResponseEnvelope {
                     .map(w::ProcessEventWire::from_proto)
                     .collect::<Result<_, _>>()?,
                 lost: v.lost,
+                workload_seccomp_installed: v.workload_seccomp_installed,
+                bound_udp_refusals: v
+                    .bound_udp_refusals
+                    .into_iter()
+                    .filter(|r| r.pid != 0 && r.tid != 0)
+                    .take(w::MAX_BOUND_UDP_REFUSALS)
+                    .map(|r| w::BoundUdpRefusalWire {
+                        pid: r.pid,
+                        tid: r.tid,
+                    })
+                    .collect(),
             },
         };
         Ok(Self {
@@ -1096,6 +1120,8 @@ mod tests {
                     },
                 ],
                 lost: 3,
+                workload_seccomp_installed: true,
+                bound_udp_refusals: vec![w::BoundUdpRefusalWire { pid: 57, tid: 58 }],
             },
         };
         assert_eq!(

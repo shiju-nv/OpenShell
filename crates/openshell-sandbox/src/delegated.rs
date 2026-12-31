@@ -119,6 +119,9 @@ pub async fn spawn_workload(
         otlp_relay_active,
     )?;
 
+    // A successful Linux spawn confirms both pre-exec filters were installed.
+    #[cfg(target_os = "linux")]
+    crate::process_events::log().workload_seccomp_installed();
     entrypoint_pid.store(handle.pid(), Ordering::Release);
     let main_session = crate::main_session::MainSession::new(
         handle.take_io(),

@@ -449,16 +449,7 @@ impl NetworkBroker {
                     match outcome {
                         Ok(Ok(())) => {}
                         Ok(Err(error)) => {
-                            tracing::warn!(
-                                tid = notification.tid,
-                                syscall = notification.syscall,
-                                %error,
-                                "sandbox network notification denied (tid={}, syscall={}): {error}",
-                                notification.tid,
-                                notification.syscall
-                            );
-                            let _ =
-                                listener.respond_errno(notification.id, error_to_errno(&error));
+                            let _ = answer_network_error(&listener, notification, &error);
                         }
                         Err(_) => {
                             tracing::error!(
@@ -887,6 +878,22 @@ fn dispatch_notification(
         return listener.respond_continue(notification.id);
     }
     Err(io::Error::from_raw_os_error(libc::EPERM))
+}
+
+fn answer_network_error(
+    listener: &NotificationListener,
+    notification: Notification,
+    error: &io::Error,
+) -> io::Result<()> {
+    tracing::warn!(
+        tid = notification.tid,
+        syscall = notification.syscall,
+        %error,
+        "sandbox network notification denied (tid={}, syscall={}): {error}",
+        notification.tid,
+        notification.syscall
+    );
+    listener.respond_errno(notification.id, error_to_errno(error))
 }
 
 /// Answer a refused signal or scheduling call, then report it.
@@ -1774,6 +1781,23 @@ fn classify_send(
             });
             entry.release_preconnect();
             listener.respond_continue(notification.id)
+        }
+        Some(entry)
+            if syscall == libc::SYS_sendto
+                && entry.metadata().kind == InetKind::DnsUdp
+                && matches!(entry.state(), SocketState::Bound { .. })
+                && messages.iter().any(|message| message.destination.is_some()) =>
+        {
+            // The branch above already handled the relay. Resolve the caller
+            // before replying, but report only a successful errno response.
+            drop(registry);
+            let pid = crate::linux::proc_status::thread_group_id(notification.tid);
+            let error = io::Error::from_raw_os_error(libc::EDESTADDRREQ);
+            let reply = answer_network_error(listener, notification, &error);
+            if let (Ok(()), Ok(pid)) = (reply, pid) {
+                crate::process_events::log().record_bound_udp_refusal(pid, notification.tid);
+            }
+            Ok(())
         }
         Some(_) => Err(io::Error::from_raw_os_error(libc::EDESTADDRREQ)),
         // Non-INET sockets and natively accepted sockets were never
@@ -5081,6 +5105,36 @@ mod tests {
             })
             .expect("launcher result");
         assert_eq!(errno, Some(libc::EOPNOTSUPP));
+    }
+
+    #[test]
+    fn bound_udp_sendto_reports_the_calling_process_and_thread() {
+        // The event log is shared by all broker threads in this process.
+        if run_listener_test_in_subprocess(
+            "bound_udp_sendto_reports_the_calling_process_and_thread",
+        ) {
+            return;
+        }
+        let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let address = peer.local_addr().unwrap();
+        let (launcher, listener) =
+            crate::linux::workload_launcher::start().expect("start workload launcher");
+        let _broker = NetworkBroker::start_for_test(listener).expect("start network broker");
+        let (tid, errno) = launcher
+            .execute(move || {
+                let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+                let error = socket.send_to(b"reply", address).unwrap_err();
+                // A second notification waits for the broker to finish logging.
+                drop(UdpSocket::bind("127.0.0.1:0").unwrap());
+                (nix::unistd::gettid().as_raw(), error.raw_os_error())
+            })
+            .expect("launcher result");
+        assert_eq!(errno, Some(libc::EDESTADDRREQ));
+        let (installed, refusals) = crate::process_events::log().take_diagnostics();
+        assert!(!installed);
+        assert_eq!(refusals.len(), 1);
+        assert_eq!(refusals[0].pid, std::process::id());
+        assert_eq!(refusals[0].tid, u32::try_from(tid).unwrap());
     }
 
     #[test]

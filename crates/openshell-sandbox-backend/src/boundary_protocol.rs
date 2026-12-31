@@ -1095,7 +1095,21 @@ pub enum Response {
         events: Vec<ProcessEventWire>,
         /// Events after the requested sequence that are no longer retained.
         lost: u64,
+        #[serde(default)]
+        workload_seccomp_installed: bool,
+        #[serde(default)]
+        bound_udp_refusals: Vec<BoundUdpRefusalWire>,
     },
+}
+
+/// Keep diagnostics separate from launch and exit retention.
+pub const MAX_BOUND_UDP_REFUSALS: usize = 16;
+
+/// Only the calling process and thread cross the boundary for this refusal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BoundUdpRefusalWire {
+    pub pid: u32,
+    pub tid: u32,
 }
 
 /// A workload process the runtime started directly, launched or exited.

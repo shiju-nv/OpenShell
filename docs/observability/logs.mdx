@@ -41,6 +41,14 @@ OCSF structured events show `OCSF` as the level. Standard tracing events show `I
 
 Gateway-originated policy mutations also appear in this stream. When the gateway merges `openshell policy update` operations or approves or removes draft policy chunks, it emits `gateway` `OCSF` `CONFIG:*` lines for the affected sandbox so you can see the exact logical change that produced a new policy revision.
 
+### Workload System Calls
+
+On Linux, use `openshell logs <name> --source sandbox` to investigate a workload system call. A warning with `syscall=sendto` and `errno=EDESTADDRREQ` identifies the process (`pid`) and thread (`tid`) whose bound, unconnected UDP socket tried to send to a destination other than the sandbox DNS relay. The warning omits the destination and packet contents.
+
+At startup, an `INFO` message lists two installed [seccomp filters](/security/best-practices#seccomp-filters). The kernel returns `EPERM` for `kill` with a zero or negative PID and for `seccomp(SECCOMP_SET_MODE_FILTER)`. The kernel answers directly, so the startup message cannot tell you whether a process made either call. Capture the child's stderr or record the failing syscall, relevant non-sensitive arguments and errno. To confirm which filter refused the call, an operator needs matching kernel audit evidence, when available.
+
+These messages require a runtime and supervisor that both support the diagnostics. Repeated UDP refusals from one thread can share a warning. Messages can expire or be dropped under load.
+
 ### TUI
 
 The TUI dashboard displays sandbox logs in real time. Logs appear in the log panel with the same format as the CLI.

@@ -254,6 +254,15 @@ message Resized {}
 message ProcessEvents {
   repeated ProcessEvent events = 1;
   uint64 lost = 2;
+  // Best-effort diagnostics are independent of the lifecycle cursor. Older
+  // readers can skip them without losing a launch or exit.
+  bool workload_seccomp_installed = 3;
+  repeated BoundUdpRefusal bound_udp_refusals = 4;
+}
+// The broker answered sendto on a bound, unconnected socket with EDESTADDRREQ.
+message BoundUdpRefusal {
+  uint32 pid = 1;
+  uint32 tid = 2;
 }
 // A workload process the runtime started directly: the entrypoint or an exec
 // session. `executable` is read just after spawn, so a process that execs

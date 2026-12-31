@@ -3592,7 +3592,8 @@ mod linux {
                     after_sequence,
                     wait,
                 } => {
-                    let (events, lost) = crate::process_events::log().read(
+                    let log = crate::process_events::log();
+                    let (events, lost) = log.read(
                         after_sequence,
                         crate::process_events::MAX_READ,
                         if wait {
@@ -3601,7 +3602,13 @@ mod linux {
                             Duration::ZERO
                         },
                     );
-                    Response::ProcessEvents { events, lost }
+                    let (workload_seccomp_installed, bound_udp_refusals) = log.take_diagnostics();
+                    Response::ProcessEvents {
+                        events,
+                        lost,
+                        workload_seccomp_installed,
+                        bound_udp_refusals,
+                    }
                 }
                 Request::Signal { process_id, signal } => self.signal(&process_id, signal),
                 Request::Terminate { process_id } => self.terminate(&process_id),
