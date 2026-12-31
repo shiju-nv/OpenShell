@@ -2017,6 +2017,9 @@ where
     }
 }
 
+/// Stable public code for request-body credential denials.
+pub(crate) const BODY_CREDENTIAL_DENIAL_CODE: &str = "credential_placeholder_in_request_body";
+
 fn emit_uninspected_body_credential_denial(
     req: &L7Request,
     options: &RelayRequestOptions<'_>,
@@ -2032,6 +2035,9 @@ fn emit_uninspected_body_credential_denial(
             options.host,
             options.port,
         ))
+        .status_detail(BODY_CREDENTIAL_DENIAL_CODE)
+        .unmapped("surface", "http-request-body")
+        .unmapped("reason", reason.reason())
         .message(format!(
             "{} request body credential traffic denied for {}:{}",
             req.action, options.host, options.port
@@ -2047,6 +2053,7 @@ fn emit_uninspected_body_credential_denial(
         ))
         .evidence_pairs(&[
             ("host", options.host),
+            ("code", BODY_CREDENTIAL_DENIAL_CODE),
             ("surface", "http-request-body"),
             ("reason", reason.reason()),
         ])
@@ -8215,6 +8222,21 @@ mod tests {
             assert_eq!(event["action_id"], 2);
             assert_eq!(event["action"], "Denied");
         }
+        let network = events
+            .iter()
+            .find(|event| event["class_uid"] == 4001)
+            .expect("body denial network activity");
+        assert_eq!(network["status_detail"], BODY_CREDENTIAL_DENIAL_CODE);
+        assert_eq!(network["unmapped"]["surface"], "http-request-body");
+        assert_eq!(
+            network["unmapped"]["reason"],
+            BodyCredentialError::KnownUnavailable.reason()
+        );
+        assert_eq!(network["dst_endpoint"]["domain"], "example.test");
+        assert_eq!(network["dst_endpoint"]["port"], 443);
+        let serialized = serde_json::to_string(&events).unwrap();
+        assert!(!serialized.contains("/api"));
+        assert!(!serialized.contains("http_request"));
         crate::telemetry::tests::assert_no_deny(&events, &received);
     }
 

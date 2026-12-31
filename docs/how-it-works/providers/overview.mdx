@@ -298,7 +298,39 @@ For `my-github`, the profile allows `curl` to use `GITHUB_TOKEN` in the
 request to another host, the proxy still rejects sending the GitHub placeholder
 there with HTTP 403 and `credential_endpoint_mismatch`. The proxy logs the
 reason without logging the secret or placeholder. Unknown, malformed, expired,
-or otherwise unresolved placeholders also fail closed.
+or otherwise unresolved placeholders in credential injection locations also
+fail closed.
+
+### Request body placeholder denials
+
+When body rewriting is off, the proxy scans HTTP request bodies without
+substituting credentials. If the proxy can classify the text, a well-formed
+placeholder for an unknown key can pass through unchanged. A valid, currently
+issued placeholder also passes through as text.
+
+If the scanner blocks a placeholder, the proxy returns HTTP 403 with code
+`credential_placeholder_in_request_body`. Check the response's `reason` field.
+
+| Reason | What the scanner found |
+|---|---|
+| `invalid_token` | A malformed placeholder, such as the reserved marker followed by a delimiter with no credential key. |
+| `known_unavailable` | A known credential that is unbound, stale, expired or otherwise unavailable. |
+| `classification_unavailable` | A marker that the proxy lacks the metadata to classify. |
+| `token_too_long` | A placeholder longer than 4096 bytes on the wire, including percent encoding. |
+| `trailer` | A reserved marker in an HTTP trailer. |
+
+An agent can send quoted source code or tool output back to the model with
+every request. If the history includes a marker the scanner rejects, each
+replay can fail even when the text contains no secret. Remove that text or
+start a fresh conversation. For a real credential, check the sandbox's
+provider binding and obtain a current placeholder before retrying.
+
+Check `openshell logs <name> --source sandbox` for the destination and denial.
+In the [OCSF events](/observability/ocsf-events), look for the code in the
+Network Activity event's `status_detail`. The corresponding Detection Finding
+has type `openshell.credentials.traffic_uninspectable` and includes the host,
+surface (`http-request-body`) and reason. These fields omit the body and
+credential value.
 
 ### Supported injection locations
 

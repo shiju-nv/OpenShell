@@ -828,7 +828,7 @@ pub(crate) async fn reject_body_credential<C: AsyncWrite + Unpin>(
     correlation: Option<&RequestCorrelation>,
 ) -> Result<()> {
     let body = serde_json::json!({"error": {
-        "code": "credential_placeholder_in_request_body",
+        "code": crate::l7::rest::BODY_CREDENTIAL_DENIAL_CODE,
         "reason": error.reason(),
         "message": "A credential placeholder in the request body cannot be forwarded. Remove the reference from conversation history or restore provider access; body credential rewriting is disabled."
     }});
