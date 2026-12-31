@@ -730,6 +730,25 @@ for `nvidia.com/gpu` and requests the configured GPU count in the workload spec.
 When no count is set, the driver requests one GPU resource. The sandbox image
 must provide the user-space libraries needed by the agent workload.
 
+## Operator Workload Placement
+
+Gateway TOML can set `workload_priority_class_name` and
+`workload_pod_annotations` for every sandbox workload Pod. Supervisor Pods do
+not receive them. The driver rejects a sandbox
+whose `driver_config` `pod.priority_class_name` or template annotation sets a
+different value. Annotation keys must be exact qualified names outside the
+reserved `openshell.ai` and `agents.x-k8s.io` domains. The values are fixed in
+the Sandbox Pod template at creation, so restarts keep them and configuration
+changes apply only to new sandboxes. With resource admission enabled, the
+priority class is admitted like any other shared PriorityClass. The driver has
+no operator toleration setting.
+
+```toml
+[openshell.drivers.kubernetes]
+workload_priority_class_name = "sandbox-workloads"
+workload_pod_annotations = { "karpenter.sh/do-not-disrupt" = "true" }
+```
+
 ## Driver Config
 
 Following RFC 0006, this driver accepts the selected

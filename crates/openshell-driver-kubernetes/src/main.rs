@@ -367,6 +367,8 @@ async fn main() -> Result<()> {
             .unwrap_or_default(),
             allowed_pod_annotations: args.allowed_pod_annotations,
             allowed_pod_labels: args.allowed_pod_labels,
+            workload_priority_class_name: String::new(),
+            workload_pod_annotations: BTreeMap::new(),
             sa_token_ttl_secs: args.sa_token_ttl_secs,
             provider_spiffe_identity_source: None,
             provider_spiffe_workload_api_socket_path: args

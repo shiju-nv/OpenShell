@@ -1906,6 +1906,10 @@ workspace_default_storage_size = "10Gi"
 # Labels select pods for NetworkPolicy rules and Services, so only allow keys
 # that no other rule in the sandbox namespace selects on.
 # allowed_pod_labels           = ["app", "team.example.org/*"]
+# Operator-only priorityClassName and annotations for sandbox workload Pods,
+# fixed at sandbox creation. Sandboxes requesting different values are rejected.
+# workload_priority_class_name = "sandbox-workloads"
+# workload_pod_annotations     = { "karpenter.sh/do-not-disrupt" = "true" }
 # Kubelet clamps projected tokens below 600 seconds. The driver caps values at 86400.
 sa_token_ttl_secs              = 3600
 # Dedicated supervisors default to workload_api. For gateway acquisition,
@@ -1966,6 +1970,13 @@ warm capacity, to nodes with the specified labels. In Helm, set it under
 no constraints. This setting does not require `allow_driver_config` and does
 not affect gateway or supervisor Pods. With `supervisor_topology = "node"`,
 make sure the supervisor DaemonSet covers the selected nodes.
+
+To select a PriorityClass or set autoscaler annotations across new workload
+Pods, configure `workload_priority_class_name` or `workload_pod_annotations`.
+These settings also apply to warm capacity. Existing workloads retain their
+original templates. Conflicting caller values are rejected. When resource
+admission is enabled, the PriorityClass must allow shared attachment.
+Supervisor Pods keep their own settings.
 
 The selector is independent of `default_runtime_class_name`. Kubernetes
 combines it with the selected RuntimeClass's `scheduling.nodeSelector` and

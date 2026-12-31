@@ -759,6 +759,19 @@ pub struct KubernetesComputeConfig {
     /// format and reserved domains as `allowed_pod_annotations`. Empty
     /// (default) rejects every caller-supplied pod label.
     pub allowed_pod_labels: Vec<String>,
+    /// Kubernetes `priorityClassName` for every sandbox workload Pod. Set only
+    /// by the gateway administrator. Empty (default) = omit the field. A
+    /// sandbox that requests a different class through `driver_config` is
+    /// rejected.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub workload_priority_class_name: String,
+    /// Annotations added to every sandbox workload Pod, such as an autoscaler
+    /// do-not-disrupt hint. Set only by the gateway administrator. Keys must
+    /// be exact qualified names outside the reserved `allowed_pod_annotations`
+    /// domains. A sandbox template that sets one of these keys to a different
+    /// value is rejected.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub workload_pod_annotations: BTreeMap<String, String>,
     /// Lifetime (seconds) of the projected `ServiceAccount` token kubelet
     /// writes into each sandbox pod. Used only for the one-shot
     /// `IssueSandboxToken` bootstrap exchange — the gateway-minted JWT
@@ -881,6 +894,8 @@ impl Default for KubernetesComputeConfig {
             supervisor_runtime_class_name: String::new(),
             allowed_pod_annotations: Vec::new(),
             allowed_pod_labels: Vec::new(),
+            workload_priority_class_name: String::new(),
+            workload_pod_annotations: BTreeMap::new(),
             sa_token_ttl_secs: 3600,
             provider_spiffe_identity_source: None,
             provider_spiffe_workload_api_socket_path: String::new(),
@@ -920,6 +935,7 @@ impl KubernetesComputeConfig {
         self.validate_allowed_pod_annotations()?;
         self.validate_allowed_pod_labels()?;
         self.validate_image_pull_secret_gate()?;
+        self.validate_workload_pod_placement()?;
         self.ipv6_egress_config().validate()
     }
 
@@ -1072,6 +1088,26 @@ impl KubernetesComputeConfig {
 
     pub fn validate_allowed_pod_labels(&self) -> Result<(), String> {
         validate_pod_metadata_allowlist("allowed_pod_labels", &self.allowed_pod_labels)
+    }
+
+    pub(crate) fn validate_workload_pod_placement(&self) -> Result<(), String> {
+        if !self.workload_priority_class_name.is_empty()
+            && !is_dns1123_subdomain(&self.workload_priority_class_name)
+        {
+            return Err(format!(
+                "workload_priority_class_name {:?} is not a valid PriorityClass name",
+                self.workload_priority_class_name
+            ));
+        }
+        for key in self.workload_pod_annotations.keys() {
+            if key.ends_with("/*") {
+                return Err(format!(
+                    "workload_pod_annotations key {key:?}: wildcards are not allowed"
+                ));
+            }
+            validate_pod_metadata_allowlist("workload_pod_annotations", std::slice::from_ref(key))?;
+        }
+        Ok(())
     }
 
     /// Whether a caller-supplied pod annotation key passes the operator allowlist.
@@ -2281,6 +2317,33 @@ mod tests {
                     .validate_allowed_pod_annotations()
                     .is_err(),
                 "{entry:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_workload_pod_placement_rejects_invalid_and_reserved_entries() {
+        let config = |priority: &str, key: &str| KubernetesComputeConfig {
+            workload_priority_class_name: priority.into(),
+            workload_pod_annotations: BTreeMap::from([(key.into(), "true".into())]),
+            ..KubernetesComputeConfig::default()
+        };
+        KubernetesComputeConfig::default()
+            .validate_workload_pod_placement()
+            .unwrap();
+        config("sandbox-workloads", "karpenter.sh/do-not-disrupt")
+            .validate_configuration()
+            .unwrap();
+        for (priority, key) in [
+            ("Bad_Class", "karpenter.sh/do-not-disrupt"),
+            ("", "karpenter.sh/*"),
+            ("", "openshell.ai/sandbox-id"),
+            ("", "agents.x-k8s.io/pod-name"),
+            ("", "Example.com/a"),
+        ] {
+            assert!(
+                config(priority, key).validate_configuration().is_err(),
+                "{priority:?} {key:?}"
             );
         }
     }

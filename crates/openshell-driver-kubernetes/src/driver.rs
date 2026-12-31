@@ -1445,6 +1445,9 @@ impl KubernetesComputeDriver {
             .validate_sandbox_node_selector()
             .map_err(KubernetesDriverError::Precondition)?;
         config
+            .validate_workload_pod_placement()
+            .map_err(KubernetesDriverError::Precondition)?;
+        config
             .validate_supervisor_topology()
             .map_err(KubernetesDriverError::Precondition)?;
         // Read the bundle once at startup so an unreadable path or a
@@ -2649,6 +2652,8 @@ impl KubernetesComputeDriver {
             image_pull_secrets: &self.config.image_pull_secrets,
             default_runtime_class_name: &self.config.default_runtime_class_name,
             sandbox_node_selector: &self.config.sandbox_node_selector,
+            workload_priority_class_name: &self.config.workload_priority_class_name,
+            workload_pod_annotations: &self.config.workload_pod_annotations,
             service_account_name: &self.config.service_account_name,
             workspace_default_storage_size: self.config.effective_workspace_default_storage_size(),
             workspace_volume: self.config.workspace_volume,
@@ -2999,6 +3004,8 @@ impl KubernetesComputeDriver {
             sandbox_gid: resolved_group_id,
             boundary_port: self.config.sandbox_runtime.boundary_port,
             sandbox_secret_name: &proxy_names.sandbox_secret,
+            workload_priority_class_name: &self.config.workload_priority_class_name,
+            workload_pod_annotations: &self.config.workload_pod_annotations,
         };
         let kube_name = self.config.kube_resource_name(workspace, name);
         let mut data = sandbox_to_k8s_spec(sandbox.spec.as_ref(), &params)
@@ -9296,11 +9303,15 @@ struct SandboxPodParams<'a> {
     boundary_port: u16,
     /// Immutable Secret name for this workload Pod generation.
     sandbox_secret_name: &'a str,
+    /// Operator `priorityClassName` for the workload Pod.
+    workload_priority_class_name: &'a str,
+    /// Operator annotations for the workload Pod.
+    workload_pod_annotations: &'a BTreeMap<String, String>,
 }
 
 impl Default for SandboxPodParams<'_> {
     fn default() -> Self {
-        static EMPTY_NODE_SELECTOR: BTreeMap<String, String> = BTreeMap::new();
+        static EMPTY_MAP: BTreeMap<String, String> = BTreeMap::new();
         Self {
             trusted_sidecar: None,
             default_image: "",
@@ -9317,11 +9328,13 @@ impl Default for SandboxPodParams<'_> {
             workspace_request_ephemeral_storage: false,
             workspace_storage_class: "",
             default_runtime_class_name: "",
-            sandbox_node_selector: &EMPTY_NODE_SELECTOR,
+            sandbox_node_selector: &EMPTY_MAP,
             sandbox_uid: DEFAULT_SANDBOX_UID,
             sandbox_gid: DEFAULT_SANDBOX_UID,
             boundary_port: 5500,
             sandbox_secret_name: "os-sandbox-test-generation",
+            workload_priority_class_name: "",
+            workload_pod_annotations: &EMPTY_MAP,
         }
     }
 }
@@ -9544,6 +9557,10 @@ fn sandbox_template_to_k8s_with_validated_config(
             _ => None,
         })
         .unwrap_or_default();
+    // Validation refuses templates that set these keys to other values.
+    for (key, value) in params.workload_pod_annotations {
+        pod_annotations.insert(key.clone(), serde_json::Value::String(value.clone()));
+    }
     if !params.sandbox_id.is_empty() {
         pod_annotations.insert(
             LABEL_SANDBOX_ID.to_string(),
@@ -9584,6 +9601,13 @@ fn sandbox_template_to_k8s_with_validated_config(
         spec.insert("tolerations".to_string(), tolerations);
     }
     apply_pod_driver_config(&mut spec, &driver_config.pod);
+    // Validation refuses a different driver_config priority class.
+    if !params.workload_priority_class_name.is_empty() {
+        spec.insert(
+            "priorityClassName".to_string(),
+            serde_json::json!(params.workload_priority_class_name),
+        );
+    }
 
     // Per-sandbox portable intent overrides the cluster-wide default. This
     // driver owns the Kubernetes-specific `hostUsers` translation.
@@ -9950,14 +9974,42 @@ fn platform_config_string(template: &SandboxTemplate, key: &str) -> Option<Strin
 }
 
 /// Reject template pod annotations and labels whose keys are not in the
-/// operator's `allowed_pod_annotations` / `allowed_pod_labels` lists.
+/// operator's `allowed_pod_annotations` / `allowed_pod_labels` lists, and
+/// template values that conflict with operator workload Pod placement.
 fn validate_pod_metadata(
     template: &SandboxTemplate,
     config: &KubernetesComputeConfig,
 ) -> Result<(), String> {
+    if !config.workload_priority_class_name.is_empty() {
+        let requested = KubernetesSandboxDriverConfig::from_template(template)?
+            .pod
+            .priority_class_name;
+        if !requested.is_empty() && requested != config.workload_priority_class_name {
+            return Err(format!(
+                "driver_config pod priority_class_name {requested:?} conflicts with the gateway's workload_priority_class_name"
+            ));
+        }
+    }
     if let Some(serde_json::Value::Object(annotations)) =
         platform_config_struct(template, "annotations")
     {
+        let mut conflicts: Vec<&str> = annotations
+            .iter()
+            .filter(|(key, value)| {
+                config
+                    .workload_pod_annotations
+                    .get(key.as_str())
+                    .is_some_and(|operator| value.as_str() != Some(operator.as_str()))
+            })
+            .map(|(key, _)| key.as_str())
+            .collect();
+        if !conflicts.is_empty() {
+            conflicts.sort_unstable();
+            return Err(format!(
+                "pod annotations conflict with the gateway's workload_pod_annotations: {}",
+                conflicts.join(", ")
+            ));
+        }
         reject_disallowed_pod_metadata_keys(
             "annotations",
             "allowed_pod_annotations",
@@ -11235,6 +11287,101 @@ mod tests {
                 matches!(Box::pin(driver.create_sandbox_inner(&sandbox)).await, Err(KubernetesDriverError::Precondition(message)) if message.contains("allow_driver_config"))
             );
         }
+    }
+
+    #[tokio::test]
+    async fn operator_workload_placement_renders_and_refuses_caller_conflicts() {
+        let operator_annotations = BTreeMap::from([(
+            "karpenter.sh/do-not-disrupt".to_string(),
+            "true".to_string(),
+        )]);
+        let render = |priority: &str, annotations: &BTreeMap<String, String>| {
+            sandbox_template_to_k8s(
+                &SandboxTemplate::default(),
+                false,
+                &std::collections::HashMap::new(),
+                false,
+                &SandboxPodParams {
+                    sandbox_id: "sandbox-1",
+                    workload_priority_class_name: priority,
+                    workload_pod_annotations: annotations,
+                    ..Default::default()
+                },
+            )
+        };
+        let unconfigured = render("", &BTreeMap::new());
+        assert!(unconfigured["spec"].get("priorityClassName").is_none());
+        assert_eq!(
+            unconfigured["metadata"]["annotations"],
+            serde_json::json!({LABEL_SANDBOX_ID: "sandbox-1"})
+        );
+        let configured = render("sandbox-workloads", &operator_annotations);
+        assert_eq!(
+            configured["spec"]["priorityClassName"],
+            serde_json::json!("sandbox-workloads")
+        );
+        assert_eq!(
+            configured["metadata"]["annotations"],
+            serde_json::json!({
+                LABEL_SANDBOX_ID: "sandbox-1",
+                "karpenter.sh/do-not-disrupt": "true",
+            })
+        );
+
+        let driver = KubernetesComputeDriver::new_for_test(KubernetesComputeConfig {
+            allow_driver_config: true,
+            allowed_pod_annotations: vec!["karpenter.sh/*".into()],
+            workload_priority_class_name: "sandbox-workloads".into(),
+            workload_pod_annotations: operator_annotations,
+            ..Default::default()
+        });
+        let sandbox = |template: serde_json::Value| Sandbox {
+            workspace: "team-a".into(),
+            name: "conflict".into(),
+            spec: Some(SandboxSpec {
+                template: Some(SandboxTemplate {
+                    driver_config: template
+                        .get("driver_config")
+                        .map(|value| json_struct(value.clone())),
+                    platform_config: template
+                        .get("platform_config")
+                        .map(|value| json_struct(value.clone())),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        for (template, expected) in [
+            (
+                serde_json::json!({"driver_config": {"pod": {"priority_class_name": "other"}}}),
+                "workload_priority_class_name",
+            ),
+            (
+                serde_json::json!({"platform_config": {"annotations": {"karpenter.sh/do-not-disrupt": "false"}}}),
+                "workload_pod_annotations: karpenter.sh/do-not-disrupt",
+            ),
+        ] {
+            let sandbox = sandbox(template);
+            let error = driver.validate_sandbox_create(&sandbox).await.unwrap_err();
+            assert_eq!(error.code(), tonic::Code::InvalidArgument);
+            assert!(error.message().contains(expected), "{}", error.message());
+            assert!(
+                matches!(Box::pin(driver.create_sandbox_inner(&sandbox)).await, Err(KubernetesDriverError::InvalidArgument(message)) if message.contains(expected))
+            );
+        }
+        validate_pod_metadata(
+            sandbox(serde_json::json!({
+                "driver_config": {"pod": {"priority_class_name": "sandbox-workloads"}},
+                "platform_config": {"annotations": {"karpenter.sh/do-not-disrupt": "true"}},
+            }))
+            .spec
+            .and_then(|spec| spec.template)
+            .as_ref()
+            .unwrap(),
+            &driver.config,
+        )
+        .unwrap();
     }
 
     #[tokio::test]
