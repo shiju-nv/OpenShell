@@ -188,6 +188,22 @@ fn ssh_base_command(proxy_command: &SandboxProxyCommand) -> Command {
     command
 }
 
+#[derive(Debug, thiserror::Error, miette::Diagnostic)]
+enum SshSpawnError {
+    #[error("could not find the `ssh` client")]
+    #[diagnostic(help("Install an OpenSSH client or put `ssh` on PATH."))]
+    NotFound(#[source] std::io::Error),
+    #[error("could not start the `ssh` client")]
+    Other(#[source] std::io::Error),
+}
+
+fn spawn_ssh(command: &mut TokioCommand) -> Result<Child, SshSpawnError> {
+    command.spawn().map_err(|error| match error.kind() {
+        std::io::ErrorKind::NotFound => SshSpawnError::NotFound(error),
+        _ => SshSpawnError::Other(error),
+    })
+}
+
 async fn wait_for_ssh(command: Command) -> Result<i32> {
     // Catch terminal signals in the parent while SSH receives the same signals
     // from the foreground process group. Unlike SIG_IGN, caught dispositions
@@ -198,10 +214,7 @@ async fn wait_for_ssh(command: Command) -> Result<i32> {
     } else {
         None
     };
-    let mut child = TokioCommand::from(command)
-        .kill_on_drop(true)
-        .spawn()
-        .into_diagnostic()?;
+    let mut child = spawn_ssh(TokioCommand::from(command).kill_on_drop(true))?;
     #[cfg(unix)]
     if let Some(signals) = signals.as_mut() {
         loop {
@@ -336,10 +349,7 @@ async fn run_main_attach_supervised(
     #[cfg(not(unix))]
     let _ = cancellation;
 
-    let mut command = TokioCommand::from(command);
-    command.kill_on_drop(true);
-
-    let mut child = command.spawn().into_diagnostic()?;
+    let mut child = spawn_ssh(TokioCommand::from(command).kill_on_drop(true))?;
 
     #[cfg(unix)]
     {
@@ -734,7 +744,7 @@ async fn run_forward(
 
     let port = spec.port;
     let mut cancellation = ConnectCancellation::new()?;
-    let mut child = command.spawn().into_diagnostic()?;
+    let mut child = spawn_ssh(&mut command)?;
     let readiness = cancellation
         .wait(wait_for_forward_start(&mut child, spec))
         .await
@@ -1233,7 +1243,7 @@ async fn ssh_tar_upload(
         let output = ssh_run_capture_stdout(session, &build_upload_destination_probe_cmd(path))
             .await
             .map_err(|error| {
-                if sync_error_is_retryable(&error) {
+                if error.is::<SshSpawnError>() || sync_error_is_retryable(&error) {
                     error
                 } else {
                     Report::new(upload::UploadError::Remote(error.to_string()))
@@ -1781,8 +1791,7 @@ fn file_list_archive_prefix(local_path: &Path) -> Option<PathBuf> {
 /// Run a small command on the sandbox over SSH and capture its stdout.
 ///
 /// Used by the download flow to probe whether the source path is a regular
-/// file or a directory before streaming the tar archive. Stderr is inherited
-/// so the user still sees any diagnostic output from ssh itself.
+/// file or a directory before streaming the tar archive.
 async fn ssh_run_capture_stdout(session: &SshSessionConfig, command: &str) -> Result<String> {
     let proxy = session.prepare().await?;
     let ssh = ssh_base_command(proxy.command());
@@ -1797,10 +1806,9 @@ async fn run_ssh_probe(mut ssh: Command, command: &str) -> Result<String> {
         .arg(command)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::inherit());
-    let output = TokioCommand::from(ssh)
-        .kill_on_drop(true)
-        .output()
+        .stderr(Stdio::piped());
+    let output = spawn_ssh(TokioCommand::from(ssh).kill_on_drop(true))?
+        .wait_with_output()
         .await
         .into_diagnostic()?;
     if !output.status.success() {
@@ -2031,6 +2039,10 @@ fn sync_error_is_retryable(error: &Report) -> bool {
     if let Some(error) = error.downcast_ref::<upload::UploadError>() {
         return error.is_retryable();
     }
+    // Context such as an upload destination can hold a word listed below.
+    if let Some(error) = error.downcast_ref::<SshSpawnError>() {
+        return matches!(error, SshSpawnError::Other(_));
+    }
     // These are about the host. Sending the archive again does not help, and
     // the paths in them may hold a word listed below.
     let about_the_host = [LINK_PHASE_BUSY, PLACE_FAILED, DESTINATION_APPEARED];
@@ -2119,11 +2131,7 @@ async fn extract_ssh_tar(
         .arg(tar_cmd)
         .stdin(Stdio::null())
         .stderr(Stdio::inherit());
-    let mut child = TokioCommand::from(ssh)
-        .stdout(writer)
-        .kill_on_drop(true)
-        .spawn()
-        .into_diagnostic()?;
+    let mut child = spawn_ssh(TokioCommand::from(ssh).stdout(writer).kill_on_drop(true))?;
     let given_up = Arc::new(AtomicBool::new(false));
     let unpack_given_up = Arc::clone(&given_up);
     let last_attempt = matches!(
@@ -5226,6 +5234,40 @@ mod tests {
         ] {
             assert!(effective.lines().any(|line| line == option), "{option}");
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn ssh_spawn_reports_missing_client_and_preserves_permission_errors() {
+        use std::io::{Error, ErrorKind};
+
+        let bin = tempfile::tempdir().unwrap();
+        let (proxy, _) = pinned_proxy("known_hosts");
+        let launch = || {
+            let mut command = ssh_base_command(&proxy);
+            command.env("PATH", bin.path());
+            wait_for_ssh(command)
+        };
+
+        let missing = launch().await.unwrap_err();
+        assert!(missing.to_string().contains("`ssh`"), "{missing:?}");
+        let help = missing.help().unwrap().to_string();
+        assert!(help.contains("Install an OpenSSH client"));
+        assert!(help.contains("PATH"));
+        assert_eq!(
+            missing.root_cause().downcast_ref::<Error>().unwrap().kind(),
+            ErrorKind::NotFound
+        );
+        let probe = missing.wrap_err("failed to inspect upload destination '/sandbox/connection'");
+        assert!(!sync_error_is_retryable(&probe), "{probe:?}");
+
+        fs::write(bin.path().join("ssh"), b"").unwrap();
+        let denied = launch().await.unwrap_err();
+        assert_eq!(
+            denied.root_cause().downcast_ref::<Error>().unwrap().kind(),
+            ErrorKind::PermissionDenied
+        );
+        assert!(denied.help().is_none());
     }
 
     #[cfg(unix)]

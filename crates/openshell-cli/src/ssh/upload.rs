@@ -29,6 +29,9 @@ const PRODUCER_QUEUE_CHUNKS: usize = 2;
 
 #[derive(Debug, Error, Diagnostic)]
 pub(super) enum UploadError {
+    #[error(transparent)]
+    #[diagnostic(transparent)]
+    Spawn(#[from] super::SshSpawnError),
     #[error("upload SSH transport failed: {0}")]
     Transport(String),
     #[error(
@@ -47,7 +50,10 @@ pub(super) enum UploadError {
 
 impl UploadError {
     pub(super) fn is_retryable(&self) -> bool {
-        matches!(self, Self::Transport(_))
+        matches!(
+            self,
+            Self::Transport(_) | Self::Spawn(super::SshSpawnError::Other(_))
+        )
     }
 }
 
@@ -126,10 +132,7 @@ where
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let mut child = TokioCommand::from(command)
-        .kill_on_drop(true)
-        .spawn()
-        .map_err(|error| UploadError::Transport(error.to_string()))?;
+    let mut child = super::spawn_ssh(TokioCommand::from(command).kill_on_drop(true))?;
     // EOF marks the end of the archive, so a failed or cancelled transfer must
     // stop SSH before its stdin closes. The transfer closes stdin only on
     // success, and declaring stdin first drops the guard, killing SSH, first.
