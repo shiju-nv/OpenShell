@@ -121,6 +121,25 @@ value as both the request and the limit so the scheduler reserves the same
 amount the sandbox can use. The VM driver currently accepts these flags but
 does not change VM allocation.
 
+On Kubernetes, add `--cpu-request` or `--memory-request` to ask the scheduler to
+reserve less than the limit. Each request flag requires its matching limit flag,
+uses the same quantity format, and leaves the limit unchanged.
+
+```shell
+openshell sandbox create --from registry.example.com/your-org/claude-agent:latest \
+  --cpu 2 --cpu-request 500m --memory 4Gi --memory-request 1Gi -- claude
+```
+
+Without a request flag, Kubernetes uses the limit as the request. When every
+request equals its limit, the pod can qualify for the Guaranteed QoS class. A
+smaller request makes the pod Burstable, so it can be placed on busier nodes
+but is more likely to be evicted when the node runs short of memory. A request
+larger than its limit is rejected by Kubernetes.
+
+Other drivers do not provide Kubernetes scheduler requests and may reject or
+ignore these flags. `openshell sandbox get` shows the CPU and memory limits
+and requests in the sandbox spec. The actual allocation depends on the driver.
+
 ### Driver-Specific Configuration
 
 Pass experimental driver-owned settings with `--driver-config-json`. The value

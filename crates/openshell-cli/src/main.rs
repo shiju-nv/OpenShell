@@ -1671,7 +1671,7 @@ enum SandboxCommands {
         name: Option<String>,
 
         /// Create the sandbox from a named sandbox template.
-        #[arg(long, conflicts_with_all = ["from", "gpu", "cpu", "memory", "driver_config_json", "envs", "env_from"])]
+        #[arg(long, conflicts_with_all = ["from", "gpu", "cpu", "memory", "cpu_request", "memory_request", "driver_config_json", "envs", "env_from"])]
         template: Option<String>,
 
         /// Experimental: create the sandbox as a child of this sandbox.
@@ -1741,6 +1741,18 @@ enum SandboxCommands {
         /// Memory limit for the sandbox (for example: 512Mi, 4Gi, 8G).
         #[arg(long)]
         memory: Option<String>,
+
+        /// CPU scheduler request, smaller than or equal to `--cpu` (for example: 250m).
+        /// Kubernetes uses the `--cpu` value when omitted. Drivers without
+        /// scheduler requests may reject it.
+        #[arg(long, requires = "cpu")]
+        cpu_request: Option<String>,
+
+        /// Memory scheduler request, smaller than or equal to `--memory` (for example: 1Gi).
+        /// Kubernetes uses the `--memory` value when omitted. Drivers without
+        /// scheduler requests may reject it.
+        #[arg(long, requires = "memory")]
+        memory_request: Option<String>,
 
         /// Driver-keyed JSON object for driver-specific sandbox settings.
         /// Disabled unless the gateway administrator enables `allow_driver_config`.
@@ -3862,6 +3874,8 @@ async fn run_async() -> Result<()> {
                     gpu,
                     cpu,
                     memory,
+                    cpu_request,
+                    memory_request,
                     driver_config_json,
                     providers,
                     policy,
@@ -3962,6 +3976,8 @@ async fn run_async() -> Result<()> {
                             gpu_requirements,
                             cpu: cpu.as_deref(),
                             memory: memory.as_deref(),
+                            cpu_request: cpu_request.as_deref(),
+                            memory_request: memory_request.as_deref(),
                             driver_config_json: driver_config_json.as_deref(),
                             editor,
                             providers: &providers,
@@ -7467,6 +7483,56 @@ mod tests {
     }
 
     #[test]
+    fn sandbox_create_resource_request_flags_parse_and_require_limits() {
+        let cli = Cli::try_parse_from([
+            "openshell",
+            "sandbox",
+            "create",
+            "--cpu",
+            "2",
+            "--cpu-request",
+            "250m",
+            "--memory",
+            "4Gi",
+            "--memory-request",
+            "1Gi",
+        ])
+        .expect("request flags with matching limits should parse");
+        match cli.command {
+            Some(Commands::Sandbox {
+                command:
+                    Some(SandboxCommands::Create {
+                        cpu_request,
+                        memory_request,
+                        ..
+                    }),
+                ..
+            }) => {
+                assert_eq!(cpu_request.as_deref(), Some("250m"));
+                assert_eq!(memory_request.as_deref(), Some("1Gi"));
+            }
+            other => panic!("expected SandboxCommands::Create, got: {other:?}"),
+        }
+
+        for args in [
+            &["--cpu-request", "250m"][..],
+            &["--memory-request", "1Gi"][..],
+            &["--memory", "4Gi", "--cpu-request", "250m"][..],
+            &["--cpu", "1", "--memory-request", "1Gi"][..],
+        ] {
+            let result = Cli::try_parse_from(
+                ["openshell", "sandbox", "create"]
+                    .into_iter()
+                    .chain(args.iter().copied()),
+            );
+            assert!(
+                result.is_err(),
+                "request without its limit should fail: {args:?}"
+            );
+        }
+    }
+
+    #[test]
     fn sandbox_create_driver_config_json_flag_parses() {
         let json = r#"{"kubernetes":{"pod":{"node_selector":{"pool":"gpu"}}}}"#;
         let cli = Cli::try_parse_from([
@@ -7593,6 +7659,12 @@ mod tests {
             ("--gpu", &["--gpu"][..]),
             ("--cpu", &["--cpu", "1"][..]),
             ("--memory", &["--memory", "2Gi"][..]),
+            ("--cpu-request", &["--cpu-request", "250m"][..]),
+            ("--memory-request", &["--memory-request", "1Gi"][..]),
+            (
+                "--cpu with --cpu-request",
+                &["--cpu", "1", "--cpu-request", "250m"][..],
+            ),
             ("--env", &["--env", "FOO=bar"][..]),
             (
                 "--driver-config-json",

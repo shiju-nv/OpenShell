@@ -313,6 +313,8 @@ fn is_provisional_container_exit(sandbox: &Sandbox) -> bool {
 fn build_sandbox_resource_limits(
     cpu: Option<&str>,
     memory: Option<&str>,
+    cpu_request: Option<&str>,
+    memory_request: Option<&str>,
 ) -> Result<Option<prost_types::Struct>> {
     use prost_types::{Struct, Value, value::Kind};
 
@@ -320,6 +322,19 @@ fn build_sandbox_resource_limits(
         Value {
             kind: Some(Kind::StringValue(value)),
         }
+    }
+
+    fn section(fields: std::collections::BTreeMap<String, Value>) -> Value {
+        Value {
+            kind: Some(Kind::StructValue(Struct { fields })),
+        }
+    }
+
+    if cpu_request.is_some() && cpu.is_none() {
+        return Err(miette!("--cpu-request requires --cpu"));
+    }
+    if memory_request.is_some() && memory.is_none() {
+        return Err(miette!("--memory-request requires --memory"));
     }
 
     let mut limits = std::collections::BTreeMap::new();
@@ -333,17 +348,32 @@ fn build_sandbox_resource_limits(
         );
     }
 
+    let mut requests = std::collections::BTreeMap::new();
+    if let Some(cpu_request) = cpu_request {
+        requests.insert(
+            "cpu".to_string(),
+            string_value(validate_cpu_quantity_flag("--cpu-request", cpu_request)?),
+        );
+    }
+    if let Some(memory_request) = memory_request {
+        requests.insert(
+            "memory".to_string(),
+            string_value(validate_memory_quantity_flag(
+                "--memory-request",
+                memory_request,
+            )?),
+        );
+    }
+
     if limits.is_empty() {
         return Ok(None);
     }
 
     let mut fields = std::collections::BTreeMap::new();
-    fields.insert(
-        "limits".to_string(),
-        Value {
-            kind: Some(Kind::StructValue(Struct { fields: limits })),
-        },
-    );
+    fields.insert("limits".to_string(), section(limits));
+    if !requests.is_empty() {
+        fields.insert("requests".to_string(), section(requests));
+    }
     Ok(Some(Struct { fields }))
 }
 
@@ -364,39 +394,47 @@ fn parse_driver_config_json(value: &str) -> Result<prost_types::Struct> {
 }
 
 fn validate_cpu_quantity(value: &str) -> Result<String> {
+    validate_cpu_quantity_flag("--cpu", value)
+}
+
+fn validate_cpu_quantity_flag(flag: &str, value: &str) -> Result<String> {
     let value = value.trim();
     if value.is_empty() {
-        return Err(miette!("--cpu must not be empty"));
+        return Err(miette!("{flag} must not be empty"));
     }
 
     if let Some(millicores) = value.strip_suffix('m') {
         if millicores.is_empty() || !millicores.bytes().all(|b| b.is_ascii_digit()) {
             return Err(miette!(
-                "invalid --cpu value '{value}': expected positive cores or millicores, for example 2, 0.5, or 500m"
+                "invalid {flag} value '{value}': expected positive cores or millicores, for example 2, 0.5, or 500m"
             ));
         }
         let millicores = millicores.parse::<u64>().into_diagnostic()?;
         if millicores == 0 {
-            return Err(miette!("--cpu must be greater than zero"));
+            return Err(miette!("{flag} must be greater than zero"));
         }
         return Ok(value.to_string());
     }
 
     let cores = value.parse::<f64>().map_err(|_| {
         miette!(
-            "invalid --cpu value '{value}': expected positive cores or millicores, for example 2, 0.5, or 500m"
+            "invalid {flag} value '{value}': expected positive cores or millicores, for example 2, 0.5, or 500m"
         )
     })?;
     if !cores.is_finite() || cores <= 0.0 {
-        return Err(miette!("--cpu must be greater than zero"));
+        return Err(miette!("{flag} must be greater than zero"));
     }
     Ok(value.to_string())
 }
 
 fn validate_memory_quantity(value: &str) -> Result<String> {
+    validate_memory_quantity_flag("--memory", value)
+}
+
+fn validate_memory_quantity_flag(flag: &str, value: &str) -> Result<String> {
     let value = value.trim();
     if value.is_empty() {
-        return Err(miette!("--memory must not be empty"));
+        return Err(miette!("{flag} must not be empty"));
     }
 
     let number_end = value
@@ -410,13 +448,13 @@ fn validate_memory_quantity(value: &str) -> Result<String> {
         )
     {
         return Err(miette!(
-            "invalid --memory value '{value}': expected positive bytes or a quantity such as 512Mi, 4Gi, or 8G"
+            "invalid {flag} value '{value}': expected positive bytes or a quantity such as 512Mi, 4Gi, or 8G"
         ));
     }
 
     let amount = number.parse::<u128>().into_diagnostic()?;
     if amount == 0 {
-        return Err(miette!("--memory must be greater than zero"));
+        return Err(miette!("{flag} must be greater than zero"));
     }
     Ok(value.to_string())
 }
@@ -463,6 +501,8 @@ pub struct SandboxCreateConfig<'a> {
     pub gpu_requirements: Option<GpuResourceRequirements>,
     pub cpu: Option<&'a str>,
     pub memory: Option<&'a str>,
+    pub cpu_request: Option<&'a str>,
+    pub memory_request: Option<&'a str>,
     pub driver_config_json: Option<&'a str>,
     pub editor: Option<Editor>,
     pub providers: &'a [String],
@@ -500,6 +540,8 @@ impl Default for SandboxCreateConfig<'_> {
             gpu_requirements: None,
             cpu: None,
             memory: None,
+            cpu_request: None,
+            memory_request: None,
             driver_config_json: None,
             editor: None,
             providers: &[],
@@ -1105,6 +1147,8 @@ async fn sandbox_create_boxed(
         gpu_requirements,
         cpu,
         memory,
+        cpu_request,
+        memory_request,
         driver_config_json,
         editor,
         providers,
@@ -1151,6 +1195,26 @@ async fn sandbox_create_boxed(
         ));
     }
 
+    if template.is_some()
+        && (from.is_some()
+            || gpu_requirements.is_some()
+            || cpu.is_some()
+            || memory.is_some()
+            || cpu_request.is_some()
+            || memory_request.is_some()
+            || driver_config_json.is_some()
+            || !environment.is_empty())
+    {
+        return Err(miette::miette!(
+            "--template cannot be combined with inline workload flags"
+        ));
+    }
+    let resource_limits = if template.is_none() {
+        build_sandbox_resource_limits(cpu, memory, cpu_request, memory_request)?
+    } else {
+        None
+    };
+
     // Plan every upload before provisioning so a rejected one leaves no sandbox.
     let upload_plans = uploads
         .iter()
@@ -1186,19 +1250,6 @@ async fn sandbox_create_boxed(
         .await
         .unwrap_or_default();
     warn_credential_env_vars(&environment, &profile_catalog, suppress_credential_warnings);
-
-    if template.is_some()
-        && (from.is_some()
-            || gpu_requirements.is_some()
-            || cpu.is_some()
-            || memory.is_some()
-            || driver_config_json.is_some()
-            || !environment.is_empty())
-    {
-        return Err(miette::miette!(
-            "--template cannot be combined with inline workload flags"
-        ));
-    }
 
     // Resolve the --from flag into a container image reference, or stage a
     // rootfs tar on the gateway and retain its single-use staging token.
@@ -1238,11 +1289,6 @@ async fn sandbox_create_boxed(
     if let Some(note) = policy_note {
         eprintln!("{note}");
     }
-    let resource_limits = if template.is_none() {
-        build_sandbox_resource_limits(cpu, memory)?
-    } else {
-        None
-    };
     let mut driver_config = if template.is_none() {
         driver_config_json
             .map(parse_driver_config_json)
@@ -2395,6 +2441,19 @@ where
             .as_ref()
             .map_or("never", |spec| { restart_policy_name(spec.restart_policy) })
     );
+    if let Some(resources) = detail_json.get("resources") {
+        println!("  {}", "Requested resources:".dimmed());
+        for (section, label) in [("limits", "Limits"), ("requests", "Requests")] {
+            if let Some(values) = resources.get(section).and_then(|v| v.as_object()) {
+                let rendered = values
+                    .iter()
+                    .map(|(key, value)| format!("{key}={}", value.as_str().unwrap_or_default()))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                println!("    {label}: {rendered}");
+            }
+        }
+    }
     if let Some(status) = sandbox.status.as_ref() {
         println!(
             "  {} {}",
@@ -4507,6 +4566,43 @@ fn restart_policy_name(policy: i32) -> &'static str {
     }
 }
 
+/// CPU and memory limits and requests recorded in the sandbox spec.
+///
+/// Reports only the requested `cpu` and `memory` strings under `limits` and
+/// `requests`; other resource keys and driver-owned settings are omitted, and
+/// the values are the requested spec, not observed runtime allocation.
+fn sandbox_spec_resources_to_json(sandbox: &Sandbox) -> Option<serde_json::Value> {
+    use prost_types::value::Kind;
+
+    let resources = sandbox
+        .spec
+        .as_ref()
+        .and_then(|spec| spec.template.as_ref())
+        .and_then(|template| template.resources.as_ref())?;
+    let mut out = serde_json::Map::new();
+    for section in ["limits", "requests"] {
+        let Some(Kind::StructValue(fields)) = resources
+            .fields
+            .get(section)
+            .and_then(|value| value.kind.as_ref())
+        else {
+            continue;
+        };
+        let mut section_json = serde_json::Map::new();
+        for key in ["cpu", "memory"] {
+            if let Some(Kind::StringValue(value)) =
+                fields.fields.get(key).and_then(|value| value.kind.as_ref())
+            {
+                section_json.insert(key.to_string(), serde_json::json!(value));
+            }
+        }
+        if !section_json.is_empty() {
+            out.insert(section.to_string(), serde_json::Value::Object(section_json));
+        }
+    }
+    (!out.is_empty()).then_some(serde_json::Value::Object(out))
+}
+
 fn sandbox_detail_to_json(
     sandbox: &Sandbox,
     config: &GetSandboxConfigResponse,
@@ -4521,6 +4617,9 @@ fn sandbox_detail_to_json(
         .as_ref()
         .map_or("never", |spec| restart_policy_name(spec.restart_policy));
     obj.insert("restart_policy".into(), serde_json::json!(restart_policy));
+    if let Some(resources) = sandbox_spec_resources_to_json(sandbox) {
+        obj.insert("resources".into(), resources);
+    }
     if let Some(status) = sandbox.status.as_ref() {
         obj.insert(
             "main_process_instance_id".into(),
@@ -9661,7 +9760,7 @@ mod tests {
 
     #[test]
     fn build_sandbox_resource_limits_sets_limits_only() {
-        let resources = build_sandbox_resource_limits(Some("500m"), Some("2Gi"))
+        let resources = build_sandbox_resource_limits(Some("500m"), Some("2Gi"), None, None)
             .expect("resource limits should parse")
             .expect("resource limits should be present");
 
@@ -9702,10 +9801,46 @@ mod tests {
 
     #[test]
     fn build_sandbox_resource_limits_rejects_invalid_quantities() {
-        assert!(build_sandbox_resource_limits(Some("0"), None).is_err());
-        assert!(build_sandbox_resource_limits(Some("half"), None).is_err());
-        assert!(build_sandbox_resource_limits(None, Some("0Gi")).is_err());
-        assert!(build_sandbox_resource_limits(None, Some("1.5Gi")).is_err());
+        assert!(build_sandbox_resource_limits(Some("0"), None, None, None).is_err());
+        assert!(build_sandbox_resource_limits(Some("half"), None, None, None).is_err());
+        assert!(build_sandbox_resource_limits(None, Some("0Gi"), None, None).is_err());
+        assert!(build_sandbox_resource_limits(None, Some("1.5Gi"), None, None).is_err());
+    }
+
+    #[test]
+    fn build_sandbox_resource_limits_sets_smaller_explicit_requests() {
+        let resources =
+            build_sandbox_resource_limits(Some("2"), Some("4Gi"), Some("250m"), Some("1Gi"))
+                .expect("resources should parse")
+                .expect("resources should be present");
+        let json = openshell_core::proto_struct::struct_to_json_value(&resources);
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "limits": {"cpu": "2", "memory": "4Gi"},
+                "requests": {"cpu": "250m", "memory": "1Gi"},
+            })
+        );
+
+        let cpu_only = build_sandbox_resource_limits(Some("2"), Some("4Gi"), Some("500m"), None)
+            .expect("resources should parse")
+            .expect("resources should be present");
+        assert_eq!(
+            openshell_core::proto_struct::struct_to_json_value(&cpu_only)["requests"],
+            serde_json::json!({"cpu": "500m"})
+        );
+    }
+
+    #[test]
+    fn build_sandbox_resource_limits_rejects_invalid_or_unpaired_requests() {
+        let err = build_sandbox_resource_limits(Some("1"), None, Some("0"), None)
+            .expect_err("zero cpu request should fail");
+        assert!(err.to_string().contains("--cpu-request"), "{err}");
+        let err = build_sandbox_resource_limits(None, Some("2Gi"), None, Some("1.5Gi"))
+            .expect_err("fractional memory request should fail");
+        assert!(err.to_string().contains("--memory-request"), "{err}");
+        assert!(build_sandbox_resource_limits(None, Some("2Gi"), Some("250m"), None).is_err());
+        assert!(build_sandbox_resource_limits(Some("1"), None, None, Some("1Gi")).is_err());
     }
 
     #[test]
@@ -11213,6 +11348,44 @@ mod tests {
         assert_eq!(json["policy_source"], "sandbox");
         assert!(json["revision"].is_null());
         assert!(json["policy"].is_null());
+    }
+
+    #[test]
+    fn sandbox_detail_to_json_reports_requested_cpu_and_memory_only() {
+        let resources = openshell_core::proto_struct::json_object_to_struct(
+            serde_json::json!({
+                "limits": {"cpu": "2", "memory": "4Gi", "example.com/device": "1"},
+                "requests": {"cpu": "250m"},
+                "claims": [{"name": "platform"}],
+            })
+            .as_object()
+            .unwrap()
+            .clone(),
+        )
+        .unwrap();
+        let sandbox = Sandbox {
+            spec: Some(SandboxSpec {
+                template: Some(super::SandboxTemplate {
+                    resources: Some(resources),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let config = GetSandboxConfigResponse::default();
+
+        let json = super::sandbox_detail_to_json(&sandbox, &config).unwrap();
+        assert_eq!(
+            json["resources"],
+            serde_json::json!({
+                "limits": {"cpu": "2", "memory": "4Gi"},
+                "requests": {"cpu": "250m"},
+            })
+        );
+
+        let json = super::sandbox_detail_to_json(&Sandbox::default(), &config).unwrap();
+        assert!(json.get("resources").is_none());
     }
 
     #[test]
