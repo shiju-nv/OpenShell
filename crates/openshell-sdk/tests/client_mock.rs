@@ -170,6 +170,7 @@ fn sandbox_with_phase_ws(
         } else {
             String::new()
         },
+        owner: String::new(),
     }
 }
 
@@ -663,6 +664,7 @@ impl OpenShell for TestOpenShell {
                 sandboxes,
                 next_page_token,
                 parent: None,
+                applied_owner: String::new(),
             }));
         }
         Ok(Response::new(proto::ListSandboxesResponse {
@@ -672,6 +674,7 @@ impl OpenShell for TestOpenShell {
             ],
             next_page_token: String::new(),
             parent: None,
+            applied_owner: String::new(),
         }))
     }
 

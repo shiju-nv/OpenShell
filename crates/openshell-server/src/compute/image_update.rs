@@ -2203,6 +2203,7 @@ BEGIN SELECT RAISE(ABORT, 'injected sandbox deletion failure'); END",
 
         for exit_code in [0, 1, 137] {
             let (runtime, driver, mut original) = fixture(true).await;
+            original.owner = "creator".into();
             crate::auth::sandbox_session::PersistedSandboxIdentity::new()
                 .unwrap()
                 .write(&mut original.metadata.as_mut().unwrap().annotations);
@@ -2217,6 +2218,7 @@ BEGIN SELECT RAISE(ABORT, 'injected sandbox deletion failure'); END",
                 .unwrap();
             assert_eq!(stopped.phase(), SandboxPhase::Stopped as i32);
             assert_eq!(stopped.status.as_ref().unwrap().exit_code, Some(exit_code));
+            assert_eq!(stopped.owner, original.owner);
             assert_eq!(
                 stopped.status.as_ref().unwrap().main_process_instance_id,
                 "exited-instance"
@@ -2247,12 +2249,14 @@ BEGIN SELECT RAISE(ABORT, 'injected sandbox deletion failure'); END",
             assert_eq!(updated.phase(), SandboxPhase::Stopped as i32);
             assert_eq!(updated.spec.as_ref().unwrap().command, command);
             assert_eq!(updated.status.as_ref().unwrap().exit_code, Some(exit_code));
+            assert_eq!(updated.owner, original.owner);
             let starting = runtime
                 .start_sandbox("default", original.object_name())
                 .await
                 .unwrap();
             assert_eq!(starting.phase(), SandboxPhase::Starting as i32);
             assert_eq!(starting.spec, updated.spec);
+            assert_eq!(starting.owner, original.owner);
             assert_eq!(starting.status.as_ref().unwrap().exit_code, None);
             let calls = driver.calls();
             assert_eq!(

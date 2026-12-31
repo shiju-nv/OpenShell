@@ -425,6 +425,8 @@ pub struct SandboxRef {
     /// Public OpenSSH SHA256 host identity; absent on older gateways.
     pub host_key_fingerprint: Option<String>,
     pub created_from_workload_template: Option<SandboxWorkloadTemplateProvenance>,
+    /// Subject that created the sandbox; absent on legacy sandboxes and older gateways.
+    pub owner: Option<String>,
     /// Service URLs returned by sandbox creation, keyed by service name. The
     /// empty key identifies the unnamed service. Non-create reads leave this empty.
     pub service_urls: HashMap<String, String>,
@@ -484,6 +486,7 @@ impl SandboxRef {
             host_key_fingerprint: (!sandbox.host_key_fingerprint.is_empty())
                 .then_some(sandbox.host_key_fingerprint),
             created_from_workload_template,
+            owner: (!sandbox.owner.is_empty()).then_some(sandbox.owner),
             service_urls: HashMap::new(),
             application_service_urls: HashMap::new(),
             gateway_service_urls: HashMap::new(),

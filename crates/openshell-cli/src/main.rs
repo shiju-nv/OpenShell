@@ -1922,6 +1922,10 @@ enum SandboxCommands {
         #[arg(long)]
         selector: Option<String>,
 
+        /// Only list sandboxes created by this exact subject (as shown by `whoami`).
+        #[arg(long, value_parser = clap::builder::NonEmptyStringValueParser::new())]
+        owner: Option<String>,
+
         /// Experimental: list only the child sandboxes of this sandbox.
         #[arg(long, conflicts_with = "all_workspaces", value_parser = clap::builder::NonEmptyStringValueParser::new(), add = ArgValueCompleter::new(completers::complete_sandbox_names))]
         parent: Option<String>,
@@ -4066,11 +4070,12 @@ async fn run_async() -> Result<()> {
                             ids,
                             names,
                             selector,
+                            owner,
                             parent,
                             output,
                             all_workspaces,
                         } => {
-                            run::sandbox_list(
+                            run::sandbox_list_with_owner(
                                 endpoint,
                                 page_size,
                                 &page_token,
@@ -4078,6 +4083,7 @@ async fn run_async() -> Result<()> {
                                 names,
                                 selector.as_deref(),
                                 parent.as_deref(),
+                                owner.as_deref(),
                                 output.as_str(),
                                 &cli.workspace,
                                 all_workspaces,

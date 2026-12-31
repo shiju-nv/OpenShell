@@ -1294,6 +1294,67 @@ impl Store {
         })
     }
 
+    /// Return one decoded keyset page of messages that also satisfy `keep`.
+    ///
+    /// Store pages are scanned in key order until `page_size` messages match
+    /// or the query is exhausted, so sparse matches still fill the page.
+    /// `next_cursor` is the last returned record and is present only when a
+    /// later record matches.
+    pub async fn list_filtered_message_page<T, F>(
+        &self,
+        query: ObjectListQuery<'_>,
+        after: Option<&ObjectCursor>,
+        page_size: u32,
+        mut keep: F,
+    ) -> PersistenceResult<MessagePage<T>>
+    where
+        T: Message + Default + ObjectType + SetResourceVersion,
+        F: FnMut(&T) -> bool,
+    {
+        let limit = usize::try_from(page_size)
+            .map_err(|_| PersistenceError::Pagination("page size does not fit usize".into()))?;
+        if limit == 0 {
+            return Err(PersistenceError::Pagination(
+                "page size must be greater than zero".into(),
+            ));
+        }
+        let mut messages = Vec::new();
+        let mut last_returned = None;
+        let mut scan_cursor = after.cloned();
+        loop {
+            let page = self
+                .list_object_page(
+                    T::object_type(),
+                    query,
+                    scan_cursor.as_ref(),
+                    FULL_SCAN_PAGE_SIZE,
+                )
+                .await?;
+            for record in page.records {
+                let cursor = ObjectCursor::from(&record);
+                let message: T = decode_record(record)?;
+                if !keep(&message) {
+                    continue;
+                }
+                if messages.len() == limit {
+                    return Ok(MessagePage {
+                        messages,
+                        next_cursor: last_returned,
+                    });
+                }
+                messages.push(message);
+                last_returned = Some(cursor);
+            }
+            let Some(next_cursor) = page.next_cursor else {
+                return Ok(MessagePage {
+                    messages,
+                    next_cursor: None,
+                });
+            };
+            scan_cursor = Some(next_cursor);
+        }
+    }
+
     /// Exhaust every keyset page and return all matching raw records.
     pub async fn collect_records(
         &self,

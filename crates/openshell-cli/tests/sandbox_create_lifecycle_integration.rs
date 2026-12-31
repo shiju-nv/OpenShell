@@ -444,6 +444,7 @@ impl OpenShell for TestOpenShell {
             sandboxes,
             next_page_token: String::new(),
             parent,
+            applied_owner: String::new(),
         }))
     }
 

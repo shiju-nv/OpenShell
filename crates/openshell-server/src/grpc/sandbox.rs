@@ -1805,6 +1805,11 @@ async fn handle_create_sandbox_inner(
         status: None,
         created_from_workload_template,
         parent,
+        // Same subject GetCurrentUser reports. Sandbox callers have no user identity.
+        owner: principal
+            .user_identity()
+            .map(|identity| identity.subject.clone())
+            .unwrap_or_default(),
     };
     super::validation::validate_object_metadata(sandbox.metadata.as_ref(), "sandbox")?;
     if let Some(template_id) = workload_template_id {
@@ -2295,6 +2300,11 @@ pub(super) async fn handle_list_sandboxes(
     if let Some(parent) = &parent {
         fingerprint.push(&parent.id);
     }
+    // Keep existing unfiltered and parent-only tokens. A subject may itself be
+    // a parent ID, so use a distinct pair of parameters for the owner filter.
+    if !request.owner.is_empty() {
+        fingerprint.extend(["owner", request.owner.as_str()]);
+    }
     let pagination = Pagination::new(
         request.page_size,
         &request.page_token,
@@ -2311,70 +2321,37 @@ pub(super) async fn handle_list_sandboxes(
             label_selector: selector,
         },
     };
-    if let Some(parent) = parent {
-        let (sandboxes, next_cursor) =
-            list_children_page(state, query, after, pagination.page_size(), &parent.id).await?;
-        return Ok(Response::new(ListSandboxesResponse {
-            sandboxes,
-            next_page_token: pagination.next_object_token(next_cursor.as_ref()),
-            // Tells the client the filter was applied: a gateway that
-            // predates child sandboxes ignores it and sets nothing here.
-            parent: Some(parent),
-        }));
+    let page = if parent.is_none() && request.owner.is_empty() {
+        state
+            .store
+            .list_message_page::<Sandbox>(query, after.as_ref(), pagination.page_size())
+            .await
+    } else {
+        state
+            .store
+            .list_filtered_message_page::<Sandbox, _>(
+                query,
+                after.as_ref(),
+                pagination.page_size(),
+                |sandbox| {
+                    parent.as_ref().is_none_or(|parent| {
+                        sandbox
+                            .parent
+                            .as_ref()
+                            .is_some_and(|link| link.id == parent.id)
+                    }) && (request.owner.is_empty() || sandbox.owner == request.owner)
+                },
+            )
+            .await
     }
-    let page = state
-        .store
-        .list_message_page::<Sandbox>(query, after.as_ref(), pagination.page_size())
-        .await
-        .map_err(|e| Status::internal(format!("list sandboxes failed: {e}")))?;
+    .map_err(|e| Status::internal(format!("list sandboxes failed: {e}")))?;
     let next_page_token = pagination.next_object_token(page.next_cursor.as_ref());
     Ok(Response::new(ListSandboxesResponse {
         sandboxes: page.messages,
         next_page_token,
-        parent: None,
+        parent,
+        applied_owner: request.owner,
     }))
-}
-
-/// Fill one response page with a parent's children, reading as many store
-/// pages as needed. When the response fills partway through a store page,
-/// the next cursor is the last record read, so the next page starts right
-/// after it instead of skipping the rest of that store page.
-async fn list_children_page(
-    state: &ServerState,
-    query: ObjectListQuery<'_>,
-    mut after: Option<crate::persistence::ObjectCursor>,
-    page_size: u32,
-    parent_id: &str,
-) -> Result<(Vec<Sandbox>, Option<crate::persistence::ObjectCursor>), Status> {
-    let limit = page_size as usize;
-    let mut children = Vec::new();
-    loop {
-        let page = state
-            .store
-            .list_object_page(Sandbox::object_type(), query, after.as_ref(), page_size)
-            .await
-            .map_err(|e| Status::internal(format!("list sandboxes failed: {e}")))?;
-        let read = page.records.len();
-        for (index, record) in page.records.into_iter().enumerate() {
-            let cursor = crate::persistence::ObjectCursor::from(&record);
-            let sandbox: Sandbox = crate::persistence::decode_record(record)
-                .map_err(|e| Status::internal(format!("list sandboxes failed: {e}")))?;
-            if sandbox
-                .parent
-                .as_ref()
-                .is_some_and(|parent| parent.id == parent_id)
-            {
-                children.push(sandbox);
-            }
-            if children.len() == limit && index + 1 < read {
-                return Ok((children, Some(cursor)));
-            }
-        }
-        match page.next_cursor {
-            Some(cursor) if children.len() < limit => after = Some(cursor),
-            next_cursor => return Ok((children, next_cursor)),
-        }
-    }
 }
 
 pub(super) async fn handle_create_sandbox_template(
@@ -8461,6 +8438,7 @@ mod tests {
             page_token,
             label_selector: String::new(),
             parent: parent.to_string(),
+            owner: String::new(),
             workspace_scope: Some(openshell_core::proto::workspace_selector("default")),
         }
     }
@@ -8487,9 +8465,7 @@ mod tests {
         }
         put_parent_record(&state, "e-other", &[], None, false).await;
 
-        // Store pages of two are [a-lead, b-child] [c-child, d-child]
-        // [e-other], so the first response fills on c-child, partway through
-        // the second store page; d-child must still come next.
+        // The first response fills on c-child. The cursor must resume at d-child.
         let first = handle_list_sandboxes(
             &state,
             authed_request(list_children_request("a-lead", 2, String::new())),
@@ -8500,6 +8476,14 @@ mod tests {
         assert_eq!(listed_names(&first), ["b-child", "c-child"]);
         assert!(!first.next_page_token.is_empty());
 
+        // A subject equal to the parent ID must not reuse a parent-only token.
+        let mut switched = list_children_request("", 2, first.next_page_token.clone());
+        switched.owner = link.id;
+        let err = handle_list_sandboxes(&state, authed_request(switched))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::InvalidArgument);
+
         let second = handle_list_sandboxes(
             &state,
             authed_request(list_children_request("a-lead", 2, first.next_page_token)),
@@ -8509,6 +8493,30 @@ mod tests {
         .into_inner();
         assert_eq!(listed_names(&second), ["d-child"]);
         assert!(second.next_page_token.is_empty());
+    }
+
+    #[tokio::test]
+    async fn owner_filter_narrows_an_authorized_parent() {
+        let state = child_sandboxes_state().await;
+        let lead_id = put_parent_record(&state, "lead", &[], None, false).await;
+        put_parent_record(&state, "other", &[], None, false).await;
+        let worker = create_child(&state, "worker", "lead").await;
+        create_child(&state, "sibling", "other").await;
+        let link = worker.parent.clone().unwrap();
+        put_parent_record(&state, "unowned", &[], Some(link), false).await;
+        assert_eq!(worker.owner, "dev-user");
+
+        let mut request = list_children_request("lead", 1, String::new());
+        request.owner.clone_from(&worker.owner);
+        let listed = handle_list_sandboxes(&state, authed_request(request))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(listed.parent.unwrap().id, lead_id);
+        assert_eq!(listed.applied_owner, "dev-user");
+        assert_eq!(listed.sandboxes.len(), 1);
+        assert_eq!(listed.sandboxes[0].object_id(), worker.object_id());
+        assert!(listed.next_page_token.is_empty());
     }
 
     #[tokio::test]
@@ -8806,6 +8814,7 @@ mod tests {
         spec.environment = HashMap::from([("SECRET_MODE".to_string(), "on".to_string())]);
         lead.metadata.as_mut().unwrap().labels =
             HashMap::from([("team".to_string(), "a".to_string())]);
+        lead.owner = "creator".to_string();
         state.store.put_message(&lead).await.unwrap();
 
         let child = handle_create_sandbox(
@@ -8820,6 +8829,7 @@ mod tests {
 
         assert_eq!(child.parent.as_ref().unwrap().id, lead_id);
         assert_eq!(child.object_workspace(), "default");
+        assert!(child.owner.is_empty());
         let spec = child.spec.as_ref().unwrap();
         let template = spec.template.as_ref().unwrap();
         assert_eq!(template.image, "registry.example.com/lead:1");
@@ -14580,6 +14590,7 @@ mod tests {
                 page_token: String::new(),
                 label_selector: String::new(),
                 parent: String::new(),
+                owner: String::new(),
                 workspace_scope: Some(openshell_core::proto::workspace_selector(
                     "default".to_string(),
                 )),
@@ -14599,6 +14610,7 @@ mod tests {
                 page_token: String::new(),
                 label_selector: String::new(),
                 parent: String::new(),
+                owner: String::new(),
                 workspace_scope: Some(openshell_core::proto::workspace_selector(
                     "beta".to_string(),
                 )),
@@ -14625,6 +14637,7 @@ mod tests {
                 page_token: String::new(),
                 label_selector: String::new(),
                 parent: String::new(),
+                owner: String::new(),
                 workspace_scope: Some(openshell_core::proto::workspace_selector(
                     "default".to_string(),
                 )),
@@ -14671,6 +14684,7 @@ mod tests {
                 page_token: String::new(),
                 label_selector: String::new(),
                 parent: String::new(),
+                owner: String::new(),
                 workspace_scope: Some(openshell_core::proto::all_workspaces_selector()),
             }),
         )
@@ -14685,6 +14699,7 @@ mod tests {
                 page_token: String::new(),
                 label_selector: String::new(),
                 parent: String::new(),
+                owner: String::new(),
                 workspace_scope: Some(openshell_core::proto::all_workspaces_selector()),
             }),
         )
@@ -14700,6 +14715,7 @@ mod tests {
                 page_token: first_page.next_page_token,
                 label_selector: String::new(),
                 parent: String::new(),
+                owner: String::new(),
                 workspace_scope: Some(openshell_core::proto::all_workspaces_selector()),
             }),
         )
@@ -14712,6 +14728,176 @@ mod tests {
             first_page.sandboxes[0].object_id(),
             second_page.sandboxes[0].object_id()
         );
+    }
+
+    #[tokio::test]
+    async fn sandbox_owner_is_creator_subject_and_filters_list_pages() {
+        use crate::auth::identity::{Identity, IdentityProvider};
+        use crate::auth::principal::{OperatorPrincipal, Principal, UserPrincipal};
+        use openshell_core::proto::{
+            GetCurrentUserRequest, GetSandboxRequest, ListSandboxesRequest,
+        };
+
+        fn identity(subject: &str) -> Identity {
+            Identity {
+                subject: subject.to_string(),
+                display_name: None,
+                roles: vec!["openshell-admin".to_string()],
+                scopes: vec![],
+                provider: IdentityProvider::Oidc,
+            }
+        }
+        fn as_principal<T>(principal: &Principal, inner: T) -> Request<T> {
+            let mut request = Request::new(inner);
+            request.extensions_mut().insert(principal.clone());
+            request
+        }
+        fn list(owner: &str, selector: &str, page_size: i32, token: &str) -> ListSandboxesRequest {
+            ListSandboxesRequest {
+                page_size,
+                page_token: token.to_string(),
+                label_selector: selector.to_string(),
+                workspace_scope: Some(openshell_core::proto::workspace_selector("default")),
+                owner: owner.to_string(),
+                parent: String::new(),
+            }
+        }
+
+        let state = test_server_state().await;
+        let alice = Principal::User(UserPrincipal {
+            identity: identity("alice"),
+        });
+        // Certificate-authenticated service credential.
+        let service = Principal::Operator(OperatorPrincipal {
+            identity: Identity {
+                provider: IdentityProvider::Mtls,
+                ..identity("svc-deployer")
+            },
+            certificate_sha256: "test-fingerprint".to_string(),
+        });
+        let create = |principal: &Principal, name: &str, labels: &[(&str, &str)]| {
+            as_principal(
+                principal,
+                CreateSandboxRequest {
+                    name: name.to_string(),
+                    spec: Some(SandboxSpec::default()),
+                    labels: labels
+                        .iter()
+                        .map(|(key, value)| ((*key).to_string(), (*value).to_string()))
+                        .collect(),
+                    workspace_scope: Some(openshell_core::proto::workspace_selector("default")),
+                    ..Default::default()
+                },
+            )
+        };
+
+        // Forged owner labels on a legacy record and a foreign sandbox never match.
+        let mut legacy = test_sandbox("legacy", Vec::new());
+        legacy.metadata.as_mut().unwrap().labels =
+            HashMap::from([("owner".to_string(), "alice".to_string())]);
+        state.store.put_message(&legacy).await.unwrap();
+        for (principal, name, labels) in [
+            (&alice, "a-alice", vec![]),
+            (&service, "b-svc", vec![("owner", "alice")]),
+            (&alice, "c-alice", vec![("team", "red")]),
+            (&service, "d-svc", vec![("team", "red")]),
+        ] {
+            handle_create_sandbox(&state, create(principal, name, &labels))
+                .await
+                .unwrap();
+        }
+
+        for (principal, name) in [(&alice, "a-alice"), (&service, "b-svc")] {
+            let whoami = crate::grpc::auth_rpc::handle_get_current_user(as_principal(
+                principal,
+                GetCurrentUserRequest {},
+            ))
+            .await
+            .unwrap()
+            .into_inner();
+            let got = handle_get_sandbox(
+                &state,
+                authed_request(GetSandboxRequest {
+                    name: name.to_string(),
+                    workspace_scope: Some(openshell_core::proto::workspace_selector("default")),
+                }),
+            )
+            .await
+            .unwrap()
+            .into_inner();
+            assert_eq!(got.sandbox.unwrap().owner, whoami.subject);
+        }
+
+        let names = |response: &ListSandboxesResponse| {
+            response
+                .sandboxes
+                .iter()
+                .map(|sandbox| sandbox.object_name().to_string())
+                .collect::<Vec<_>>()
+        };
+        let unfiltered = handle_list_sandboxes(&state, authed_request(list("", "", 100, "")))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(unfiltered.sandboxes.len(), 5);
+        assert!(unfiltered.applied_owner.is_empty());
+        let legacy_owner = unfiltered
+            .sandboxes
+            .iter()
+            .find(|sandbox| sandbox.object_name() == "legacy")
+            .unwrap();
+        assert!(legacy_owner.owner.is_empty());
+
+        // Filtered pages skip non-matching records and still fill.
+        let first = handle_list_sandboxes(&state, authed_request(list("alice", "", 1, "")))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(first.applied_owner, "alice");
+        assert_eq!(first.sandboxes.len(), 1);
+        assert!(!first.next_page_token.is_empty());
+        let second = handle_list_sandboxes(
+            &state,
+            authed_request(list("alice", "", 1, &first.next_page_token)),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+        assert!(second.next_page_token.is_empty());
+        let mut alice_names = [names(&first), names(&second)].concat();
+        alice_names.sort();
+        assert_eq!(alice_names, ["a-alice", "c-alice"]);
+
+        let red = handle_list_sandboxes(
+            &state,
+            authed_request(list("svc-deployer", "team=red", 10, "")),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+        assert_eq!(names(&red), ["d-svc"]);
+        let nobody = handle_list_sandboxes(&state, authed_request(list("bob", "", 10, "")))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(nobody.sandboxes.is_empty());
+        assert_eq!(nobody.applied_owner, "bob");
+
+        // Tokens are bound to the owner filter in both directions.
+        let unfiltered_page = handle_list_sandboxes(&state, authed_request(list("", "", 1, "")))
+            .await
+            .unwrap()
+            .into_inner();
+        for (owner, token) in [
+            ("svc-deployer", first.next_page_token.as_str()),
+            ("", first.next_page_token.as_str()),
+            ("alice", unfiltered_page.next_page_token.as_str()),
+        ] {
+            let err = handle_list_sandboxes(&state, authed_request(list(owner, "", 1, token)))
+                .await
+                .unwrap_err();
+            assert_eq!(err.code(), tonic::Code::InvalidArgument);
+        }
     }
 
     #[tokio::test]

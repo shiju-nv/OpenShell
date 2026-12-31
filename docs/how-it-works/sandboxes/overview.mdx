@@ -738,6 +738,16 @@ Filter the list by labels when you want a narrower view:
 openshell sandbox list --selector team=platform
 ```
 
+The read-only `owner` field records the creator's subject as reported by `openshell whoami`. It grants no access. Older sandboxes and children created by a sandbox without a user identity have no recorded owner.
+
+Use `--owner` to list sandboxes created by a particular subject. The exact match combines with workspace, label and parent filters.
+
+```shell
+openshell sandbox list --owner "$(openshell whoami -o json | jq -r .subject)"
+```
+
+If the gateway does not confirm it applied `--owner`, the CLI exits with an error before displaying results.
+
 Use `-o json` or `-o yaml` for machine-readable output:
 
 ```shell

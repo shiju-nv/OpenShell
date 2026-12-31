@@ -1255,6 +1255,10 @@ message Sandbox {
   // creation. Absent on a sandbox with no parent. Never changes. This API and its
   // behavior may change or be removed.
   SandboxParent parent = 21;
+  // Read-only subject of the authenticated creator, as reported by GetCurrentUser.
+  // The gateway sets this once. It grants no access and stays empty on legacy
+  // records and for children created by sandbox callers without a user identity.
+  string owner = 22;
 
   reserved 4, 5;
   reserved "phase", "current_policy_version";
@@ -1691,6 +1695,10 @@ message ListSandboxesRequest {
   // child sandboxes off, and with NOT_FOUND when no sandbox has that name.
   // This API and its behavior may change or be removed.
   string parent = 5;
+  // Optional exact Sandbox.owner filter, combined with the workspace scope,
+  // label selector and parent. Records without an owner never match a
+  // nonempty filter. Empty disables it.
+  string owner = 6;
 }
 
 // List providers attached to a sandbox request.
@@ -1816,6 +1824,10 @@ message ListSandboxesResponse {
   // tell that the list was not filtered. This API and its behavior may
   // change or be removed.
   SandboxParent parent = 3;
+  // Echoes ListSandboxesRequest.owner when the gateway applied it. Gateways
+  // that predate the owner filter leave it empty, so clients that set a
+  // filter must reject a response whose value differs.
+  string applied_owner = 4;
 }
 
 // List providers attached to a sandbox response.

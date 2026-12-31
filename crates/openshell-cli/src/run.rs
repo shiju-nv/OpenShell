@@ -2457,6 +2457,14 @@ where
         }
     }
 
+    if !sandbox.owner.is_empty() {
+        println!(
+            "  {} {}",
+            "Owner:".dimmed(),
+            rule_review_text(&sandbox.owner)
+        );
+    }
+
     if let Some(provenance) = &sandbox.created_from_workload_template {
         println!(
             "  {} {}@{}",
@@ -3936,6 +3944,43 @@ pub async fn sandbox_list(
     all_workspaces: bool,
     tls: &TlsOptions,
 ) -> Result<()> {
+    sandbox_list_with_owner(
+        server,
+        page_size,
+        page_token,
+        ids_only,
+        names_only,
+        label_selector,
+        parent,
+        None,
+        output,
+        workspace,
+        all_workspaces,
+        tls,
+    )
+    .await
+}
+
+/// List sandboxes, optionally narrowing the result to one creator.
+#[allow(clippy::too_many_arguments)]
+pub async fn sandbox_list_with_owner(
+    server: &str,
+    page_size: i32,
+    page_token: &str,
+    ids_only: bool,
+    names_only: bool,
+    label_selector: Option<&str>,
+    parent: Option<&str>,
+    owner: Option<&str>,
+    output: &str,
+    workspace: &str,
+    all_workspaces: bool,
+    tls: &TlsOptions,
+) -> Result<()> {
+    if owner == Some("") {
+        return Err(miette!("--owner requires a nonempty subject"));
+    }
+    let owner = owner.unwrap_or_default();
     let mut client = grpc_client(server, tls).await?;
 
     let response = client
@@ -3944,6 +3989,7 @@ pub async fn sandbox_list(
             page_token: page_token.to_string(),
             label_selector: label_selector.unwrap_or("").to_string(),
             parent: parent.unwrap_or_default().to_string(),
+            owner: owner.to_string(),
             workspace_scope: Some(if all_workspaces {
                 openshell_core::proto::all_workspaces_selector()
             } else {
@@ -3957,6 +4003,7 @@ pub async fn sandbox_list(
     if parent.is_some() {
         ensure_parent_filter_was_applied(&response)?;
     }
+    ensure_owner_filter_applied(owner, &response.applied_owner)?;
     let next_page_token = response.next_page_token;
     let sandboxes = response.sandboxes;
 
@@ -4115,6 +4162,16 @@ fn configuration_failure_message(sandbox: &Sandbox) -> Option<&str> {
         .filter(|message| !message.is_empty())
 }
 
+/// Older gateways ignore the owner filter and would return unfiltered results.
+fn ensure_owner_filter_applied(requested: &str, applied: &str) -> Result<()> {
+    if requested != applied {
+        return Err(miette::miette!(
+            "gateway did not apply the --owner filter; upgrade the gateway to filter sandboxes by owner"
+        ));
+    }
+    Ok(())
+}
+
 fn sandbox_to_json(sandbox: &Sandbox) -> serde_json::Value {
     use openshell_core::proto::ConfigurationAdmissionState;
 
@@ -4229,6 +4286,7 @@ fn sandbox_to_json(sandbox: &Sandbox) -> serde_json::Value {
         "configuration_admission": admission,
         "provisioning": provisioning,
         "created_from_workload_template": created_from_workload_template,
+        "owner": sandbox.owner,
         "parent": sandbox.parent.as_ref().map(|parent| serde_json::json!({
             "name": parent.name,
             "id": parent.id,
@@ -5212,6 +5270,7 @@ pub async fn sandbox_delete(
                     page_token,
                     label_selector: String::new(),
                     parent: String::new(),
+                    owner: String::new(),
                     workspace_scope: Some(openshell_core::proto::workspace_selector(workspace)),
                 })
                 .await
@@ -5323,6 +5382,7 @@ async fn wait_for_child_deletes(client: &mut GrpcClient, workspace: &str, name: 
                 page_token: String::new(),
                 label_selector: String::new(),
                 parent: name.to_string(),
+                owner: String::new(),
                 workspace_scope: Some(openshell_core::proto::workspace_selector(workspace)),
             })
             .await
@@ -11423,6 +11483,16 @@ mod tests {
         });
         assert_eq!(unknown["domain"], "unknown");
         assert_eq!(unknown["recovery_action"], "unspecified");
+    }
+
+    #[test]
+    fn owner_filter_requires_gateway_acknowledgment() {
+        super::ensure_owner_filter_applied("", "").unwrap();
+        super::ensure_owner_filter_applied("alice", "alice").unwrap();
+        // An older gateway ignores field 6 and leaves the echo empty.
+        let err = super::ensure_owner_filter_applied("alice", "").unwrap_err();
+        assert!(err.to_string().contains("--owner"), "{err}");
+        assert!(super::ensure_owner_filter_applied("alice", "bob").is_err());
     }
 
     #[test]

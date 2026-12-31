@@ -262,13 +262,16 @@ mod tests {
     // JWT Bearer adds strategy 8 and profile fields 8 and 9. Public profiles
     // and durable refresh rows share the JwtBearerScopePlacement enum.
     // Provisioning-event imports add a public-only relay operation.
+    // Sandbox owner is stored and returned. Its list filter and acknowledgment
+    // are public only. The set of shared message types stays the same.
     const PUBLIC_RPC_SCHEMA_SHA256: &str =
-        "37102329aa7047ff7591a9d7e4c00d726bafa54cd9a2a2fd7c2f92233b9232c4";
+        "79acbbc5edc429a1ba631e13e812ff71df99c8ef00579f8178cb8a2259a6b423";
     // The storage.v2 refresh root adds retired handles and the first mint's
     // provider revision. All fields from the prior root retain their wire tags.
     // Fields 119 and 120 pin the JWT audience and scope placement at configuration.
+    // Legacy sandboxes decode with an empty owner.
     const DURABLE_SCHEMA_SHA256: &str =
-        "be48ee152fc0b48fcdf7696fe340a48b5078cd47ab90f546e3e1fd272cc47641";
+        "d9fa89c227532c5039c2898c20620ba43c774043f04041d09b49c6bf3bd71f99";
     const PUBLIC_DURABLE_OVERLAP_SHA256: &str =
         "8b97e8e6deadae118eb02155fc2c254e640acc2d38f769eeee4e062a6eabc7f6";
     // Encoded with the schema that omitted stable_placeholder. Keep these
@@ -948,6 +951,7 @@ mod tests {
         let sandbox = Sandbox::decode(legacy_bytes(SANDBOX_WITHOUT_ENDPOINT_STATUS).as_slice())
             .expect("stored sandbox without a parent must decode");
         assert!(sandbox.parent.is_none());
+        assert!(sandbox.owner.is_empty());
     }
 
     #[test]

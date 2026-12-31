@@ -1247,6 +1247,7 @@ async fn propagate_policy_to_running_sandboxes(
                 label_selector: String::new(),
                 workspace_scope: Some(openshell_core::proto::all_workspaces_selector()),
                 parent: String::new(),
+                owner: String::new(),
             })
             .await
             .map_err(|status| format!("list sandboxes failed: {status}"))?
