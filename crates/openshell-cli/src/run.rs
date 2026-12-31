@@ -96,6 +96,7 @@ use tonic::metadata::AsciiMetadataValue;
 use tonic::{Code, Status};
 
 const PROVISIONAL_CONTAINER_EXIT_RECONCILIATION_TIMEOUT: Duration = Duration::from_secs(5);
+const CLEAN_WATCH_EOF_RECONCILIATION_TIMEOUT: Duration = Duration::from_secs(10);
 
 fn proto_timestamp_ms(timestamp: Option<&prost_types::Timestamp>) -> i64 {
     timestamp
@@ -308,6 +309,58 @@ fn is_provisional_container_exit(sandbox: &Sandbox) -> bool {
                         && condition.reason == "ContainerExited"
                 })
         })
+}
+
+/// Trust a `GetSandbox` read after a clean early `WatchSandbox` EOF only when
+/// it is the created object and its state is one the watch loop would accept.
+/// `read` is `None` when the read timed out.
+fn reconcile_clean_watch_eof(
+    expected_id: &str,
+    sandbox_name: &str,
+    read: Option<std::result::Result<Option<Sandbox>, Status>>,
+) -> Result<Sandbox> {
+    let inspect = format!("Inspect it with `openshell sandbox get {sandbox_name}`.");
+    let snapshot = match read {
+        None => {
+            return Err(miette::miette!(
+                "sandbox provisioning stream ended early and reading sandbox '{sandbox_name}' timed out; its state is unknown. {inspect}"
+            ));
+        }
+        Some(Err(status)) if status.code() == Code::NotFound => {
+            return Err(miette::miette!(
+                "sandbox provisioning stream ended early and sandbox '{sandbox_name}' no longer exists"
+            ));
+        }
+        Some(Err(status)) => {
+            return Err(miette::miette!(
+                "sandbox provisioning stream ended early and reading sandbox '{sandbox_name}' failed: {}. {inspect}",
+                status.message()
+            ));
+        }
+        Some(Ok(None)) => {
+            return Err(miette::miette!(
+                "sandbox provisioning stream ended early and sandbox '{sandbox_name}' no longer exists"
+            ));
+        }
+        Some(Ok(Some(snapshot))) => snapshot,
+    };
+    if expected_id.is_empty() || snapshot.object_id() != expected_id {
+        return Err(miette::miette!(
+            "sandbox provisioning stream ended early and sandbox '{sandbox_name}' is no longer the sandbox this command created. {inspect}"
+        ));
+    }
+    let phase = SandboxPhase::try_from(snapshot.phase()).unwrap_or(SandboxPhase::Unknown);
+    let conclusive = phase == SandboxPhase::Ready
+        || matches!(phase, SandboxPhase::Completed | SandboxPhase::Stopped)
+            && has_main_process_result(&snapshot)
+        || phase == SandboxPhase::Error && !is_provisional_container_exit(&snapshot);
+    if !conclusive {
+        return Err(miette::miette!(
+            "sandbox provisioning stream ended early while sandbox '{sandbox_name}' is in phase {}. {inspect}",
+            phase_name(snapshot.phase())
+        ));
+    }
+    Ok(snapshot)
 }
 
 fn build_sandbox_resource_limits(
@@ -1489,6 +1542,7 @@ async fn sandbox_create_boxed(
     let mut provisional_container_exit_deadline: Option<Instant> = None;
     // Track whether we saw the gateway become ready (from log messages).
     let mut saw_gateway_ready = false;
+    let mut clean_eof = false;
 
     loop {
         // Timeout only when provisioning goes idle. VM first-create can spend
@@ -1522,7 +1576,10 @@ async fn sandbox_create_boxed(
 
         let item = match maybe_item {
             Ok(Some(item)) => item,
-            Ok(None) => break, // stream ended
+            Ok(None) => {
+                clean_eof = provisional_container_exit_deadline.is_none();
+                break;
+            }
             Err(_elapsed) if provisional_container_exit_deadline.is_some() => break,
             Err(_elapsed) => {
                 // Timeout fired — the stream was idle for too long.
@@ -1644,6 +1701,52 @@ async fn sandbox_create_boxed(
             Some(openshell_core::proto::sandbox_stream_event::Payload::DraftPolicyUpdate(_))
             | None => {
                 // Draft policy updates are handled in the draft panel, not during provisioning.
+            }
+        }
+    }
+
+    // A clean EOF leaves no conclusive snapshot; read the created sandbox once.
+    if clean_eof {
+        let read = tokio::time::timeout(
+            CLEAN_WATCH_EOF_RECONCILIATION_TIMEOUT,
+            client.get_sandbox(with_owner_hint(GetSandboxRequest {
+                name: sandbox_name.clone(),
+                workspace_scope: Some(openshell_core::proto::workspace_selector(
+                    sandbox_workspace.clone(),
+                )),
+            })),
+        )
+        .await
+        .ok()
+        .map(|result| result.map(|response| response.into_inner().sandbox));
+        match reconcile_clean_watch_eof(sandbox.object_id(), &sandbox_name, read) {
+            Ok(snapshot) => {
+                if snapshot.phase() == SandboxPhase::Error as i32
+                    && !has_main_process_result(&snapshot)
+                    && let Some(status) = &snapshot.status
+                {
+                    for condition in &status.conditions {
+                        if condition.r#type == "Ready"
+                            && condition.status.eq_ignore_ascii_case("false")
+                        {
+                            last_error_reason =
+                                format!("{}: {}", condition.reason, condition.message);
+                        }
+                    }
+                }
+                last_phase = snapshot.phase();
+                last_sandbox = snapshot;
+                if last_phase == SandboxPhase::Ready as i32
+                    && let Some(d) = display.as_interactive_mut()
+                {
+                    d.clear();
+                }
+            }
+            Err(err) => {
+                if let Some(d) = display.as_interactive_mut() {
+                    d.finish_error("Provisioning stream ended unexpectedly");
+                }
+                return Err(err);
             }
         }
     }
@@ -8765,6 +8868,73 @@ mod tests {
         assert_eq!(
             super::child_provider_names(&names(&["github", "slack", "github"])),
             names(&["github", "slack"])
+        );
+    }
+
+    fn eof_snapshot(id: &str, phase: SandboxPhase) -> Sandbox {
+        let mut sandbox = Sandbox {
+            metadata: Some(ObjectMeta {
+                id: id.to_string(),
+                name: "demo".to_string(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        sandbox.set_phase(phase as i32);
+        sandbox
+    }
+
+    #[test]
+    fn clean_watch_eof_reconciliation_accepts_only_conclusive_original_sandbox() {
+        use super::reconcile_clean_watch_eof;
+
+        let ready = eof_snapshot("id-1", SandboxPhase::Ready);
+        assert!(reconcile_clean_watch_eof("id-1", "demo", Some(Ok(Some(ready.clone())))).is_ok());
+
+        let mut failed = eof_snapshot("id-1", SandboxPhase::Error);
+        failed.status = Some(SandboxStatus {
+            conditions: vec![SandboxCondition {
+                r#type: "Ready".to_string(),
+                status: "False".to_string(),
+                reason: "ImagePullFailed".to_string(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        failed.set_phase(SandboxPhase::Error as i32);
+        assert!(reconcile_clean_watch_eof("id-1", "demo", Some(Ok(Some(failed.clone())))).is_ok());
+
+        let refusal = |expected: &str, read| {
+            reconcile_clean_watch_eof(expected, "demo", read)
+                .expect_err("inconclusive state must be refused")
+                .to_string()
+        };
+        assert!(refusal("id-2", Some(Ok(Some(ready)))).contains("no longer the sandbox"));
+        assert!(
+            refusal("", Some(Ok(Some(eof_snapshot("", SandboxPhase::Ready)))))
+                .contains("no longer the sandbox")
+        );
+        assert!(refusal("id-1", Some(Err(Status::not_found("gone")))).contains("no longer exists"));
+        assert!(refusal("id-1", Some(Ok(None))).contains("no longer exists"));
+        assert!(refusal("id-1", None).contains("timed out"));
+        assert!(refusal("id-1", Some(Err(Status::unavailable("down")))).contains("failed: down"));
+
+        let pending = refusal(
+            "id-1",
+            Some(Ok(Some(eof_snapshot("id-1", SandboxPhase::Provisioning)))),
+        );
+        assert!(pending.contains("sandbox 'demo'"), "{pending}");
+        assert!(pending.contains("Provisioning"), "{pending}");
+
+        let mut provisional = failed;
+        provisional.status.as_mut().unwrap().conditions[0].reason = "ContainerExited".to_string();
+        assert!(refusal("id-1", Some(Ok(Some(provisional)))).contains("phase Error"));
+        assert!(
+            refusal(
+                "id-1",
+                Some(Ok(Some(eof_snapshot("id-1", SandboxPhase::Completed))))
+            )
+            .contains("phase Completed")
         );
     }
 

@@ -107,6 +107,7 @@ struct SandboxState {
     fail_delete_sandbox_message: Arc<Mutex<Option<String>>>,
     stop_response: Arc<Mutex<Option<Sandbox>>>,
     vm_error_after_started: Arc<AtomicBool>,
+    clean_eof_after_provisioning: Arc<AtomicBool>,
     vm_error_with_observed_exit: Arc<AtomicBool>,
     vm_slow_progress_before_ready: Arc<AtomicBool>,
     vm_log_churn_before_ready: Arc<AtomicBool>,
@@ -803,6 +804,10 @@ impl OpenShell for TestOpenShell {
         let sandbox_id = format!("id-{}", request.sandbox);
         let (tx, rx) = mpsc::channel(4);
         let vm_error_after_started = self.state.vm_error_after_started.load(Ordering::SeqCst);
+        let clean_eof_after_provisioning = self
+            .state
+            .clean_eof_after_provisioning
+            .load(Ordering::SeqCst);
         let vm_error_with_observed_exit = self
             .state
             .vm_error_with_observed_exit
@@ -864,6 +869,17 @@ impl OpenShell for TestOpenShell {
             }
             let mut ready = provisioning.clone();
             ready.set_phase(SandboxPhase::Ready as i32);
+            if clean_eof_after_provisioning {
+                // Close cleanly after an inconclusive snapshot; GetSandbox
+                // reports the sandbox as Ready.
+                let _ = tx
+                    .send(Ok(SandboxStreamEvent {
+                        payload: Some(sandbox_stream_event::Payload::Sandbox(provisioning)),
+                        cursor: String::new(),
+                    }))
+                    .await;
+                return;
+            }
             if ready_before_create_returns {
                 // A watch starts with the current snapshot. Keep it open so
                 // stream closure cannot hide a client that ignores Ready.
@@ -2928,6 +2944,52 @@ async fn sandbox_create_preserves_vm_error_when_exit_code_is_observed() {
             let rendered = err.to_string();
             assert!(rendered.contains("sandbox entered error phase while provisioning"));
             assert!(rendered.contains("ProcessExited: VM process exited with status 0"));
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn sandbox_create_reconciles_clean_watch_eof_with_get_sandbox() {
+    let server = run_server().await;
+    server
+        .openshell
+        .state
+        .clean_eof_after_provisioning
+        .store(true, Ordering::SeqCst);
+    let fake_ssh_dir = helpers::tempdir().unwrap();
+    let xdg_dir = helpers::tempdir().unwrap();
+
+    test_env(&fake_ssh_dir, &xdg_dir)
+        .run_async(async {
+            let tls = test_tls(&server);
+            install_fake_ssh(&fake_ssh_dir);
+
+            let exit_code = run::sandbox_create(
+                &server.endpoint,
+                "openshell",
+                run::SandboxCreateConfig {
+                    name: Some("clean-eof"),
+                    command: &["echo".into(), "OK".into()],
+                    ..test_config()
+                },
+                "default",
+                &tls,
+            )
+            .await
+            .expect("a same-ID Ready snapshot after clean EOF must continue creation");
+
+            assert_eq!(exit_code, 0);
+            assert_eq!(create_requests(&server).await.len(), 1);
+            assert!(deleted_names(&server).await.is_empty());
+            assert_eq!(
+                server
+                    .openshell
+                    .state
+                    .ssh_session_requests
+                    .load(Ordering::SeqCst),
+                1,
+                "the reconciled Ready snapshot must allow the command to attach"
+            );
         })
         .await;
 }
