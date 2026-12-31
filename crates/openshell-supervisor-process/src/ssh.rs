@@ -1376,6 +1376,11 @@ impl SshHandler {
         state.process = Some(exec.process.clone());
         state.command_started = true;
         state.terminal = exec.terminal.take();
+        let line_ending = if state.terminal.is_some() {
+            "\r\n"
+        } else {
+            "\n"
+        };
         let output_status = exec.output_status.take();
 
         let mut finisher = None;
@@ -1419,26 +1424,33 @@ impl SshHandler {
         let stderr_task = exec.stderr.map(|mut stderr| {
             let stderr_handle = handle.clone();
             tokio::spawn(async move {
+                // Whether the last forwarded stderr bytes end mid-line.
+                let mut mid_line = false;
                 let mut buffer = [0_u8; 4096];
                 loop {
                     match stderr.read(&mut buffer).await {
-                        Ok(0) | Err(_) => break,
+                        Ok(0) | Err(_) => break mid_line,
                         Ok(size) => {
-                            let _ = stderr_handle
+                            if stderr_handle
                                 .extended_data(channel, 1, buffer[..size].to_vec())
-                                .await;
+                                .await
+                                .is_ok()
+                            {
+                                mid_line = buffer[size - 1] != b'\n';
+                            }
                         }
                     }
                 }
             })
         });
         tokio::spawn(async move {
+            let mut stderr_mid_line = false;
             let status = if let Some(output_status) = output_status {
                 // The boundary stream's final status includes output delivery
                 // failure. Process wait alone reports only the child's exit.
                 let _ = stdout_task.await;
                 if let Some(task) = stderr_task {
-                    let _ = task.await;
+                    stderr_mid_line = task.await.unwrap_or(false);
                 }
                 output_status.await.ok()
             } else {
@@ -1458,9 +1470,26 @@ impl SshHandler {
                 )) => (128_i32.saturating_add(signal)).max(0).cast_unsigned(),
                 None => 74,
             };
-            let code = match finisher {
-                Some(finisher) => finisher.finish(&handle, code).await,
-                None => Some(code),
+            let code = if let Some(finisher) = finisher {
+                finisher.finish(&handle, code).await
+            } else {
+                // Only a recorded delivery failure explains 74; a decoded exit
+                // status, including a real 74, stays silent.
+                if let Some(failure) = exec.process.output_delivery_failure() {
+                    // Start the diagnostic on its own line after child stderr.
+                    let separator = if stderr_mid_line { line_ending } else { "" };
+                    let diagnostic = format!(
+                        "{separator}openshell: exec output delivery failed: {failure}; \
+                         exit status 74 reports this failure, not the command's result\
+                         {line_ending}"
+                    );
+                    let _ = tokio::time::timeout(
+                        STARTUP_DIAGNOSTIC_TIMEOUT,
+                        handle.extended_data(channel, 1, diagnostic.into_bytes()),
+                    )
+                    .await;
+                }
+                Some(code)
             };
             if let Some(input_abort) = input_abort {
                 input_abort.abort();

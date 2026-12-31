@@ -808,6 +808,7 @@ pub fn process(process: Arc<dyn BoundaryProcess>) -> Arc<crate::BoundaryProcess>
         process_id: "main".into(),
         exec: false,
         adopted: false,
+        output_failure: std::sync::OnceLock::new(),
     })
 }
 pub fn terminal(terminal: Arc<dyn BoundaryTerminal>) -> Arc<crate::BoundaryTerminal> {

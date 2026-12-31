@@ -639,3 +639,70 @@ async fn overflow_reports_failure_without_output_window_credit() {
     .await
     .expect("overflow waited for output credit before reporting failure");
 }
+
+#[tokio::test]
+async fn delivery_failure_reports_one_diagnostic_and_real_74_stays_silent() {
+    const DIAGNOSTIC: &str = "openshell: exec output delivery failed: boundary stream ended \
+        without an exit status; exit status 74 reports this failure, not the command's result\n";
+    tokio::time::timeout(DEADLINE, async {
+        // Each child stderr runs once with a lost stream and once with a real
+        // exit 74. The fixture sends no exit frame when its completion is
+        // abandoned.
+        let child_stderr: [&[u8]; 3] = [b"partial", b"child stderr\n", b""];
+        let mut sessions = VecDeque::new();
+        let mut controls = Vec::new();
+        for child in child_stderr {
+            for lost in [true, false] {
+                let (mut session, control) = exec_session();
+                if lost {
+                    session.output_status = Some(oneshot::channel().1);
+                }
+                sessions.push_back(session);
+                controls.push((child, lost, control));
+            }
+        }
+        let client = test_client(
+            None,
+            rpc_test::exec(Arc::new(TestExec(Mutex::new(sessions)))),
+            russh::client::Config::default(),
+        )
+        .await;
+        for (child, lost, mut control) in controls {
+            let mut channel = start_exec(&client).await;
+            control.stdout.write_all(b"\x00binary\xff").await.unwrap();
+            control.stderr.write_all(child).await.unwrap();
+            drop(control.stdout);
+            drop(control.stderr);
+            control
+                .process
+                .status
+                .send_replace(Some(BoundaryExitStatus::Exited(74)));
+            let (mut stdout, mut stderr, mut statuses) = (Vec::new(), Vec::new(), Vec::new());
+            while let Some(message) = channel.wait().await {
+                match message {
+                    ChannelMsg::Data { data } => stdout.extend_from_slice(&data),
+                    ChannelMsg::ExtendedData { data, ext: 1 } => stderr.extend_from_slice(&data),
+                    ChannelMsg::ExitStatus { exit_status } => statuses.push(exit_status),
+                    ChannelMsg::Close => break,
+                    _ => {}
+                }
+            }
+            assert_eq!(stdout, b"\x00binary\xff", "stdout carries only child bytes");
+            assert_eq!(statuses, [74]);
+            let mut expected = child.to_vec();
+            if lost {
+                if !child.is_empty() && !child.ends_with(b"\n") {
+                    expected.push(b'\n');
+                }
+                expected.extend_from_slice(DIAGNOSTIC.as_bytes());
+            }
+            assert_eq!(
+                String::from_utf8(stderr).unwrap(),
+                String::from_utf8(expected).unwrap(),
+                "lost={lost}"
+            );
+        }
+    })
+    .await
+    .expect("delivery failure blocked completion or a later exec");
+}

@@ -916,6 +916,7 @@ impl ReadyBoundary {
                     adopted: true,
                     client: self.client.clone(),
                     process_id: process_id.clone(),
+                    output_failure: std::sync::OnceLock::new(),
                 })
             };
             return Ok(Box::new(RunningBoundary {
@@ -924,6 +925,7 @@ impl ReadyBoundary {
                     adopted: true,
                     client: self.client.clone(),
                     process_id: process_id.clone(),
+                    output_failure: std::sync::OnceLock::new(),
                 }),
                 adopted_execs: execs.iter().map(adopted).collect(),
                 exec: Arc::new(BoundaryExec {
@@ -990,6 +992,7 @@ impl ReadyBoundary {
             adopted: false,
             client: self.client.clone(),
             process_id,
+            output_failure: std::sync::OnceLock::new(),
         });
         Ok(Box::new(RunningBoundary {
             process,
@@ -1126,6 +1129,38 @@ pub struct BoundaryProcess {
     adopted: bool,
     client: Arc<BoundaryClient>,
     process_id: String,
+    /// Set by the exec session's output pump when its stream ends without a
+    /// decoded exit status.
+    output_failure: std::sync::OnceLock<ExecDeliveryFailure>,
+}
+
+/// Why an exec session's output stream ended without a decoded exit status.
+///
+/// The session's `output_status` then reports `Exited(74)`, which says
+/// nothing about the command. The process may still be running or may have
+/// exited with any status; only [`BoundaryProcess::wait`] reports it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ExecDeliveryFailure {
+    /// The boundary stream closed before an exit frame.
+    EndedWithoutExit,
+    /// A stream frame was malformed, had an unknown type or could not be read.
+    InvalidFrame,
+    /// The exit frame payload did not decode.
+    UndecodableExit,
+    /// Output could not be written to the local session reader.
+    LocalOutput,
+}
+
+impl std::fmt::Display for ExecDeliveryFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::EndedWithoutExit => "boundary stream ended without an exit status",
+            Self::InvalidFrame => "invalid or unreadable boundary stream frame",
+            Self::UndecodableExit => "undecodable boundary exit status",
+            Self::LocalOutput => "local output write failed",
+        })
+    }
 }
 
 impl BoundaryProcess {
@@ -1133,6 +1168,15 @@ impl BoundaryProcess {
     #[must_use]
     pub fn process_id(&self) -> &str {
         &self.process_id
+    }
+
+    /// Delivery failure of the output stream opened with this exec, if any.
+    ///
+    /// Known once that session's `output_status` resolves. `None` after a
+    /// decoded exit status, including a real exit 74.
+    #[must_use]
+    pub fn output_delivery_failure(&self) -> Option<ExecDeliveryFailure> {
+        self.output_failure.get().copied()
     }
 
     pub async fn attach(&self) -> Result<ProcessAttachment, BackendError> {
@@ -1227,6 +1271,7 @@ async fn open_process_attachment(
         stdout_pump,
         stderr_pump,
         None,
+        None,
     ));
     let terminal: Option<Arc<BoundaryTerminal>> = if has_terminal {
         let terminal: Arc<BoundaryTerminal> = Arc::new(BoundaryTerminal { client, process_id });
@@ -1253,26 +1298,36 @@ async fn pump_process_responses(
     mut stdout: tokio::io::DuplexStream,
     mut stderr: tokio::io::DuplexStream,
     completion: Option<tokio::sync::oneshot::Sender<BoundaryExitStatus>>,
+    exec: Option<Arc<BoundaryProcess>>,
 ) {
-    let status = loop {
+    let outcome = loop {
         match read_stream_frame(&mut network).await {
             Ok(Some((STREAM_STDOUT, payload))) => {
                 if stdout.write_all(&payload).await.is_err() {
-                    break BoundaryExitStatus::Exited(74);
+                    break Err(ExecDeliveryFailure::LocalOutput);
                 }
             }
             Ok(Some((STREAM_STDERR, payload))) => {
                 if stderr.write_all(&payload).await.is_err() {
-                    break BoundaryExitStatus::Exited(74);
+                    break Err(ExecDeliveryFailure::LocalOutput);
                 }
             }
             Ok(Some((STREAM_EXIT, payload))) => {
                 break crate::protobuf::decode::<ExitStatusWire>(&payload)
-                    .map_or(BoundaryExitStatus::Exited(74), Into::into);
+                    .map(Into::into)
+                    .map_err(|_| ExecDeliveryFailure::UndecodableExit);
             }
-            Ok(None | Some(_)) | Err(_) => break BoundaryExitStatus::Exited(74),
+            Ok(None) => break Err(ExecDeliveryFailure::EndedWithoutExit),
+            Ok(Some(_)) | Err(_) => break Err(ExecDeliveryFailure::InvalidFrame),
         }
     };
+    let status = outcome.unwrap_or_else(|failure| {
+        // Record before completion so its receiver observes the reason.
+        if let Some(exec) = exec {
+            let _ = exec.output_failure.set(failure);
+        }
+        BoundaryExitStatus::Exited(74)
+    });
     if let Some(completion) = completion {
         let _ = completion.send(status);
     }
@@ -1455,20 +1510,21 @@ async fn open_exec_session(
     let (stdout, stdout_pump) = tokio::io::duplex(64 * 1024);
     let (stderr, stderr_pump) = tokio::io::duplex(64 * 1024);
     let (output_status_tx, output_status_rx) = tokio::sync::oneshot::channel();
+    let process: Arc<BoundaryProcess> = Arc::new(BoundaryProcess {
+        exec: true,
+        adopted: false,
+        client: client.clone(),
+        process_id: process_id.clone(),
+        output_failure: std::sync::OnceLock::new(),
+    });
     tokio::spawn(pump_exec_input(stdin_pump, network_writer));
     tokio::spawn(pump_process_responses(
         network_reader,
         stdout_pump,
         stderr_pump,
         Some(output_status_tx),
+        Some(process.clone()),
     ));
-
-    let process: Arc<BoundaryProcess> = Arc::new(BoundaryProcess {
-        exec: true,
-        adopted: false,
-        client: client.clone(),
-        process_id: process_id.clone(),
-    });
     let terminal: Option<Arc<BoundaryTerminal>> = if pty {
         Some(Arc::new(BoundaryTerminal { client, process_id }))
     } else {
@@ -4274,6 +4330,7 @@ mod tests {
             adopted: false,
             client: client.clone(),
             process_id: HELD_WAIT_PROCESS_ID.to_string(),
+            output_failure: std::sync::OnceLock::new(),
         };
         let waiting = tokio::spawn(async move { process.wait().await });
         held_waits_reach(1).await;
@@ -5330,6 +5387,7 @@ mod tests {
             stdout,
             stderr,
             Some(completion_tx),
+            None,
         ));
         write_stream_frame(&mut peer, STREAM_STDOUT, b"hello")
             .await
@@ -5343,6 +5401,73 @@ mod tests {
         assert_eq!(&bytes, b"hello");
         assert_eq!(completion_rx.await.unwrap(), BoundaryExitStatus::Exited(74));
         pump.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn exec_output_delivery_failures_are_typed() {
+        let certificate = test_certificate();
+        let client = Arc::new(BoundaryClient::new(
+            tls_runtime_descriptor("127.0.0.1:9".parse().unwrap(), certificate.client_tls),
+            test_bearer(&"a".repeat(32)),
+        ));
+        let real_exit = crate::protobuf::encode(&ExitStatusWire::Exited(74)).unwrap();
+        let cases = [
+            (Some((STREAM_EXIT, real_exit)), false, None),
+            (None, false, Some(ExecDeliveryFailure::EndedWithoutExit)),
+            (
+                Some((0xee, b"x".to_vec())),
+                false,
+                Some(ExecDeliveryFailure::InvalidFrame),
+            ),
+            (
+                Some((STREAM_EXIT, vec![0xff])),
+                false,
+                Some(ExecDeliveryFailure::UndecodableExit),
+            ),
+            (
+                Some((STREAM_STDOUT, b"lost".to_vec())),
+                true,
+                Some(ExecDeliveryFailure::LocalOutput),
+            ),
+        ];
+        for (frame, drop_stdout, expected) in cases {
+            let process = Arc::new(BoundaryProcess {
+                exec: true,
+                adopted: false,
+                client: client.clone(),
+                process_id: "exec".to_string(),
+                output_failure: std::sync::OnceLock::new(),
+            });
+            let (network, mut peer) = tokio::io::duplex(1024);
+            let network: BoundaryDuplexStream = Box::new(network);
+            let (reader, _writer) = tokio::io::split(network);
+            let (stdout, mut output) = tokio::io::duplex(1024);
+            let (stderr, _error_output) = tokio::io::duplex(1024);
+            let (completion_tx, completion_rx) = tokio::sync::oneshot::channel();
+            let pump = tokio::spawn(pump_process_responses(
+                reader,
+                stdout,
+                stderr,
+                Some(completion_tx),
+                Some(process.clone()),
+            ));
+            write_stream_frame(&mut peer, STREAM_STDOUT, b"kept")
+                .await
+                .unwrap();
+            let mut bytes = [0; 4];
+            output.read_exact(&mut bytes).await.unwrap();
+            assert_eq!(&bytes, b"kept");
+            if drop_stdout {
+                drop(output);
+            }
+            if let Some((kind, payload)) = frame {
+                write_stream_frame(&mut peer, kind, &payload).await.unwrap();
+            }
+            drop(peer);
+            assert_eq!(completion_rx.await.unwrap(), BoundaryExitStatus::Exited(74));
+            assert_eq!(process.output_delivery_failure(), expected, "{expected:?}");
+            pump.await.unwrap();
+        }
     }
 
     struct TestTlsIo(BoundaryDuplexStream);

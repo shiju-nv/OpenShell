@@ -361,6 +361,15 @@ failure instead of reporting success with incomplete output.
 If a background process keeps stdout or stderr open for more than 30 seconds
 after the command exits, `exec` reports an output delivery failure.
 
+If the supervisor loses the command's output stream before it receives an exit
+status, `exec` exits with code 74 and writes one line to stderr that starts with
+`openshell: exec output delivery failed:`, followed by the reason. Stdout keeps
+only command bytes. The line distinguishes this failure from a command that
+exits with code 74, which reports no extra line. After a delivery failure, the
+command may still be running or may have finished with any status, and output
+may be incomplete. OpenShell does not retry or relaunch the command. Check the
+command's side effects before you run it again.
+
 A failed final gRPC status also makes the CLI report failure, even if the remote command reported exit code zero. The CLI does not automatically retry the execution.
 
 Run an interactive shell with a TTY:

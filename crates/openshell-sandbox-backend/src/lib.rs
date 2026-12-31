@@ -25,7 +25,7 @@ pub mod stream_adapter;
 pub use openshell_core::proto::sandbox::backend::v1 as backend_proto;
 pub use runtime::{
     BoundBoundary, BoundaryExec, BoundaryLaunchOutcome, BoundaryLoopbackConnector, BoundaryProcess,
-    BoundaryTakeover, BoundaryTerminal, ConfirmedBoundary, ExecSession,
+    BoundaryTakeover, BoundaryTerminal, ConfirmedBoundary, ExecDeliveryFailure, ExecSession,
     MAX_RESTORE_REFERENCE_BYTES, NetworkMediationSource, OpenShellRuntimeBackend,
     ProcessAttachment, ProcessEventSource, ReadyBoundary, ResumeLaunch, RunningBoundary,
 };
