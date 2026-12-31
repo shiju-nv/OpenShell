@@ -34,6 +34,7 @@ enum Scenario {
     EarlyExit,
     ErrorAfterExit,
     ErrorAfterInput,
+    Evicted,
     /// The gateway's readiness gate rejects the first interactive attempt,
     /// then the edge proxy answers the routed resend as unavailable.
     ReadinessThenRoutedUnavailable,
@@ -106,7 +107,7 @@ impl MockGateway {
                 let _ = output.send(Ok(exit(0))).await;
                 return;
             }
-            Scenario::Echo | Scenario::ErrorAfterInput => {}
+            Scenario::Echo | Scenario::ErrorAfterInput | Scenario::Evicted => {}
         }
 
         loop {
@@ -181,6 +182,20 @@ impl OpenShell for MockGateway {
             // roll, which is exactly when the rewait re-reads the sandbox.
             return Err(Status::unavailable("no healthy upstream"));
         }
+        let (phase, conditions) = if matches!(self.scenario, Scenario::Evicted) {
+            (
+                proto::SandboxPhase::Error,
+                vec![proto::SandboxCondition {
+                    r#type: "Ready".to_string(),
+                    status: "False".to_string(),
+                    reason: "PodFailed".to_string(),
+                    message: "Evicted: node-private-detail".to_string(),
+                    transition_time: None,
+                }],
+            )
+        } else {
+            (proto::SandboxPhase::Ready, Vec::new())
+        };
         let mut response = Response::new(proto::SandboxResponse {
             sandbox: Some(proto::Sandbox {
                 metadata: Some(proto::datamodel::v1::ObjectMeta {
@@ -190,7 +205,8 @@ impl OpenShell for MockGateway {
                     ..Default::default()
                 }),
                 status: Some(proto::SandboxStatus {
-                    phase: proto::SandboxPhase::Ready.into(),
+                    phase: phase.into(),
+                    conditions,
                     ..Default::default()
                 }),
                 ..Default::default()
@@ -548,4 +564,30 @@ async fn rewait_entry_read_tolerates_unavailable() {
     assert_eq!(calls.lookups, 3, "the rewait must retry the transient read");
     assert_eq!(calls.interactive, 2);
     assert_eq!(calls.starts.len(), 1, "a command must not be relaunched");
+}
+
+#[tokio::test]
+async fn evicted_sandbox_refusal_names_eviction_without_condition_text() {
+    let gateway = TestGateway::start(Scenario::Evicted).await;
+    let output = finish(gateway.spawn()).await;
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    // Normalize the line breaks that miette inserts in long diagnostics.
+    let stderr = stderr
+        .split_whitespace()
+        .filter(|word| *word != "│")
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(
+        stderr.contains(
+            "sandbox 'test-sandbox' is not ready (phase: Error); wait for it to reach Ready \
+             state. Kubernetes evicted the sandbox Pod."
+        ),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("node-private-detail"), "{stderr}");
+    let calls = gateway.calls.lock().unwrap();
+    assert_eq!(calls.lookups, 1);
+    assert!(calls.starts.is_empty(), "a refused exec must not start");
+    assert_eq!(calls.unary, 0);
 }

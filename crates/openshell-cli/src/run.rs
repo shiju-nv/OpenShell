@@ -2750,12 +2750,36 @@ async fn fetch_sandbox(
 /// without reaching `Ready`.
 fn sandbox_not_ready_report(
     name: &str,
-    phase: SandboxPhase,
+    sandbox: &Sandbox,
     wait_suffix: Option<&str>,
 ) -> miette::Report {
+    use openshell_core::driver_utils::{CONDITION_POD_EVICTION, CONDITION_POD_FAILED};
+
+    // Report the known cause without copying private node details into stderr.
+    let conditions = sandbox
+        .status
+        .as_ref()
+        .map_or(&[][..], |status| status.conditions.as_slice());
+    let eviction = if conditions.iter().any(|condition| {
+        condition.r#type == "Ready"
+            && condition.status.eq_ignore_ascii_case("false")
+            && condition.reason == CONDITION_POD_FAILED
+            && (condition.message == CONDITION_POD_EVICTION
+                || condition.message.starts_with("Evicted: "))
+    }) {
+        ". Kubernetes evicted the sandbox Pod."
+    } else if conditions.iter().any(|condition| {
+        condition.r#type == "LastTermination"
+            && condition.status.eq_ignore_ascii_case("true")
+            && condition.reason == CONDITION_POD_EVICTION
+    }) {
+        ". Kubernetes evicted the sandbox Pod at its last termination."
+    } else {
+        ""
+    };
     miette::miette!(
-        "sandbox '{name}' is not ready (phase: {}){}; wait for it to reach Ready state",
-        phase_name(phase as i32),
+        "sandbox '{name}' is not ready (phase: {}){}; wait for it to reach Ready state{eviction}",
+        phase_name(sandbox.phase()),
         wait_suffix.unwrap_or_default()
     )
 }
@@ -2817,7 +2841,7 @@ async fn wait_for_sandbox_ready(
                 let suffix = wait
                     .filter(|_| exec_wait_is_waitable(phase))
                     .map(|wait| exec_wait_stopped_suffix(wait.elapsed(), phase_name(phase as i32)));
-                return Err(sandbox_not_ready_report(&name, phase, suffix.as_deref()));
+                return Err(sandbox_not_ready_report(&name, &sandbox, suffix.as_deref()));
             }
             ExecWaitPlan::Sleep(delay) => delay,
         };
@@ -2834,7 +2858,7 @@ async fn wait_for_sandbox_ready(
             // A late timer wake must not start a read outside the budget.
             return Err(sandbox_not_ready_report(
                 &name,
-                phase,
+                &sandbox,
                 Some(&exec_wait_stopped_suffix(
                     wait.elapsed(),
                     phase_name(phase as i32),
@@ -2848,7 +2872,7 @@ async fn wait_for_sandbox_ready(
                 Err(_elapsed) => {
                     return Err(sandbox_not_ready_report(
                         &name,
-                        phase,
+                        &sandbox,
                         Some(&exec_wait_stopped_suffix(
                             wait.elapsed(),
                             phase_name(phase as i32),
@@ -9135,13 +9159,96 @@ mod tests {
         }
     }
 
+    fn exec_refusal(phase: SandboxPhase, conditions: &[(&str, &str, &str, &str)]) -> String {
+        let sandbox = Sandbox {
+            status: Some(SandboxStatus {
+                phase: phase.into(),
+                conditions: conditions
+                    .iter()
+                    .map(|(kind, status, reason, message)| SandboxCondition {
+                        r#type: (*kind).to_string(),
+                        status: (*status).to_string(),
+                        reason: (*reason).to_string(),
+                        message: (*message).to_string(),
+                        transition_time: None,
+                    })
+                    .collect(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        sandbox_not_ready_report("demo", &sandbox, None).to_string()
+    }
+
+    #[test]
+    fn exec_refusal_reports_known_kubernetes_eviction_without_condition_text() {
+        let base = "sandbox 'demo' is not ready (phase: Error); wait for it to reach Ready state";
+        assert_eq!(
+            exec_refusal(
+                SandboxPhase::Error,
+                &[(
+                    "Ready",
+                    "False",
+                    "PodFailed",
+                    "Evicted: The node was low on resource: memory. node-private-detail"
+                )]
+            ),
+            format!("{base}. Kubernetes evicted the sandbox Pod.")
+        );
+        assert_eq!(
+            exec_refusal(
+                SandboxPhase::Error,
+                &[("Ready", "False", "PodFailed", "Evicted")]
+            ),
+            format!("{base}. Kubernetes evicted the sandbox Pod.")
+        );
+        assert_eq!(
+            exec_refusal(
+                SandboxPhase::Provisioning,
+                &[("LastTermination", "True", "Evicted", "node pressure secret")]
+            ),
+            "sandbox 'demo' is not ready (phase: Provisioning); wait for it to reach Ready state. \
+             Kubernetes evicted the sandbox Pod at its last termination."
+        );
+    }
+
+    #[test]
+    fn exec_refusal_keeps_unrecognized_failures_unchanged() {
+        let base = "sandbox 'demo' is not ready (phase: Error); wait for it to reach Ready state";
+        for conditions in [
+            vec![],
+            vec![("Ready", "False", "PodFailed", "OOMKilled: Evicted")],
+            vec![("Ready", "False", "PodFailed", "EvictedByUser")],
+            vec![("Ready", "False", "PodFailed", "")],
+            vec![("Ready", "True", "PodFailed", "Evicted")],
+            vec![("Ready", "False", "Evicted", "Evicted")],
+            vec![("LastTermination", "False", "Evicted", "")],
+            vec![("LastTermination", "True", "OOMKilled", "Evicted")],
+            vec![("Suspended", "True", "Evicted", "Evicted")],
+        ] {
+            assert_eq!(
+                exec_refusal(SandboxPhase::Error, &conditions),
+                base,
+                "{conditions:?}"
+            );
+        }
+    }
+
     #[test]
     fn not_ready_report_appends_the_wait_suffix_only_when_given_one() {
         use openshell_core::proto::SandboxPhase;
 
+        let snapshot = |phase: SandboxPhase| Sandbox {
+            status: Some(SandboxStatus {
+                phase: phase.into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
         // A terminal phase never had a wait, so its failure carries no suffix.
         assert_eq!(
-            sandbox_not_ready_report("x", SandboxPhase::Stopped, None).to_string(),
+            sandbox_not_ready_report("x", &snapshot(SandboxPhase::Stopped), None).to_string(),
             "sandbox 'x' is not ready (phase: Stopped); wait for it to reach Ready state"
         );
         // A waitable phase whose wait ran out names the budget and last phase
@@ -9149,7 +9256,7 @@ mod tests {
         assert_eq!(
             sandbox_not_ready_report(
                 "x",
-                SandboxPhase::Provisioning,
+                &snapshot(SandboxPhase::Provisioning),
                 Some(" (exec wait stopped after 45s; last observed phase: Provisioning)"),
             )
             .to_string(),
