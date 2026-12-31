@@ -143,6 +143,7 @@ Install the software for the compute driver you use:
 | Podman | 5.x | Required for Podman-backed gateways. |
 | Kubernetes | 1.33 (tested) | Older cluster versions are untested; compatibility is not guaranteed. |
 | Helm | 3.x | Required to install `deploy/helm/openshell`. |
+| <span id="agent-sandbox-controller" className="scroll-mt-content-padded">Agent Sandbox controller</span> | Not specified | Required for Kubernetes-backed gateways. CI tests v0.4.6 (v1alpha1 fallback), v0.5.0 (v1beta1 baseline), and v1.0.3 (v1beta1). For the test configuration, see the [K3s conformance version baseline](https://github.com/ai-openshell/openshell/blob/da3104d51010330bd13f013609ea8bd440b7d990/CI.md#k3s-conformance-version-baseline). |
 | kubectl | Compatible with your cluster | Required for Kubernetes operational inspection and secret creation. |
 | Host virtualization | Host dependent | Required for MicroVM-backed gateways. MicroVM uses Hypervisor.framework on macOS and KVM on Linux. |
 
