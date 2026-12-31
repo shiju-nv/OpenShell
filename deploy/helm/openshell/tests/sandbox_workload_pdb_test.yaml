@@ -1,0 +1,193 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+suite: sandbox workload PodDisruptionBudget
+templates:
+  - templates/sandbox-workload-pdb.yaml
+  - templates/supervisor-pdb.yaml
+release:
+  name: openshell
+  namespace: gateway
+tests:
+  - it: renders no workload budget by default
+    template: templates/sandbox-workload-pdb.yaml
+    asserts:
+      - hasDocuments:
+          count: 0
+
+  - it: renders no workload budget for reused values without the setting
+    template: templates/sandbox-workload-pdb.yaml
+    set:
+      sandboxWorkloadPodDisruptionBudget: null
+    asserts:
+      - hasDocuments:
+          count: 0
+
+  - it: selects only workload Pods in the shared sandbox namespace
+    template: templates/sandbox-workload-pdb.yaml
+    set:
+      server.sandboxNamespace: sandboxes
+      sandboxWorkloadPodDisruptionBudget:
+        enabled: true
+        minAvailable: 101
+    asserts:
+      - hasDocuments:
+          count: 1
+      - isKind:
+          of: PodDisruptionBudget
+      - isAPIVersion:
+          of: policy/v1
+      - equal:
+          path: metadata.name
+          value: openshell-sandbox-workloads
+      - equal:
+          path: metadata.namespace
+          value: sandboxes
+      - equal:
+          path: spec
+          value:
+            minAvailable: 101
+            selector:
+              matchLabels:
+                openshell.ai/boundary-role: workload
+
+  - it: defaults the workload budget namespace to the release namespace
+    template: templates/sandbox-workload-pdb.yaml
+    set:
+      sandboxWorkloadPodDisruptionBudget:
+        enabled: true
+        minAvailable: 1
+    asserts:
+      - equal:
+          path: metadata.namespace
+          value: gateway
+
+  - it: leaves the shared supervisor budget unchanged
+    template: templates/supervisor-pdb.yaml
+    set:
+      gatewayConfig:
+        openshell.drivers.kubernetes:
+          supervisor_topology: gateway
+      sandboxWorkloadPodDisruptionBudget:
+        enabled: true
+        minAvailable: 5
+    asserts:
+      - equal:
+          path: metadata.namespace
+          value: gateway
+      - equal:
+          path: spec
+          value:
+            maxUnavailable: 1
+            selector:
+              matchLabels:
+                app.kubernetes.io/name: openshell-supervisor
+                app.kubernetes.io/instance: openshell
+                app.kubernetes.io/component: supervisor
+
+  - it: requires minAvailable when enabled
+    template: templates/sandbox-workload-pdb.yaml
+    set:
+      sandboxWorkloadPodDisruptionBudget.enabled: true
+    asserts:
+      - failedTemplate:
+          errorMessage: sandboxWorkloadPodDisruptionBudget.minAvailable must be a positive integer, not a percentage
+
+  - it: rejects a percentage minAvailable
+    template: templates/sandbox-workload-pdb.yaml
+    set:
+      sandboxWorkloadPodDisruptionBudget:
+        enabled: true
+        minAvailable: "50%"
+    asserts:
+      - failedTemplate:
+          errorMessage: sandboxWorkloadPodDisruptionBudget.minAvailable must be a positive integer, not a percentage
+
+  - it: rejects a zero minAvailable
+    template: templates/sandbox-workload-pdb.yaml
+    set:
+      sandboxWorkloadPodDisruptionBudget:
+        enabled: true
+        minAvailable: 0
+    asserts:
+      - failedTemplate:
+          errorMessage: sandboxWorkloadPodDisruptionBudget.minAvailable must be a positive integer, not a percentage
+
+  - it: rejects a fractional minAvailable
+    template: templates/sandbox-workload-pdb.yaml
+    set:
+      sandboxWorkloadPodDisruptionBudget:
+        enabled: true
+        minAvailable: 1.5
+    asserts:
+      - failedTemplate:
+          errorMessage: sandboxWorkloadPodDisruptionBudget.minAvailable must be a positive integer, not a percentage
+
+  - it: rejects maxUnavailable
+    template: templates/sandbox-workload-pdb.yaml
+    set:
+      sandboxWorkloadPodDisruptionBudget:
+        enabled: true
+        minAvailable: 1
+        maxUnavailable: 1
+    asserts:
+      - failedTemplate:
+          errorMessage: sandboxWorkloadPodDisruptionBudget supports only minAvailable; sandbox workloads have no scale for maxUnavailable
+
+  - it: rejects a non-boolean enabled
+    template: templates/sandbox-workload-pdb.yaml
+    set:
+      sandboxWorkloadPodDisruptionBudget:
+        enabled: "true"
+        minAvailable: 1
+    asserts:
+      - failedTemplate:
+          errorMessage: sandboxWorkloadPodDisruptionBudget.enabled must be true or false
+
+  - it: requires the release to own workspace resources
+    template: templates/sandbox-workload-pdb.yaml
+    set:
+      workspaceResources.enabled: false
+      sandboxWorkloadPodDisruptionBudget:
+        enabled: true
+        minAvailable: 1
+    asserts:
+      - failedTemplate:
+          errorMessage: sandboxWorkloadPodDisruptionBudget.enabled requires workspaceResources.enabled; enable it in the release that owns the shared sandbox namespace resources
+
+  - it: rejects managed workspace mode
+    template: templates/sandbox-workload-pdb.yaml
+    set:
+      gatewayConfig:
+        openshell.drivers.kubernetes:
+          workspace_mode: managed
+      sandboxWorkloadPodDisruptionBudget:
+        enabled: true
+        minAvailable: 1
+    asserts:
+      - failedTemplate:
+          errorMessage: sandboxWorkloadPodDisruptionBudget.enabled requires shared workspace mode; it does not cover managed or operator workspace namespaces
+
+  - it: rejects legacy operator workspace mode
+    template: templates/sandbox-workload-pdb.yaml
+    set:
+      server.drivers.kubernetes.workspaceMode: operator
+      server.drivers.kubernetes.operatorNamespaceLabel: team=a
+      sandboxWorkloadPodDisruptionBudget:
+        enabled: true
+        minAvailable: 1
+    asserts:
+      - failedTemplate:
+          errorMessage: sandboxWorkloadPodDisruptionBudget.enabled requires shared workspace mode; it does not cover managed or operator workspace namespaces
+
+  - it: rejects a non-Kubernetes compute driver
+    template: templates/sandbox-workload-pdb.yaml
+    set:
+      gatewayConfig:
+        openshell.gateway:
+          compute_driver: docker
+      sandboxWorkloadPodDisruptionBudget:
+        enabled: true
+        minAvailable: 1
+    asserts:
+      - failedTemplate:
+          errorMessage: sandboxWorkloadPodDisruptionBudget.enabled requires the kubernetes compute driver

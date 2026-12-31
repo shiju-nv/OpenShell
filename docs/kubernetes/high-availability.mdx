@@ -156,6 +156,53 @@ Apply the manifest separately from the OpenShell chart. Match the namespace and
 release labels to your installation. A PodDisruptionBudget controls voluntary
 evictions; it does not protect against an unavailable node or failure domain.
 
+### Protect Sandbox Workloads
+
+A sandbox runs in one workload Pod. Evicting that Pod interrupts the sandbox.
+The chart can create a PodDisruptionBudget to limit voluntary evictions of
+healthy sandbox workload Pods. This option defaults to disabled. It requires
+the Kubernetes compute driver and `shared` workspace mode in the release that sets
+`workspaceResources.enabled=true`. It does not cover `managed` or `operator`
+workspace namespaces, and the chart rejects those modes when it is enabled.
+
+The budget lives in `server.sandboxNamespace`, which defaults to the release
+namespace. It selects `openshell.ai/boundary-role=workload`. The driver sets that label on
+every sandbox workload Pod and labels supervisor Pods with a different role.
+`openshell.ai/boundary-pair` identifies an individual workload and supervisor pair.
+
+The selector covers the whole namespace. When several releases share a sandbox
+namespace, enable the budget in exactly one of them. Avoid overlapping
+PodDisruptionBudgets because Kubernetes can refuse to evict a Pod selected
+by more than one budget.
+
+Set `minAvailable` to a positive integer. Percentages and `maxUnavailable` are
+not supported because sandbox workloads have no controller scale. Kubernetes
+can evict a healthy Pod only when the budget allows a disruption. If the number
+of healthy selected Pods equals `minAvailable`, the allowance is zero.
+
+To block evictions of healthy workload Pods through the Eviction API, set
+`minAvailable` above the namespace Pod quota. For example, use `101` with a
+ResourceQuota of `pods: "100"`.
+
+```shell
+helm upgrade openshell <chart> -n openshell --reuse-values \
+  --set sandboxWorkloadPodDisruptionBudget.enabled=true \
+  --set sandboxWorkloadPodDisruptionBudget.minAvailable=101
+```
+
+Raise `minAvailable` whenever you raise the quota. This can block a node
+drain or prevent the cluster autoscaler from removing a node. If maintenance
+requires evicting the workloads, disable the budget for the maintenance
+window and enable it afterward.
+
+```shell
+helm upgrade openshell <chart> -n openshell --reuse-values --set sandboxWorkloadPodDisruptionBudget.enabled=false
+```
+
+The Eviction API can bypass the budget for Pending, Succeeded, Failed, or
+already deleting Pods. The budget does not protect against direct Pod deletion
+or involuntary disruptions such as node failures.
+
 ## How Peer Routing Works
 
 A sandbox supervisor keeps one active control stream to one gateway replica.

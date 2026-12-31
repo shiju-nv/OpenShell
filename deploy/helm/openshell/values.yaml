@@ -844,6 +844,22 @@ networkPolicy:
   # the driver applies the equivalent policy to each workspace namespace.
   enabled: true
 
+# PodDisruptionBudget for sandbox workload Pods in the shared sandbox namespace.
+# It selects every Pod in that namespace labelled
+# openshell.ai/boundary-role=workload, so only one release may enable it per
+# namespace, and no other budget may select those Pods.
+sandboxWorkloadPodDisruptionBudget:
+  # -- Render a policy/v1 PodDisruptionBudget for sandbox workload Pods in
+  # server.sandboxNamespace. Requires workspaceResources.enabled, the
+  # kubernetes compute driver, and shared workspace mode.
+  enabled: false
+  # -- (int) Minimum number of healthy sandbox workload Pods for evictions
+  # subject to the budget. Required when enabled. Use a positive integer.
+  # Percentages and maxUnavailable are unsupported. Set it above the namespace
+  # Pod quota to block voluntary evictions of healthy workload Pods.
+  # Pending, completed, or deleting Pods and direct deletes can bypass the budget.
+  minAvailable: null
+
 # Built-in TLS PKI bootstrap via a pre-install/pre-upgrade hook Job.
 # Runs `openshell-gateway generate-certs` to create the server and client TLS
 # Secrets in-cluster. Key material is written directly to K8s Secrets and

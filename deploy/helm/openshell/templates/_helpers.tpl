@@ -400,6 +400,43 @@ podDisruptionBudget map or enabled value means enabled on older releases.
 {{- end }}
 
 {{/*
+Whether to render the sandbox workload PodDisruptionBudget. Missing legacy
+values leave it disabled. Enabled settings that the budget cannot express, or
+that would leave the shared sandbox namespace unprotected, fail the render.
+*/}}
+{{- define "openshell.sandboxWorkloadPodDisruptionBudgetEnabled" -}}
+{{- $pdb := .Values.sandboxWorkloadPodDisruptionBudget | default dict -}}
+{{- if not (kindIs "map" $pdb) -}}
+{{- fail "sandboxWorkloadPodDisruptionBudget must be a map" -}}
+{{- end -}}
+{{- $enabled := get $pdb "enabled" -}}
+{{- if and (hasKey $pdb "enabled") (not (kindIs "bool" $enabled)) -}}
+{{- fail "sandboxWorkloadPodDisruptionBudget.enabled must be true or false" -}}
+{{- end -}}
+{{- if $enabled -}}
+{{- if hasKey $pdb "maxUnavailable" -}}
+{{- fail "sandboxWorkloadPodDisruptionBudget supports only minAvailable; sandbox workloads have no scale for maxUnavailable" -}}
+{{- end -}}
+{{- if not (include "openshell.workspaceResourcesEnabled" .) -}}
+{{- fail "sandboxWorkloadPodDisruptionBudget.enabled requires workspaceResources.enabled; enable it in the release that owns the shared sandbox namespace resources" -}}
+{{- end -}}
+{{- $gateway := get (.Values.gatewayConfig | default dict) "openshell.gateway" | default dict -}}
+{{- if ne (get $gateway "compute_driver" | default "kubernetes") "kubernetes" -}}
+{{- fail "sandboxWorkloadPodDisruptionBudget.enabled requires the kubernetes compute driver" -}}
+{{- end -}}
+{{- $kubernetes := include "openshell.effectiveKubernetesConfig" . | fromYaml -}}
+{{- if ne (get $kubernetes "workspace_mode" | default "shared") "shared" -}}
+{{- fail "sandboxWorkloadPodDisruptionBudget.enabled requires shared workspace mode; it does not cover managed or operator workspace namespaces" -}}
+{{- end -}}
+{{- $min := include "openshell.wholeNumber" (get $pdb "minAvailable") -}}
+{{- if or (eq $min "") (lt (int64 $min) 1) (gt (int64 $min) 2147483647) -}}
+{{- fail "sandboxWorkloadPodDisruptionBudget.minAvailable must be a positive integer, not a percentage" -}}
+{{- end -}}
+true
+{{- end -}}
+{{- end }}
+
+{{/*
 Name of the shared supervisor Deployment and Service (and, with `-token`, its token Secret):
 the fullname with a fixed suffix, within the 63-character Service name limit.
 A fullname without room for the suffix keeps a prefix and a hash of the whole

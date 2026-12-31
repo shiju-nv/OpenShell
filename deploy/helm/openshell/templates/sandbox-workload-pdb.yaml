@@ -1,0 +1,21 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+{{- include "openshell.validateValues" . }}
+{{- if include "openshell.sandboxWorkloadPodDisruptionBudgetEnabled" . }}
+# The driver labels every sandbox workload Pod openshell.ai/boundary-role=workload
+# and its supervisor Pod with a different role, so this budget selects
+# workloads only, across the whole sandbox namespace.
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ include "openshell.fullname" . }}-sandbox-workloads
+  namespace: {{ include "openshell.sandboxNamespace" . }}
+  labels:
+    {{- include "openshell.labels" . | nindent 4 }}
+    app.kubernetes.io/component: sandbox-workload
+spec:
+  minAvailable: {{ int64 .Values.sandboxWorkloadPodDisruptionBudget.minAvailable }}
+  selector:
+    matchLabels:
+      openshell.ai/boundary-role: workload
+{{- end }}

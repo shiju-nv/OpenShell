@@ -1002,6 +1002,8 @@ for peer identity policies, multi-node registrations, and authorization.
 | sandboxServiceAccount.annotations | object | `{}` | Annotations to add to the generated sandbox service account. |
 | sandboxServiceAccount.create | bool | `true` | Create a service account for sandbox pods. |
 | sandboxServiceAccount.name | string | `""` | Existing service account name for sandbox pods when sandboxServiceAccount.create is false. |
+| sandboxWorkloadPodDisruptionBudget.enabled | bool | `false` | Render a policy/v1 PodDisruptionBudget for sandbox workload Pods in server.sandboxNamespace. Requires workspaceResources.enabled, the kubernetes compute driver, and shared workspace mode. |
+| sandboxWorkloadPodDisruptionBudget.minAvailable | int | `nil` | Minimum number of healthy sandbox workload Pods for evictions subject to the budget. Required when enabled. Use a positive integer. Percentages and maxUnavailable are unsupported. Set it above the namespace Pod quota to block voluntary evictions of healthy workload Pods. Pending, completed, or deleting Pods and direct deletes can bypass the budget. |
 | securityContext.allowPrivilegeEscalation | bool | `false` | Whether the gateway container can gain additional privileges. |
 | securityContext.capabilities.drop | list | `["ALL"]` | Linux capabilities dropped from the gateway container. |
 | securityContext.readOnlyRootFilesystem | bool | `true` | Mount the gateway container root filesystem read-only. Mount additional writable paths with server.extraVolumes and server.extraVolumeMounts. |
