@@ -4432,7 +4432,12 @@ impl KubernetesComputeDriver {
         if matches!(generation.target, GenerationLaunchTarget::Shared { .. })
             && self.config.supervisor_topology == Some(SupervisorTopology::Node)
         {
-            release_bootstrap_gate(&pods, &generation.workload_pod_name).await?;
+            release_bootstrap_gate(
+                &pods,
+                &generation.workload_pod_name,
+                &generation.workload_pod_uid,
+            )
+            .await?;
             tokio::spawn(Box::pin(self.clone().launch_on_scheduled_node(generation)));
             return Ok(());
         }
@@ -4680,7 +4685,7 @@ impl KubernetesComputeDriver {
                 // it.
                 self.ensure_network_additional_ca_config_map(namespace)
                     .await?;
-                release_bootstrap_gate(&pods, &names.supervisor_pod).await?;
+                release_bootstrap_gate(&pods, &names.supervisor_pod, pod_uid).await?;
             }
             GenerationLaunchTarget::Shared { shared, route, .. } => {
                 let mut auth = launch_authentication.supervisor.clone();
@@ -4744,7 +4749,7 @@ impl KubernetesComputeDriver {
             sandbox_runtime_bootstrap_phase_patch(version, SandboxRuntimeBootstrapPhase::Released)
         };
         if node_member.is_none() {
-            release_bootstrap_gate(&pods, &workload_pod_name).await?;
+            release_bootstrap_gate(&pods, &workload_pod_name, &workload_pod_uid).await?;
             patch_dynamic_object_with_resource_version_retry(&sandbox_api.api, cr_name, released)
                 .await?;
         } else {
@@ -8103,38 +8108,162 @@ async fn sandbox_runtime_workload_generation_matches(
 }
 
 /// Read the workload Pod of the generation bound to `sandbox`. The Pod is
-/// returned only when its UID matches that generation.
+/// returned only when its UID matches that generation. The last field flags a
+/// possible replacement requiring confirmation against a fresh Sandbox read.
 async fn sandbox_runtime_workload_pod(
     client: &Client,
     namespace: &str,
     pod_name: &str,
     sandbox: &DynamicObject,
-) -> (SandboxRuntimeControlAvailability, Option<Pod>) {
+) -> (SandboxRuntimeControlAvailability, Option<Pod>, bool) {
     let Some(expected_uid) = sandbox
         .metadata
         .annotations
         .as_ref()
         .and_then(|annotations| annotations.get(ANNOTATION_SANDBOX_RUNTIME_WORKLOAD_UID))
     else {
-        return (SandboxRuntimeControlAvailability::Unavailable, None);
+        return (SandboxRuntimeControlAvailability::Unavailable, None, false);
     };
     let pods = Api::<Pod>::namespaced(client.clone(), namespace);
     match tokio::time::timeout(KUBE_API_TIMEOUT, pods.get_opt(pod_name)).await {
-        Ok(Ok(Some(pod))) if pod.metadata.uid.as_deref() == Some(expected_uid.as_str()) => {
-            (SandboxRuntimeControlAvailability::Available, Some(pod))
-        }
-        Ok(Ok(_)) => (SandboxRuntimeControlAvailability::Unavailable, None),
+        Ok(Ok(Some(pod))) if pod.metadata.uid.as_deref() == Some(expected_uid.as_str()) => (
+            SandboxRuntimeControlAvailability::Available,
+            Some(pod),
+            false,
+        ),
+        Ok(Ok(Some(pod))) => (
+            SandboxRuntimeControlAvailability::Unavailable,
+            None,
+            sandbox_runtime_create_workload_replaced(sandbox, &pod),
+        ),
+        Ok(Ok(None)) => (SandboxRuntimeControlAvailability::Unavailable, None, false),
         Ok(Err(error)) => {
             warn!(pod = pod_name, %error, "could not verify sandbox-runtime workload generation");
-            (SandboxRuntimeControlAvailability::Unknown, None)
+            (SandboxRuntimeControlAvailability::Unknown, None, false)
         }
         Err(_) => {
             warn!(
                 pod = pod_name,
                 "timed out checking sandbox-runtime workload generation"
             );
-            (SandboxRuntimeControlAvailability::Unknown, None)
+            (SandboxRuntimeControlAvailability::Unknown, None, false)
         }
+    }
+}
+
+fn nonempty_annotation<'a>(object: &'a DynamicObject, key: &str) -> Option<&'a str> {
+    object
+        .metadata
+        .annotations
+        .as_ref()
+        .and_then(|annotations| annotations.get(key))
+        .map(String::as_str)
+        .filter(|value| !value.is_empty())
+}
+
+/// The original workload can only be lost after the create bound its UID.
+/// A restart may still reference the previous generation while it starts.
+fn sandbox_runtime_create_workload_replaced(sandbox: &DynamicObject, pod: &Pod) -> bool {
+    let Some(bound_uid) = nonempty_annotation(sandbox, ANNOTATION_SANDBOX_RUNTIME_WORKLOAD_UID)
+    else {
+        return false;
+    };
+    sandbox_runtime_bootstrap_in_progress(sandbox)
+        && sandbox_runtime_bootstrap_operation(sandbox) == Some("create")
+        && sandbox.metadata.deletion_timestamp.is_none()
+        && pod.metadata.deletion_timestamp.is_none()
+        && pod.metadata.name == sandbox.metadata.name
+        && pod.metadata.namespace == sandbox.metadata.namespace
+        && pod
+            .metadata
+            .uid
+            .as_deref()
+            .is_some_and(|uid| !uid.is_empty() && uid != bound_uid)
+        && sandbox_owner_reference(pod, true).is_ok_and(|owner| {
+            sandbox.metadata.uid.as_deref() == Some(owner.uid.as_str())
+                && sandbox.metadata.name.as_deref() == Some(owner.name.as_str())
+        })
+}
+
+/// Confirms against a fresh Sandbox read that the snapshot's create operation
+/// is still bootstrapping the same runtime generation and bound workload.
+fn sandbox_runtime_same_create_operation(snapshot: &DynamicObject, fresh: &DynamicObject) -> bool {
+    let same = |key: &str| {
+        nonempty_annotation(fresh, key).is_some()
+            && nonempty_annotation(fresh, key) == nonempty_annotation(snapshot, key)
+    };
+    let same_if_present =
+        |key: &str| nonempty_annotation(fresh, key) == nonempty_annotation(snapshot, key);
+    fresh.metadata.deletion_timestamp.is_none()
+        && sandbox_runtime_bootstrap_in_progress(fresh)
+        && sandbox_runtime_bootstrap_operation(fresh) == Some("create")
+        && fresh
+            .metadata
+            .uid
+            .as_deref()
+            .is_some_and(|uid| !uid.is_empty())
+        && fresh.metadata.uid == snapshot.metadata.uid
+        && same(ANNOTATION_SANDBOX_RUNTIME_GENERATION)
+        && same(ANNOTATION_SANDBOX_RUNTIME_WORKLOAD_UID)
+        && same_if_present(ANNOTATION_SANDBOX_RUNTIME_BOOTSTRAP_STARTED_AT)
+        && same_if_present(ANNOTATION_SANDBOX_RUNTIME_BOOTSTRAP_SESSION)
+}
+
+/// Confirm a possible replacement only while the Sandbox still describes
+/// the snapshotted create. A stale or unavailable CR proves nothing.
+async fn confirm_workload_replacement(
+    client: &Client,
+    namespace: &str,
+    snapshot: &DynamicObject,
+    sandbox: &mut Sandbox,
+) {
+    let Some(name) = snapshot.metadata.name.as_deref() else {
+        return;
+    };
+    let Some((SANDBOX_GROUP, version)) = snapshot
+        .types
+        .as_ref()
+        .and_then(|types| types.api_version.split_once('/'))
+    else {
+        return;
+    };
+    if !SANDBOX_VERSIONS.contains(&version) {
+        return;
+    }
+    let api = KubernetesComputeDriver::agent_sandbox_api(client.clone(), version, namespace);
+    let Ok(Ok(Some(fresh))) = tokio::time::timeout(KUBE_API_TIMEOUT, api.api.get_opt(name)).await
+    else {
+        return;
+    };
+    if !sandbox_runtime_same_create_operation(snapshot, &fresh) {
+        return;
+    }
+    if let Some(cause) = sandbox_runtime_launch_failure(&fresh) {
+        mark_sandbox_runtime_launch_failed(sandbox, cause);
+        return;
+    }
+
+    clear_sandbox_runtime_operation_conditions(sandbox);
+    // A current-generation controller diagnosis is more specific than loss
+    // of the bound UID. Never use status from the replacement Pod itself.
+    let failure = [&fresh, snapshot].into_iter().find_map(|object| {
+        status_from_object(object)?
+            .conditions
+            .into_iter()
+            .find(|condition| {
+                condition.r#type == "Ready"
+                    && condition.status.eq_ignore_ascii_case("false")
+                    && condition.reason.eq_ignore_ascii_case(CONDITION_POD_FAILED)
+            })
+    });
+    if let Some(failure) = failure {
+        mark_sandbox_not_ready(sandbox, &failure.reason, &failure.message);
+    } else {
+        mark_sandbox_not_ready(
+            sandbox,
+            "SandboxRuntimeWorkloadReplaced",
+            "The workload Pod was replaced before the sandbox became ready. Please retry the sandbox create.",
+        );
     }
 }
 
@@ -8294,7 +8423,7 @@ async fn sandbox_from_object_with_sandbox_runtime_readiness(
             &sandbox_id,
             &obj,
         ));
-        let (dependencies, (workload_generation, workload_pod), supervisor_generation) =
+        let (dependencies, (workload_generation, workload_pod, replaced), supervisor_generation) =
             tokio::join!(dependencies, workload_generation, supervisor_generation);
         // Capture the controller's Ready verdict as copied from the CR
         // before any dependency-availability downgrade rewrites it. The
@@ -8352,6 +8481,9 @@ async fn sandbox_from_object_with_sandbox_runtime_readiness(
             controller_ready.as_ref(),
             workload_pod.as_ref(),
         );
+        if replaced {
+            confirm_workload_replacement(client, &object_namespace, &obj, &mut sandbox).await;
+        }
     }
     Ok((name, sandbox))
 }
@@ -8684,22 +8816,38 @@ const SANDBOX_PROXY_CA_VOLUME_NAME: &str = "openshell-run";
 const SANDBOX_PROXY_CA_MOUNT_PATH: &str = "/run";
 const SANDBOX_BOOTSTRAP_SCHEDULING_GATE: &str = "openshell.ai/bootstrap";
 
-fn bootstrap_gate_release_patch() -> serde_json::Value {
-    serde_json::json!({"spec": {"schedulingGates": [
-        {"name": SANDBOX_BOOTSTRAP_SCHEDULING_GATE, "$patch": "delete"}
-    ]}})
+/// Strategic merge patch that removes only the `openshell.ai/bootstrap` scheduling
+/// gate, preserving foreign gates. `metadata.uid` makes the API server reject
+/// the patch when a same-name replacement Pod now holds the name.
+fn bootstrap_gate_release_patch(expected_uid: &str) -> serde_json::Value {
+    serde_json::json!({
+        "metadata": {"uid": expected_uid},
+        "spec": {"schedulingGates": [
+            {"name": SANDBOX_BOOTSTRAP_SCHEDULING_GATE, "$patch": "delete"}
+        ]},
+    })
 }
 
-/// Releases only the bootstrap gate, leaving gates other controllers own, such as Kueue's.
-async fn release_bootstrap_gate(pods: &Api<Pod>, name: &str) -> Result<(), KubernetesDriverError> {
+/// Release the bootstrap gate of the Pod `name` only while it is still the Pod
+/// with the validated `expected_uid`.
+async fn release_bootstrap_gate(
+    pods: &Api<Pod>,
+    name: &str,
+    expected_uid: &str,
+) -> Result<(), KubernetesDriverError> {
+    if expected_uid.is_empty() {
+        return Err(KubernetesDriverError::Precondition(format!(
+            "refusing to release bootstrap gate of Pod {name} without its validated UID"
+        )));
+    }
     pods.patch(
         name,
         &PatchParams::default(),
-        &Patch::Strategic(&bootstrap_gate_release_patch()),
+        &Patch::Strategic(bootstrap_gate_release_patch(expected_uid)),
     )
     .await
-    .map(drop)
-    .map_err(KubernetesDriverError::from_kube)
+    .map_err(KubernetesDriverError::from_kube)?;
+    Ok(())
 }
 
 /// Whether workload Pod `uid` is bound to a node, or was deleted or replaced,
@@ -16754,11 +16902,98 @@ mod tests {
     #[test]
     fn bootstrap_gate_release_deletes_only_its_own_gate() {
         assert_eq!(
-            bootstrap_gate_release_patch(),
-            serde_json::json!({"spec": {"schedulingGates": [
-                {"name": "openshell.ai/bootstrap", "$patch": "delete"}
-            ]}})
+            bootstrap_gate_release_patch("pod-uid"),
+            serde_json::json!({
+                "metadata": {"uid": "pod-uid"},
+                "spec": {"schedulingGates": [
+                    {"name": "openshell.ai/bootstrap", "$patch": "delete"}
+                ]}
+            })
         );
+    }
+
+    #[tokio::test]
+    async fn release_bootstrap_gate_pins_validated_pod_uid() {
+        use http_body_util::BodyExt as _;
+        let path = "/api/v1/namespaces/openshell/pods/sandbox-cr";
+        let pod = serde_json::json!({
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": {"name": "sandbox-cr", "namespace": "openshell", "uid": "pod-uid-1"},
+            "spec": {"containers": [], "schedulingGates": [{"name": "kueue.x-k8s.io/admission"}]}
+        });
+        let conflict = serde_json::json!({
+            "apiVersion": "v1",
+            "kind": "Status",
+            "status": "Failure",
+            "message": "Precondition failed: UID in precondition: pod-uid-1, UID in object meta: pod-uid-2",
+            "reason": "Conflict",
+            "code": 409
+        });
+        let steps = Arc::new(std::sync::Mutex::new(VecDeque::from([
+            kube_test_response(http::StatusCode::OK, pod),
+            kube_test_response(http::StatusCode::CONFLICT, conflict),
+        ])));
+        let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (service_steps, service_requests) = (steps.clone(), requests.clone());
+        let service = tower::service_fn(move |request: http::Request<kube::client::Body>| {
+            let (steps, requests) = (service_steps.clone(), service_requests.clone());
+            async move {
+                let response = steps
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .expect("unexpected Kubernetes API request");
+                let method = request.method().clone();
+                let path = request.uri().path().to_string();
+                let content_type = request
+                    .headers()
+                    .get(http::header::CONTENT_TYPE)
+                    .map(|value| value.to_str().unwrap().to_string());
+                let body = request.into_body().collect().await.unwrap().to_bytes();
+                let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                requests
+                    .lock()
+                    .unwrap()
+                    .push((method, path, content_type, body));
+                Ok::<_, std::convert::Infallible>(response)
+            }
+        });
+        let pods = Api::<Pod>::namespaced(Client::new(service, "openshell"), "openshell");
+        let expected_patch = serde_json::json!({
+            "metadata": {"uid": "pod-uid-1"},
+            "spec": {"schedulingGates": [
+                {"name": "openshell.ai/bootstrap", "$patch": "delete"}
+            ]}
+        });
+
+        release_bootstrap_gate(&pods, "sandbox-cr", "pod-uid-1")
+            .await
+            .expect("release gate of the validated Pod");
+        let error = release_bootstrap_gate(&pods, "sandbox-cr", "pod-uid-1")
+            .await
+            .expect_err("a replaced Pod must not be ungated");
+        assert!(
+            error.to_string().contains("Precondition failed"),
+            "unexpected error: {error}"
+        );
+        assert!(matches!(
+            release_bootstrap_gate(&pods, "sandbox-cr", "").await,
+            Err(KubernetesDriverError::Precondition(_))
+        ));
+
+        assert!(steps.lock().unwrap().is_empty());
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 2, "empty UID must not reach the API server");
+        for (method, request_path, content_type, body) in requests.iter() {
+            assert_eq!(method, http::Method::PATCH);
+            assert_eq!(request_path, path);
+            assert_eq!(
+                content_type.as_deref(),
+                Some("application/strategic-merge-patch+json")
+            );
+            assert_eq!(body, &expected_patch);
+        }
     }
 
     #[test]
@@ -19841,6 +20076,444 @@ mod tests {
                 && condition.status == "True"
                 && condition.reason == "SandboxRuntimeGenerationStarting"
         }));
+    }
+
+    fn create_bootstrap_with_bound_workload() -> DynamicObject {
+        let resource = ApiResource::from_gvk(&GroupVersionKind::gvk(
+            SANDBOX_GROUP,
+            SANDBOX_VERSION_V1BETA1,
+            SANDBOX_KIND,
+        ));
+        let mut sandbox = DynamicObject::new("sandbox-cr", &resource);
+        sandbox.metadata.namespace = Some("openshell".to_string());
+        sandbox.metadata.uid = Some("sandbox-uid".to_string());
+        sandbox.metadata.annotations = Some(BTreeMap::from([
+            (
+                LABEL_MANAGED_BY.to_string(),
+                LABEL_MANAGED_BY_VALUE.to_string(),
+            ),
+            (LABEL_SANDBOX_ID.to_string(), "sandbox-1".to_string()),
+            (LABEL_SANDBOX_NAME.to_string(), "demo".to_string()),
+            (LABEL_SANDBOX_WORKSPACE.to_string(), "default".to_string()),
+            (
+                ANNOTATION_SANDBOX_RUNTIME_BOOTSTRAPPING.to_string(),
+                "true".to_string(),
+            ),
+            (
+                ANNOTATION_SANDBOX_RUNTIME_BOOTSTRAP_OPERATION.to_string(),
+                "create".to_string(),
+            ),
+            (
+                ANNOTATION_SANDBOX_RUNTIME_BOOTSTRAP_PHASE.to_string(),
+                SandboxRuntimeBootstrapPhase::Released.as_str().to_string(),
+            ),
+            (
+                ANNOTATION_SANDBOX_RUNTIME_WORKLOAD_UID.to_string(),
+                "bound-pod-uid".to_string(),
+            ),
+            (
+                ANNOTATION_SANDBOX_RUNTIME_GENERATION.to_string(),
+                "gen-1".to_string(),
+            ),
+        ]));
+        sandbox.data = serde_json::json!({"status": {"conditions": [{
+            "type": "Ready",
+            "status": "False",
+            "reason": "DependenciesNotReady",
+            "message": "Pod is pending"
+        }]}});
+        sandbox
+    }
+
+    fn sandbox_owned_workload_pod(uid: &str) -> Pod {
+        Pod {
+            metadata: ObjectMeta {
+                name: Some("sandbox-cr".to_string()),
+                namespace: Some("openshell".to_string()),
+                uid: Some(uid.to_string()),
+                owner_references: Some(vec![OwnerReference {
+                    api_version: format!("{SANDBOX_GROUP}/{SANDBOX_VERSION_V1BETA1}"),
+                    kind: SANDBOX_KIND.to_string(),
+                    name: "sandbox-cr".to_string(),
+                    uid: "sandbox-uid".to_string(),
+                    controller: Some(true),
+                    ..Default::default()
+                }]),
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    const READINESS_TEST_SANDBOX_PATH: &str =
+        "/apis/agents.x-k8s.io/v1beta1/namespaces/openshell/sandboxes/sandbox-cr";
+
+    /// Serves the named workload Pod and the Sandbox CR recheck, recording
+    /// every request as `METHOD path`.
+    async fn readiness_with(
+        snapshot: DynamicObject,
+        pod_response: impl Fn() -> http::Response<kube::client::Body> + Clone + Send + 'static,
+        sandbox_response: impl Fn() -> http::Response<kube::client::Body> + Clone + Send + 'static,
+    ) -> (Sandbox, Vec<String>) {
+        let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = requests.clone();
+        let service = tower::service_fn(move |request: http::Request<kube::client::Body>| {
+            let pod_response = pod_response.clone();
+            let sandbox_response = sandbox_response.clone();
+            let recorded = recorded.clone();
+            async move {
+                let path = request.uri().path().to_string();
+                recorded
+                    .lock()
+                    .unwrap()
+                    .push(format!("{} {path}", request.method()));
+                Ok::<_, std::convert::Infallible>(
+                    if path == "/api/v1/namespaces/openshell/pods/sandbox-cr" {
+                        pod_response()
+                    } else if path == READINESS_TEST_SANDBOX_PATH {
+                        sandbox_response()
+                    } else {
+                        kube_test_not_found("object", &path)
+                    },
+                )
+            }
+        });
+        let client = Client::new(service, "openshell");
+        let sandbox = sandbox_from_object_with_sandbox_runtime_readiness(
+            &client,
+            None,
+            "openshell",
+            snapshot,
+        )
+        .await
+        .expect("managed sandbox")
+        .1;
+        let requests = requests.lock().unwrap().clone();
+        (sandbox, requests)
+    }
+
+    fn sandbox_cr_response(sandbox: DynamicObject) -> http::Response<kube::client::Body> {
+        kube_test_response(http::StatusCode::OK, serde_json::to_value(sandbox).unwrap())
+    }
+
+    async fn readiness_with_workload_pod(
+        response: impl Fn() -> http::Response<kube::client::Body> + Clone + Send + 'static,
+    ) -> Sandbox {
+        readiness_with(create_bootstrap_with_bound_workload(), response, || {
+            sandbox_cr_response(create_bootstrap_with_bound_workload())
+        })
+        .await
+        .0
+    }
+
+    fn replacement_pod_response() -> http::Response<kube::client::Body> {
+        kube_test_response(
+            http::StatusCode::OK,
+            serde_json::to_value(sandbox_owned_workload_pod("replacement-uid")).unwrap(),
+        )
+    }
+
+    fn assert_transient_bootstrap(sandbox: &Sandbox) {
+        assert_eq!(ready_condition(sandbox).reason, "DependenciesNotReady");
+        assert!(
+            sandbox
+                .status
+                .as_ref()
+                .unwrap()
+                .conditions
+                .iter()
+                .any(|condition| {
+                    condition.r#type == "Bootstrapping" && condition.status == "True"
+                })
+        );
+    }
+
+    #[tokio::test]
+    async fn create_bootstrap_reports_confirmed_workload_replacement_as_terminal() {
+        let replaced = readiness_with_workload_pod(|| {
+            kube_test_response(
+                http::StatusCode::OK,
+                serde_json::to_value(sandbox_owned_workload_pod("replacement-uid")).unwrap(),
+            )
+        })
+        .await;
+        assert!(
+            replaced
+                .status
+                .as_ref()
+                .unwrap()
+                .runtime_termination
+                .is_none()
+        );
+        let ready = ready_condition(&replaced);
+        assert_eq!(ready.status, "False");
+        assert_eq!(ready.reason, "SandboxRuntimeWorkloadReplaced");
+        assert!(ready.message.contains("retry"));
+        assert!(!ready.message.contains("replacement-uid"));
+        assert!(
+            !replaced
+                .status
+                .unwrap()
+                .conditions
+                .iter()
+                .any(|condition| condition.r#type == "Bootstrapping")
+        );
+
+        // Same Pod, missing Pod and an API error keep the transient bootstrap.
+        for sandbox in [
+            readiness_with_workload_pod(|| {
+                kube_test_response(
+                    http::StatusCode::OK,
+                    serde_json::to_value(sandbox_owned_workload_pod("bound-pod-uid")).unwrap(),
+                )
+            })
+            .await,
+            readiness_with_workload_pod(|| kube_test_not_found("pods", "sandbox-cr")).await,
+            readiness_with_workload_pod(|| {
+                kube_test_response(
+                    http::StatusCode::INTERNAL_SERVER_ERROR,
+                    serde_json::json!({
+                        "apiVersion": "v1",
+                        "kind": "Status",
+                        "status": "Failure",
+                        "message": "etcd unavailable",
+                        "reason": "InternalError",
+                        "code": 500
+                    }),
+                )
+            })
+            .await,
+        ] {
+            assert_eq!(ready_condition(&sandbox).reason, "DependenciesNotReady");
+            assert!(sandbox.status.unwrap().conditions.iter().any(|condition| {
+                condition.r#type == "Bootstrapping" && condition.status == "True"
+            }));
+        }
+    }
+
+    #[test]
+    fn workload_replacement_requires_a_confirmed_create_time_uid_change() {
+        let replacement = sandbox_owned_workload_pod("replacement-uid");
+        let sandbox = create_bootstrap_with_bound_workload();
+        assert!(sandbox_runtime_create_workload_replaced(
+            &sandbox,
+            &replacement
+        ));
+
+        let with_annotation = |key: &str, value: Option<&str>| {
+            let mut sandbox = create_bootstrap_with_bound_workload();
+            let annotations = sandbox.metadata.annotations.as_mut().unwrap();
+            match value {
+                Some(value) => annotations.insert(key.to_string(), value.to_string()),
+                None => annotations.remove(key),
+            };
+            sandbox
+        };
+        for sandbox in [
+            with_annotation(ANNOTATION_SANDBOX_RUNTIME_WORKLOAD_UID, None),
+            with_annotation(ANNOTATION_SANDBOX_RUNTIME_WORKLOAD_UID, Some("")),
+            with_annotation(ANNOTATION_SANDBOX_RUNTIME_BOOTSTRAPPING, None),
+            with_annotation(
+                ANNOTATION_SANDBOX_RUNTIME_BOOTSTRAP_OPERATION,
+                Some("restart"),
+            ),
+            with_annotation(ANNOTATION_SANDBOX_RUNTIME_BOOTSTRAP_OPERATION, Some("stop")),
+        ] {
+            assert!(!sandbox_runtime_create_workload_replaced(
+                &sandbox,
+                &replacement
+            ));
+        }
+
+        let mut unrelated = replacement.clone();
+        unrelated.metadata.owner_references.as_mut().unwrap()[0].uid = "other".to_string();
+        let mut uid_absent = replacement.clone();
+        uid_absent.metadata.uid = None;
+        let mut uid_empty = replacement.clone();
+        uid_empty.metadata.uid = Some(String::new());
+        let mut terminating = replacement.clone();
+        terminating.metadata.deletion_timestamp =
+            Some(k8s_openapi::apimachinery::pkg::apis::meta::v1::Time(
+                k8s_openapi::jiff::Timestamp::UNIX_EPOCH,
+            ));
+        let mut not_controller = replacement;
+        not_controller.metadata.owner_references.as_mut().unwrap()[0].controller = None;
+        for pod in [
+            unrelated,
+            uid_absent,
+            uid_empty,
+            terminating,
+            not_controller,
+        ] {
+            assert!(!sandbox_runtime_create_workload_replaced(&sandbox, &pod));
+        }
+    }
+
+    #[tokio::test]
+    async fn workload_replacement_requires_a_fresh_read_of_the_same_create_operation() {
+        // Confirmed: one Pod read and one Sandbox read, both GETs, no writes.
+        let snapshot = create_bootstrap_with_bound_workload();
+        let (replaced, requests) =
+            readiness_with(snapshot.clone(), replacement_pod_response, || {
+                sandbox_cr_response(create_bootstrap_with_bound_workload())
+            })
+            .await;
+        assert_eq!(
+            ready_condition(&replaced).reason,
+            "SandboxRuntimeWorkloadReplaced"
+        );
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|request| request.ends_with(READINESS_TEST_SANDBOX_PATH))
+                .count(),
+            1
+        );
+        assert!(requests.iter().all(|request| request.starts_with("GET ")));
+
+        // A duplicate delivery of the same snapshot reports the same result.
+        let (duplicate, _) = readiness_with(snapshot, replacement_pod_response, || {
+            sandbox_cr_response(create_bootstrap_with_bound_workload())
+        })
+        .await;
+        assert_eq!(ready_condition(&duplicate), ready_condition(&replaced));
+
+        let fresh_with = |key: &'static str, value: Option<&'static str>| {
+            move || {
+                let mut fresh = create_bootstrap_with_bound_workload();
+                let annotations = fresh.metadata.annotations.as_mut().unwrap();
+                match value {
+                    Some(value) => annotations.insert(key.to_string(), value.to_string()),
+                    None => annotations.remove(key),
+                };
+                sandbox_cr_response(fresh)
+            }
+        };
+        // Stale snapshot: the fresh CR moved on, so the mismatch is not this
+        // create's loss.
+        for fresh in [
+            fresh_with(
+                ANNOTATION_SANDBOX_RUNTIME_WORKLOAD_UID,
+                Some("newer-pod-uid"),
+            ),
+            fresh_with(
+                ANNOTATION_SANDBOX_RUNTIME_BOOTSTRAP_OPERATION,
+                Some("restart"),
+            ),
+            fresh_with(ANNOTATION_SANDBOX_RUNTIME_BOOTSTRAPPING, None),
+            fresh_with(ANNOTATION_SANDBOX_RUNTIME_GENERATION, Some("gen-2")),
+            fresh_with(ANNOTATION_SANDBOX_RUNTIME_BOOTSTRAP_STARTED_AT, Some("2")),
+            fresh_with(ANNOTATION_SANDBOX_RUNTIME_BOOTSTRAP_SESSION, Some("other")),
+        ] {
+            let (sandbox, _) = readiness_with(
+                create_bootstrap_with_bound_workload(),
+                replacement_pod_response,
+                fresh,
+            )
+            .await;
+            assert_ne!(
+                ready_condition(&sandbox).reason,
+                "SandboxRuntimeWorkloadReplaced"
+            );
+        }
+
+        // Recreated CR, missing CR and failed read.
+        let recreated = || {
+            let mut fresh = create_bootstrap_with_bound_workload();
+            fresh.metadata.uid = Some("recreated-uid".to_string());
+            sandbox_cr_response(fresh)
+        };
+        let failed = || {
+            let mut fresh = create_bootstrap_with_bound_workload();
+            fresh.data["status"]["conditions"][0]["reason"] =
+                serde_json::Value::String("PodFailed".to_string());
+            sandbox_cr_response(fresh)
+        };
+        let cases: [Box<dyn Fn() -> http::Response<kube::client::Body> + Send + Sync>; 3] = [
+            Box::new(recreated),
+            Box::new(|| kube_test_not_found("sandboxes", "sandbox-cr")),
+            Box::new(|| {
+                kube_test_response(
+                    http::StatusCode::INTERNAL_SERVER_ERROR,
+                    serde_json::json!({
+                        "apiVersion": "v1",
+                        "kind": "Status",
+                        "status": "Failure",
+                        "message": "etcd unavailable",
+                        "reason": "InternalError",
+                        "code": 500
+                    }),
+                )
+            }),
+        ];
+        for fresh in cases {
+            let fresh = Arc::new(fresh);
+            let (sandbox, _) = readiness_with(
+                create_bootstrap_with_bound_workload(),
+                replacement_pod_response,
+                move || fresh(),
+            )
+            .await;
+            assert_transient_bootstrap(&sandbox);
+        }
+
+        // The same create can fail while the workload is being checked.
+        let (controller_failed, _) = readiness_with(
+            create_bootstrap_with_bound_workload(),
+            replacement_pod_response,
+            failed,
+        )
+        .await;
+        assert_eq!(
+            ready_condition(&controller_failed).reason,
+            CONDITION_POD_FAILED
+        );
+        let (launch_failed, _) = readiness_with(
+            create_bootstrap_with_bound_workload(),
+            replacement_pod_response,
+            fresh_with(
+                ANNOTATION_SANDBOX_RUNTIME_LAUNCH_FAILURE,
+                Some("launch failed"),
+            ),
+        )
+        .await;
+        assert_eq!(
+            ready_condition(&launch_failed).reason,
+            "SandboxRuntimeLaunchFailed"
+        );
+        assert_eq!(ready_condition(&launch_failed).message, "launch failed");
+
+        // A recorded failure on the snapshot keeps precedence.
+        let mut failed_snapshot = create_bootstrap_with_bound_workload();
+        failed_snapshot.data["status"]["conditions"][0]["reason"] =
+            serde_json::Value::String("PodFailed".to_string());
+        let (sandbox, _) = readiness_with(failed_snapshot, replacement_pod_response, || {
+            sandbox_cr_response(create_bootstrap_with_bound_workload())
+        })
+        .await;
+        assert_eq!(ready_condition(&sandbox).reason, CONDITION_POD_FAILED);
+
+        // A terminating replacement is not read as confirmed, and the CR is
+        // not rechecked.
+        let (sandbox, requests) = readiness_with(
+            create_bootstrap_with_bound_workload(),
+            || {
+                let mut pod = sandbox_owned_workload_pod("replacement-uid");
+                pod.metadata.deletion_timestamp =
+                    Some(k8s_openapi::apimachinery::pkg::apis::meta::v1::Time(
+                        k8s_openapi::jiff::Timestamp::UNIX_EPOCH,
+                    ));
+                kube_test_response(http::StatusCode::OK, serde_json::to_value(pod).unwrap())
+            },
+            || sandbox_cr_response(create_bootstrap_with_bound_workload()),
+        )
+        .await;
+        assert_transient_bootstrap(&sandbox);
+        assert!(
+            !requests
+                .iter()
+                .any(|request| request.ends_with(READINESS_TEST_SANDBOX_PATH))
+        );
     }
 
     fn sandbox_cr_mid_operation(operation: Option<&str>) -> DynamicObject {

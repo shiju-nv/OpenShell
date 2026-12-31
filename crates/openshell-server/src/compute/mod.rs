@@ -15052,6 +15052,30 @@ mod tests {
         ));
 
         assert_eq!(derive_phase(Some(&status)), SandboxPhase::Error);
+
+        // The Kubernetes driver reports a confirmed loss of a create's bound
+        // workload Pod with this reason while the replacement Pod stays gated.
+        let replaced = DriverSandboxStatus {
+            conditions: vec![
+                DriverCondition {
+                    r#type: "PodScheduled".to_string(),
+                    status: "False".to_string(),
+                    reason: "SchedulingGated".to_string(),
+                    message: "Scheduling is blocked due to non-empty scheduling gates".to_string(),
+                    transition_time: None,
+                },
+                make_driver_condition(
+                    "SandboxRuntimeWorkloadReplaced",
+                    "The workload Pod was replaced before the sandbox became ready. Please retry the sandbox create.",
+                ),
+            ],
+            ..make_driver_status(make_driver_condition("", ""))
+        };
+        assert_eq!(derive_phase(Some(&replaced)), SandboxPhase::Error);
+        assert_eq!(
+            ComposedPhase::new(&replaced, false, true).phase,
+            SandboxPhase::Error
+        );
     }
 
     #[test]
