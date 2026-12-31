@@ -245,6 +245,82 @@ The default `clientCaFromServerTlsSecret=true` is correct even when
 by the chart CA (the same CA that signs the client certificate), so its
 `ca.crt` is the right trust anchor for mTLS verification.
 
+## Issue a certificate for a second mTLS user
+
+When the gateway authenticates users with mTLS, it sets the user's subject from the client certificate CN and the user's roles from its OU values.
+Every user needs a certificate with a unique CN.
+
+The built-in `pkiInitJob` makes one user bundle, `openshell-client-tls`, with `CN=openshell-client` and `OU=openshell-user`.
+Its TLS Secrets keep the server and client key pairs and the public CA certificate (`ca.crt`), but not the CA private key, and the job skips generation when those Secrets already exist.
+The job cannot issue another certificate under the original CA. For additional users, install with `certManager.enabled=true`.
+
+With cert-manager, the chart creates the `<fullname>-ca-issuer` Issuer in the release namespace.
+By default, the gateway trusts the client CA from `openshell-server-tls`, and the same chart CA signs that certificate.
+A certificate from this Issuer is therefore trusted.
+Do not use the external `serverIssuerRef` issuer, because the gateway does not trust it for client certificates.
+This example assumes the release `openshell` in the namespace `openshell`. Apply this Certificate to issue a user bundle.
+
+```yaml
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: openshell-user-alice
+  namespace: openshell
+spec:
+  secretName: openshell-user-alice-tls
+  commonName: alice
+  subject:
+    organizationalUnits:
+      - openshell-user
+  privateKey:
+    algorithm: ECDSA
+    size: 256
+  usages:
+    - client auth
+    - digital signature
+  issuerRef:
+    name: openshell-ca-issuer
+    kind: Issuer
+    group: cert-manager.io
+```
+
+Use a plain OU such as `openshell-user`.
+Avoid `OU=operator` because a trusted certificate with that OU gets operator access when operators are enabled.
+Anyone who can create `Certificate` resources or read the CA Secret in the release namespace can issue certificates the gateway trusts, so limit those permissions to administrators.
+
+Give `ca.crt`, `tls.crt`, and `tls.key` from `openshell-user-alice-tls` only to that user, over a private channel.
+Do not reuse or share the `openshell-client-tls` key, and do not print private keys in terminals, logs, or CI output.
+The user stores the files under a dedicated gateway name, for example `~/.config/openshell/gateways/k8s-alice/mtls/`, with access limited to their own account (`chmod 700` on the directory and `chmod 600` on `tls.key`).
+For the bundle layout, refer to [Gateway Authentication](/how-it-works/gateways/authentication#mtls).
+cert-manager renews the certificate in the Secret, so deliver the new files to the user before the old certificate expires.
+
+Register that gateway without `--oidc-issuer` so the CLI sends no bearer token. An accepted bearer token takes precedence over the certificate identity.
+`openshell gateway add --local` imports any package-managed local gateway bundle it finds, for example under `~/.local/state/openshell/tls/`, and overwrites the files in the new profile.
+Run this registration only on a client without such a bundle, and use a new dedicated profile.
+If a bundle exists, skip the registration and use an existing dedicated mTLS profile that is already configured securely for this user and endpoint.
+
+In a separate terminal, keep a port-forward running.
+
+```shell
+kubectl -n openshell port-forward svc/openshell 8090:8080
+```
+
+The internal server certificate includes the `localhost` DNS SAN by default.
+If you customized the server certificate or connect another way, use a reachable hostname that matches the certificate and a `ca.crt` that trusts it.
+Use the first command only for a new profile on a client without a package-managed bundle. The second command checks the selected identity.
+
+```shell
+openshell gateway add https://localhost:8090 --local --name k8s-alice
+openshell -g k8s-alice whoami --output json
+```
+
+Check that `identity_provider` is `mtls`, `subject` is `alice`, and `roles` lists only `openshell-user`.
+If `subject` is `openshell-client`, the CLI is using a different bundle. Correct the profile before using it.
+
+Separate certificates give each user a separate identity, but they do not limit what each user can do.
+Without OIDC role checks, the gateway treats every authenticated user as a Platform Admin, and that user bypasses workspace membership checks.
+To keep users out of each other's workspaces, use [role-based authorization](/kubernetes/access-control#auth-only-mode-vs-rbac-mode).
+
 ## Next Steps
 
 Return to [Setup](/kubernetes/setup) to complete the installation. For
