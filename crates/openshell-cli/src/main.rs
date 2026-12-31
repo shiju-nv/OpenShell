@@ -1988,13 +1988,16 @@ enum SandboxCommands {
     /// Output is streamed to the terminal in real-time. The CLI exits with the
     /// remote command's exit code.
     ///
-    /// For interactive shell sessions, use `sandbox connect` instead.
+    /// Use `--tty` for a new interactive shell that is independent of the
+    /// sandbox's main process. To attach to the shared main process instead,
+    /// use `sandbox connect`.
     ///
     /// Examples:
     ///   openshell sandbox exec my-sandbox -- ls -la /workspace
     ///   openshell sandbox exec --name my-sandbox -- ls -la /workspace
     ///   openshell sandbox exec -n my-sandbox --workdir /app -- python script.py
     ///   echo "hello" | openshell sandbox exec -n my-sandbox -- cat
+    ///   openshell sandbox exec -n my-sandbox --tty -- /bin/bash -l
     #[command(help_template = LEAF_HELP_TEMPLATE, next_help_heading = "FLAGS")]
     Exec {
         /// Sandbox name (defaults to last-used sandbox).
@@ -2053,6 +2056,11 @@ enum SandboxCommands {
     },
 
     /// Connect to a sandbox.
+    ///
+    /// Attaches to the sandbox's shared main process. A later connect attaches
+    /// to the same process and replays up to 1 MiB of recent output. One
+    /// attachment owns stdin at a time. For a new independent shell, use
+    /// `sandbox exec --tty -- /bin/bash -l`.
     ///
     /// When no name is given, reconnects to the last-used sandbox.
     /// Press Ctrl-D or Ctrl-P Ctrl-Q to disconnect without terminating the main process.
