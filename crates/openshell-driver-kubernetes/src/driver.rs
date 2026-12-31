@@ -728,6 +728,14 @@ impl From<KubernetesDriverError> for openshell_core::ComputeDriverError {
 /// This prevents gRPC handlers from blocking indefinitely when the k8s
 /// API server is unreachable or slow.
 const KUBE_API_TIMEOUT: Duration = Duration::from_secs(30);
+/// Agent Sandbox controller event reason for a refused workload Pod create.
+const SANDBOX_POD_CREATE_FAILED_REASON: &str = "SandboxPodCreateFailed";
+/// Interval between workload Pod refusal reads while the Pod is absent.
+const WORKLOAD_POD_REFUSAL_CHECK_INTERVAL: Duration = Duration::from_secs(1);
+/// Bound on one refusal read so a slow Event request cannot stall the Pod wait.
+const WORKLOAD_POD_REFUSAL_READ_TIMEOUT: Duration = Duration::from_secs(2);
+/// Longest admission refusal detail surfaced to callers.
+const MAX_WORKLOAD_POD_REFUSAL_DETAIL: usize = 512;
 /// How long an operator-mode workspace check waits for the namespace label
 /// watcher's first full listing before reporting the driver unavailable.
 const OPERATOR_ALLOWLIST_SYNC_TIMEOUT: Duration = Duration::from_secs(10);
@@ -3412,43 +3420,115 @@ impl KubernetesComputeDriver {
         Ok(Some(NetworkAdditionalCaConfigMap { name, digest }))
     }
 
+    /// Wait for the controller-created workload Pod. With `refusal_namespace`,
+    /// set only for a newly created Sandbox UID, a bounded read of that UID's
+    /// Warning events surfaces a confirmed `LimitRange` or `ResourceQuota`
+    /// refusal early; any other evidence keeps the full wait.
     async fn wait_for_bootstrap_workload_pod(
         &self,
         pods: &Api<Pod>,
         pod_name: &str,
         sandbox_uid: &str,
+        refusal_namespace: Option<&str>,
     ) -> Result<Pod, KubernetesDriverError> {
+        let owned = |pod: Pod| {
+            let owned = pod
+                .metadata
+                .owner_references
+                .as_deref()
+                .unwrap_or_default()
+                .iter()
+                .any(|owner| {
+                    owner.controller == Some(true)
+                        && owner.kind == SANDBOX_KIND
+                        && owner.uid == sandbox_uid
+                });
+            if owned {
+                Ok(pod)
+            } else {
+                Err(KubernetesDriverError::Precondition(format!(
+                    "workload Pod {pod_name} is not controlled by the created Sandbox UID"
+                )))
+            }
+        };
+        let timed_out = || {
+            KubernetesDriverError::Message(format!(
+                "timed out waiting for gated workload Pod {pod_name}"
+            ))
+        };
         let deadline = tokio::time::Instant::now() + KUBE_API_TIMEOUT;
+        let mut next_refusal_check =
+            tokio::time::Instant::now() + WORKLOAD_POD_REFUSAL_CHECK_INTERVAL;
         loop {
             match pods.get_opt(pod_name).await {
-                Ok(Some(pod)) => {
-                    let owned = pod
-                        .metadata
-                        .owner_references
-                        .as_deref()
-                        .unwrap_or_default()
-                        .iter()
-                        .any(|owner| {
-                            owner.controller == Some(true)
-                                && owner.kind == SANDBOX_KIND
-                                && owner.uid == sandbox_uid
-                        });
-                    if !owned {
-                        return Err(KubernetesDriverError::Precondition(format!(
-                            "workload Pod {pod_name} is not controlled by the created Sandbox UID"
-                        )));
-                    }
-                    return Ok(pod);
-                }
+                Ok(Some(pod)) => return owned(pod),
                 Ok(None) if tokio::time::Instant::now() < deadline => {
+                    if let Some(namespace) = refusal_namespace
+                        && tokio::time::Instant::now() >= next_refusal_check
+                    {
+                        if let Some(detail) = self
+                            .read_workload_pod_admission_refusal(
+                                namespace,
+                                pod_name,
+                                sandbox_uid,
+                                deadline,
+                            )
+                            .await
+                        {
+                            // The controller may have created the Pod while
+                            // the Event read was pending.
+                            let confirm = pods.get_opt(pod_name);
+                            let confirmation = tokio::time::timeout_at(deadline, confirm)
+                                .await
+                                .map_err(|_| timed_out())?;
+                            return match confirmation {
+                                Ok(Some(pod)) => owned(pod),
+                                Ok(None) => Err(KubernetesDriverError::Precondition(format!(
+                                    "Kubernetes admission refused workload Pod {pod_name}: {detail}"
+                                ))),
+                                Err(error) => Err(KubernetesDriverError::from_kube(error)),
+                            };
+                        }
+                        next_refusal_check =
+                            tokio::time::Instant::now() + WORKLOAD_POD_REFUSAL_CHECK_INTERVAL;
+                    }
                     tokio::time::sleep(Duration::from_millis(100)).await;
                 }
-                Ok(None) => {
-                    return Err(KubernetesDriverError::Message(format!(
-                        "timed out waiting for gated workload Pod {pod_name}"
-                    )));
-                }
+                Ok(None) => return Err(timed_out()),
                 Err(error) => return Err(KubernetesDriverError::from_kube(error)),
+            }
+        }
+    }
+
+    /// Return sanitized detail from the Sandbox UID's admission refusal, or
+    /// `None` when the evidence is absent, unreadable, slow or unrecognized.
+    async fn read_workload_pod_admission_refusal(
+        &self,
+        namespace: &str,
+        pod_name: &str,
+        sandbox_uid: &str,
+        deadline: tokio::time::Instant,
+    ) -> Option<String> {
+        let events = Api::<KubeEventObj>::namespaced(self.client.clone(), namespace);
+        let params = ListParams::default()
+            .fields(&format!(
+                "involvedObject.uid={sandbox_uid},involvedObject.kind={SANDBOX_KIND},\
+                 reason={SANDBOX_POD_CREATE_FAILED_REASON},type=Warning"
+            ))
+            .limit(20);
+        let read_deadline =
+            deadline.min(tokio::time::Instant::now() + WORKLOAD_POD_REFUSAL_READ_TIMEOUT);
+        match tokio::time::timeout_at(read_deadline, events.list(&params)).await {
+            Ok(Ok(list)) => list.items.iter().find_map(|event| {
+                workload_pod_admission_refusal(event, namespace, pod_name, sandbox_uid)
+            }),
+            Ok(Err(error)) => {
+                debug!(%namespace, %pod_name, %error, "could not read workload Pod admission events");
+                None
+            }
+            Err(_) => {
+                debug!(%namespace, %pod_name, "workload Pod admission event read timed out");
+                None
             }
         }
     }
@@ -3786,6 +3866,7 @@ impl KubernetesComputeDriver {
             child_env,
             &launch_authentication,
             staged,
+            true,
         )
         .await?;
         // Return while the CR remains explicitly bootstrapping. The gateway
@@ -4209,6 +4290,7 @@ impl KubernetesComputeDriver {
         child_env: std::collections::HashMap<String, String>,
         launch_authentication: &openshell_core::jwt::SandboxLaunchAuthentication,
         staged: StagedBootstrapMaterial,
+        new_sandbox: bool,
     ) -> Result<(), KubernetesDriverError> {
         let namespace_uid = Api::<Namespace>::all(self.client.clone())
             .get(namespace)
@@ -4252,7 +4334,12 @@ impl KubernetesComputeDriver {
 
         let pods = Api::<Pod>::namespaced(self.client.clone(), namespace);
         let workload_pod = self
-            .wait_for_bootstrap_workload_pod(&pods, cr_name, cr_uid)
+            .wait_for_bootstrap_workload_pod(
+                &pods,
+                cr_name,
+                cr_uid,
+                new_sandbox.then_some(namespace),
+            )
             .await?;
         let admission_object = sandbox_api
             .api
@@ -5261,6 +5348,7 @@ impl KubernetesComputeDriver {
                 child_env,
                 &launch_authentication,
                 staged,
+                false,
             )
             .await?;
             Ok(supervisor)
@@ -7136,6 +7224,40 @@ fn sandbox_runtime_bootstrap_phase_patch(
             }
         }
     })
+}
+
+/// Validate one Sandbox event as a `LimitRange` or `ResourceQuota` refusal of
+/// the workload Pod and return its bounded detail.
+fn workload_pod_admission_refusal(
+    event: &KubeEventObj,
+    namespace: &str,
+    pod_name: &str,
+    sandbox_uid: &str,
+) -> Option<String> {
+    let involved = &event.involved_object;
+    let identity_matches = event.metadata.namespace.as_deref() == Some(namespace)
+        && event.type_.as_deref() == Some("Warning")
+        && event.reason.as_deref() == Some(SANDBOX_POD_CREATE_FAILED_REASON)
+        && involved.kind.as_deref() == Some(SANDBOX_KIND)
+        && involved.uid.as_deref() == Some(sandbox_uid)
+        && involved.name.as_deref() == Some(pod_name)
+        && involved.namespace.as_deref() == Some(namespace);
+    if !identity_matches {
+        return None;
+    }
+    let detail = event.message.as_deref()?.strip_prefix(&format!(
+        "Failed to create Pod \"{pod_name}\": pods \"{pod_name}\" is forbidden: "
+    ))?;
+    let first = detail.strip_prefix('[').unwrap_or(detail);
+    let limit_range = (first.starts_with("maximum ") || first.starts_with("minimum "))
+        && (first.contains(" usage per ") || first.contains(" limit to request ratio per "));
+    let quota = first.starts_with("exceeded quota: ") || first.starts_with("failed quota: ");
+    let bounded = !detail.is_empty()
+        && detail.len() <= MAX_WORKLOAD_POD_REFUSAL_DETAIL
+        && detail
+            .bytes()
+            .all(|byte| byte == b' ' || byte.is_ascii_graphic());
+    ((limit_range || quota) && bounded).then(|| detail.to_string())
 }
 
 fn sandbox_runtime_bootstrap_is_stale(

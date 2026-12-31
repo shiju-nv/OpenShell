@@ -728,3 +728,232 @@ mod lifecycle_reconciliation {
         ));
     }
 }
+
+mod workload_pod_admission_refusal {
+    use super::*;
+    use http::{Method, StatusCode};
+    use serde_json::json;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    const POD: &str = "/api/v1/namespaces/openshell/pods/demo";
+    const EVENTS: &str = "/api/v1/namespaces/openshell/events";
+    const LIMIT_RANGE: &str = "maximum memory usage per Container is 12Gi, but limit is 16Gi";
+
+    #[derive(Clone, Copy)]
+    enum Events {
+        List(&'static str, &'static str, &'static str),
+        Forbidden,
+        Hang,
+    }
+
+    #[derive(Clone, Copy)]
+    enum PodAppears {
+        Never,
+        After(Duration),
+        /// Created while the Event read was pending, controlled by this UID.
+        AfterEventRead(&'static str),
+        SlowConfirmation,
+    }
+
+    /// Wait for the workload Pod of Sandbox `cr-uid`, as a new create when
+    /// `new_sandbox`, otherwise as a restart.
+    async fn wait(
+        new_sandbox: bool,
+        events: Events,
+        pod: PodAppears,
+    ) -> (Result<Pod, KubernetesDriverError>, Duration) {
+        let start = tokio::time::Instant::now();
+        let events_read = Arc::new(AtomicBool::new(false));
+        let service = tower::service_fn(move |request: http::Request<kube::client::Body>| {
+            let events_read = events_read.clone();
+            async move {
+                let owner = match pod {
+                    PodAppears::After(after) if start.elapsed() >= after => Some("cr-uid"),
+                    PodAppears::AfterEventRead(uid) if events_read.load(Ordering::SeqCst) => {
+                        Some(uid)
+                    }
+                    PodAppears::SlowConfirmation if events_read.load(Ordering::SeqCst) => {
+                        tokio::time::sleep(KUBE_API_TIMEOUT).await;
+                        None
+                    }
+                    _ => None,
+                };
+                let response = match (request.method(), request.uri().path(), owner) {
+                    (&Method::GET, POD, Some(owner)) => kube_test_response(
+                        StatusCode::OK,
+                        json!({
+                            "apiVersion": "v1", "kind": "Pod",
+                            "metadata": {
+                                "name": "demo", "namespace": "openshell", "uid": "pod-uid",
+                                "ownerReferences": [{
+                                    "apiVersion": "agents.x-k8s.io/v1beta1",
+                                    "kind": "Sandbox", "name": "demo", "uid": owner,
+                                    "controller": true
+                                }]
+                            }
+                        }),
+                    ),
+                    (&Method::GET, POD, None) => kube_test_not_found("pods", "demo"),
+                    (&Method::GET, EVENTS, _) => {
+                        assert!(new_sandbox, "a restart must not read Sandbox events");
+                        let query = request.uri().query().unwrap_or_default();
+                        assert!(
+                            query.contains("involvedObject.uid%3Dcr-uid")
+                                && query.contains("reason%3DSandboxPodCreateFailed"),
+                            "{query}"
+                        );
+                        events_read.store(true, Ordering::SeqCst);
+                        match events {
+                            Events::List(uid, reason, detail) => kube_test_response(
+                                StatusCode::OK,
+                                json!({
+                                    "apiVersion": "v1", "kind": "EventList", "metadata": {},
+                                    "items": [{
+                                        "metadata": {"name": "demo.1", "namespace": "openshell"},
+                                        "involvedObject": {
+                                            "apiVersion": "agents.x-k8s.io/v1beta1",
+                                            "kind": "Sandbox", "name": "demo",
+                                            "namespace": "openshell", "uid": uid
+                                        },
+                                        "type": "Warning",
+                                        "reason": reason,
+                                        "lastTimestamp": "2023-11-14T22:13:20Z",
+                                        "message": format!(
+                                            "Failed to create Pod \"demo\": pods \"demo\" is forbidden: {detail}"
+                                        )
+                                    }]
+                                }),
+                            ),
+                            Events::Forbidden => kube_test_response(
+                                StatusCode::FORBIDDEN,
+                                json!({"status": "Failure", "reason": "Forbidden", "code": 403}),
+                            ),
+                            Events::Hang => std::future::pending().await,
+                        }
+                    }
+                    _ => panic!("unexpected Kubernetes request: {request:?}"),
+                };
+                Ok::<_, std::convert::Infallible>(response)
+            }
+        });
+        let (mut driver, _, _) = scripted_driver(KubernetesComputeConfig::default(), vec![]);
+        driver.client = Client::new(service, "openshell");
+        let pods = Api::<Pod>::namespaced(driver.client.clone(), "openshell");
+        let result = driver
+            .wait_for_bootstrap_workload_pod(
+                &pods,
+                "demo",
+                "cr-uid",
+                new_sandbox.then_some("openshell"),
+            )
+            .await;
+        (result, start.elapsed())
+    }
+
+    fn limit_range() -> Events {
+        Events::List("cr-uid", "SandboxPodCreateFailed", LIMIT_RANGE)
+    }
+
+    fn assert_full_timeout((result, elapsed): (Result<Pod, KubernetesDriverError>, Duration)) {
+        assert!(
+            matches!(&result, Err(KubernetesDriverError::Message(m)) if m.contains("timed out")),
+            "{result:?}"
+        );
+        assert!(elapsed >= KUBE_API_TIMEOUT, "{elapsed:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn confirmed_limit_range_refusal_fails_create_early_as_precondition() {
+        let (result, elapsed) = wait(true, limit_range(), PodAppears::Never).await;
+        assert!(elapsed < Duration::from_secs(5), "{elapsed:?}");
+        let status = tonic::Status::from(openshell_core::ComputeDriverError::from(
+            result.unwrap_err(),
+        ));
+        assert_eq!(status.code(), tonic::Code::FailedPrecondition);
+        assert_eq!(
+            status.message(),
+            format!("Kubernetes admission refused workload Pod demo: {LIMIT_RANGE}")
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn quota_refusal_fails_create_early() {
+        let (result, _) = wait(
+            true,
+            Events::List(
+                "cr-uid",
+                "SandboxPodCreateFailed",
+                "exceeded quota: compute, requested: limits.memory=16Gi, used: limits.memory=0, limited: limits.memory=12Gi",
+            ),
+            PodAppears::Never,
+        )
+        .await;
+        assert!(
+            matches!(&result, Err(KubernetesDriverError::Precondition(m)) if m.contains("exceeded quota: compute")),
+            "{result:?}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn restart_ignores_prior_attempt_refusal_and_keeps_full_wait() {
+        // A previous attempt under the same Sandbox UID left a matching
+        // refusal in the restart's own second; restart never reads it.
+        assert_full_timeout(wait(false, limit_range(), PodAppears::Never).await);
+        let (result, _) = wait(
+            false,
+            limit_range(),
+            PodAppears::After(Duration::from_secs(5)),
+        )
+        .await;
+        assert_eq!(result.unwrap().metadata.uid.as_deref(), Some("pod-uid"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn unrelated_unrecognized_or_unreadable_events_keep_full_wait() {
+        for events in [
+            Events::List("other-uid", "SandboxPodCreateFailed", LIMIT_RANGE),
+            Events::List("cr-uid", "FailedCreate", LIMIT_RANGE),
+            Events::List(
+                "cr-uid",
+                "SandboxPodCreateFailed",
+                "admission webhook \"policy\" denied the request: secret token abc",
+            ),
+            Events::List(
+                "cr-uid",
+                "SandboxPodCreateFailed",
+                "maximum memory\nusage per x",
+            ),
+            Events::Forbidden,
+        ] {
+            assert_full_timeout(wait(true, events, PodAppears::Never).await);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn slow_event_read_keeps_pod_wait_and_deadline() {
+        assert_full_timeout(wait(true, Events::Hang, PodAppears::Never).await);
+        let confirmation = wait(true, limit_range(), PodAppears::SlowConfirmation).await;
+        // Allow a timer tick, but no fresh timeout for the confirmation read.
+        assert!(confirmation.1 <= KUBE_API_TIMEOUT + Duration::from_millis(1));
+        assert_full_timeout(confirmation);
+        let (result, elapsed) = wait(
+            true,
+            Events::Hang,
+            PodAppears::After(Duration::from_secs(5)),
+        )
+        .await;
+        assert_eq!(result.unwrap().metadata.uid.as_deref(), Some("pod-uid"));
+        assert!(elapsed < KUBE_API_TIMEOUT, "{elapsed:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pod_created_during_event_read_wins_through_owner_check() {
+        let (result, _) = wait(true, limit_range(), PodAppears::AfterEventRead("cr-uid")).await;
+        assert_eq!(result.unwrap().metadata.uid.as_deref(), Some("pod-uid"));
+        let (result, _) = wait(true, limit_range(), PodAppears::AfterEventRead("other-uid")).await;
+        assert!(
+            matches!(&result, Err(KubernetesDriverError::Precondition(m)) if m.contains("not controlled by the created Sandbox UID")),
+            "{result:?}"
+        );
+    }
+}

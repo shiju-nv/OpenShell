@@ -630,7 +630,7 @@ impl KubernetesComputeDriver {
         }
         let pods = Api::<Pod>::namespaced(self.client.clone(), &resource.namespace);
         let pod = self
-            .wait_for_bootstrap_workload_pod(&pods, &resource.name, &resource.uid)
+            .wait_for_bootstrap_workload_pod(&pods, &resource.name, &resource.uid, None)
             .await?;
         validate_pod(&pod, &object, &record)?;
         let pod_uid = pod
