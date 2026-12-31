@@ -445,8 +445,18 @@ On Docker and Podman, set `process.run_as_user` and `process.run_as_group` in th
 | Driver | Default identity |
 |---|---|
 | Docker, Podman | The image's `USER`, otherwise `1000`. |
-| Kubernetes | OpenShift SCC namespace annotations, otherwise `1000`. Override with `sandbox_uid` and `sandbox_gid`. |
+| Kubernetes | OpenShift SCC namespace annotations, otherwise `10001`. Override with `sandbox_uid` and `sandbox_gid`. |
 | MicroVM | The image's `sandbox` account, otherwise `1000`. Override with `sandbox_uid` and `sandbox_gid`. |
+
+On Kubernetes, `sandbox_uid` sets the UID and skips the namespace lookup. Otherwise the driver uses the start of the namespace's `openshift.io/sa.scc.uid-range`, or `10001` if the lookup fails or the range is missing or invalid. The GID comes from `sandbox_gid`, then `sandbox_uid`. If neither is set, the driver uses the start of `openshift.io/sa.scc.supplemental-groups`, falling back to the resolved UID. Both range annotations need a `/` after a numeric start in the range above.
+
+Numeric IDs do not create `/etc/passwd` or `/etc/group` entries in the image, so tools can show IDs without names. In images that include `sh`, `id`, and `getent`, check the effective identity and name lookup with this command.
+
+```shell
+openshell sandbox exec -n my-sandbox --no-login-shell -- sh -c 'id; getent passwd "$(id -u)"; getent group "$(id -g)"'
+```
+
+If `getent` prints nothing, check the image's account database and name service configuration.
 
 MicroVM persists the resolved UID:GID with the writable overlay and retains it across restarts, even if driver defaults change. Explicit policy selectors must match that identity. For example, `run_as_user: "10000"` fails when the overlay owner is `1000:1000`; OpenShell reports both values without changing file ownership. The symbolic selector `sandbox` refers to the guest account for that owner, and each omitted selector accepts its driver default. The `WorkloadIdentity` condition in `openshell sandbox get <name>` shows the resolved pair separately from workload readiness. Canonical and exec processes use this same pair; live policy updates cannot change it.
 
