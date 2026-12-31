@@ -136,6 +136,30 @@ pub fn project_policy_revision_onto_sandbox(
     Ok((sandbox, changed))
 }
 
+/// Mark `current` approved inside an approval transaction, provided it is
+/// still the proposal the caller reviewed and merged. A mismatch is a
+/// conflict so the whole transaction, including any revision, rolls back.
+pub fn approve_draft_chunk_in_revision(
+    current: &mut DraftChunkRecord,
+    expected: &DraftChunkRecord,
+    sandbox_id: &str,
+    now_ms: i64,
+) -> PersistenceResult<()> {
+    if current.sandbox_id != sandbox_id
+        || current.status != expected.status
+        || !draft_chunk_evaluation_inputs_match(current, expected)
+    {
+        return Err(PersistenceError::Conflict {
+            current_resource_version: None,
+        });
+    }
+    current.status = "approved".to_string();
+    current.decided_at_ms = Some(now_ms);
+    current.last_seen_ms = now_ms;
+    current.application_error.clear();
+    Ok(())
+}
+
 pub trait PolicyStoreExt {
     /// Insert version-one policy history when the sandbox still has no policy
     /// revisions. Existing history and apply status are left untouched.
@@ -161,6 +185,27 @@ pub trait PolicyStoreExt {
         &self,
         write: &AtomicPolicyRevisionWrite,
     ) -> PersistenceResult<Sandbox>;
+
+    /// Like [`Self::put_policy_revision_atomic`], and in the same transaction
+    /// mark each of `approvals` approved. Each chunk must still have the
+    /// status and proposal inputs recorded in `approvals`; otherwise nothing
+    /// is written and the result is [`PersistenceError::Conflict`].
+    async fn put_policy_revision_approving_draft_chunks(
+        &self,
+        write: &AtomicPolicyRevisionWrite,
+        approvals: &[DraftChunkRecord],
+    ) -> PersistenceResult<Sandbox>;
+
+    /// Mark each of `approvals` approved without a new revision, in one
+    /// transaction that also checks the sandbox's latest policy version is
+    /// still `policy_version` (zero when it has no revision). Any mismatch
+    /// writes nothing and returns [`PersistenceError::Conflict`].
+    async fn approve_draft_chunks_at_policy_version(
+        &self,
+        sandbox_id: &str,
+        policy_version: i64,
+        approvals: &[DraftChunkRecord],
+    ) -> PersistenceResult<()>;
 
     async fn get_latest_policy(&self, sandbox_id: &str) -> PersistenceResult<Option<PolicyRecord>>;
 
@@ -322,6 +367,29 @@ impl PolicyStoreExt for Store {
         write: &AtomicPolicyRevisionWrite,
     ) -> PersistenceResult<Sandbox> {
         policy_store_dispatch!(self.put_policy_revision_atomic(write), POLICY_OBJECT_TYPE)
+    }
+
+    async fn put_policy_revision_approving_draft_chunks(
+        &self,
+        write: &AtomicPolicyRevisionWrite,
+        approvals: &[DraftChunkRecord],
+    ) -> PersistenceResult<Sandbox> {
+        policy_store_dispatch!(
+            self.put_policy_revision_approving_draft_chunks(write, approvals),
+            POLICY_OBJECT_TYPE
+        )
+    }
+
+    async fn approve_draft_chunks_at_policy_version(
+        &self,
+        sandbox_id: &str,
+        policy_version: i64,
+        approvals: &[DraftChunkRecord],
+    ) -> PersistenceResult<()> {
+        policy_store_dispatch!(
+            self.approve_draft_chunks_at_policy_version(sandbox_id, policy_version, approvals),
+            DRAFT_CHUNK_OBJECT_TYPE
+        )
     }
 
     async fn get_latest_policy(&self, sandbox_id: &str) -> PersistenceResult<Option<PolicyRecord>> {

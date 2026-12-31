@@ -13,9 +13,10 @@ use super::{
 };
 use crate::gateway_metrics::GaugeSlot;
 use crate::policy_store::{
-    AtomicPolicyRevisionWrite, apply_draft_chunk_evaluation, draft_chunk_evaluation_inputs_match,
-    draft_chunk_payload_from_record, draft_chunk_record_from_parts, policy_payload_from_record,
-    policy_record_for_atomic_write, policy_record_from_parts, project_policy_revision_onto_sandbox,
+    AtomicPolicyRevisionWrite, apply_draft_chunk_evaluation, approve_draft_chunk_in_revision,
+    draft_chunk_evaluation_inputs_match, draft_chunk_payload_from_record,
+    draft_chunk_record_from_parts, policy_payload_from_record, policy_record_for_atomic_write,
+    policy_record_from_parts, project_policy_revision_onto_sandbox,
 };
 use openshell_core::SetResourceVersion;
 use openshell_core::proto::Sandbox;
@@ -2129,6 +2130,15 @@ ON CONFLICT DO NOTHING
         &self,
         write: &AtomicPolicyRevisionWrite,
     ) -> PersistenceResult<Sandbox> {
+        self.put_policy_revision_approving_draft_chunks(write, &[])
+            .await
+    }
+
+    pub async fn put_policy_revision_approving_draft_chunks(
+        &self,
+        write: &AtomicPolicyRevisionWrite,
+        approvals: &[DraftChunkRecord],
+    ) -> PersistenceResult<Sandbox> {
         let now_ms = current_time_ms();
         let record = policy_record_for_atomic_write(write, now_ms);
         let wrapped_payload = policy_payload_from_record(&record)?;
@@ -2219,9 +2229,53 @@ WHERE object_type = $1
         .await
         .map_err(|e| map_db_error(&e))?;
 
+        approve_draft_chunks_in_tx(&mut tx, &write.sandbox_id, approvals, now_ms).await?;
+
         tx.commit().await.map_err(|e| map_db_error(&e))?;
         sandbox.set_resource_version(resulting_version);
         Ok(sandbox)
+    }
+
+    pub async fn approve_draft_chunks_at_policy_version(
+        &self,
+        sandbox_id: &str,
+        policy_version: i64,
+        approvals: &[DraftChunkRecord],
+    ) -> PersistenceResult<()> {
+        let now_ms = current_time_ms();
+        let mut tx = self.pool.begin().await.map_err(|e| map_db_error(&e))?;
+        // Serialize with atomic revision writes, which lock the sandbox row.
+        sqlx::query(
+            r"
+SELECT id
+FROM objects
+WHERE object_type = 'sandbox' AND id = $1
+FOR UPDATE
+",
+        )
+        .bind(sandbox_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| map_db_error(&e))?;
+        let latest: i64 = sqlx::query_scalar(
+            r"
+SELECT COALESCE(MAX(version), 0)
+FROM objects
+WHERE object_type = $1 AND scope = $2
+",
+        )
+        .bind(POLICY_OBJECT_TYPE)
+        .bind(sandbox_id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|e| map_db_error(&e))?;
+        if latest != policy_version {
+            return Err(PersistenceError::Conflict {
+                current_resource_version: None,
+            });
+        }
+        approve_draft_chunks_in_tx(&mut tx, sandbox_id, approvals, now_ms).await?;
+        tx.commit().await.map_err(|e| map_db_error(&e))
     }
 
     pub async fn get_latest_policy(
@@ -2890,6 +2944,52 @@ impl PostgresStore {
         );
         (listener, url)
     }
+}
+
+/// Approve each reviewed chunk inside the caller's transaction; see
+/// [`approve_draft_chunk_in_revision`].
+async fn approve_draft_chunks_in_tx(
+    conn: &mut sqlx::PgConnection,
+    sandbox_id: &str,
+    approvals: &[DraftChunkRecord],
+    now_ms: i64,
+) -> PersistenceResult<()> {
+    for expected in approvals {
+        let row = sqlx::query(
+            r"
+SELECT id, scope, status, hit_count, payload, created_at_ms, updated_at_ms
+FROM objects
+WHERE object_type = $1 AND id = $2
+FOR UPDATE
+",
+        )
+        .bind(DRAFT_CHUNK_OBJECT_TYPE)
+        .bind(&expected.id)
+        .fetch_optional(&mut *conn)
+        .await
+        .map_err(|e| map_db_error(&e))?
+        .ok_or(PersistenceError::Conflict {
+            current_resource_version: None,
+        })?;
+        let mut chunk = row_to_draft_chunk_record(row)?;
+        approve_draft_chunk_in_revision(&mut chunk, expected, sandbox_id, now_ms)?;
+        sqlx::query(
+            r"
+UPDATE objects
+SET status = $3, payload = $4, updated_at_ms = $5
+WHERE object_type = $1 AND id = $2
+",
+        )
+        .bind(DRAFT_CHUNK_OBJECT_TYPE)
+        .bind(&expected.id)
+        .bind(&chunk.status)
+        .bind(draft_chunk_payload_from_record(&chunk)?)
+        .bind(now_ms)
+        .execute(&mut *conn)
+        .await
+        .map_err(|e| map_db_error(&e))?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

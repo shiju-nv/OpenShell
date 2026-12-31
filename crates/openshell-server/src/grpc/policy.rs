@@ -1733,20 +1733,6 @@ async fn persist_pending_application_error(
     state.sandbox_watch_bus.notify(&chunk.sandbox_id);
 }
 
-async fn clear_pending_application_error(state: &Arc<ServerState>, chunk_id: &str) {
-    let Ok(Some(mut chunk)) = state.store.get_draft_chunk(chunk_id).await else {
-        return;
-    };
-    if chunk.status != "pending" || chunk.application_error.is_empty() {
-        return;
-    }
-    chunk.application_error.clear();
-    chunk.last_seen_ms = current_time_ms();
-    if let Err(error) = state.store.update_draft_chunk_evaluation(&chunk).await {
-        warn!(chunk_id, error = %error, "failed to clear proposal application error");
-    }
-}
-
 async fn require_current_proposal_evaluation(
     state: &Arc<ServerState>,
     workspace: &str,
@@ -1833,6 +1819,7 @@ async fn auto_approve_chunk(
         return Ok(());
     }
 
+    let mut chunk = chunk;
     let live_evaluation = require_current_proposal_evaluation(
         state,
         context.workspace,
@@ -1841,6 +1828,10 @@ async fn auto_approve_chunk(
         None,
     )
     .await?;
+    if chunk.review_token.is_empty() {
+        // Legacy proposal: approve the evaluation that was just persisted.
+        apply_evaluation_to_chunk(&mut chunk, &live_evaluation);
+    }
     let validation_result = live_evaluation.validation_result;
     if validation_result != "prover: no new findings" {
         info!(
@@ -1883,6 +1874,7 @@ async fn auto_approve_chunk(
     )
     .await?;
     let credential_binding_context = merge_validation.credential_binding_context();
+    let chunk_summary = summarize_draft_chunk_rule(&chunk)?;
     let merge_result = merge_chunk_into_policy_with_validation(
         state.store.as_ref(),
         sandbox_id,
@@ -1892,6 +1884,7 @@ async fn auto_approve_chunk(
             provider_layers: &merge_validation.provider_layers,
             credential_binding: Some(&credential_binding_context),
         },
+        true,
     )
     .await;
     let (version, hash) = match merge_result {
@@ -1903,15 +1896,6 @@ async fn auto_approve_chunk(
     };
     crate::config_delivery::publish_sandbox(state, sandbox_id);
     sync_children_after_commit(state, sandbox_id).await;
-    let chunk_summary = summarize_draft_chunk_rule(&chunk)?;
-
-    let now_ms = current_time_ms();
-    clear_pending_application_error(state, chunk_id).await;
-    state
-        .store
-        .update_draft_chunk_status(chunk_id, "approved", Some(now_ms), None)
-        .await
-        .map_err(|e| Status::internal(format!("update chunk status failed: {e}")))?;
 
     state.sandbox_watch_bus.notify(sandbox_id);
     if let Err(error) =
@@ -4817,6 +4801,7 @@ async fn handle_update_config_inner(
             },
             None,
             Some(&atomic_context),
+            &[],
         )
         .await?;
         response_annotations = if let Some(updated_sandbox) = updated_sandbox {
@@ -6256,7 +6241,7 @@ async fn handle_approve_draft_chunk_inner(
     let sandbox_id = sandbox.object_id().to_string();
     replay_facts.resource(&sandbox)?;
 
-    let chunk = state
+    let mut chunk = state
         .store
         .get_draft_chunk(&req.chunk_id)
         .await
@@ -6271,7 +6256,7 @@ async fn handle_approve_draft_chunk_inner(
         )));
     }
 
-    require_current_proposal_evaluation(
+    let evaluation = require_current_proposal_evaluation(
         state,
         &workspace,
         &sandbox,
@@ -6279,6 +6264,10 @@ async fn handle_approve_draft_chunk_inner(
         Some(&req.review_token),
     )
     .await?;
+    if chunk.review_token.is_empty() {
+        // Legacy proposal: approve the evaluation that was just persisted.
+        apply_evaluation_to_chunk(&mut chunk, &evaluation);
+    }
 
     info!(
         sandbox_id = %sandbox_id,
@@ -6299,6 +6288,7 @@ async fn handle_approve_draft_chunk_inner(
     let merge_validation =
         sandbox_policy_merge_validation_data(state, &workspace, &sandbox, provider_names).await?;
     let credential_binding_context = merge_validation.credential_binding_context();
+    let chunk_summary = summarize_draft_chunk_rule(&chunk)?;
     let merge_result = merge_chunk_into_policy_with_validation(
         state.store.as_ref(),
         &sandbox_id,
@@ -6308,6 +6298,7 @@ async fn handle_approve_draft_chunk_inner(
             provider_layers: &merge_validation.provider_layers,
             credential_binding: Some(&credential_binding_context),
         },
+        true,
     )
     .await;
     let (version, hash) = match merge_result {
@@ -6319,15 +6310,6 @@ async fn handle_approve_draft_chunk_inner(
     };
     crate::config_delivery::publish_sandbox(state, &sandbox_id);
     sync_children_after_commit(state, &sandbox_id).await;
-    let chunk_summary = summarize_draft_chunk_rule(&chunk)?;
-
-    let now_ms = current_time_ms();
-    clear_pending_application_error(state, &req.chunk_id).await;
-    state
-        .store
-        .update_draft_chunk_status(&req.chunk_id, "approved", Some(now_ms), None)
-        .await
-        .map_err(|e| Status::internal(format!("update chunk status failed: {e}")))?;
 
     state.sandbox_watch_bus.notify(&sandbox_id);
     if let Err(error) =
@@ -6572,6 +6554,8 @@ async fn handle_approve_all_draft_chunks_inner(
     let mut staged_policy = current_base_policy_for_sandbox(state.store.as_ref(), &sandbox).await?;
     let mut expected_effective_hash: Option<String> = None;
     let mut accepted = Vec::<(DraftChunkRecord, PolicyMergeOp, String)>::new();
+    // Legacy proposals whose first evaluation persisted their review token.
+    let mut legacy_reviewed = HashSet::<&str>::new();
     for chunk in &chunks_to_approve {
         let security_notes = current_draft_chunk_security_notes(chunk)?;
         if !req.include_security_flagged && !security_notes.is_empty() {
@@ -6618,6 +6602,11 @@ async fn handle_approve_all_draft_chunks_inner(
                 "proposal inputs changed during bulk review; refetch and review again",
             ));
         }
+        let mut reviewed = chunk.clone();
+        if chunk.review_token.is_empty() {
+            apply_evaluation_to_chunk(&mut reviewed, &evaluation);
+            legacy_reviewed.insert(chunk.id.as_str());
+        }
 
         info!(
             sandbox_id = %sandbox_id,
@@ -6655,7 +6644,7 @@ async fn handle_approve_all_draft_chunks_inner(
             expected_effective_hash = Some(current_hash);
         }
         staged_policy = candidate;
-        accepted.push((chunk.clone(), operation, chunk_summary));
+        accepted.push((reviewed, operation, chunk_summary));
     }
 
     let (last_version, last_hash) = if accepted.is_empty() {
@@ -6665,7 +6654,11 @@ async fn handle_approve_all_draft_chunks_inner(
         // persistence. This reuses each unchanged chunk's cached prover result;
         // it does not silently bind the request to a newly refreshed token.
         for (chunk, _, _) in &accepted {
-            let supplied_token = review_tokens.get(chunk.id.as_str()).copied().unwrap_or("");
+            let supplied_token = if legacy_reviewed.contains(chunk.id.as_str()) {
+                chunk.review_token.as_str()
+            } else {
+                review_tokens.get(chunk.id.as_str()).copied().unwrap_or("")
+            };
             require_current_proposal_evaluation(
                 state,
                 &workspace,
@@ -6706,6 +6699,10 @@ async fn handle_approve_all_draft_chunks_inner(
         let expected_hash = expected_effective_hash.as_deref().ok_or_else(|| {
             Status::failed_precondition("bulk approval has no reviewed policy snapshot")
         })?;
+        let approvals = accepted
+            .iter()
+            .map(|(chunk, _, _)| chunk.clone())
+            .collect::<Vec<_>>();
         match apply_merge_operations_with_retry(
             state.store.as_ref(),
             &sandbox_id,
@@ -6715,6 +6712,7 @@ async fn handle_approve_all_draft_chunks_inner(
             final_validation_context,
             Some(expected_hash),
             None,
+            &approvals,
         )
         .await
         {
@@ -6734,14 +6732,6 @@ async fn handle_approve_all_draft_chunks_inner(
     }
 
     for (chunk, _, chunk_summary) in &accepted {
-        let now_ms = current_time_ms();
-        clear_pending_application_error(state, &chunk.id).await;
-        state
-            .store
-            .update_draft_chunk_status(&chunk.id, "approved", Some(now_ms), None)
-            .await
-            .map_err(|e| Status::internal(format!("update chunk status failed: {e}")))?;
-
         emit_gateway_policy_audit_log(
             &sandbox_id,
             sandbox.object_name(),
@@ -7857,6 +7847,7 @@ async fn apply_merge_operations_with_retry(
     validation_context: PolicyMergeValidationContext<'_>,
     expected_current_effective_hash: Option<&str>,
     atomic_context: Option<&AtomicPolicyWriteContext<'_>>,
+    approvals: &[DraftChunkRecord],
 ) -> Result<(i64, String, Option<Sandbox>), Status> {
     let provider_layers = validation_context.provider_layers;
     for attempt in 1..=MERGE_RETRY_LIMIT {
@@ -7916,15 +7907,27 @@ async fn apply_merge_operations_with_retry(
             validate_operator_merged_credential_policy(&mut effective_policy, &bindings, context)?;
         }
 
-        if let Some(ref current) = latest
-            && current_hash.as_deref() == Some(hash.as_str())
-            && atomic_context.is_none_or(|context| current.provenance == *context.provenance)
-        {
-            return Ok((current.version, hash, None));
-        }
-
-        if latest.is_none() && !merged.changed {
-            return Ok((0, hash, None));
+        let unchanged_version = match latest {
+            Some(ref current)
+                if current_hash.as_deref() == Some(hash.as_str())
+                    && atomic_context
+                        .is_none_or(|context| current.provenance == *context.provenance) =>
+            {
+                Some(current.version)
+            }
+            None if !merged.changed => Some(0),
+            _ => None,
+        };
+        if let Some(version) = unchanged_version {
+            if !approvals.is_empty() {
+                // No new revision: approve against the unchanged policy
+                // version in one transaction, or not at all.
+                store
+                    .approve_draft_chunks_at_policy_version(sandbox_id, version, approvals)
+                    .await
+                    .map_err(approval_write_error)?;
+            }
+            return Ok((version, hash, None));
         }
 
         let payload = new_policy.encode_to_vec();
@@ -7947,6 +7950,27 @@ async fn apply_merge_operations_with_retry(
                 })
                 .await
                 .map(Some)
+        } else if !approvals.is_empty() {
+            // The revision and the approved chunk status commit together, so
+            // a failure leaves the previous revision and pending status.
+            store
+                .put_policy_revision_approving_draft_chunks(
+                    &AtomicPolicyRevisionWrite {
+                        id: policy_id,
+                        sandbox_id: sandbox_id.to_string(),
+                        workspace: workspace.to_string(),
+                        version: next_version,
+                        policy_payload: payload,
+                        policy_hash: hash.clone(),
+                        provenance: HashMap::new(),
+                        expected_resource_version: 0,
+                        annotations: HashMap::new(),
+                        backfill_policy: None,
+                    },
+                    approvals,
+                )
+                .await
+                .map(Some)
         } else {
             store
                 .put_policy_revision(
@@ -7963,7 +7987,7 @@ async fn apply_merge_operations_with_retry(
 
         match write_result {
             Ok(updated_sandbox) => {
-                if atomic_context.is_none() {
+                if updated_sandbox.is_none() {
                     let _ = store
                         .supersede_older_policies(sandbox_id, next_version)
                         .await;
@@ -7998,6 +8022,9 @@ async fn apply_merge_operations_with_retry(
                     tokio::task::yield_now().await;
                     continue;
                 }
+                if !approvals.is_empty() {
+                    return Err(approval_write_error(e));
+                }
                 return Err(Status::internal(format!(
                     "persist policy revision failed: {e}"
                 )));
@@ -8010,12 +8037,24 @@ async fn apply_merge_operations_with_retry(
     )))
 }
 
+/// A conflict means a reviewed chunk or the policy changed after review.
+fn approval_write_error(error: crate::persistence::PersistenceError) -> Status {
+    if matches!(error, crate::persistence::PersistenceError::Conflict { .. }) {
+        Status::failed_precondition(
+            "proposal changed or is no longer pending; refetch and review again",
+        )
+    } else {
+        Status::internal(format!("persist policy approval failed: {error}"))
+    }
+}
+
 async fn merge_chunk_into_policy_with_validation(
     store: &Store,
     sandbox_id: &str,
     workspace: &str,
     chunk: &DraftChunkRecord,
     validation_context: PolicyMergeValidationContext<'_>,
+    approve: bool,
 ) -> Result<(i64, String), Status> {
     let rule = NetworkPolicyRule::decode(chunk.proposed_rule.as_slice())
         .map_err(|e| Status::internal(format!("decode proposed_rule failed: {e}")))?;
@@ -8039,6 +8078,11 @@ async fn merge_chunk_into_policy_with_validation(
         (!chunk.current_effective_policy_hash.is_empty())
             .then_some(chunk.current_effective_policy_hash.as_str()),
         None,
+        if approve {
+            std::slice::from_ref(chunk)
+        } else {
+            &[]
+        },
     )
     .await
     .map(|(version, hash, _)| (version, hash))
@@ -8061,6 +8105,7 @@ async fn merge_chunk_into_policy(
             provider_layers,
             credential_binding: None,
         },
+        false,
     )
     .await
 }
@@ -8086,6 +8131,7 @@ async fn remove_chunk_from_policy(
         },
         None,
         None,
+        &[],
     )
     .await
     .map(|(version, hash, _)| (version, hash))
@@ -10184,6 +10230,7 @@ mod tests {
                 },
                 None,
                 None,
+                &[],
             )
             .await
             .expect("empty merge must reuse the semantic policy revision");
@@ -13874,6 +13921,7 @@ mod tests {
             },
             None,
             None,
+            &[],
         )
         .await
         .expect_err("ambiguous merge must fail before persistence");
@@ -16928,6 +16976,7 @@ mod tests {
             },
             Some(&reviewed_hash),
             None,
+            &[],
         )
         .await
         .expect_err("a stale reviewed snapshot must reject the complete batch");
@@ -18650,6 +18699,105 @@ mod tests {
                 .policy_hash,
             changed_hash
         );
+    }
+
+    #[tokio::test]
+    async fn legacy_proposal_without_review_token_approves_with_new_revision() {
+        use openshell_core::proto::{NetworkBinary, NetworkEndpoint, NetworkPolicyRule};
+
+        let state = test_server_state().await;
+        let sandbox_id = "sb-legacy-approve";
+        let sandbox_name = "legacy-approve";
+        state
+            .store
+            .put_message(&test_sandbox(
+                sandbox_id,
+                sandbox_name,
+                ProtoSandboxPolicy::default(),
+                vec![],
+            ))
+            .await
+            .unwrap();
+        let submit = handle_submit_policy_analysis(
+            &state,
+            with_user(Request::new(SubmitPolicyAnalysisRequest {
+                workspace_scope: Some(openshell_core::proto::workspace_selector("default")),
+                name: sandbox_name.to_string(),
+                analysis_mode: "agent_authored".to_string(),
+                proposed_chunks: vec![PolicyChunk {
+                    rule_name: "example".to_string(),
+                    proposed_rule: Some(NetworkPolicyRule {
+                        name: "example".to_string(),
+                        endpoints: vec![NetworkEndpoint {
+                            host: "example.com".to_string(),
+                            port: 443,
+                            ..Default::default()
+                        }],
+                        binaries: vec![NetworkBinary {
+                            path: "/usr/bin/curl".to_string(),
+                        }],
+                    }),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            })),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+        let chunk_id = submit.accepted_chunk_ids[0].clone();
+
+        // Store the proposal as it was before review tokens existed.
+        let mut legacy = state
+            .store
+            .get_draft_chunk(&chunk_id)
+            .await
+            .unwrap()
+            .unwrap();
+        legacy.review_token.clear();
+        assert!(
+            state
+                .store
+                .update_draft_chunk_evaluation(&legacy)
+                .await
+                .unwrap()
+        );
+
+        let response = handle_approve_draft_chunk(
+            &state,
+            with_user(Request::new(ApproveDraftChunkRequest {
+                request_id: String::new(),
+                sandbox: sandbox_name.to_string(),
+                workspace_scope: Some(openshell_core::proto::workspace_selector(
+                    "default".to_string(),
+                )),
+                chunk_id: chunk_id.clone(),
+                review_token: String::new(),
+            })),
+        )
+        .await
+        .expect("a legacy proposal approves against its refreshed evaluation")
+        .into_inner();
+        assert_eq!(response.policy_version, 1);
+
+        let approved = state
+            .store
+            .get_draft_chunk(&chunk_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(approved.status, "approved");
+        assert!(!approved.review_token.is_empty());
+        let latest = state
+            .store
+            .get_latest_policy(sandbox_id)
+            .await
+            .unwrap()
+            .expect("approval must write a revision");
+        assert_eq!(latest.version, 1);
+        let policy = ProtoSandboxPolicy::decode(latest.policy_payload.as_slice()).unwrap();
+        assert!(policy.network_policies.contains_key("example"));
+        state.store.close_for_test().await;
     }
 
     #[tokio::test]
@@ -22648,7 +22796,8 @@ mod tests {
                     credential_binding: None,
                 },
                 None,
-                None
+                None,
+                &[],
             ),
             apply_merge_operations_with_retry(
                 &store,
@@ -22661,7 +22810,8 @@ mod tests {
                     credential_binding: None,
                 },
                 None,
-                None
+                None,
+                &[],
             ),
         );
 

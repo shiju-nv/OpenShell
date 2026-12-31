@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::{
-    ObjectListQuery, ObjectType, PersistenceError, PolicyRecord, Store, generate_name, test_store,
+    DraftChunkRecord, ObjectListQuery, ObjectType, PersistenceError, PolicyRecord, Store,
+    generate_name, test_store,
 };
 use crate::policy_store::{AtomicPolicyRevisionWrite, PolicyStoreExt};
 use openshell_core::proto::datamodel::v1::ObjectMeta as ProtoObjectMeta;
@@ -2004,6 +2005,312 @@ async fn policy_atomic_write_rolls_back_sandbox_when_revision_insert_conflicts()
     );
     assert!(after.metadata.as_ref().unwrap().annotations.is_empty());
     assert!(after.spec.as_ref().unwrap().policy.is_none());
+}
+
+fn approval_test_revision(id: &str, version: i64) -> AtomicPolicyRevisionWrite {
+    AtomicPolicyRevisionWrite {
+        id: id.to_string(),
+        sandbox_id: "sandbox-approval".to_string(),
+        workspace: "default".to_string(),
+        version,
+        policy_payload: SandboxPolicy::default().encode_to_vec(),
+        policy_hash: format!("hash-{id}"),
+        provenance: StdHashMap::new(),
+        expected_resource_version: 0,
+        annotations: StdHashMap::new(),
+        backfill_policy: None,
+    }
+}
+
+async fn seed_approval_test(store: &Store) -> DraftChunkRecord {
+    store
+        .put_message(&policy_test_sandbox("sandbox-approval", "approval"))
+        .await
+        .unwrap();
+    store
+        .put_policy_revision(
+            "approval-v1",
+            "sandbox-approval",
+            "default",
+            1,
+            &SandboxPolicy::default().encode_to_vec(),
+            "hash-approval-v1",
+        )
+        .await
+        .unwrap();
+    let chunk = DraftChunkRecord {
+        id: "approval-chunk".to_string(),
+        sandbox_id: "sandbox-approval".to_string(),
+        status: "pending".to_string(),
+        rule_name: "allow_endpoint".to_string(),
+        review_token: "token-1".to_string(),
+        application_error: "earlier failure".to_string(),
+        ..Default::default()
+    };
+    store
+        .put_draft_chunk(&chunk, None, "default")
+        .await
+        .unwrap();
+    store.get_draft_chunk(&chunk.id).await.unwrap().unwrap()
+}
+
+/// A stale approval writes neither the revision nor the chunk status.
+async fn assert_stale_approval_leaves_old_revision_and_pending(store: &Store) {
+    let latest = store
+        .get_latest_policy("sandbox-approval")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(latest.version, 1);
+    assert_eq!(latest.status, "pending");
+    let chunk = store
+        .get_draft_chunk("approval-chunk")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(chunk.status, "pending");
+    assert_eq!(chunk.decided_at_ms, None);
+    assert_eq!(chunk.application_error, "earlier failure");
+}
+
+async fn assert_approval_committed_with_revision(store: &Store) {
+    let latest = store
+        .get_latest_policy("sandbox-approval")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(latest.version, 2);
+    let previous = store
+        .get_policy_by_version("sandbox-approval", 1)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(previous.status, "superseded");
+    let chunk = store
+        .get_draft_chunk("approval-chunk")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(chunk.status, "approved");
+    assert!(chunk.decided_at_ms.is_some());
+    assert!(chunk.application_error.is_empty());
+}
+
+async fn stale_approval_rolls_back_revision(store: &Store) {
+    let reviewed = seed_approval_test(store).await;
+    let mut stale = reviewed.clone();
+    stale.review_token = "token-0".to_string();
+    let mut rejected = reviewed;
+    rejected.status = "rejected".to_string();
+    for expected in [stale, rejected] {
+        let error = store
+            .put_policy_revision_approving_draft_chunks(
+                &approval_test_revision("approval-stale", 2),
+                &[expected],
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, PersistenceError::Conflict { .. }),
+            "{error}"
+        );
+        assert_stale_approval_leaves_old_revision_and_pending(store).await;
+    }
+}
+
+async fn approval_commits_with_revision(store: &Store) {
+    let reviewed = store
+        .get_draft_chunk("approval-chunk")
+        .await
+        .unwrap()
+        .unwrap();
+    store
+        .put_policy_revision_approving_draft_chunks(
+            &approval_test_revision("approval-v2", 2),
+            std::slice::from_ref(&reviewed),
+        )
+        .await
+        .unwrap();
+    assert_approval_committed_with_revision(store).await;
+
+    // Replaying the same approval cannot publish a second revision.
+    let error = store
+        .put_policy_revision_approving_draft_chunks(
+            &approval_test_revision("approval-v3", 3),
+            &[reviewed],
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, PersistenceError::Conflict { .. }),
+        "{error}"
+    );
+    assert_approval_committed_with_revision(store).await;
+}
+
+async fn put_second_approval_chunk(store: &Store, sandbox_id: &str) -> DraftChunkRecord {
+    let chunk = DraftChunkRecord {
+        id: format!("{sandbox_id}-chunk-2"),
+        sandbox_id: sandbox_id.to_string(),
+        status: "pending".to_string(),
+        rule_name: "allow_other".to_string(),
+        review_token: "token-2".to_string(),
+        ..Default::default()
+    };
+    store
+        .put_draft_chunk(&chunk, None, "default")
+        .await
+        .unwrap();
+    store.get_draft_chunk(&chunk.id).await.unwrap().unwrap()
+}
+
+/// A stale later entry rolls back the whole batch, with or without a
+/// revision, including the approval of the earlier entry.
+async fn stale_batch_rolls_back_every_approval(store: &Store) {
+    let first = store
+        .get_draft_chunk("approval-chunk")
+        .await
+        .unwrap()
+        .unwrap();
+    let mut stale_second = put_second_approval_chunk(store, "sandbox-approval").await;
+    stale_second.review_token = "token-old".to_string();
+    let batch = [first, stale_second];
+    let with_revision = store
+        .put_policy_revision_approving_draft_chunks(
+            &approval_test_revision("approval-batch", 2),
+            &batch,
+        )
+        .await
+        .unwrap_err();
+    let without_revision = store
+        .approve_draft_chunks_at_policy_version("sandbox-approval", 1, &batch)
+        .await
+        .unwrap_err();
+    for error in [with_revision, without_revision] {
+        assert!(
+            matches!(error, PersistenceError::Conflict { .. }),
+            "{error}"
+        );
+    }
+    assert_stale_approval_leaves_old_revision_and_pending(store).await;
+    let second = store
+        .get_draft_chunk("sandbox-approval-chunk-2")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(second.status, "pending");
+}
+
+/// An already-covered approval writes no revision and commits only while the
+/// policy version it was merged against is still the latest.
+async fn noop_approval_checks_policy_version(store: &Store) {
+    let reviewed = store
+        .get_draft_chunk("sandbox-approval-chunk-2")
+        .await
+        .unwrap()
+        .unwrap();
+    let error = store
+        .approve_draft_chunks_at_policy_version(
+            "sandbox-approval",
+            1,
+            std::slice::from_ref(&reviewed),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, PersistenceError::Conflict { .. }),
+        "{error}"
+    );
+    assert_eq!(
+        store
+            .get_draft_chunk(&reviewed.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        "pending"
+    );
+    store
+        .approve_draft_chunks_at_policy_version("sandbox-approval", 2, &[reviewed])
+        .await
+        .unwrap();
+    assert_noop_approval_committed(store).await;
+
+    // A sandbox without any revision approves at version zero.
+    let unversioned = put_second_approval_chunk(store, "sandbox-unversioned").await;
+    store
+        .approve_draft_chunks_at_policy_version("sandbox-unversioned", 0, &[unversioned])
+        .await
+        .unwrap();
+    assert!(
+        store
+            .get_latest_policy("sandbox-unversioned")
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+async fn assert_noop_approval_committed(store: &Store) {
+    let chunk = store
+        .get_draft_chunk("sandbox-approval-chunk-2")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(chunk.status, "approved");
+    assert!(chunk.decided_at_ms.is_some());
+    assert_approval_committed_with_revision(store).await;
+}
+
+#[tokio::test]
+async fn sqlite_approval_and_revision_commit_together_across_restart() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let url = format!(
+        "sqlite:{}?mode=rwc",
+        tmp.path().join("openshell.db").display()
+    );
+
+    let store = Store::connect(&url).await.unwrap();
+    stale_approval_rolls_back_revision(&store).await;
+    stale_batch_rolls_back_every_approval(&store).await;
+    store.close_for_test().await;
+    let store = Store::connect(&url).await.unwrap();
+    assert_stale_approval_leaves_old_revision_and_pending(&store).await;
+
+    approval_commits_with_revision(&store).await;
+    store.close_for_test().await;
+    let store = Store::connect(&url).await.unwrap();
+    assert_approval_committed_with_revision(&store).await;
+
+    noop_approval_checks_policy_version(&store).await;
+    store.close_for_test().await;
+    let store = Store::connect(&url).await.unwrap();
+    assert_noop_approval_committed(&store).await;
+    store.close_for_test().await;
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database in OPENSHELL_TEST_POSTGRES_URL; run mise run test:rust:postgres"]
+async fn postgres_approval_and_revision_commit_together_across_restart() {
+    let schema = super::test_postgres::TestSchema::create("policy_approval").await;
+    let store = schema.connect_store().await;
+    stale_approval_rolls_back_revision(&store).await;
+    stale_batch_rolls_back_every_approval(&store).await;
+    drop(store);
+    let store = schema.connect_store().await;
+    assert_stale_approval_leaves_old_revision_and_pending(&store).await;
+
+    approval_commits_with_revision(&store).await;
+    drop(store);
+    let store = schema.connect_store().await;
+    assert_approval_committed_with_revision(&store).await;
+
+    noop_approval_checks_policy_version(&store).await;
+    drop(store);
+    let store = schema.connect_store().await;
+    assert_noop_approval_committed(&store).await;
+    drop(store);
+    schema.drop_schema().await;
 }
 
 #[tokio::test]
