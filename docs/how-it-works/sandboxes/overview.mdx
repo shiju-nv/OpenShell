@@ -428,6 +428,20 @@ openshell sandbox exec -n my-sandbox --env MY_VAR=hello -- printenv MY_VAR
 
 Per-command variables override the sandbox-level environment for that command only.
 
+`sandbox exec` rebuilds each command's environment instead of inheriting arbitrary image `ENV` values. OpenShell sets `HOME` and `USER` for the sandbox user, `TERM`, and `PATH`, which it copies from the sandbox runtime process or sets to `/usr/local/bin:/usr/bin:/bin`, so `PATH` can still reflect the image. It then adds the `sandbox create` variables and the `sandbox exec --env` values. By default the command runs through a login shell, whose startup files can change or add variables. `--no-login-shell` skips those files but does not remove variables that OpenShell sets. In this example, the `my-sandbox` image sets `ENV BUILD_MODE=release`. Assume no other source, including a script named by `BASH_ENV`, sets `BUILD_MODE`.
+
+```shell
+# With only the image setting, printenv prints nothing and exits nonzero.
+openshell sandbox exec -n my-sandbox --no-login-shell -- printenv BUILD_MODE
+
+# Set the value at creation time for every later exec in a new sandbox.
+openshell sandbox create --name build-box --detach --env BUILD_MODE=release
+openshell sandbox exec -n build-box --no-login-shell -- printenv BUILD_MODE
+
+# Override it for one command.
+openshell sandbox exec -n build-box --no-login-shell --env BUILD_MODE=debug -- printenv BUILD_MODE
+```
+
 Environment variable names starting with `OPENSHELL_` are reserved. Keys must match `[A-Za-z_][A-Za-z0-9_]*`.
 
 `sandbox create` accepts at most 128 variables. Each value is limited to 8 KiB
