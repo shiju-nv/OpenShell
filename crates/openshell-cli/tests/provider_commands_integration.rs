@@ -3640,44 +3640,69 @@ async fn profile_commands_dispatch_scope_and_output_to_gateway() {
 async fn provider_list_json_output() {
     let ts = run_server().await;
 
-    // Create a provider with credentials and config
-    run::provider_create(
-        &ts.endpoint,
-        "test-provider",
-        "anthropic",
-        false,
-        &["ANTHROPIC_API_KEY=test-key".to_string()],
-        false,
-        &["region=us-west".to_string()],
-        "default",
-        &ts.tls,
-    )
-    .await
-    .expect("provider create");
+    // The same provider type bound once to the platform profile and once to a
+    // workspace profile.
+    for (name, profile_workspace, value) in [
+        ("platform-github", "", "platform-value-1"),
+        ("workspace-github", "default", "workspace-value-2"),
+    ] {
+        ts.state.providers.lock().await.insert(
+            name.to_string(),
+            Provider {
+                metadata: Some(openshell_core::proto::datamodel::v1::ObjectMeta {
+                    id: format!("id-{name}"),
+                    name: name.to_string(),
+                    workspace: "default".to_string(),
+                    ..Default::default()
+                }),
+                r#type: "github".to_string(),
+                credentials: HashMap::from([("GITHUB_TOKEN".to_string(), value.to_string())]),
+                config: HashMap::from([("region".to_string(), format!("{value}-config"))]),
+                profile_workspace: profile_workspace.to_string(),
+                ..Default::default()
+            },
+        );
+    }
 
-    // Test JSON output (verifies it doesn't error)
-    run::provider_list(
-        &ts.endpoint,
-        100,
-        "",
-        "",
-        false,
-        "json",
-        "default",
-        false,
-        &ts.tls,
-    )
-    .await
-    .expect("provider list json should succeed");
-
-    run::provider_delete(
-        &ts.endpoint,
-        &["test-provider".to_string()],
-        "default",
-        &ts.tls,
-    )
-    .await
-    .expect("provider delete");
+    for format in ["json", "yaml"] {
+        let output = run_readiness_cli(&ts, &["provider", "list", "--output", format]).await;
+        assert!(
+            output.status.success(),
+            "provider list {format} failed:\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8(output.stdout).expect("UTF-8 output");
+        assert!(
+            !stdout.contains("-value-"),
+            "credential and config values must not be exposed"
+        );
+        let value: serde_json::Value = match format {
+            "json" => serde_json::from_str(&stdout).expect("parse JSON envelope"),
+            "yaml" => serde_yml::from_str(&stdout).expect("parse YAML envelope"),
+            _ => unreachable!(),
+        };
+        assert_eq!(value["next_page_token"], "");
+        let providers = value["providers"].as_array().expect("providers array");
+        assert_eq!(providers.len(), 2);
+        for (name, profile_workspace) in [("platform-github", ""), ("workspace-github", "default")]
+        {
+            let provider = providers
+                .iter()
+                .find(|p| p["name"] == name)
+                .expect("listed provider");
+            assert_eq!(provider["workspace"], "default", "{format} {name}");
+            assert_eq!(provider["type"], "github", "{format} {name}");
+            assert_eq!(
+                provider["profile_workspace"], profile_workspace,
+                "{format} {name}"
+            );
+            assert_eq!(
+                provider["credential_keys"],
+                serde_json::json!(["GITHUB_TOKEN"])
+            );
+            assert_eq!(provider["config_keys"], serde_json::json!(["region"]));
+        }
+    }
 }
 
 #[tokio::test]

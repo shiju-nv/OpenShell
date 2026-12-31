@@ -163,7 +163,9 @@ openshell provider get my-github
 
 Use `-o json` or `-o yaml` for machine-readable output. The list envelope contains
 `providers` and `next_page_token`. Each provider includes its metadata,
-credential and config key names, and credential expirations. The output does
+credential and config key names, and credential expirations. `workspace` is the
+provider's workspace, and `profile_workspace` is the workspace of its type
+profile; an empty `profile_workspace` means the provider uses a platform profile. The output does
 not include credential or config values. Pass the next token to `--page-token`
 to continue.
 

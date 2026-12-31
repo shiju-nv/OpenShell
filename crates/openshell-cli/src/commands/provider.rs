@@ -1437,6 +1437,10 @@ fn provider_to_json(provider: &Provider) -> serde_json::Value {
         serde_json::json!(provider.object_workspace()),
     );
     obj.insert("type".to_string(), serde_json::json!(provider.r#type));
+    obj.insert(
+        "profile_workspace".to_string(),
+        serde_json::json!(provider.profile_workspace),
+    );
 
     // Credential keys (NEVER values - security)
     let credential_keys = provider_credential_keys(provider);
@@ -4099,6 +4103,7 @@ binaries: [/usr/bin/curl]
         assert_eq!(json["name"], "test-provider");
         assert_eq!(json["workspace"], "");
         assert_eq!(json["type"], "anthropic");
+        assert_eq!(json["profile_workspace"], "");
     }
 
     #[test]
